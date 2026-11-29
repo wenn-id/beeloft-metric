@@ -15,11 +15,20 @@ export type NetworkKey =
   | 'googleAds'
   | 'tiktokAds';
 
+export type OAuthAppProviderKey = 'meta' | 'google' | 'tiktok' | 'twitter' | 'linkedin';
+
+export interface OAuthAppSecretPair {
+  clientId: string;
+  clientSecret: string;
+}
+
 export interface BrandConnection {
   network: NetworkKey;
   label: string;
   category: 'websites' | 'social' | 'business' | 'advertising' | 'integrations';
   connected: boolean;
+  verified?: boolean;
+  authMode?: 'oauth' | 'token' | 'api_key' | 'app_password' | 'public_handle' | 'tracker' | 'unverified';
   accountId: string | null;
   accountHandle: string | null;
   lastSync: string | null;
@@ -582,6 +591,7 @@ export interface EdgeEnv {
   X_CLIENT_SECRET?: string;
   LINKEDIN_CLIENT_ID?: string;
   LINKEDIN_CLIENT_SECRET?: string;
+  YOUTUBE_API_KEY?: string;
   GEMINI_API_KEY?: string;
   OPENAI_API_KEY?: string;
   RESEND_API_KEY?: string;
@@ -722,6 +732,7 @@ export interface PlatformGlobalMeta {
   featureFlags: Record<string, boolean>;
   apiCallsToday: number;
   apiCallsDate: string;
+  oauthAppConfig?: Partial<Record<OAuthAppProviderKey, OAuthAppSecretPair>>;
 }
 
 export interface RateLimitResult {

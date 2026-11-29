@@ -32,6 +32,8 @@ export interface BrandConnection {
   label: string;
   category: 'websites' | 'social' | 'business' | 'advertising' | 'integrations';
   connected: boolean;
+  verified?: boolean;
+  authMode?: 'oauth' | 'token' | 'api_key' | 'app_password' | 'public_handle' | 'tracker' | 'unverified';
   accountId: string | null;
   accountHandle: string | null;
   lastSync: string | null;

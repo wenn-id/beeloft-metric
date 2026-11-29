@@ -145,18 +145,22 @@ export const useAppStore = defineStore('app', () => {
     connect?: boolean,
     accessToken?: string,
     accountId?: string
-  ): Promise<void> {
-    await apiRequest(`/api/v2/settings/brands/connections/${network}/toggle`, {
-      method: 'POST',
-      body: JSON.stringify({
-        blogId: activeBlogId.value,
-        handle,
-        connect,
-        accessToken,
-        accountId
-      })
-    });
+  ): Promise<{ detail?: string }> {
+    const res = await apiRequest<{ data: BrandConnection; detail?: string }>(
+      `/api/v2/settings/brands/connections/${network}/toggle`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          blogId: activeBlogId.value,
+          handle,
+          connect,
+          accessToken,
+          accountId
+        })
+      }
+    );
     await bootstrap();
+    return { detail: res.detail };
   }
 
   async function markNotificationRead(id: string): Promise<void> {

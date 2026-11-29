@@ -24,14 +24,45 @@
         <section class="bm-card bm-tracker-card">
           <div class="bm-conn-card__top">
             <div>
-              <h2>Real-Time Website Tracker (tracker.js)</h2>
+              <h2>Real Website &amp; Blog Tracker (tracker.js)</h2>
               <p class="bm-page-sub">
-                Paste this script inside the <code>&lt;head&gt;</code> of your website to stream live
-                visitors, UTM campaigns, and Cloudflare geolocation into Real-Time Web analytics.
+                Connect your real website domain, paste this 1-line script inside <code>&lt;head&gt;</code>,
+                then run live verification to confirm real visitor traffic streaming to Cloudflare D1.
               </p>
             </div>
-            <BmBadge tone="accent">First-Party</BmBadge>
+            <BmBadge tone="accent">First-Party Live</BmBadge>
           </div>
+
+          <form class="bm-web-verify-row" @submit.prevent="verifyLiveWebsite">
+            <div class="bm-web-verify-input">
+              <label for="web-verify-url" class="bm-label">Your real website URL</label>
+              <input
+                id="web-verify-url"
+                v-model="websiteUrlInput"
+                type="text"
+                class="bm-input"
+                placeholder="https://your-real-website.com"
+                required
+              />
+            </div>
+            <BmButton type="submit" variant="primary" size="sm" :loading="verifyingSite">
+              Verify live website
+            </BmButton>
+          </form>
+
+          <div v-if="siteVerifyResult" class="bm-verify-box" :class="siteVerifyResult.reachable ? 'bm-verify-box--ok' : 'bm-verify-box--warn'" role="status">
+            <strong>
+              {{ siteVerifyResult.reachable ? `Website reachable (HTTP ${siteVerifyResult.statusCode})` : 'Website unreachable' }}
+              <template v-if="siteVerifyResult.pageTitle"> · {{ siteVerifyResult.pageTitle }}</template>
+            </strong>
+            <p v-if="siteVerifyResult.error">{{ siteVerifyResult.error }}</p>
+            <p v-else>
+              Domain: <code>{{ siteVerifyResult.domain }}</code> ·
+              tracker.js: <strong>{{ siteVerifyResult.trackerDetected ? 'Detected' : 'Not detected yet' }}</strong> ·
+              Tracking key match: <strong>{{ siteVerifyResult.keyMatched ? 'Verified' : 'Paste snippet below' }}</strong>
+            </p>
+          </div>
+
           <div class="bm-snippet-box">
             <code>{{ trackerSnippet }}</code>
           </div>
@@ -39,11 +70,11 @@
             <BmButton variant="secondary" size="sm" @click="copyTrackerSnippet">
               Copy snippet
             </BmButton>
-            <BmButton variant="primary" size="sm" :loading="testingBeacon" @click="sendTestBeacon">
+            <BmButton variant="secondary" size="sm" :loading="testingBeacon" @click="sendTestBeacon">
               Send live test beacon
             </BmButton>
-            <BmButton variant="secondary" size="sm" :loading="syncingChannels" @click="syncConnectedNow">
-              Sync OAuth channels
+            <BmButton variant="primary" size="sm" :loading="syncingChannels" @click="syncConnectedNow">
+              Sync live channels now
             </BmButton>
           </div>
         </section>
@@ -57,18 +88,37 @@
                   <NetworkBadge :network="conn.network" />
                   <strong>{{ conn.label }}</strong>
                 </div>
-                <BmBadge :tone="conn.connected ? 'success' : 'neutral'">
-                  {{ conn.connected ? 'Connected' : 'Disconnected' }}
+                <BmBadge
+                  :tone="
+                    !conn.connected
+                      ? 'neutral'
+                      : conn.verified === false
+                        ? 'warning'
+                        : 'success'
+                  "
+                >
+                  {{
+                    !conn.connected
+                      ? 'Disconnected'
+                      : conn.verified === false
+                        ? 'Needs real auth'
+                        : 'Live verified'
+                  }}
                 </BmBadge>
               </div>
 
               <p v-if="conn.connected" class="bm-conn-handle">
                 Account: <strong>{{ conn.accountHandle }}</strong>
                 <br />
-                <small>Last sync: {{ conn.lastSync?.slice(0, 16).replace('T', ' ') }}</small>
+                <small v-if="conn.verified === false">
+                  No real API/OAuth token stored yet. Reconnect with real account to pull live metrics.
+                </small>
+                <small v-else>
+                  Mode: {{ conn.authMode || 'verified' }} · Synced: {{ conn.lastSync?.slice(0, 16).replace('T', ' ') }}
+                </small>
               </p>
               <p v-else class="bm-conn-handle">
-                No account linked on {{ store.activeBrand?.name }}.
+                No real account linked on {{ store.activeBrand?.name }}.
               </p>
 
               <div class="bm-conn-card__actions">
@@ -78,16 +128,25 @@
                   size="sm"
                   @click="openConnectModal(conn.network, conn.label)"
                 >
-                  Connect
+                  Connect real account
                 </BmButton>
-                <BmButton
-                  v-else
-                  variant="secondary"
-                  size="sm"
-                  @click="disconnect(conn.network)"
-                >
-                  Disconnect
-                </BmButton>
+                <template v-else>
+                  <BmButton
+                    v-if="conn.verified === false"
+                    variant="primary"
+                    size="sm"
+                    @click="openConnectModal(conn.network, conn.label)"
+                  >
+                    Verify real account
+                  </BmButton>
+                  <BmButton
+                    variant="secondary"
+                    size="sm"
+                    @click="disconnect(conn.network)"
+                  >
+                    Disconnect
+                  </BmButton>
+                </template>
               </div>
             </article>
           </div>
@@ -228,70 +287,110 @@
         </article>
       </section>
 
-      <!-- Connect Modal -->
-      <BmModal :open="connectOpen" :title="`Connect ${targetLabel}`" @close="connectOpen = false">
+      <!-- Connect Real Account Modal -->
+      <BmModal :open="connectOpen" :title="`Connect real ${targetLabel} account`" @close="connectOpen = false">
         <div class="bm-form-stack">
           <div v-if="selectedProviderStatus?.oauthSupported" class="bm-oauth-box">
             <p class="bm-page-sub">
               <template v-if="selectedProviderStatus.configured">
-                Official OAuth2 credentials are active on this server. Authorize directly with {{ targetLabel }}:
+                Official OAuth2 sign-in is active ({{ selectedProviderStatus.source === 'env' ? 'Cloudflare secret' : 'Admin OAuth config' }}). Sign in directly with your real {{ targetLabel }} account:
               </template>
               <template v-else>
-                OAuth2 redirect uses Cloudflare secret <code>{{ selectedProviderStatus.envHint }}</code>.
-                You can also connect directly with a platform API access token below.
+                To enable 1-click {{ targetLabel }} OAuth2 login, register callback URL
+                <code>{{ selectedProviderStatus.callbackUrl }}</code>
+                with <code>{{ selectedProviderStatus.envHint }}</code>.
               </template>
             </p>
-            <BmButton
-              v-if="selectedProviderStatus.configured"
-              variant="primary"
-              size="sm"
-              @click="startOAuthRedirect"
-            >
-              Authorize with {{ targetLabel }} OAuth2
-            </BmButton>
+            <div class="bm-conn-card__actions">
+              <BmButton
+                v-if="selectedProviderStatus.configured"
+                variant="primary"
+                size="sm"
+                @click="startOAuthRedirect"
+              >
+                Continue with {{ targetLabel }} OAuth2
+              </BmButton>
+              <template v-else>
+                <BmButton variant="secondary" size="sm" @click="copyCallbackUrl">
+                  Copy callback URL
+                </BmButton>
+                <router-link
+                  v-if="store.user?.role === 'ADMIN'"
+                  to="/backoffice/oauth-apps"
+                  class="bm-back-link"
+                >
+                  Configure OAuth2 in Backoffice
+                </router-link>
+              </template>
+            </div>
           </div>
 
+          <p v-if="modalError" class="bm-error-banner" role="alert">{{ modalError }}</p>
+
           <form class="bm-form-stack" @submit.prevent="confirmConnect">
+            <p v-if="selectedProviderStatus?.directAuthHelp" class="bm-page-sub">
+              {{ selectedProviderStatus.directAuthHelp }}
+            </p>
+
             <div>
               <label for="conn-handle" class="bm-label">
-                {{ targetNetwork === 'web' ? 'Website domain (e.g. mysite.com)' : 'Account handle or page name' }}
+                {{
+                  targetNetwork === 'web'
+                    ? 'Real website domain (e.g. yoursite.com)'
+                    : targetNetwork === 'bluesky'
+                      ? 'Real Bluesky handle (e.g. yourname.bsky.social)'
+                      : 'Real account @handle or channel name'
+                }}
               </label>
               <input
                 id="conn-handle"
                 v-model="handleInput"
                 type="text"
                 class="bm-input"
-                :placeholder="targetNetwork === 'web' ? 'example.com' : '@youraccount'"
+                :placeholder="
+                  targetNetwork === 'web'
+                    ? 'yoursite.com'
+                    : targetNetwork === 'bluesky'
+                      ? 'yourname.bsky.social'
+                      : '@yourrealhandle'
+                "
                 required
               />
             </div>
 
             <template v-if="targetNetwork !== 'web'">
               <div>
-                <label for="conn-token" class="bm-label">Platform API Access Token (optional)</label>
+                <label for="conn-token" class="bm-label">
+                  {{ selectedProviderStatus?.directAuthLabel || 'Platform API Access Token' }}
+                </label>
                 <input
                   id="conn-token"
                   v-model="tokenInput"
                   type="password"
                   class="bm-input"
-                  placeholder="Paste Graph / OAuth2 bearer token for live API publishing"
+                  :placeholder="selectedProviderStatus?.directAuthPlaceholder || 'Paste real verified API token'"
+                  :required="!selectedProviderStatus?.allowPublicHandle"
                 />
               </div>
-              <div>
-                <label for="conn-acc-id" class="bm-label">Platform Account / Page ID (optional)</label>
+              <div v-if="targetNetwork === 'instagram' || targetNetwork === 'facebook' || targetNetwork === 'metaAds' || targetNetwork === 'youtube' || targetNetwork === 'linkedin'">
+                <label for="conn-acc-id" class="bm-label">
+                  {{ targetNetwork === 'youtube' ? 'YouTube Channel ID (optional if @handle entered)' : 'Platform Account / Page / Ad Account ID (optional, auto-discovered)' }}
+                </label>
                 <input
                   id="conn-acc-id"
                   v-model="accountIdInput"
                   type="text"
                   class="bm-input"
-                  placeholder="e.g. 17841400000000"
+                  :placeholder="targetNetwork === 'youtube' ? 'UCxxxxxxxxxxxx' : 'Auto-discovered from token if blank'"
                 />
               </div>
             </template>
 
             <div class="bm-modal-actions">
               <BmButton variant="secondary" @click="connectOpen = false">Cancel</BmButton>
-              <BmButton type="submit" variant="primary" :loading="saving">Save connection</BmButton>
+              <BmButton type="submit" variant="primary" :loading="saving">
+                {{ targetNetwork === 'web' ? 'Save website' : 'Verify & connect live' }}
+              </BmButton>
             </div>
           </form>
         </div>
@@ -338,17 +437,41 @@ const targetLabel = ref('Instagram');
 const handleInput = ref('');
 const tokenInput = ref('');
 const accountIdInput = ref('');
+const websiteUrlInput = ref('');
+const verifyingSite = ref(false);
+const modalError = ref('');
 const saving = ref(false);
 const testingBeacon = ref(false);
 const syncingChannels = ref(false);
 const savedBanner = ref('');
 const errBanner = ref('');
 
+interface WebsiteVerifyInfo {
+  url: string;
+  domain: string;
+  reachable: boolean;
+  statusCode: number;
+  pageTitle: string | null;
+  trackerDetected: boolean;
+  keyMatched: boolean;
+  trackingKey: string;
+  error?: string;
+}
+
+const siteVerifyResult = ref<WebsiteVerifyInfo | null>(null);
+
 interface OAuthProviderInfo {
   network: NetworkKey;
+  providerGroup: string;
   oauthSupported: boolean;
   configured: boolean;
+  source: 'env' | 'admin' | 'none';
   envHint: string;
+  callbackUrl: string;
+  directAuthLabel: string;
+  directAuthPlaceholder: string;
+  directAuthHelp: string;
+  allowPublicHandle?: boolean;
 }
 
 const oauthProviders = ref<OAuthProviderInfo[]>([]);
@@ -406,8 +529,17 @@ async function loadDetails(): Promise<void> {
   details.value = detRes.data;
   timezones.value = tzRes.data;
   oauthProviders.value = oaRes.data;
+  if (!websiteUrlInput.value && detRes.data.websiteDomain) {
+    websiteUrlInput.value = `https://${detRes.data.websiteDomain}`;
+  }
   if (route.query.oauth === 'connected' && route.query.network) {
-    savedBanner.value = `OAuth2 connection verified for ${route.query.network}.`;
+    savedBanner.value = `OAuth2 connection verified for ${route.query.network}. Live stats synced.`;
+  }
+  if (typeof route.query.connect === 'string') {
+    const match = store.connections.find((c) => c.network === route.query.connect);
+    if (match) {
+      openConnectModal(match.network, match.label);
+    }
   }
 }
 
@@ -459,17 +591,59 @@ async function toggleIntegration(key: keyof BrandDetails['integrations']): Promi
 function openConnectModal(net: NetworkKey, label: string): void {
   targetNetwork.value = net;
   targetLabel.value = label;
+  const existing = store.connections.find((c) => c.network === net);
   handleInput.value =
-    net === 'web'
-      ? details.value?.websiteDomain || 'beeloftmetric.biz.id'
-      : `@${(store.activeBrand?.name || 'brand').toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+    existing?.accountHandle ||
+    (net === 'web'
+      ? details.value?.websiteDomain || ''
+      : '');
   tokenInput.value = '';
-  accountIdInput.value = '';
+  accountIdInput.value = existing?.verified ? existing.accountId || '' : '';
+  modalError.value = '';
   connectOpen.value = true;
 }
 
 function startOAuthRedirect(): void {
   window.location.href = `/api/v2/oauth/${targetNetwork.value}/authorize?blogId=${store.activeBlogId}&redirect=1`;
+}
+
+async function copyCallbackUrl(): Promise<void> {
+  if (!selectedProviderStatus.value?.callbackUrl) return;
+  try {
+    await navigator.clipboard.writeText(selectedProviderStatus.value.callbackUrl);
+    savedBanner.value = `Copied OAuth2 callback URL: ${selectedProviderStatus.value.callbackUrl}`;
+  } catch {
+    savedBanner.value = selectedProviderStatus.value.callbackUrl;
+  }
+}
+
+async function verifyLiveWebsite(): Promise<void> {
+  if (!store.activeBlogId || !websiteUrlInput.value.trim()) return;
+  verifyingSite.value = true;
+  errBanner.value = '';
+  savedBanner.value = '';
+  siteVerifyResult.value = null;
+  try {
+    const res = await apiRequest<{ data: WebsiteVerifyInfo }>(
+      `/api/v2/brands/${store.activeBlogId}/web/verify`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ url: websiteUrlInput.value.trim() })
+      }
+    );
+    siteVerifyResult.value = res.data;
+    await store.bootstrap();
+    await loadDetails();
+    if (res.data.reachable) {
+      savedBanner.value = res.data.keyMatched
+        ? `Website ${res.data.domain} verified and tracker.js is active.`
+        : `Website ${res.data.domain} connected. Paste the tracker.js snippet into <head> to start streaming live visits.`;
+    }
+  } catch (err) {
+    errBanner.value = err instanceof Error ? err.message : 'Unable to verify website.';
+  } finally {
+    verifyingSite.value = false;
+  }
 }
 
 async function copyTrackerSnippet(): Promise<void> {
@@ -498,7 +672,7 @@ async function sendTestBeacon(): Promise<void> {
       })
     });
     await store.bootstrap();
-    savedBanner.value = 'Live test beacon recorded. Inspect Real-Time Web in Analytics.';
+    savedBanner.value = 'Live test beacon recorded. Inspect Real-Time Web and Brand Summary in Analytics.';
   } catch (err) {
     errBanner.value = err instanceof Error ? err.message : 'Unable to send test beacon.';
   } finally {
@@ -511,16 +685,21 @@ async function syncConnectedNow(): Promise<void> {
   errBanner.value = '';
   savedBanner.value = '';
   try {
-    const res = await apiRequest<{ data: { syncedNetworks: string[]; skippedNetworks: string[] } }>(
+    const res = await apiRequest<{
+      data: { syncedNetworks: string[]; skippedNetworks: string[]; details?: Record<string, string> };
+    }>(
       `/api/v2/brands/${store.activeBlogId}/sync`,
       { method: 'POST' }
     );
     await store.bootstrap();
     const synced = res.data.syncedNetworks;
-    savedBanner.value =
-      synced.length > 0
-        ? `Synced live metrics for: ${synced.join(', ')}.`
-        : 'Sync checked. Connect an OAuth2 channel to pull upstream platform statistics.';
+    if (synced.length > 0) {
+      const notes = synced.map((n) => (res.data.details?.[n] ? `${n} (${res.data.details[n]})` : n)).join(', ');
+      savedBanner.value = `Synced live metrics for: ${notes}.`;
+    } else {
+      errBanner.value =
+        'No verified real accounts synced yet. Authenticate a social channel with OAuth2/API credentials or verify your website tracker first.';
+    }
   } catch (err) {
     errBanner.value = err instanceof Error ? err.message : 'Unable to sync connected channels.';
   } finally {
@@ -530,9 +709,10 @@ async function syncConnectedNow(): Promise<void> {
 
 async function confirmConnect(): Promise<void> {
   saving.value = true;
+  modalError.value = '';
   errBanner.value = '';
   try {
-    await store.toggleNetworkConnection(
+    const result = await store.toggleNetworkConnection(
       targetNetwork.value,
       handleInput.value,
       true,
@@ -540,9 +720,11 @@ async function confirmConnect(): Promise<void> {
       accountIdInput.value || undefined
     );
     connectOpen.value = false;
-    savedBanner.value = `${targetLabel.value} connected.`;
+    savedBanner.value = result.detail
+      ? `${targetLabel.value} verified and connected (${result.detail}).`
+      : `${targetLabel.value} verified and connected.`;
   } catch (err) {
-    errBanner.value = err instanceof Error ? err.message : 'Connection failed.';
+    modalError.value = err instanceof Error ? err.message : 'Live verification failed.';
   } finally {
     saving.value = false;
   }
@@ -616,6 +798,43 @@ onMounted(loadDetails);
   border-radius: var(--bm-radius-md);
   overflow-x: auto;
   font-size: 0.8125rem;
+}
+
+.bm-web-verify-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.75rem;
+}
+
+.bm-web-verify-input {
+  flex: 1;
+  min-width: 220px;
+}
+
+.bm-verify-box {
+  padding: 0.75rem 1rem;
+  border-radius: var(--bm-radius-md);
+  font-size: 0.85rem;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bm-verify-box p {
+  margin: 0;
+}
+
+.bm-verify-box--ok {
+  background: var(--bm-success-bg);
+  color: var(--bm-success-text);
+  border: 1px solid var(--bm-success-border);
+}
+
+.bm-verify-box--warn {
+  background: color-mix(in srgb, #f59e0b 12%, var(--bm-elevated));
+  color: var(--bm-text);
+  border: 1px solid color-mix(in srgb, #f59e0b 38%, var(--bm-divider));
 }
 
 .bm-oauth-box {

@@ -160,7 +160,81 @@
           </section>
         </template>
 
-        <!-- Tab 4: Invoices, API Consumption & Build -->
+        <!-- Tab 4: OAuth2 Provider Setup -->
+        <section v-else-if="activeTab === 'oauth-apps'" class="bm-bo-oauth-list">
+          <div class="bm-card bm-bo-form-card">
+            <h2>Official Social &amp; Ads OAuth2 Providers</h2>
+            <p class="bm-page-sub">
+              Register the callback URLs below in each developer portal and save your Client ID &amp; Client Secret here (or via Cloudflare Worker secrets) to activate 1-click real account sign-in in Brand Connections.
+            </p>
+            <p v-if="oauthFeedback" class="bm-bo-feedback" role="status">{{ oauthFeedback }}</p>
+          </div>
+
+          <article v-for="item in oauthApps" :key="item.provider" class="bm-card bm-bo-form-card">
+            <div class="bm-bo-card__head">
+              <div>
+                <strong>{{ item.label }}</strong>
+                <div class="bm-page-sub">
+                  Secrets: <code>{{ item.envHint }}</code> ·
+                  <a :href="item.consoleUrl" target="_blank" rel="noopener noreferrer">Open developer portal ↗</a>
+                </div>
+              </div>
+              <BmBadge :tone="item.source === 'none' ? 'neutral' : 'success'">
+                {{ item.source === 'env' ? 'Active (Cloudflare Secret)' : item.source === 'admin' ? 'Active (Admin Saved)' : 'Not configured' }}
+              </BmBadge>
+            </div>
+
+            <div class="bm-bo-callbacks">
+              <span class="bm-label">Authorized Redirect Callback URL(s):</span>
+              <div class="bm-bo-cb-list">
+                <code v-for="cb in item.callbackUrls" :key="cb" class="bm-bo-cb-code">{{ cb }}</code>
+              </div>
+            </div>
+
+            <form class="bm-bo-oauth-form" @submit.prevent="saveOAuthApp(item.provider)">
+              <div>
+                <label :for="`oa-id-${item.provider}`" class="bm-label">Client ID / App ID</label>
+                <input
+                  :id="`oa-id-${item.provider}`"
+                  v-model="oauthDrafts[item.provider].clientId"
+                  type="text"
+                  class="bm-input"
+                  placeholder="Paste Client ID"
+                  required
+                />
+              </div>
+              <div>
+                <label :for="`oa-sec-${item.provider}`" class="bm-label">
+                  Client Secret {{ item.hasSecret ? '(saved, leave blank to keep)' : '' }}
+                </label>
+                <input
+                  :id="`oa-sec-${item.provider}`"
+                  v-model="oauthDrafts[item.provider].clientSecret"
+                  type="password"
+                  class="bm-input"
+                  :placeholder="item.hasSecret ? '•••••••• (saved)' : 'Paste Client Secret'"
+                  :required="!item.hasSecret"
+                />
+              </div>
+              <div class="bm-bo-oauth-actions">
+                <BmButton type="submit" variant="primary" size="sm" :loading="savingOAuth === item.provider">
+                  Save provider
+                </BmButton>
+                <BmButton
+                  v-if="item.source === 'admin'"
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  @click="clearOAuthApp(item.provider)"
+                >
+                  Clear
+                </BmButton>
+              </div>
+            </form>
+          </article>
+        </section>
+
+        <!-- Tab 5: Invoices, API Consumption & Build -->
         <template v-else>
           <div class="bm-bo-grid">
             <article class="bm-card bm-bo-card">
@@ -286,26 +360,98 @@ const tabs = [
   { id: 'feature-flags', label: 'Feature Flags' },
   { id: 'coupons-list', label: 'Coupons' },
   { id: 'restoreProfiles', label: 'Users & Restore' },
+  { id: 'oauth-apps', label: 'OAuth2 Providers' },
   { id: 'build', label: 'Invoices, API & Build' }
 ];
 
 function tabFromPath(p: string): string {
   if (p.includes('coupons')) return 'coupons-list';
   if (p.includes('restore') || p.includes('user-search')) return 'restoreProfiles';
+  if (p.includes('oauth-apps')) return 'oauth-apps';
   if (p.includes('invoices') || p.includes('api-consumption') || p.includes('build')) return 'build';
   return 'feature-flags';
 }
 
+interface OAuthAppRow {
+  provider: 'meta' | 'google' | 'tiktok' | 'twitter' | 'linkedin';
+  label: string;
+  networks: string[];
+  consoleUrl: string;
+  envHint: string;
+  clientId: string;
+  hasSecret: boolean;
+  source: 'env' | 'admin' | 'none';
+  callbackUrls: string[];
+}
+
 const activeTab = ref(tabFromPath(route.path));
 const overview = ref<BackofficeOverview | null>(null);
+const oauthApps = ref<OAuthAppRow[]>([]);
+const oauthDrafts = ref<Record<string, { clientId: string; clientSecret: string }>>({
+  meta: { clientId: '', clientSecret: '' },
+  google: { clientId: '', clientSecret: '' },
+  tiktok: { clientId: '', clientSecret: '' },
+  twitter: { clientId: '', clientSecret: '' },
+  linkedin: { clientId: '', clientSecret: '' }
+});
+const savingOAuth = ref('');
+const oauthFeedback = ref('');
 const cpnCode = ref('');
 const cpnPct = ref(20);
 const cpnPlan = ref('STARTER');
 const adminFeedback = ref('');
 
 async function loadBackoffice(): Promise<void> {
-  const res = await apiRequest<{ data: BackofficeOverview }>('/api/v2/backoffice/overview');
+  const [res, oaRes] = await Promise.all([
+    apiRequest<{ data: BackofficeOverview }>('/api/v2/backoffice/overview'),
+    apiRequest<{ data: OAuthAppRow[] }>('/api/v2/backoffice/oauth-apps').catch(() => ({ data: [] }))
+  ]);
   overview.value = res.data;
+  oauthApps.value = oaRes.data;
+  for (const row of oaRes.data) {
+    oauthDrafts.value[row.provider] = {
+      clientId: row.clientId || '',
+      clientSecret: ''
+    };
+  }
+}
+
+async function saveOAuthApp(provider: OAuthAppRow['provider']): Promise<void> {
+  const draft = oauthDrafts.value[provider];
+  if (!draft) return;
+  savingOAuth.value = provider;
+  oauthFeedback.value = '';
+  try {
+    await apiRequest('/api/v2/backoffice/oauth-apps', {
+      method: 'PUT',
+      body: JSON.stringify({
+        provider,
+        clientId: draft.clientId,
+        clientSecret: draft.clientSecret || undefined
+      })
+    });
+    oauthFeedback.value = `Saved ${provider.toUpperCase()} OAuth2 credentials. 1-click sign-in is now active in Brand Connections.`;
+    await loadBackoffice();
+  } catch (err) {
+    oauthFeedback.value = err instanceof Error ? err.message : 'Unable to save OAuth2 provider.';
+  } finally {
+    savingOAuth.value = '';
+  }
+}
+
+async function clearOAuthApp(provider: OAuthAppRow['provider']): Promise<void> {
+  savingOAuth.value = provider;
+  oauthFeedback.value = '';
+  try {
+    await apiRequest('/api/v2/backoffice/oauth-apps', {
+      method: 'PUT',
+      body: JSON.stringify({ provider, clear: true })
+    });
+    oauthFeedback.value = `Cleared admin-saved ${provider.toUpperCase()} OAuth2 credentials.`;
+    await loadBackoffice();
+  } finally {
+    savingOAuth.value = '';
+  }
 }
 
 async function toggleFlag(key: string): Promise<void> {
@@ -435,8 +581,57 @@ onMounted(loadBackoffice);
 }
 
 @media (max-width: 820px) {
-  .bm-bo-form {
+  .bm-bo-form,
+  .bm-bo-oauth-form {
     grid-template-columns: 1fr;
   }
+}
+
+.bm-bo-oauth-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.bm-bo-feedback {
+  padding: 0.65rem 0.9rem;
+  border-radius: var(--bm-radius-md);
+  background: var(--bm-success-bg);
+  color: var(--bm-success-text);
+  border: 1px solid var(--bm-success-border);
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+
+.bm-bo-callbacks {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.bm-bo-cb-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.bm-bo-cb-code {
+  font-size: 0.78rem;
+  padding: 0.25rem 0.5rem;
+  border-radius: 6px;
+  background: var(--bm-subtle);
+  border: 1px solid var(--bm-divider);
+}
+
+.bm-bo-oauth-form {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 0.75rem;
+  align-items: end;
+}
+
+.bm-bo-oauth-actions {
+  display: inline-flex;
+  gap: 0.5rem;
 }
 </style>

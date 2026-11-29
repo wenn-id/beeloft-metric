@@ -25,7 +25,9 @@ import type { BinaryHttpPayload } from '../services/media.js';
 import {
   publishPostToConnectedNetworks,
   recordInitialMetricSnapshot,
-  syncBrandChannelMetrics
+  syncBrandChannelMetrics,
+  verifyAndConnectRealChannel,
+  verifyLiveWebsiteTracker
 } from '../services/oauthAndSocial.js';
 import { buildMetricsCsv, buildReportPdfBytes } from '../services/reportExport.js';
 import {
@@ -985,6 +987,46 @@ export function registerProductionCoreRoutes(
     return { data: result };
   });
 
+  app.post('/api/v2/brands/:blogId/web/verify', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const { blogId } = req.params as { blogId: string };
+    const brand = findBrand(user.workspace, blogId);
+    if (!brand) {
+      reply.code(404);
+      return { error: 'Brand not found.' };
+    }
+    const body = (req.body ?? {}) as { url?: string };
+    const rawUrl = (body.url || brand.websiteDomain || '').trim();
+    if (!rawUrl) {
+      reply.code(400);
+      return { error: 'Enter your real website URL (for example: https://yoursite.com).' };
+    }
+    const trackingKey = brand.trackingKey || randomToken('bm_trk', 12);
+    brand.trackingKey = trackingKey;
+
+    const result = await verifyLiveWebsiteTracker({ rawUrl, trackingKey });
+    if (result.error && !result.domain) {
+      reply.code(400);
+      return { error: result.error, data: result };
+    }
+
+    if (result.reachable && result.domain) {
+      const nowIso = new Date().toISOString();
+      brand.websiteDomain = result.domain;
+      brand.connections.web.connected = true;
+      brand.connections.web.verified = true;
+      brand.connections.web.authMode = 'tracker';
+      brand.connections.web.accountId = trackingKey;
+      brand.connections.web.accountHandle = result.domain;
+      brand.connections.web.lastSync = nowIso;
+      recordInitialMetricSnapshot(user.workspace, brand, 'web', 0);
+      await repo.saveUser(user);
+    }
+
+    return { data: result };
+  });
+
   app.get('/api/v2/settings/brands/connections', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
@@ -994,8 +1036,25 @@ export function registerProductionCoreRoutes(
       reply.code(404);
       return { error: 'Brand not found.' };
     }
+    const enriched = await Promise.all(
+      Object.values(brand.connections).map(async (conn) => {
+        if (!conn.connected) {
+          return { ...conn, verified: false, authMode: undefined };
+        }
+        if (conn.network === 'web') {
+          return { ...conn, verified: true, authMode: 'tracker' as const };
+        }
+        const cred = await repo.getOAuthCredential(brand.blogId, conn.network);
+        const hasCred = Boolean(cred?.accessToken);
+        return {
+          ...conn,
+          verified: hasCred,
+          authMode: hasCred ? (conn.authMode && conn.authMode !== 'unverified' ? conn.authMode : ('token' as const)) : ('unverified' as const)
+        };
+      })
+    );
     return {
-      data: Object.values(brand.connections),
+      data: enriched,
       trackingKey: brand.trackingKey,
       websiteDomain: brand.websiteDomain || ''
     };
@@ -1012,6 +1071,7 @@ export function registerProductionCoreRoutes(
     return {
       data: {
         connected: true,
+        verified: Boolean(conn.verified),
         lastSync: conn.lastSync,
         accountId: conn.accountId,
         accountHandle: conn.accountHandle
@@ -1043,44 +1103,54 @@ export function registerProductionCoreRoutes(
     const nowIso = new Date().toISOString();
 
     if (shouldConnect) {
-      const cleanHandle =
-        body.handle?.trim() ||
-        (network === 'web' ? brand.websiteDomain || 'website' : `@${brand.name.toLowerCase().replace(/[^a-z0-9]/g, '')}`);
-      target.connected = true;
-      target.accountHandle = cleanHandle;
-      target.accountId = body.accountId?.trim() || (network === 'web' ? brand.trackingKey || `web-${brand.blogId}` : `${network}-${randomToken('', 4)}`);
-      target.lastSync = nowIso;
-
       if (network === 'web') {
-        brand.websiteDomain = cleanHandle.replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+        const rawDomain = (body.handle || brand.websiteDomain || '').trim();
+        const cleanDomain = rawDomain.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').trim();
+        if (!cleanDomain || !cleanDomain.includes('.')) {
+          reply.code(400);
+          return { error: 'Enter a valid website domain (for example: yoursite.com).' };
+        }
+        target.connected = true;
+        target.verified = true;
+        target.authMode = 'tracker';
+        target.accountHandle = cleanDomain;
+        target.accountId = brand.trackingKey || `web-${brand.blogId}`;
+        target.lastSync = nowIso;
+        brand.websiteDomain = cleanDomain;
+        recordInitialMetricSnapshot(user.workspace, brand, 'web', 0);
+        await repo.saveUser(user);
+        return { data: target, detail: `Website tracker linked to ${cleanDomain}` };
       }
 
-      if (body.accessToken?.trim()) {
-        await repo.saveOAuthCredential({
-          blogId: brand.blogId,
-          userId: user.userId,
-          network,
-          accessToken: body.accessToken.trim(),
-          refreshToken: null,
-          expiresAt: null,
-          accountId: target.accountId,
-          accountHandle: cleanHandle,
-          updatedAt: nowIso
-        });
+      const verified = await verifyAndConnectRealChannel({
+        repo,
+        env: req.env,
+        userId: user.userId,
+        workspace: user.workspace,
+        brand,
+        network,
+        handle: body.handle,
+        accessToken: body.accessToken,
+        accountId: body.accountId
+      });
+      if (!verified.ok) {
+        reply.code(400);
+        return { error: verified.error };
       }
 
-      // Honest zero-baseline metric initialization (never fabricates fake sine-wave numbers)
-      recordInitialMetricSnapshot(user.workspace, brand, network, 0);
+      await repo.saveUser(user);
+      return { data: target, detail: verified.detail };
     } else {
       target.connected = false;
+      target.verified = false;
+      target.authMode = undefined;
       target.accountHandle = null;
       target.accountId = null;
       target.lastSync = null;
       await repo.deleteOAuthCredential(brand.blogId, network);
+      await repo.saveUser(user);
+      return { data: target };
     }
-
-    await repo.saveUser(user);
-    return { data: target };
   });
 
   // ==========================================
@@ -1101,6 +1171,56 @@ export function registerProductionCoreRoutes(
     const network = q.network || 'brandSummary';
     const connectedNetworks = Object.values(brand.connections).filter((c) => c.connected);
 
+    // Reconcile live Website & Blog daily telemetry directly from real web_events in D1
+    const buildLiveWebSeries = async (): Promise<DailyMetricPoint[]> => {
+      const stored = user.workspace.metricsSeries[String(brand.blogId)]?.web ?? [];
+      const map = new Map<string, DailyMetricPoint>();
+      for (const pt of stored) {
+        map.set(pt.date, { ...pt });
+      }
+      const sinceIso = new Date(Date.now() - days * 86400000).toISOString();
+      const events = await repo.listWebEventsSince(brand.blogId, sinceIso, 3000);
+      const dayVisitors = new Map<string, Set<string>>();
+      const dayHits = new Map<string, { impressions: number; clicks: number; interactions: number }>();
+
+      for (const ev of events) {
+        const d = ev.createdAt.slice(0, 10);
+        if (!dayVisitors.has(d)) dayVisitors.set(d, new Set());
+        dayVisitors.get(d)!.add(ev.visitorId);
+        const cur = dayHits.get(d) ?? { impressions: 0, clicks: 0, interactions: 0 };
+        if (ev.eventType === 'pageview' || ev.eventType === 'session') {
+          cur.impressions += 1;
+        }
+        if (ev.eventType === 'smartlink_click' || ev.eventName.includes('click')) {
+          cur.clicks += 1;
+          cur.interactions += 1;
+        } else if (ev.eventType === 'event') {
+          cur.interactions += 1;
+        }
+        dayHits.set(d, cur);
+      }
+
+      for (const [d, stats] of dayHits.entries()) {
+        const visitors = dayVisitors.get(d)?.size ?? 0;
+        const existing = map.get(d) ?? {
+          date: d,
+          impressions: 0,
+          reach: 0,
+          followers: 0,
+          interactions: 0,
+          clicks: 0
+        };
+        existing.impressions = Math.max(existing.impressions, stats.impressions);
+        existing.reach = Math.max(existing.reach, visitors);
+        existing.followers = Math.max(existing.followers, visitors);
+        existing.clicks = Math.max(existing.clicks, stats.clicks);
+        existing.interactions = Math.max(existing.interactions, stats.interactions);
+        map.set(d, existing);
+      }
+
+      return Array.from(map.values()).sort((a, b) => a.date.localeCompare(b.date));
+    };
+
     if (network === 'brandSummary') {
       if (connectedNetworks.length === 0) {
         return {
@@ -1120,6 +1240,7 @@ export function registerProductionCoreRoutes(
       }
 
       const brandSeriesMap = user.workspace.metricsSeries[String(brand.blogId)] ?? {};
+      const liveWebSeries = brand.connections.web?.connected ? await buildLiveWebSeries() : [];
       const allDates = new Map<string, DailyMetricPoint>();
 
       // Ensure continuous date window for clean chart rendering with real 0s where no events arrived
@@ -1129,7 +1250,7 @@ export function registerProductionCoreRoutes(
       }
 
       for (const conn of connectedNetworks) {
-        const netSeries = brandSeriesMap[conn.network] ?? [];
+        const netSeries = conn.network === 'web' ? liveWebSeries : (brandSeriesMap[conn.network] ?? []);
         for (const pt of netSeries) {
           const existing = allDates.get(pt.date);
           if (existing) {
@@ -1231,7 +1352,11 @@ export function registerProductionCoreRoutes(
       const d = new Date(Date.now() - i * 86400000).toISOString().slice(0, 10);
       dateMap.set(d, { date: d, impressions: 0, reach: 0, followers: 0, interactions: 0, clicks: 0 });
     }
-    for (const pt of user.workspace.metricsSeries[String(brand.blogId)]?.[network] ?? []) {
+    const sourceSeries =
+      network === 'web'
+        ? await buildLiveWebSeries()
+        : (user.workspace.metricsSeries[String(brand.blogId)]?.[network] ?? []);
+    for (const pt of sourceSeries) {
       dateMap.set(pt.date, { ...pt });
     }
     const netSeries = Array.from(dateMap.values())

@@ -855,4 +855,127 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
 
     await app.close();
   });
+
+  it('enforces real account verification, SSRF-safe website checks, live web_events summary reconciliation, and admin OAuth2 config', async () => {
+    const app = await buildApp(new NodeFilePlatformRepository(dbFile));
+
+    const regAdmin = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/register',
+      payload: { name: 'Real Owner', email: 'owner@beeloftmetric.biz.id', password: 'OwnerPassword123' }
+    });
+    const adminCookie = extractCookieHeader(regAdmin.headers['set-cookie']);
+    const blogId = regAdmin.json().primaryBlogId as number;
+
+    const regMember = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/register',
+      payload: { name: 'Regular Member', email: 'member@agency.id', password: 'MemberPassword123' }
+    });
+    const memberCookie = extractCookieHeader(regMember.headers['set-cookie']);
+
+    // 1. Fake tokenless social connection MUST be rejected with 400
+    const fakeIg = await app.inject({
+      method: 'POST',
+      url: '/api/v2/settings/brands/connections/instagram/toggle',
+      headers: { cookie: adminCookie },
+      payload: { blogId, handle: '@fakeaccount', connect: true }
+    });
+    expect(fakeIg.statusCode).toBe(400);
+    expect(String(fakeIg.json().error)).toContain('Meta');
+
+    // 2. Website verifier blocks SSRF private/loopback URLs
+    const ssrfSite = await app.inject({
+      method: 'POST',
+      url: `/api/v2/brands/${blogId}/web/verify`,
+      headers: { cookie: adminCookie },
+      payload: { url: 'http://127.0.0.1:8080/internal' }
+    });
+    expect(ssrfSite.statusCode).toBe(400);
+
+    // 3. Non-admin gets 403 on Backoffice OAuth app configuration
+    const memberOAuth = await app.inject({
+      method: 'GET',
+      url: '/api/v2/backoffice/oauth-apps',
+      headers: { cookie: memberCookie }
+    });
+    expect(memberOAuth.statusCode).toBe(403);
+
+    // 4. Admin saves Google OAuth2 credentials -> secret never leaked, YouTube authorize URL immediately active
+    const saveGoogle = await app.inject({
+      method: 'PUT',
+      url: '/api/v2/backoffice/oauth-apps',
+      headers: { cookie: adminCookie },
+      payload: {
+        provider: 'google',
+        clientId: 'google-client-id-live-test',
+        clientSecret: 'google-client-secret-top-secret'
+      }
+    });
+    expect(saveGoogle.statusCode).toBe(200);
+
+    const listApps = await app.inject({
+      method: 'GET',
+      url: '/api/v2/backoffice/oauth-apps',
+      headers: { cookie: adminCookie }
+    });
+    expect(listApps.statusCode).toBe(200);
+    const googleRow = listApps.json().data.find((r: { provider: string }) => r.provider === 'google');
+    expect(googleRow.clientId).toBe('google-client-id-live-test');
+    expect(googleRow.hasSecret).toBe(true);
+    expect(googleRow.source).toBe('admin');
+    expect(JSON.stringify(listApps.json())).not.toContain('google-client-secret-top-secret');
+
+    const ytAuth = await app.inject({
+      method: 'GET',
+      url: `/api/v2/oauth/youtube/authorize?blogId=${blogId}`,
+      headers: { cookie: adminCookie }
+    });
+    expect(ytAuth.statusCode).toBe(200);
+    expect(ytAuth.json().data.authorizeUrl).toContain('https://accounts.google.com/o/oauth2/v2/auth');
+    expect(ytAuth.json().data.authorizeUrl).toContain('google-client-id-live-test');
+
+    // 5. Real tracker.js domain connection + live /s/collect hits reconcile into Website & Brand Summary
+    const connWeb = await app.inject({
+      method: 'POST',
+      url: '/api/v2/settings/brands/connections/web/toggle',
+      headers: { cookie: adminCookie },
+      payload: { blogId, handle: 'beeloftmetric.biz.id', connect: true }
+    });
+    expect(connWeb.statusCode).toBe(200);
+    expect(connWeb.json().data.verified).toBe(true);
+
+    const conns = await app.inject({
+      method: 'GET',
+      url: `/api/v2/settings/brands/connections?blogId=${blogId}`,
+      headers: { cookie: adminCookie }
+    });
+    const trackingKey = conns.json().trackingKey as string;
+
+    await app.inject({
+      method: 'POST',
+      url: '/s/collect',
+      headers: { 'cf-ipcountry': 'ID' },
+      payload: {
+        trackingKey,
+        visitorId: 'vis-real-1',
+        sessionId: 'ses-real-1',
+        eventType: 'pageview',
+        eventName: 'page_view',
+        path: '/pricing'
+      }
+    });
+
+    const summary = await app.inject({
+      method: 'GET',
+      url: `/api/v2/evolution/summary?blogId=${blogId}&network=brandSummary&days=30`,
+      headers: { cookie: adminCookie }
+    });
+    expect(summary.statusCode).toBe(200);
+    expect(summary.json().data.connected).toBe(true);
+    const imprKpi = summary.json().data.kpis.find((k: { id: string }) => k.id === 'impressions');
+    expect(Number(imprKpi.value)).toBeGreaterThanOrEqual(1);
+
+    await app.close();
+  });
 });

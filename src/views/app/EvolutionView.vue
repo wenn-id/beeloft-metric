@@ -34,6 +34,15 @@
               v-if="summary?.connected"
               variant="secondary"
               size="sm"
+              :loading="syncingLive"
+              @click="syncLiveNow"
+            >
+              Sync live data
+            </BmButton>
+            <BmButton
+              v-if="summary?.connected"
+              variant="secondary"
+              size="sm"
               @click="exportCsv"
             >
               Export CSV
@@ -379,6 +388,23 @@
           />
 
           <template v-else-if="summary">
+            <div v-if="syncFeedback" class="bm-sync-banner" role="status">
+              <span>{{ syncFeedback }}</span>
+            </div>
+            <div v-if="unverifiedChannels.length > 0 && activeSection === 'brandSummary'" class="bm-auth-notice" role="status">
+              <div>
+                <strong>{{ unverifiedChannels.length }} channel(s) need real account authentication</strong>
+                <p>
+                  {{ unverifiedChannels.map((c) => c.label).join(', ') }} currently have no OAuth2 or live API credentials stored, so upstream impressions and posts read 0.
+                </p>
+              </div>
+              <router-link
+                :to="{ path: '/brands/connections', query: { blogId: store.activeBlogId } }"
+                class="bm-auth-notice__cta"
+              >
+                Authenticate real accounts
+              </router-link>
+            </div>
             <div v-if="errorMsg" class="bm-date-error">
               <p role="alert">Could not update analytics. Showing {{ summary.periodLabel.toLowerCase() }}.</p>
               <BmButton variant="secondary" size="sm" @click="loadSummary">Retry</BmButton>
@@ -417,11 +443,19 @@
                 <ul class="bm-channel-list">
                   <li v-for="channel in connectedChannels" :key="channel.network">
                     <router-link
-                      :to="{ path: `/evolution/${channel.network}`, query: { blogId: store.activeBlogId } }"
+                      :to="channel.verified === false
+                        ? { path: '/brands/connections', query: { blogId: store.activeBlogId, connect: channel.network } }
+                        : { path: `/evolution/${channel.network}`, query: { blogId: store.activeBlogId } }"
                       class="bm-channel-link"
                     >
                       <NetworkBadge :network="channel.network" />
                       <span>{{ channel.label }}</span>
+                      <span
+                        class="bm-channel-status"
+                        :class="channel.verified === false ? 'bm-channel-status--warn' : 'bm-channel-status--live'"
+                      >
+                        {{ channel.verified === false ? 'Needs auth' : 'Live' }}
+                      </span>
                     </router-link>
                   </li>
                 </ul>
@@ -543,6 +577,8 @@ const adChannels: NetworkKey[] = ['metaAds', 'googleAds', 'tiktokAds'];
 
 const days = ref(30);
 const loading = ref(true);
+const syncingLive = ref(false);
+const syncFeedback = ref('');
 let latestSummaryRequest = 0;
 const errorMsg = ref('');
 const summary = ref<EvolutionSummaryResponse | null>(null);
@@ -571,6 +607,9 @@ const brandName = computed(() => {
   return brand.isSample ? brand.name.replace(/\s*\[SAMPLE DATA\]$/, '') : brand.name;
 });
 const connectedChannels = computed(() => store.connections.filter((channel) => channel.connected));
+const unverifiedChannels = computed(() =>
+  connectedChannels.value.filter((channel) => channel.network !== 'web' && channel.verified === false)
+);
 const showChannelOverview = computed(
   () => activeSection.value === 'brandSummary' && connectedChannels.value.length > 0
 );
@@ -695,8 +734,35 @@ async function handleEmptyAction(): Promise<void> {
   if (activeSection.value === 'brandSummary') {
     await router.push(`/brands/connections?blogId=${store.activeBlogId}`);
   } else {
-    await store.toggleNetworkConnection(activeSection.value as NetworkKey, undefined, true);
+    await router.push({
+      path: '/brands/connections',
+      query: { blogId: String(store.activeBlogId), connect: activeSection.value }
+    });
+  }
+}
+
+async function syncLiveNow(): Promise<void> {
+  if (!store.activeBlogId || syncingLive.value) return;
+  syncingLive.value = true;
+  syncFeedback.value = '';
+  try {
+    const res = await apiRequest<{
+      data: { syncedNetworks: string[]; skippedNetworks: string[]; details?: Record<string, string> };
+    }>(`/api/v2/brands/${store.activeBlogId}/sync`, { method: 'POST' });
+    await store.refreshConnections();
     await loadSummary();
+    const synced = res.data.syncedNetworks;
+    if (synced.length > 0) {
+      const notes = synced.map((n) => (res.data.details?.[n] ? `${n}: ${res.data.details[n]}` : n)).join(' | ');
+      syncFeedback.value = `Live sync completed (${notes}).`;
+    } else {
+      syncFeedback.value =
+        'No verified OAuth2 or live tracker channels synced yet. Authenticate your real accounts in Brand Connections.';
+    }
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : 'Unable to sync live metrics.';
+  } finally {
+    syncingLive.value = false;
   }
 }
 
@@ -1273,5 +1339,71 @@ onUnmounted(() => {
     flex-direction: column;
     align-items: flex-start;
   }
+}
+
+.bm-sync-banner {
+  padding: 0.75rem 1rem;
+  border-radius: var(--bm-radius-md);
+  background: var(--bm-success-bg);
+  color: var(--bm-success-text);
+  border: 1px solid var(--bm-success-border);
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+
+.bm-auth-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1rem;
+  padding: 0.875rem 1.125rem;
+  border-radius: var(--bm-radius-md);
+  background: color-mix(in srgb, #f59e0b 10%, var(--bm-elevated));
+  border: 1px solid color-mix(in srgb, #f59e0b 38%, var(--bm-divider));
+  font-size: 0.875rem;
+}
+
+.bm-auth-notice strong {
+  display: block;
+  color: var(--bm-text);
+  margin-bottom: 2px;
+}
+
+.bm-auth-notice p {
+  margin: 0;
+  color: var(--bm-text-muted);
+}
+
+.bm-auth-notice__cta {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 1rem;
+  border-radius: 9999px;
+  background: var(--bm-text);
+  color: var(--bm-bg);
+  font-weight: 500;
+  font-size: 0.8125rem;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.bm-channel-status {
+  margin-left: auto;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
+.bm-channel-status--live {
+  background: var(--bm-success-bg);
+  color: var(--bm-success-text);
+}
+
+.bm-channel-status--warn {
+  background: color-mix(in srgb, #f59e0b 16%, transparent);
+  color: #b45309;
 }
 </style>

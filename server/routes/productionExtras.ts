@@ -29,6 +29,7 @@ import {
   buildOAuthAuthorizeUrl,
   exchangeOAuthCallback,
   listOAuthProviderStatuses,
+  resolveProviderCredentials,
   verifyWebhookSignature
 } from '../services/oauthAndSocial.js';
 import { computeRealtimeAnalytics } from '../services/trackerScript.js';
@@ -390,7 +391,8 @@ export function registerProductionExtraRoutes(
   app.get('/api/v2/oauth/providers', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
-    return { data: listOAuthProviderStatuses(req.env) };
+    const globalMeta = await repo.getGlobalMeta();
+    return { data: listOAuthProviderStatuses(req.env, globalMeta, getRequestOrigin(req)) };
   });
 
   app.get('/api/v2/oauth/:network/authorize', async (req, reply) => {
@@ -1547,12 +1549,120 @@ export function registerProductionExtraRoutes(
             midtrans: Boolean(req.env?.MIDTRANS_SERVER_KEY),
             stripe: Boolean(req.env?.STRIPE_SECRET_KEY)
           },
-          oauthConfiguredCount: listOAuthProviderStatuses(req.env).filter(
+          oauthConfiguredCount: listOAuthProviderStatuses(req.env, meta, getRequestOrigin(req)).filter(
             (p) => p.oauthSupported && p.configured
           ).length
         }
       }
     };
+  });
+
+  app.get('/api/v2/backoffice/oauth-apps', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    if (user.role !== 'ADMIN') {
+      reply.code(403);
+      return { error: 'Administrator privileges required.' };
+    }
+    const meta = await repo.getGlobalMeta();
+    const origin = getRequestOrigin(req).replace(/\/+$/, '');
+    const specs: Array<{
+      provider: 'meta' | 'google' | 'tiktok' | 'twitter' | 'linkedin';
+      label: string;
+      networks: NetworkKey[];
+      consoleUrl: string;
+      envHint: string;
+    }> = [
+      {
+        provider: 'meta',
+        label: 'Meta (Instagram, Facebook Page, Threads, Meta Ads)',
+        networks: ['instagram', 'facebook', 'threads', 'metaAds'],
+        consoleUrl: 'https://developers.facebook.com/apps/',
+        envHint: 'META_APP_ID / META_APP_SECRET'
+      },
+      {
+        provider: 'google',
+        label: 'Google (YouTube, Google Business Profile, Google Ads)',
+        networks: ['youtube', 'gmb', 'googleAds'],
+        consoleUrl: 'https://console.cloud.google.com/apis/credentials',
+        envHint: 'GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET'
+      },
+      {
+        provider: 'tiktok',
+        label: 'TikTok & TikTok Ads',
+        networks: ['tiktok', 'tiktokAds'],
+        consoleUrl: 'https://developers.tiktok.com/',
+        envHint: 'TIKTOK_CLIENT_KEY / TIKTOK_CLIENT_SECRET'
+      },
+      {
+        provider: 'twitter',
+        label: 'X (Twitter OAuth2 PKCE)',
+        networks: ['twitter'],
+        consoleUrl: 'https://developer.x.com/en/portal/dashboard',
+        envHint: 'X_CLIENT_ID / X_CLIENT_SECRET'
+      },
+      {
+        provider: 'linkedin',
+        label: 'LinkedIn',
+        networks: ['linkedin'],
+        consoleUrl: 'https://www.linkedin.com/developers/apps',
+        envHint: 'LINKEDIN_CLIENT_ID / LINKEDIN_CLIENT_SECRET'
+      }
+    ];
+
+    return {
+      data: specs.map((spec) => {
+        const resolved = resolveProviderCredentials(spec.provider, req.env, meta);
+        return {
+          ...spec,
+          clientId: resolved.clientId,
+          hasSecret: Boolean(resolved.clientSecret),
+          source: resolved.source,
+          callbackUrls: spec.networks.map((n) => `${origin}/api/v2/oauth/${n}/callback`)
+        };
+      })
+    };
+  });
+
+  app.put('/api/v2/backoffice/oauth-apps', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    if (user.role !== 'ADMIN') {
+      reply.code(403);
+      return { error: 'Administrator privileges required.' };
+    }
+    const body = (req.body ?? {}) as {
+      provider?: 'meta' | 'google' | 'tiktok' | 'twitter' | 'linkedin';
+      clientId?: string;
+      clientSecret?: string;
+      clear?: boolean;
+    };
+    const allowed = ['meta', 'google', 'tiktok', 'twitter', 'linkedin'];
+    if (!body.provider || !allowed.includes(body.provider)) {
+      reply.code(400);
+      return { error: 'Invalid OAuth provider.' };
+    }
+    const meta = await repo.getGlobalMeta();
+    if (!meta.oauthAppConfig) meta.oauthAppConfig = {};
+
+    if (body.clear) {
+      delete meta.oauthAppConfig[body.provider];
+    } else {
+      const nextId = (body.clientId || '').trim();
+      const prevSecret = meta.oauthAppConfig[body.provider]?.clientSecret || '';
+      const nextSecret = (body.clientSecret || '').trim() || prevSecret;
+      if (!nextId || !nextSecret) {
+        reply.code(400);
+        return { error: 'Both Client ID and Client Secret are required.' };
+      }
+      meta.oauthAppConfig[body.provider] = {
+        clientId: nextId,
+        clientSecret: nextSecret
+      };
+    }
+
+    await repo.saveGlobalMeta(meta);
+    return { ok: true, provider: body.provider };
   });
 
   app.post('/api/v2/backoffice/coupons', async (req, reply) => {
