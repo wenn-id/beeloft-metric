@@ -1,4 +1,4 @@
-import { PLAN_QUOTAS } from '../workspaceTemplate.js';
+import { PLAN_QUOTAS, UNLIMITED_BRAND_LIMIT } from '../workspaceTemplate.js';
 import { hmacSha256Hex, randomToken, sha512Hex, timingSafeEqualStr } from '../security/crypto.js';
 import type {
   EdgeEnv,
@@ -204,13 +204,16 @@ export async function activatePaidPlan(
   if (!user) return;
 
   const spec = PLAN_QUOTAS[plan];
-  user.plan = plan;
-  user.workspace.user.plan = plan;
+  const isAdmin = user.role === 'ADMIN';
+  user.plan = isAdmin ? 'ENTERPRISE_CUSTOM' : plan;
+  user.workspace.user.plan = user.plan;
   user.workspace.user.trialActive = false;
   user.workspace.user.trialEndsAt = null;
   user.workspace.user.trialDaysRemaining = 0;
-  user.workspace.user.brandLimit = spec.brandLimit;
-  user.workspace.user.validUntil = new Date(Date.now() + 31 * 86400000).toISOString();
+  user.workspace.user.brandLimit = isAdmin ? UNLIMITED_BRAND_LIMIT : spec.brandLimit;
+  user.workspace.user.validUntil = isAdmin
+    ? '2099-12-31T23:59:59.000Z'
+    : new Date(Date.now() + 31 * 86400000).toISOString();
   await repo.saveUser(user);
 
   const meta = await repo.getGlobalMeta();

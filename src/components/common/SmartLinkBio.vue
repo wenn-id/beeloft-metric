@@ -13,7 +13,7 @@
         :is="preview ? 'div' : 'a'"
         v-for="button in buttons"
         :key="button.id"
-        :href="preview ? undefined : button.url"
+        :href="preview ? undefined : safeHref(button.url)"
         :target="preview ? undefined : '_blank'"
         :rel="preview ? undefined : 'noopener noreferrer'"
         class="bm-smart-bio__link"
@@ -38,6 +38,23 @@ import type { SmartLink, SmartLinkButton } from '@/types/api';
 const props = defineProps<{ link: SmartLink; preview?: boolean }>();
 const emit = defineEmits<{ (e: 'link-click', button: SmartLinkButton): void }>();
 const buttons = computed(() => props.link.buttons.filter(button => button.active));
+
+function safeHref(raw: string): string {
+  try {
+    const parsed = new URL(raw.trim());
+    if (
+      parsed.protocol === 'https:' ||
+      parsed.protocol === 'http:' ||
+      parsed.protocol === 'mailto:' ||
+      parsed.protocol === 'tel:'
+    ) {
+      return parsed.toString();
+    }
+  } catch {
+    // Fallback to inert hash if URL is malformed
+  }
+  return '#';
+}
 
 const foreground = computed(() => {
   const hex = props.link.theme.backgroundColor.trim().replace(/^#/, '');

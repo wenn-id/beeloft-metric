@@ -1,4 +1,5 @@
 import {
+  applySecurityHeaders,
   handleEdgeApiRequest,
   handleEdgeScheduled
 } from '../server/cloudflare/edgeRouter.js';
@@ -31,11 +32,21 @@ export default {
     }
 
     if (env.ASSETS) {
-      return env.ASSETS.fetch(request);
+      const assetRes = await env.ASSETS.fetch(request);
+      const headers = new Headers(assetRes.headers);
+      applySecurityHeaders(headers, url.protocol === 'https:');
+      return new Response(assetRes.body, {
+        status: assetRes.status,
+        statusText: assetRes.statusText,
+        headers
+      });
     }
 
+    const fallbackHeaders = new Headers({ 'Content-Type': 'text/plain; charset=utf-8' });
+    applySecurityHeaders(fallbackHeaders, url.protocol === 'https:');
     return new Response('BeeloftMetric Edge Worker active. Static assets not bound.', {
-      status: 200
+      status: 200,
+      headers: fallbackHeaders
     });
   },
 

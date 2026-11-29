@@ -30,6 +30,14 @@
               <option :value="14">Last 14 days</option>
               <option :value="30">Last 30 days</option>
             </select>
+            <BmButton
+              v-if="summary?.connected"
+              variant="secondary"
+              size="sm"
+              @click="exportCsv"
+            >
+              Export CSV
+            </BmButton>
             <span role="status" :class="loading && summary?.connected ? 'bm-date-status' : 'sr-only'">
               {{ loading && summary?.connected ? 'Updating metrics…' : '' }}
             </span>
@@ -692,6 +700,21 @@ async function handleEmptyAction(): Promise<void> {
   }
 }
 
+async function exportCsv(): Promise<void> {
+  const url = `/api/v2/evolution/export.csv?blogId=${encodeURIComponent(String(store.activeBlogId))}&network=${encodeURIComponent(activeSection.value)}&days=${days.value}`;
+  const res = await fetch(url, { credentials: 'include' });
+  if (!res.ok) return;
+  const blob = await res.blob();
+  const objUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objUrl;
+  a.download = `beeloftmetric-${activeSection.value}-${days.value}d.csv`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(objUrl);
+}
+
 let rtTimer: ReturnType<typeof setInterval> | null = null;
 
 watch([() => store.activeBlogId, activeSection], () => {
@@ -855,10 +878,16 @@ onUnmounted(() => {
 
 .bm-date-controls {
   position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
   min-width: 134px;
 }
 
 .bm-date-controls .bm-select {
+  width: auto;
+  min-width: 140px;
   border-radius: 8px;
   font-size: 13px;
   font-weight: 500;

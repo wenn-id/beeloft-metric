@@ -67,6 +67,7 @@
                   <th>Plan Target</th>
                   <th>Redemptions</th>
                   <th>Status</th>
+                  <th>Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -76,6 +77,11 @@
                   <td>{{ c.planTarget }}</td>
                   <td class="tabular-nums">{{ c.redemptions }} / {{ c.maxRedemptions }}</td>
                   <td><BmBadge :tone="c.active ? 'success' : 'neutral'">{{ c.active ? 'Active' : 'Inactive' }}</BmBadge></td>
+                  <td>
+                    <BmButton variant="secondary" size="sm" @click="toggleCoupon(c.id)">
+                      {{ c.active ? 'Disable' : 'Enable' }}
+                    </BmButton>
+                  </td>
                 </tr>
               </tbody>
             </table>
@@ -85,7 +91,8 @@
         <!-- Tab 3: Restore Profiles & Users Search -->
         <template v-else-if="activeTab === 'restoreProfiles'">
           <section class="bm-card bm-bo-form-card">
-            <h2>Active Operator Accounts</h2>
+            <h2>Operator Accounts & Plan Controls</h2>
+            <p v-if="adminFeedback" class="bm-page-sub" role="status">{{ adminFeedback }}</p>
             <div class="bm-table-scroll">
               <table class="bm-table">
                 <thead>
@@ -95,6 +102,7 @@
                     <th>Name</th>
                     <th>Plan</th>
                     <th>Status</th>
+                    <th>Controls</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -102,8 +110,36 @@
                     <td class="tabular-nums">{{ u.userId }}</td>
                     <td>{{ u.email }}</td>
                     <td>{{ u.name }}</td>
-                    <td><BmBadge tone="accent">{{ u.plan }}</BmBadge></td>
-                    <td><BmBadge tone="success">{{ u.status }}</BmBadge></td>
+                    <td>
+                      <label :for="`bo-plan-${u.userId}`" class="sr-only">Plan for {{ u.email }}</label>
+                      <select
+                        :id="`bo-plan-${u.userId}`"
+                        :value="u.plan"
+                        class="bm-select bm-bo-plan-select"
+                        @change="updateUser(u.userId, { plan: ($event.target as HTMLSelectElement).value })"
+                      >
+                        <option value="FREE">FREE</option>
+                        <option value="STARTER">STARTER</option>
+                        <option value="ADVANCED">ADVANCED</option>
+                        <option value="ENTERPRISE_CUSTOM">ENTERPRISE_CUSTOM</option>
+                      </select>
+                    </td>
+                    <td>
+                      <BmBadge :tone="u.status === 'ACTIVE' ? 'success' : 'danger'">
+                        {{ u.status }}
+                      </BmBadge>
+                    </td>
+                    <td>
+                      <BmButton
+                        v-if="u.userId !== store.user?.userId"
+                        :variant="u.status === 'ACTIVE' ? 'danger' : 'secondary'"
+                        size="sm"
+                        @click="updateUser(u.userId, { status: u.status === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE' })"
+                      >
+                        {{ u.status === 'ACTIVE' ? 'Suspend' : 'Activate' }}
+                      </BmButton>
+                      <BmBadge v-else tone="accent">Owner (You)</BmBadge>
+                    </td>
                   </tr>
                 </tbody>
               </table>
@@ -208,6 +244,7 @@ const overview = ref<BackofficeOverview | null>(null);
 const cpnCode = ref('');
 const cpnPct = ref(20);
 const cpnPlan = ref('STARTER');
+const adminFeedback = ref('');
 
 async function loadBackoffice(): Promise<void> {
   const res = await apiRequest<{ data: BackofficeOverview }>('/api/v2/backoffice/overview');
@@ -226,6 +263,24 @@ async function createCoupon(): Promise<void> {
     body: JSON.stringify({ code: cpnCode.value, discountPct: cpnPct.value, planTarget: cpnPlan.value })
   });
   cpnCode.value = '';
+  await loadBackoffice();
+}
+
+async function toggleCoupon(id: string): Promise<void> {
+  await apiRequest(`/api/v2/backoffice/coupons/${id}`, { method: 'PATCH' });
+  await loadBackoffice();
+}
+
+async function updateUser(
+  userId: number,
+  patch: { plan?: string; status?: 'ACTIVE' | 'SUSPENDED' }
+): Promise<void> {
+  adminFeedback.value = '';
+  await apiRequest(`/api/v2/backoffice/users/${userId}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch)
+  });
+  adminFeedback.value = `Updated account #${userId}.`;
   await loadBackoffice();
 }
 
@@ -286,6 +341,10 @@ onMounted(loadBackoffice);
   grid-template-columns: 1fr 130px 210px auto;
   gap: 0.75rem;
   align-items: end;
+}
+
+.bm-bo-plan-select {
+  min-width: 170px;
 }
 
 .bm-big-num {

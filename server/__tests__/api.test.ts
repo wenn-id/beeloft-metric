@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { buildApp } from '../app.js';
 import { NodeFilePlatformRepository } from '../storage/nodeFileRepository.js';
-import { generateCurrentTotpCode, sha512Hex } from '../security/crypto.js';
+import { generateCurrentTotpCode, hmacSha256Hex, sha512Hex } from '../security/crypto.js';
 import workerEntry from '../../worker/index.js';
 
 function extractCookieHeader(setCookieHeader: string | string[] | undefined): string {
@@ -13,7 +13,7 @@ function extractCookieHeader(setCookieHeader: string | string[] | undefined): st
   return list.map((item) => item.split(';')[0]).join('; ');
 }
 
-describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billing', () => {
+describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billing', { timeout: 15000 }, () => {
   let tmpDir: string;
   let dbFile: string;
 
@@ -288,10 +288,12 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
     await app.close();
   });
 
-  it('executes Comment-to-DM webhook flows, Cron due post scheduler, and signed Midtrans plan upgrades', async () => {
+  it('executes signed Comment-to-DM webhook flows, Cron due post scheduler, and signed Midtrans plan upgrades', async () => {
     const midtransKey = 'SB-Mid-server-testkey123';
+    const metaSecret = 'meta-webhook-secret-xyz';
     const app = await buildApp(new NodeFilePlatformRepository(dbFile), {
-      MIDTRANS_SERVER_KEY: midtransKey
+      MIDTRANS_SERVER_KEY: midtransKey,
+      META_APP_SECRET: metaSecret
     });
 
     // Admin first so second user gets FREE plan
@@ -327,7 +329,8 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
 
     await app.close();
     const appExpired = await buildApp(new NodeFilePlatformRepository(dbFile), {
-      MIDTRANS_SERVER_KEY: midtransKey
+      MIDTRANS_SERVER_KEY: midtransKey,
+      META_APP_SECRET: metaSecret
     });
 
     // Next request automatically downgrades expired 7-day trial to FREE plan (limit 1)
@@ -366,16 +369,30 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
       }
     });
 
+    const whPayload = JSON.stringify({
+      blogId,
+      channelType: 'COMMENT',
+      contactName: 'Siti',
+      contactHandle: '@siti_id',
+      text: 'Kak minta info KATALOG terbaru ya'
+    });
+    const badWh = await appExpired.inject({
+      method: 'POST',
+      url: '/api/v2/webhooks/instagram',
+      headers: { 'content-type': 'application/json' },
+      payload: whPayload
+    });
+    expect(badWh.statusCode).toBe(401);
+
+    const whSig = await hmacSha256Hex(metaSecret, whPayload);
     const wh = await appExpired.inject({
       method: 'POST',
       url: '/api/v2/webhooks/instagram',
-      payload: {
-        blogId,
-        channelType: 'COMMENT',
-        contactName: 'Siti',
-        contactHandle: '@siti_id',
-        text: 'Kak minta info KATALOG terbaru ya'
-      }
+      headers: {
+        'content-type': 'application/json',
+        'x-hub-signature-256': `sha256=${whSig}`
+      },
+      payload: whPayload
     });
     expect(wh.statusCode).toBe(200);
     expect(wh.json().triggeredFlows).toBe(1);
@@ -455,10 +472,148 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
     await app2.close();
   });
 
-  it('serves API & tracker requests directly through the Cloudflare Worker fetch handler', async () => {
+  it('enforces fail-closed webhooks, AI rate limits, URL XSS protection, tenant-scoped scheduler, binary PDF/CSV exports, and Backoffice controls', async () => {
+    const app = await buildApp(new NodeFilePlatformRepository(dbFile));
+
+    // 1. Fail-closed webhook when META_APP_SECRET is not configured
+    const unconfiguredWh = await app.inject({
+      method: 'POST',
+      url: '/api/v2/webhooks/instagram',
+      payload: { blogId: 900001, text: 'spoofed' }
+    });
+    expect(unconfiguredWh.statusCode).toBe(503);
+
+    // 2. Anonymous AI drafting rate limit (5 per 15m -> 6th returns 429)
+    for (let i = 0; i < 5; i += 1) {
+      const r = await app.inject({
+        method: 'POST',
+        url: '/api/v2/integrations/ai/natural-language-scheduling',
+        payload: { prompt: `Test prompt ${i}`, network: 'linkedin', language: 'id' }
+      });
+      expect(r.statusCode).toBe(200);
+    }
+    const limitedAi = await app.inject({
+      method: 'POST',
+      url: '/api/v2/integrations/ai/natural-language-scheduling',
+      payload: { prompt: 'Sixth prompt blocked', network: 'linkedin', language: 'id' }
+    });
+    expect(limitedAi.statusCode).toBe(429);
+    expect(limitedAi.headers['retry-after']).toBeDefined();
+
+    // 3. Register Admin + Standard User
+    const regAdmin = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/register',
+      payload: { name: 'Owner', email: 'owner@beeloftmetric.biz.id', password: 'OwnerPassword123' }
+    });
+    const adminCookie = extractCookieHeader(regAdmin.headers['set-cookie']);
+    const adminBlogId = regAdmin.json().primaryBlogId as number;
+
+    const regMember = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/register',
+      payload: { name: 'Member', email: 'member@agency.id', password: 'MemberPassword123' }
+    });
+    const memberCookie = extractCookieHeader(regMember.headers['set-cookie']);
+    const memberUserId = regMember.json().user.userId as number;
+
+    // 4. Reject javascript: XSS URL in SmartLink buttons
+    const slCreate = await app.inject({
+      method: 'POST',
+      url: '/api/v2/smart-links/links',
+      headers: { cookie: adminCookie },
+      payload: { blogId: adminBlogId, title: 'Safe Bio', slug: 'safe-bio' }
+    });
+    const slId = slCreate.json().data.id as string;
+    const xssBtn = await app.inject({
+      method: 'PUT',
+      url: `/api/v2/smart-links/links/${slId}`,
+      headers: { cookie: adminCookie },
+      payload: {
+        buttons: [{ id: 'b1', label: 'Bad', url: 'javascript:alert(1)', active: true, clicks: 0 }]
+      }
+    });
+    expect(xssBtn.statusCode).toBe(400);
+
+    // 5. Non-admin run-scheduler is isolated to their own account (never publishes Admin's due post)
+    const pastIso = new Date(Date.now() - 10 * 60 * 1000).toISOString().slice(0, 16);
+    await app.inject({
+      method: 'POST',
+      url: '/api/v2/planner/posts',
+      headers: { cookie: adminCookie },
+      payload: {
+        blogId: adminBlogId,
+        scheduledAt: pastIso,
+        text: 'Admin scheduled announcement',
+        networks: ['instagram']
+      }
+    });
+    const memberRun = await app.inject({
+      method: 'POST',
+      url: '/api/v2/planner/run-scheduler',
+      headers: { cookie: memberCookie }
+    });
+    expect(memberRun.statusCode).toBe(200);
+    expect(memberRun.json().data.checkedUsers).toBe(1);
+    expect(memberRun.json().data.publishedCount).toBe(0);
+
+    // 6. Real binary PDF 1.4 report download & RFC 4180 CSV export
+    const genRep = await app.inject({
+      method: 'POST',
+      url: '/api/v2/reports/generate',
+      headers: { cookie: adminCookie },
+      payload: { blogId: adminBlogId, title: 'Monthly Executive Deck', format: 'PDF' }
+    });
+    expect(genRep.statusCode).toBe(200);
+    const repId = genRep.json().data.id as string;
+
+    const dlPdf = await app.inject({
+      method: 'GET',
+      url: `/api/v2/reports/${repId}/download`,
+      headers: { cookie: adminCookie }
+    });
+    expect(dlPdf.statusCode).toBe(200);
+    expect(dlPdf.headers['content-type']).toBe('application/pdf');
+    expect(dlPdf.rawPayload.toString('latin1').startsWith('%PDF-1.4')).toBe(true);
+    expect(dlPdf.rawPayload.toString('latin1')).toContain('%%EOF');
+
+    const dlCsv = await app.inject({
+      method: 'GET',
+      url: `/api/v2/evolution/export.csv?blogId=${adminBlogId}&network=brandSummary&days=30`,
+      headers: { cookie: adminCookie }
+    });
+    expect(dlCsv.statusCode).toBe(200);
+    expect(dlCsv.headers['content-type']).toContain('text/csv');
+    expect(dlCsv.body).toContain('date,brand,channel,impressions,reach,followers,interactions,clicks');
+
+    // 7. Backoffice admin controls: suspend member (revokes active session immediately) & toggle coupon
+    const suspendRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/v2/backoffice/users/${memberUserId}`,
+      headers: { cookie: adminCookie },
+      payload: { status: 'SUSPENDED', plan: 'ADVANCED' }
+    });
+    expect(suspendRes.statusCode).toBe(200);
+    expect(suspendRes.json().data.status).toBe('SUSPENDED');
+    expect(suspendRes.json().data.plan).toBe('ADVANCED');
+
+    const kicked = await app.inject({
+      method: 'GET',
+      url: '/api/admin/userstatus',
+      headers: { cookie: memberCookie }
+    });
+    expect(kicked.statusCode).toBe(401);
+
+    await app.close();
+  });
+
+  it('serves API, security headers, and tracker requests directly through the Cloudflare Worker fetch handler', async () => {
     const reqReady = new Request('https://beeloftmetric.biz.id/api/v2/system/readiness');
     const resReady = await workerEntry.fetch(reqReady, {});
     expect(resReady.status).toBe(200);
+    expect(resReady.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(resReady.headers.get('strict-transport-security')).toContain('max-age=');
+    expect(resReady.headers.get('x-frame-options')).toBe('SAMEORIGIN');
     const json = (await resReady.json()) as { ok: boolean; domain: string };
     expect(json.ok).toBe(true);
     expect(json.domain).toBe('beeloftmetric.biz.id');

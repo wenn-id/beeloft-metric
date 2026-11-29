@@ -42,6 +42,9 @@
             <BmButton variant="primary" size="sm" :loading="testingBeacon" @click="sendTestBeacon">
               Send live test beacon
             </BmButton>
+            <BmButton variant="secondary" size="sm" :loading="syncingChannels" @click="syncConnectedNow">
+              Sync OAuth channels
+            </BmButton>
           </div>
         </section>
 
@@ -337,6 +340,7 @@ const tokenInput = ref('');
 const accountIdInput = ref('');
 const saving = ref(false);
 const testingBeacon = ref(false);
+const syncingChannels = ref(false);
 const savedBanner = ref('');
 const errBanner = ref('');
 
@@ -499,6 +503,28 @@ async function sendTestBeacon(): Promise<void> {
     errBanner.value = err instanceof Error ? err.message : 'Unable to send test beacon.';
   } finally {
     testingBeacon.value = false;
+  }
+}
+
+async function syncConnectedNow(): Promise<void> {
+  syncingChannels.value = true;
+  errBanner.value = '';
+  savedBanner.value = '';
+  try {
+    const res = await apiRequest<{ data: { syncedNetworks: string[]; skippedNetworks: string[] } }>(
+      `/api/v2/brands/${store.activeBlogId}/sync`,
+      { method: 'POST' }
+    );
+    await store.bootstrap();
+    const synced = res.data.syncedNetworks;
+    savedBanner.value =
+      synced.length > 0
+        ? `Synced live metrics for: ${synced.join(', ')}.`
+        : 'Sync checked. Connect an OAuth2 channel to pull upstream platform statistics.';
+  } catch (err) {
+    errBanner.value = err instanceof Error ? err.message : 'Unable to sync connected channels.';
+  } finally {
+    syncingChannels.value = false;
   }
 }
 

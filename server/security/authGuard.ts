@@ -25,6 +25,55 @@ export function isHttpsRequest(req: RouteRequest): boolean {
   return origin.startsWith('https://');
 }
 
+export function getClientIp(req: RouteRequest): string {
+  const cfIp = req.headers?.['cf-connecting-ip']?.trim();
+  if (cfIp) return cfIp;
+  const xff = req.headers?.['x-forwarded-for']?.split(',')[0]?.trim();
+  if (xff) return xff;
+  return req.ip || 'unknown';
+}
+
+export async function enforceRateLimit(params: {
+  repo: PlatformRepository;
+  reply: RouteReply;
+  bucketKey: string;
+  maxHits: number;
+  windowSeconds: number;
+  message?: string;
+}): Promise<{ error: string } | null> {
+  const res = await params.repo.checkRateLimit(
+    params.bucketKey,
+    params.maxHits,
+    params.windowSeconds
+  );
+  params.reply.header('X-RateLimit-Remaining', String(res.remaining));
+  params.reply.header('X-RateLimit-Reset', String(Math.ceil(res.resetAtMs / 1000)));
+  if (!res.allowed) {
+    const retrySec = Math.max(1, Math.ceil((res.resetAtMs - Date.now()) / 1000));
+    params.reply.header('Retry-After', String(retrySec));
+    params.reply.code(429);
+    return {
+      error: params.message || `Too many requests. Please retry after ${retrySec} seconds.`
+    };
+  }
+  return null;
+}
+
+export function sanitizeExternalUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const proto = parsed.protocol.toLowerCase();
+    if (proto === 'https:' || proto === 'http:' || proto === 'mailto:' || proto === 'tel:') {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export function parseCookieHeader(cookieHeader?: string): Record<string, string> {
   const out: Record<string, string> = {};
   if (!cookieHeader) return out;

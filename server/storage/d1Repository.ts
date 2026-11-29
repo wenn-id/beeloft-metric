@@ -11,10 +11,14 @@ import type {
   PaymentOrderRow,
   PlatformGlobalMeta,
   PlatformRepository,
+  PruneSummary,
+  RateLimitResult,
   SessionRow,
   UserAccountRow,
   WebEventRow
 } from '../types.js';
+
+const READY_DBS = new WeakSet<D1DatabaseLike>();
 
 const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS users (
@@ -149,7 +153,19 @@ const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS platform_meta (
     key TEXT PRIMARY KEY,
     value_json TEXT NOT NULL
-  )`
+  )`,
+  `CREATE TABLE IF NOT EXISTS id_sequences (
+    name TEXT PRIMARY KEY,
+    current_value INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS rate_limits (
+    bucket_key TEXT PRIMARY KEY,
+    count INTEGER NOT NULL,
+    reset_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_web_events_visitor ON web_events(visitor_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_rate_limits_reset ON rate_limits(reset_at)`
 ];
 
 function defaultGlobalMeta(): PlatformGlobalMeta {
@@ -202,14 +218,13 @@ function mapUserRow(raw: Record<string, unknown>): UserAccountRow {
 
 export class D1PlatformRepository implements PlatformRepository {
   readonly driver = 'd1' as const;
-  private initialized = false;
 
   constructor(private readonly db: D1DatabaseLike) {}
 
   async ensureReady(): Promise<void> {
-    if (this.initialized) return;
+    if (READY_DBS.has(this.db)) return;
     await this.db.batch(SCHEMA_STATEMENTS.map((sql) => this.db.prepare(sql)));
-    this.initialized = true;
+    READY_DBS.add(this.db);
   }
 
   async countUsers(): Promise<number> {
@@ -270,19 +285,46 @@ export class D1PlatformRepository implements PlatformRepository {
     return row ? mapUserRow(row) : null;
   }
 
-  async allocateIds(): Promise<{ userId: number; blogId: number }> {
+  private async nextSequenceValue(
+    seqName: 'user_id' | 'blog_id',
+    floor: number,
+    existingMaxSql: string
+  ): Promise<number> {
     await this.ensureReady();
-    const uRow = await this.db.prepare('SELECT MAX(user_id) as mx FROM users').first<{ mx: number | null }>();
-    const bRow = await this.db.prepare('SELECT MAX(blog_id) as mx FROM brands_index').first<{ mx: number | null }>();
-    const userId = Math.max(100000, Number(uRow?.mx ?? 100000)) + 1;
-    const blogId = Math.max(900000, Number(bRow?.mx ?? 900000)) + 1;
+    await this.db
+      .prepare(
+        `INSERT OR IGNORE INTO id_sequences (name, current_value)
+         VALUES (?, MAX(?, COALESCE((${existingMaxSql}), ?)))`
+      )
+      .bind(seqName, floor, floor)
+      .run();
+
+    const updated = await this.db
+      .prepare(
+        `UPDATE id_sequences
+         SET current_value = current_value + 1
+         WHERE name = ?
+         RETURNING current_value`
+      )
+      .bind(seqName)
+      .first<{ current_value: number }>();
+
+    if (updated?.current_value) {
+      return Number(updated.current_value);
+    }
+    return floor + 1;
+  }
+
+  async allocateIds(): Promise<{ userId: number; blogId: number }> {
+    const [userId, blogId] = await Promise.all([
+      this.nextSequenceValue('user_id', 100000, 'SELECT MAX(user_id) FROM users'),
+      this.nextSequenceValue('blog_id', 900000, 'SELECT MAX(blog_id) FROM brands_index')
+    ]);
     return { userId, blogId };
   }
 
   async allocateBlogId(): Promise<number> {
-    await this.ensureReady();
-    const bRow = await this.db.prepare('SELECT MAX(blog_id) as mx FROM brands_index').first<{ mx: number | null }>();
-    return Math.max(900000, Number(bRow?.mx ?? 900000)) + 1;
+    return this.nextSequenceValue('blog_id', 900000, 'SELECT MAX(blog_id) FROM brands_index');
   }
 
   async saveUser(user: UserAccountRow): Promise<void> {
@@ -612,6 +654,17 @@ export class D1PlatformRepository implements PlatformRepository {
     return res.results.map(mapWebEventRow);
   }
 
+  async countUniqueVisitorsSince(blogId: number, sinceIso: string): Promise<number> {
+    await this.ensureReady();
+    const row = await this.db
+      .prepare(
+        `SELECT COUNT(DISTINCT visitor_id) as cnt FROM web_events WHERE blog_id = ? AND created_at >= ?`
+      )
+      .bind(blogId, sinceIso)
+      .first<{ cnt: number }>();
+    return Number(row?.cnt ?? 0);
+  }
+
   async listVisitorEvents(visitorId: string, limit = 50): Promise<WebEventRow[]> {
     await this.ensureReady();
     const res = await this.db
@@ -846,6 +899,79 @@ export class D1PlatformRepository implements PlatformRepository {
     }
     await this.saveGlobalMeta(meta);
     return meta.apiCallsToday;
+  }
+
+  async checkRateLimit(
+    bucketKey: string,
+    maxHits: number,
+    windowSeconds: number
+  ): Promise<RateLimitResult> {
+    await this.ensureReady();
+    const nowMs = Date.now();
+    const nextResetMs = nowMs + windowSeconds * 1000;
+    const row = await this.db
+      .prepare(
+        `INSERT INTO rate_limits (bucket_key, count, reset_at)
+         VALUES (?, 1, ?)
+         ON CONFLICT(bucket_key) DO UPDATE SET
+           count = CASE WHEN rate_limits.reset_at <= ? THEN 1 ELSE rate_limits.count + 1 END,
+           reset_at = CASE WHEN rate_limits.reset_at <= ? THEN excluded.reset_at ELSE rate_limits.reset_at END
+         RETURNING count, reset_at`
+      )
+      .bind(bucketKey, nextResetMs, nowMs, nowMs)
+      .first<{ count: number; reset_at: number }>();
+
+    const count = Number(row?.count ?? 1);
+    const resetAtMs = Number(row?.reset_at ?? nextResetMs);
+    return {
+      allowed: count <= maxHits,
+      remaining: Math.max(0, maxHits - count),
+      resetAtMs
+    };
+  }
+
+  async pruneExpiredRecords(webEventRetentionDays = 90): Promise<PruneSummary> {
+    await this.ensureReady();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const oauthCutoffIso = new Date(nowMs - 3600 * 1000).toISOString();
+    const webCutoffIso = new Date(nowMs - webEventRetentionDays * 86400 * 1000).toISOString();
+
+    const [sCnt, prCnt, oaCnt, weCnt, rlCnt] = await Promise.all([
+      this.db.prepare('SELECT COUNT(*) as c FROM sessions WHERE expires_at <= ?').bind(nowIso).first<{ c: number }>(),
+      this.db
+        .prepare('SELECT COUNT(*) as c FROM password_resets WHERE used = 1 OR expires_at <= ?')
+        .bind(nowIso)
+        .first<{ c: number }>(),
+      this.db
+        .prepare('SELECT COUNT(*) as c FROM oauth_states WHERE created_at <= ?')
+        .bind(oauthCutoffIso)
+        .first<{ c: number }>(),
+      this.db
+        .prepare('SELECT COUNT(*) as c FROM web_events WHERE created_at <= ?')
+        .bind(webCutoffIso)
+        .first<{ c: number }>(),
+      this.db
+        .prepare('SELECT COUNT(*) as c FROM rate_limits WHERE reset_at <= ?')
+        .bind(nowMs)
+        .first<{ c: number }>()
+    ]);
+
+    await this.db.batch([
+      this.db.prepare('DELETE FROM sessions WHERE expires_at <= ?').bind(nowIso),
+      this.db.prepare('DELETE FROM password_resets WHERE used = 1 OR expires_at <= ?').bind(nowIso),
+      this.db.prepare('DELETE FROM oauth_states WHERE created_at <= ?').bind(oauthCutoffIso),
+      this.db.prepare('DELETE FROM web_events WHERE created_at <= ?').bind(webCutoffIso),
+      this.db.prepare('DELETE FROM rate_limits WHERE reset_at <= ?').bind(nowMs)
+    ]);
+
+    return {
+      deletedSessions: Number(sCnt?.c ?? 0),
+      deletedPasswordResets: Number(prCnt?.c ?? 0),
+      deletedOAuthStates: Number(oaCnt?.c ?? 0),
+      deletedWebEvents: Number(weCnt?.c ?? 0),
+      deletedRateLimits: Number(rlCnt?.c ?? 0)
+    };
   }
 }
 

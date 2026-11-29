@@ -1,4 +1,4 @@
-import { hmacSha256Hex, randomToken, sha256Base64Url } from '../security/crypto.js';
+import { hmacSha256Hex, randomToken, sha256Base64Url, timingSafeEqualStr } from '../security/crypto.js';
 import type {
   BeeloftDatabase,
   Brand,
@@ -391,8 +391,212 @@ export function recordInitialMetricSnapshot(
   }
 }
 
+export async function ensureFreshOAuthCredential(params: {
+  repo: PlatformRepository;
+  env?: EdgeEnv;
+  cred: OAuthCredentialRow;
+}): Promise<OAuthCredentialRow> {
+  const { cred, env, repo } = params;
+  if (!cred.refreshToken || !cred.expiresAt) return cred;
+  const expiresMs = Date.parse(cred.expiresAt);
+  // Refresh if token expires within 5 minutes
+  if (Number.isFinite(expiresMs) && expiresMs - Date.now() > 5 * 60 * 1000) {
+    return cred;
+  }
+
+  try {
+    let nextAccess = '';
+    let nextRefresh = cred.refreshToken;
+    let expiresInSec = 3600;
+
+    if (
+      (cred.network === 'youtube' || cred.network === 'gmb' || cred.network === 'googleAds') &&
+      env?.GOOGLE_CLIENT_ID &&
+      env?.GOOGLE_CLIENT_SECRET
+    ) {
+      const res = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: env.GOOGLE_CLIENT_ID,
+          client_secret: env.GOOGLE_CLIENT_SECRET,
+          refresh_token: cred.refreshToken,
+          grant_type: 'refresh_token'
+        })
+      });
+      if (res.ok) {
+        const j = (await res.json()) as { access_token?: string; expires_in?: number };
+        if (j.access_token) {
+          nextAccess = j.access_token;
+          expiresInSec = j.expires_in || 3600;
+        }
+      }
+    } else if (cred.network === 'twitter' && env?.X_CLIENT_ID && env?.X_CLIENT_SECRET) {
+      const basic = btoa(`${env.X_CLIENT_ID}:${env.X_CLIENT_SECRET}`);
+      const res = await fetch('https://api.twitter.com/2/oauth2/token', {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${basic}`,
+          'Content-Type': 'application/x-www-form-urlencoded'
+        },
+        body: new URLSearchParams({
+          refresh_token: cred.refreshToken,
+          grant_type: 'refresh_token'
+        })
+      });
+      if (res.ok) {
+        const j = (await res.json()) as { access_token?: string; refresh_token?: string; expires_in?: number };
+        if (j.access_token) {
+          nextAccess = j.access_token;
+          if (j.refresh_token) nextRefresh = j.refresh_token;
+          expiresInSec = j.expires_in || 7200;
+        }
+      }
+    } else if (
+      (cred.network === 'tiktok' || cred.network === 'tiktokAds') &&
+      env?.TIKTOK_CLIENT_KEY &&
+      env?.TIKTOK_CLIENT_SECRET
+    ) {
+      const res = await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_key: env.TIKTOK_CLIENT_KEY,
+          client_secret: env.TIKTOK_CLIENT_SECRET,
+          refresh_token: cred.refreshToken,
+          grant_type: 'refresh_token'
+        })
+      });
+      if (res.ok) {
+        const j = (await res.json()) as { access_token?: string; refresh_token?: string; expires_in?: number };
+        if (j.access_token) {
+          nextAccess = j.access_token;
+          if (j.refresh_token) nextRefresh = j.refresh_token;
+          expiresInSec = j.expires_in || 86400;
+        }
+      }
+    }
+
+    if (nextAccess) {
+      const updated: OAuthCredentialRow = {
+        ...cred,
+        accessToken: nextAccess,
+        refreshToken: nextRefresh,
+        expiresAt: new Date(Date.now() + expiresInSec * 1000).toISOString(),
+        updatedAt: new Date().toISOString()
+      };
+      await repo.saveOAuthCredential(updated);
+      return updated;
+    }
+  } catch {
+    // Retain existing credential on transient upstream error
+  }
+
+  return cred;
+}
+
+export async function syncBrandChannelMetrics(params: {
+  repo: PlatformRepository;
+  env?: EdgeEnv;
+  workspace: BeeloftDatabase;
+  brand: Brand;
+}): Promise<{ syncedNetworks: string[]; skippedNetworks: string[] }> {
+  const syncedNetworks: string[] = [];
+  const skippedNetworks: string[] = [];
+  const today = new Date().toISOString().slice(0, 10);
+  const nowIso = new Date().toISOString();
+  const blogKey = String(params.brand.blogId);
+  if (!params.workspace.metricsSeries[blogKey]) {
+    params.workspace.metricsSeries[blogKey] = {};
+  }
+
+  for (const conn of Object.values(params.brand.connections)) {
+    if (!conn.connected || conn.network === 'web') continue;
+    const stored = await params.repo.getOAuthCredential(params.brand.blogId, conn.network);
+    if (!stored?.accessToken) {
+      skippedNetworks.push(conn.network);
+      continue;
+    }
+
+    const cred = await ensureFreshOAuthCredential({
+      repo: params.repo,
+      env: params.env,
+      cred: stored
+    });
+
+    let followers: number | null = null;
+    try {
+      if ((conn.network === 'instagram' || conn.network === 'facebook') && cred.accountId) {
+        const field = conn.network === 'instagram' ? 'followers_count' : 'fan_count';
+        const r = await fetch(
+          `https://graph.facebook.com/v20.0/${encodeURIComponent(cred.accountId)}?fields=${field}&access_token=${encodeURIComponent(cred.accessToken)}`
+        );
+        if (r.ok) {
+          const j = (await r.json()) as Record<string, unknown>;
+          followers = Number(j[field] ?? 0);
+        }
+      } else if (conn.network === 'youtube') {
+        const r = await fetch('https://www.googleapis.com/youtube/v3/channels?part=statistics&mine=true', {
+          headers: { Authorization: `Bearer ${cred.accessToken}` }
+        });
+        if (r.ok) {
+          const j = (await r.json()) as { items?: Array<{ statistics?: { subscriberCount?: string } }> };
+          followers = Number(j.items?.[0]?.statistics?.subscriberCount ?? 0);
+        }
+      } else if (conn.network === 'twitter') {
+        const r = await fetch('https://api.twitter.com/2/users/me?user.fields=public_metrics', {
+          headers: { Authorization: `Bearer ${cred.accessToken}` }
+        });
+        if (r.ok) {
+          const j = (await r.json()) as { data?: { public_metrics?: { followers_count?: number } } };
+          followers = Number(j.data?.public_metrics?.followers_count ?? 0);
+        }
+      } else if (conn.network === 'tiktok') {
+        const r = await fetch('https://open.tiktokapis.com/v2/user/info/?fields=follower_count', {
+          headers: { Authorization: `Bearer ${cred.accessToken}` }
+        });
+        if (r.ok) {
+          const j = (await r.json()) as { data?: { user?: { follower_count?: number } } };
+          followers = Number(j.data?.user?.follower_count ?? 0);
+        }
+      }
+    } catch {
+      skippedNetworks.push(conn.network);
+      continue;
+    }
+
+    if (followers !== null) {
+      if (!params.workspace.metricsSeries[blogKey][conn.network]) {
+        params.workspace.metricsSeries[blogKey][conn.network] = [];
+      }
+      const list = params.workspace.metricsSeries[blogKey][conn.network];
+      const existing = list.find((p) => p.date === today);
+      if (existing) {
+        existing.followers = followers;
+      } else {
+        list.push({
+          date: today,
+          impressions: 0,
+          reach: 0,
+          followers,
+          interactions: 0,
+          clicks: 0
+        });
+        list.sort((a, b) => a.date.localeCompare(b.date));
+      }
+      conn.lastSync = nowIso;
+      syncedNetworks.push(conn.network);
+    } else {
+      skippedNetworks.push(conn.network);
+    }
+  }
+
+  return { syncedNetworks, skippedNetworks };
+}
+
 export async function publishPostToConnectedNetworks(params: {
   repo: PlatformRepository;
+  env?: EdgeEnv;
   workspace: BeeloftDatabase;
   post: PlannerPost;
 }): Promise<{ allSucceeded: boolean; summaryNote: string }> {
@@ -400,11 +604,16 @@ export async function publishPostToConnectedNetworks(params: {
   let anyFailure = false;
 
   for (const net of params.post.networks) {
-    const cred: OAuthCredentialRow | null = await params.repo.getOAuthCredential(params.post.blogId, net);
-    if (!cred?.accessToken) {
+    const storedCred: OAuthCredentialRow | null = await params.repo.getOAuthCredential(params.post.blogId, net);
+    if (!storedCred?.accessToken) {
       results.push(`${net}: published to workspace archive (connect OAuth token for remote API dispatch)`);
       continue;
     }
+    const cred = await ensureFreshOAuthCredential({
+      repo: params.repo,
+      env: params.env,
+      cred: storedCred
+    });
 
     try {
       if (net === 'twitter') {
@@ -546,9 +755,8 @@ export async function verifyWebhookSignature(
   rawBody: string,
   signatureHeader: string | undefined
 ): Promise<boolean> {
-  if (!secret) return true;
-  if (!signatureHeader) return false;
+  if (!secret || !signatureHeader) return false;
   const cleanSig = signatureHeader.replace(/^sha256=/i, '').trim().toLowerCase();
-  const expected = await hmacSha256Hex(secret, rawBody);
-  return expected.toLowerCase() === cleanSig;
+  const expected = (await hmacSha256Hex(secret, rawBody)).toLowerCase();
+  return timingSafeEqualStr(expected, cleanSig);
 }

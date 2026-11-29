@@ -1,5 +1,3 @@
-import { dispatchBrowserApi } from './browserApi';
-
 export class ApiError extends Error {
   readonly status: number;
   readonly data: Record<string, unknown> | null;
@@ -12,7 +10,7 @@ export class ApiError extends Error {
   }
 }
 
-function useStaticGithubPagesPreview(): boolean {
+export function useStaticGithubPagesPreview(): boolean {
   if (import.meta.env.VITE_STATIC_API === 'true') return true;
   if (typeof window !== 'undefined' && window.location.hostname.endsWith('.github.io')) {
     return true;
@@ -25,6 +23,7 @@ export async function apiRequest<T>(
   options: RequestInit = {}
 ): Promise<T> {
   if (useStaticGithubPagesPreview()) {
+    const { dispatchBrowserApi } = await import('./browserApi');
     return dispatchBrowserApi<T>(url, options);
   }
 

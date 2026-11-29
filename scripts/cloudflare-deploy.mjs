@@ -63,8 +63,15 @@ if (existingMatch) {
 }
 
 if (dbId) {
-  console.log('3. Applying D1 production schema (migrations/0001_production_schema.sql)...');
-  run('npx wrangler d1 execute beeloft-metric-db --remote --file=./migrations/0001_production_schema.sql');
+  const migDir = path.join(rootDir, 'migrations');
+  const sqlFiles = fs
+    .readdirSync(migDir)
+    .filter((f) => f.endsWith('.sql'))
+    .sort();
+  for (const file of sqlFiles) {
+    console.log(`3. Applying D1 migration (migrations/${file})...`);
+    run(`npx wrangler d1 execute beeloft-metric-db --remote --file=./migrations/${file}`);
+  }
 }
 
 console.log('4. Checking Cloudflare R2 bucket (beeloft-metric-media)...');

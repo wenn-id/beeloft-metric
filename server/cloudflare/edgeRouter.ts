@@ -7,6 +7,7 @@ import { D1PlatformRepository } from '../storage/d1Repository.js';
 import { MemoryPlatformRepository } from '../storage/memoryRepository.js';
 import type {
   CookieOptions,
+  D1DatabaseLike,
   EdgeEnv,
   PlatformRepository,
   RouteHandler,
@@ -81,12 +82,64 @@ class EdgeRouteMatcher implements RouteRegistry {
 }
 
 const fallbackMemoryRepo = new MemoryPlatformRepository();
+const d1RepoCache = new WeakMap<D1DatabaseLike, D1PlatformRepository>();
+const matcherCache = new WeakMap<PlatformRepository, EdgeRouteMatcher>();
 
 export function resolveEdgeRepository(env?: EdgeEnv): PlatformRepository {
   if (env?.DB) {
-    return new D1PlatformRepository(env.DB);
+    let cached = d1RepoCache.get(env.DB);
+    if (!cached) {
+      cached = new D1PlatformRepository(env.DB);
+      d1RepoCache.set(env.DB, cached);
+    }
+    return cached;
   }
   return fallbackMemoryRepo;
+}
+
+function resolveRouteMatcher(repo: PlatformRepository): EdgeRouteMatcher {
+  let cached = matcherCache.get(repo);
+  if (!cached) {
+    cached = new EdgeRouteMatcher();
+    registerProductionCoreRoutes(cached, repo);
+    registerProductionExtraRoutes(cached, repo);
+    matcherCache.set(repo, cached);
+  }
+  return cached;
+}
+
+export function applySecurityHeaders(headers: Headers, isHttps: boolean): void {
+  if (!headers.has('X-Content-Type-Options')) {
+    headers.set('X-Content-Type-Options', 'nosniff');
+  }
+  if (!headers.has('Referrer-Policy')) {
+    headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+  }
+  if (!headers.has('Permissions-Policy')) {
+    headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  }
+  if (!headers.has('X-Frame-Options')) {
+    headers.set('X-Frame-Options', 'SAMEORIGIN');
+  }
+  if (isHttps && !headers.has('Strict-Transport-Security')) {
+    headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+}
+
+function isTrustedOrigin(originHeader: string | null, env?: EdgeEnv): boolean {
+  if (!originHeader) return false;
+  const clean = originHeader.replace(/\/+$/, '').toLowerCase();
+  const configured = env?.PUBLIC_APP_URL?.replace(/\/+$/, '').toLowerCase();
+  if (configured && clean === configured) return true;
+  if (
+    clean === 'https://beeloftmetric.biz.id' ||
+    clean === 'https://www.beeloftmetric.biz.id' ||
+    clean.startsWith('http://127.0.0.1:') ||
+    clean.startsWith('http://localhost:')
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function serializeSetCookie(name: string, val: string, opts?: CookieOptions): string {
@@ -105,30 +158,41 @@ export async function handleEdgeApiRequest(
   env?: EdgeEnv
 ): Promise<Response> {
   const url = new URL(request.url);
+  const isHttps = url.protocol === 'https:';
+  const reqOrigin = request.headers.get('origin');
+  const isPublicBeacon = url.pathname === '/s/collect' || url.pathname === '/tracker.js';
 
   if (request.method === 'OPTIONS') {
-    return new Response(null, {
-      status: 204,
-      headers: {
-        'Access-Control-Allow-Origin': request.headers.get('origin') || '*',
-        'Access-Control-Allow-Credentials': 'true',
-        'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, X-Mc-Auth, Authorization, Stripe-Signature, X-Hub-Signature-256'
-      }
+    const preflightHeaders = new Headers({
+      'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+      'Access-Control-Allow-Headers':
+        'Content-Type, X-Mc-Auth, Authorization, Stripe-Signature, X-Hub-Signature-256'
     });
+    if (isPublicBeacon) {
+      preflightHeaders.set('Access-Control-Allow-Origin', '*');
+    } else if (isTrustedOrigin(reqOrigin, env) && reqOrigin) {
+      preflightHeaders.set('Access-Control-Allow-Origin', reqOrigin);
+      preflightHeaders.set('Access-Control-Allow-Credentials', 'true');
+      preflightHeaders.set('Vary', 'Origin');
+    }
+    applySecurityHeaders(preflightHeaders, isHttps);
+    return new Response(null, { status: 204, headers: preflightHeaders });
   }
 
   const repo = resolveEdgeRepository(env);
-  const matcher = new EdgeRouteMatcher();
-  registerProductionCoreRoutes(matcher, repo);
-  registerProductionExtraRoutes(matcher, repo);
+  const matcher = resolveRouteMatcher(repo);
 
   const hit = matcher.match(request.method, url.pathname);
   if (!hit) {
-    return new Response(JSON.stringify({ error: `Endpoint not found: ${request.method} ${url.pathname}` }), {
-      status: 404,
-      headers: { 'Content-Type': 'application/json; charset=utf-8' }
-    });
+    const notFoundHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
+    applySecurityHeaders(notFoundHeaders, isHttps);
+    return new Response(
+      JSON.stringify({ error: `Endpoint not found: ${request.method} ${url.pathname}` }),
+      {
+        status: 404,
+        headers: notFoundHeaders
+      }
+    );
   }
 
   const headersObj: Record<string, string | undefined> = {};
@@ -157,6 +221,12 @@ export async function handleEdgeApiRequest(
   let statusCode = 200;
   const responseHeaders = new Headers();
   const setCookies: string[] = [];
+
+  if (isTrustedOrigin(reqOrigin, env) && reqOrigin) {
+    responseHeaders.set('Access-Control-Allow-Origin', reqOrigin);
+    responseHeaders.set('Access-Control-Allow-Credentials', 'true');
+    responseHeaders.set('Vary', 'Origin');
+  }
 
   const reply: RouteReply = {
     code(s: number) {
@@ -197,6 +267,7 @@ export async function handleEdgeApiRequest(
     for (const c of setCookies) {
       responseHeaders.append('Set-Cookie', c);
     }
+    applySecurityHeaders(responseHeaders, isHttps);
 
     if (isRedirectHttpPayload(result)) {
       responseHeaders.set('Location', result.__redirectUrl);
@@ -225,13 +296,15 @@ export async function handleEdgeApiRequest(
     }
     return new Response(JSON.stringify(result), { status: statusCode, headers: responseHeaders });
   } catch (err) {
+    const errHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
+    applySecurityHeaders(errHeaders, isHttps);
     return new Response(
       JSON.stringify({
         error: err instanceof Error ? err.message : 'Internal edge server error.'
       }),
       {
         status: 500,
-        headers: { 'Content-Type': 'application/json; charset=utf-8' }
+        headers: errHeaders
       }
     );
   }
@@ -239,5 +312,5 @@ export async function handleEdgeApiRequest(
 
 export async function handleEdgeScheduled(env?: EdgeEnv): Promise<void> {
   const repo = resolveEdgeRepository(env);
-  await runScheduledJobs(repo, env);
+  await runScheduledJobs(repo, env, { pruneExpired: true });
 }

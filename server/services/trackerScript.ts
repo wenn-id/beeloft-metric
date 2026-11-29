@@ -182,8 +182,10 @@ export async function recordBrandWebHit(params: {
   let todayPoint: DailyMetricPoint | undefined = webSeries.find((p) => p.date === today);
 
   const todayStartIso = `${today}T00:00:00.000Z`;
-  const todayEvents = await params.repo.listWebEventsSince(params.brand.blogId, todayStartIso, 2000);
-  const uniqueVisitorsToday = new Set(todayEvents.map((e) => e.visitorId)).size;
+  const uniqueVisitorsToday = await params.repo.countUniqueVisitorsSince(
+    params.brand.blogId,
+    todayStartIso
+  );
 
   if (!todayPoint) {
     todayPoint = {

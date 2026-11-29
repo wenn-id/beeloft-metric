@@ -1,13 +1,17 @@
 import { runScheduledJobs } from '../jobs/scheduler.js';
 import {
+  enforceRateLimit,
+  getClientIp,
   getRequestOrigin,
   requireUser,
-  resolveAuthenticatedUser
+  resolveAuthenticatedUser,
+  sanitizeExternalUrl
 } from '../security/authGuard.js';
 import {
   buildTotpUri,
   generateTotpSecret,
   randomToken,
+  timingSafeEqualStr,
   verifyTotpCode
 } from '../security/crypto.js';
 import { generateSocialPostDraft } from '../services/aiAssistant.js';
@@ -432,14 +436,18 @@ export function registerProductionExtraRoutes(
     return { __redirectUrl: res.redirectUrl } satisfies RedirectHttpPayload;
   });
 
-  // Meta / Social Webhook Verification & Event Ingestion
+  // Meta / Social Webhook Verification & Event Ingestion (Fail-Closed)
   app.get('/api/v2/webhooks/:network', async (req, reply) => {
     const q = (req.query ?? {}) as Record<string, string | undefined>;
     const mode = q['hub.mode'];
-    const token = q['hub.verify_token'];
+    const token = q['hub.verify_token'] || '';
     const challenge = q['hub.challenge'];
     const expected = req.env?.META_WEBHOOK_VERIFY_TOKEN;
-    if (mode === 'subscribe' && challenge && (!expected || token === expected)) {
+    if (!expected) {
+      reply.code(503);
+      return { error: 'META_WEBHOOK_VERIFY_TOKEN is not configured in Cloudflare secrets.' };
+    }
+    if (mode === 'subscribe' && challenge && timingSafeEqualStr(token, expected)) {
       reply.header('Content-Type', 'text/plain; charset=utf-8');
       return challenge;
     }
@@ -449,9 +457,13 @@ export function registerProductionExtraRoutes(
 
   app.post('/api/v2/webhooks/:network', async (req, reply) => {
     const { network } = req.params as { network: NetworkKey };
+    if (!req.env?.META_APP_SECRET) {
+      reply.code(503);
+      return { error: 'META_APP_SECRET is not configured in Cloudflare secrets. Webhook ingestion is disabled.' };
+    }
     const rawBody = req.rawBody || JSON.stringify(req.body ?? {});
     const sigHeader = req.headers?.['x-hub-signature-256'];
-    const valid = await verifyWebhookSignature(req.env?.META_APP_SECRET, rawBody, sigHeader);
+    const valid = await verifyWebhookSignature(req.env.META_APP_SECRET, rawBody, sigHeader);
     if (!valid) {
       reply.code(401);
       return { error: 'Invalid webhook signature.' };
@@ -557,7 +569,11 @@ export function registerProductionExtraRoutes(
   app.post('/api/v2/planner/run-scheduler', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
-    const summary = await runScheduledJobs(repo, req.env);
+    const isAdmin = user.role === 'ADMIN';
+    const summary = await runScheduledJobs(repo, req.env, {
+      onlyUserId: isAdmin ? undefined : user.userId,
+      pruneExpired: isAdmin
+    });
     return { data: summary };
   });
 
@@ -654,6 +670,12 @@ export function registerProductionExtraRoutes(
     const blogId = resolveBlogId(user.workspace, body.blogId);
     const firstLink = user.workspace.smartLinks.find((s) => s.blogId === blogId);
     const defaultUrl = firstLink ? `${origin}/bio/${firstLink.slug}` : origin;
+    const rawButtonUrl = body.buttonUrl?.trim() || defaultUrl;
+    const safeButtonUrl = sanitizeExternalUrl(rawButtonUrl);
+    if (!safeButtonUrl) {
+      reply.code(400);
+      return { error: 'Flow button URL must use a valid http:// or https:// address.' };
+    }
 
     const flow: AutomationFlow = {
       id: randomToken('flw', 4),
@@ -666,7 +688,7 @@ export function registerProductionExtraRoutes(
       dmText: body.dmText.trim(),
       followUpText: body.followUpText?.trim() || '',
       buttonText: body.buttonText?.trim() || 'Open link',
-      buttonUrl: body.buttonUrl?.trim() || defaultUrl,
+      buttonUrl: safeButtonUrl,
       status: 'ACTIVE',
       executionsCount: 0,
       executions: []
@@ -721,6 +743,18 @@ export function registerProductionExtraRoutes(
     }
 
     const authUser = await resolveAuthenticatedUser(req, repo);
+    const rl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: authUser ? `rl:ai:u:${authUser.userId}` : `rl:ai:ip:${getClientIp(req)}`,
+      maxHits: authUser ? 60 : 5,
+      windowSeconds: 900,
+      message: authUser
+        ? 'AI drafting rate limit reached. Please wait a few minutes.'
+        : 'Public preview AI limit reached (5 prompts per 15 minutes). Sign in or start a 7-day free trial for higher limits.'
+    });
+    if (rl) return rl;
+
     const blogId = authUser ? resolveBlogId(authUser.workspace, body.blogId) : 0;
     const brand = authUser?.workspace.brands.find((b) => b.blogId === blogId);
 
@@ -1494,6 +1528,100 @@ export function registerProductionExtraRoutes(
     meta.coupons.unshift(coupon);
     await repo.saveGlobalMeta(meta);
     return { data: coupon };
+  });
+
+  app.patch('/api/v2/backoffice/coupons/:id', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    if (user.role !== 'ADMIN') {
+      reply.code(403);
+      return { error: 'Administrator privileges required.' };
+    }
+    const { id } = req.params as { id: string };
+    const meta = await repo.getGlobalMeta();
+    const coupon = meta.coupons.find((c) => c.id === id);
+    if (!coupon) {
+      reply.code(404);
+      return { error: 'Coupon not found.' };
+    }
+    coupon.active = !coupon.active;
+    await repo.saveGlobalMeta(meta);
+    return { data: coupon };
+  });
+
+  app.patch('/api/v2/backoffice/users/:userId', async (req, reply) => {
+    const admin = await requireUser(req, reply, repo);
+    if (!admin) return { error: 'Authentication required.' };
+    if (admin.role !== 'ADMIN') {
+      reply.code(403);
+      return { error: 'Administrator privileges required.' };
+    }
+    const { userId } = req.params as { userId: string };
+    const target = await repo.getUserById(Number(userId));
+    if (!target) {
+      reply.code(404);
+      return { error: 'Target account not found.' };
+    }
+
+    const body = (req.body ?? {}) as {
+      plan?: 'FREE' | 'STARTER' | 'ADVANCED' | 'ENTERPRISE_CUSTOM';
+      status?: 'ACTIVE' | 'SUSPENDED';
+      role?: 'ADMIN' | 'USER';
+    };
+
+    if (target.userId === admin.userId && body.status === 'SUSPENDED') {
+      reply.code(400);
+      return { error: 'You cannot suspend your own active admin account.' };
+    }
+    if (target.userId === admin.userId && body.role === 'USER') {
+      reply.code(400);
+      return { error: 'You cannot remove your own ADMIN role.' };
+    }
+
+    if (body.role === 'ADMIN' || body.role === 'USER') {
+      target.role = body.role;
+      target.workspace.user.role = body.role;
+      target.workspace.user.features.ENABLE_BACKOFFICE = body.role === 'ADMIN';
+      const auths = new Set(target.workspace.user.authorities);
+      if (body.role === 'ADMIN') auths.add('ROLE_ADMIN');
+      else auths.delete('ROLE_ADMIN');
+      target.workspace.user.authorities = Array.from(auths);
+    }
+
+    if (body.plan && PLAN_QUOTAS[body.plan]) {
+      target.plan = body.plan;
+      target.workspace.user.plan = body.plan;
+      target.workspace.user.trialActive = false;
+      target.workspace.user.trialEndsAt = null;
+      target.workspace.user.trialDaysRemaining = 0;
+      target.workspace.user.brandLimit =
+        target.role === 'ADMIN' ? UNLIMITED_BRAND_LIMIT : PLAN_QUOTAS[body.plan].brandLimit;
+      target.workspace.user.validUntil =
+        target.role === 'ADMIN'
+          ? '2099-12-31T23:59:59.000Z'
+          : new Date(Date.now() + 365 * 86400000).toISOString();
+    }
+
+    if (body.status === 'ACTIVE' || body.status === 'SUSPENDED') {
+      target.status = body.status;
+      target.workspace.user.status = body.status;
+      if (body.status === 'SUSPENDED') {
+        await repo.deleteUserSessions(target.userId);
+      }
+    }
+
+    await repo.saveUser(target);
+    return {
+      data: {
+        userId: target.userId,
+        email: target.email,
+        name: target.name,
+        plan: target.plan,
+        status: target.status,
+        role: target.role,
+        brandLimit: target.workspace.user.brandLimit
+      }
+    };
   });
 
   app.patch('/api/v2/backoffice/feature-flags/:key', async (req, reply) => {

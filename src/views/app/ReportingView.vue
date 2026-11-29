@@ -105,9 +105,9 @@
                 <td class="tabular-nums">{{ rep.summaryMetrics.reach.toLocaleString() }}</td>
                 <td><BmBadge tone="success">{{ rep.status }}</BmBadge></td>
                 <td>
-                  <button type="button" class="bm-dl-link" @click="downloadReport(rep)">
-                    Download export
-                  </button>
+                  <BmButton variant="secondary" size="sm" @click="downloadReport(rep)">
+                    Download PDF
+                  </BmButton>
                 </td>
               </tr>
             </tbody>
@@ -346,7 +346,7 @@ import BmModal from '@/components/common/designSystem/atoms/BmModal.vue';
 import BmStateView from '@/components/common/designSystem/atoms/BmStateView.vue';
 import BmTabs from '@/components/common/designSystem/atoms/BmTabs.vue';
 import { useAppStore } from '@/stores/appStore';
-import { apiRequest } from '@/services/api';
+import { apiRequest, useStaticGithubPagesPreview } from '@/services/api';
 import type {
   CampaignDashboardItem,
   ReportArchiveItem,
@@ -515,12 +515,27 @@ async function toggleArchiveCamp(id: string): Promise<void> {
 }
 
 async function downloadReport(rep: ReportArchiveItem): Promise<void> {
-  const content = await apiRequest<string>(`/api/v2/reports/${rep.id}/download`);
-  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const endpoint = `/api/v2/reports/${encodeURIComponent(rep.id)}/download`;
+  let blob: Blob;
+  let ext = 'pdf';
+
+  if (useStaticGithubPagesPreview()) {
+    const content = await apiRequest<string>(endpoint);
+    blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    ext = 'txt';
+  } else {
+    const res = await fetch(endpoint, { credentials: 'include' });
+    if (!res.ok) {
+      throw new Error(`Report download failed (HTTP ${res.status}).`);
+    }
+    blob = await res.blob();
+    ext = blob.type.includes('pdf') ? 'pdf' : 'txt';
+  }
+
   const blobUrl = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = blobUrl;
-  link.download = `${rep.id}.txt`;
+  link.download = `${rep.id}.${ext}`;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);

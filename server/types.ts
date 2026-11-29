@@ -720,6 +720,20 @@ export interface PlatformGlobalMeta {
   apiCallsDate: string;
 }
 
+export interface RateLimitResult {
+  allowed: boolean;
+  remaining: number;
+  resetAtMs: number;
+}
+
+export interface PruneSummary {
+  deletedSessions: number;
+  deletedPasswordResets: number;
+  deletedOAuthStates: number;
+  deletedWebEvents: number;
+  deletedRateLimits: number;
+}
+
 export interface PlatformRepository {
   readonly driver: 'd1' | 'local-file' | 'memory';
   ensureReady(): Promise<void>;
@@ -754,6 +768,7 @@ export interface PlatformRepository {
 
   insertWebEvent(ev: WebEventRow): Promise<void>;
   listWebEventsSince(blogId: number, sinceIso: string, limit?: number): Promise<WebEventRow[]>;
+  countUniqueVisitorsSince(blogId: number, sinceIso: string): Promise<number>;
   listVisitorEvents(visitorId: string, limit?: number): Promise<WebEventRow[]>;
 
   saveOAuthState(row: OAuthStateRow): Promise<void>;
@@ -773,6 +788,8 @@ export interface PlatformRepository {
   getGlobalMeta(): Promise<PlatformGlobalMeta>;
   saveGlobalMeta(meta: PlatformGlobalMeta): Promise<void>;
   incrementApiCallCounter(): Promise<number>;
+  checkRateLimit(bucketKey: string, maxHits: number, windowSeconds: number): Promise<RateLimitResult>;
+  pruneExpiredRecords(webEventRetentionDays?: number): Promise<PruneSummary>;
 }
 
 export interface RouteRequest {

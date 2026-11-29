@@ -1,11 +1,14 @@
 import {
   destroyUserSession,
+  enforceRateLimit,
+  getClientIp,
   getCookieValue,
   getRequestOrigin,
   isHttpsRequest,
   issueUserSession,
   requireUser,
-  resolveAuthenticatedUser
+  resolveAuthenticatedUser,
+  sanitizeExternalUrl
 } from '../security/authGuard.js';
 import {
   buildTotpUri,
@@ -17,10 +20,13 @@ import {
   verifyTotpCode
 } from '../security/crypto.js';
 import { sendTransactionalEmail } from '../services/mailer.js';
+import type { BinaryHttpPayload } from '../services/media.js';
 import {
   publishPostToConnectedNetworks,
-  recordInitialMetricSnapshot
+  recordInitialMetricSnapshot,
+  syncBrandChannelMetrics
 } from '../services/oauthAndSocial.js';
+import { buildMetricsCsv, buildReportPdfBytes } from '../services/reportExport.js';
 import {
   buildEmbedTrackerScript,
   recordBrandWebHit,
@@ -405,6 +411,16 @@ export function registerProductionCoreRoutes(
   });
 
   app.post('/api/v2/auth/register', async (req, reply) => {
+    const rl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:register:${getClientIp(req)}`,
+      maxHits: 10,
+      windowSeconds: 900,
+      message: 'Too many registration attempts from this network. Please wait a few minutes.'
+    });
+    if (rl) return rl;
+
     const body = (req.body ?? {}) as {
       name?: string;
       email?: string;
@@ -518,6 +534,16 @@ export function registerProductionCoreRoutes(
   });
 
   app.post('/api/v2/auth/login', async (req, reply) => {
+    const rl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:login:${getClientIp(req)}`,
+      maxHits: 20,
+      windowSeconds: 900,
+      message: 'Too many sign-in attempts. Please wait 15 minutes before trying again.'
+    });
+    if (rl) return rl;
+
     const body = (req.body ?? {}) as { email?: string; password?: string; totpCode?: string };
     const email = (body.email || '').trim().toLowerCase();
     const password = body.password || '';
@@ -583,6 +609,16 @@ export function registerProductionCoreRoutes(
   });
 
   app.post('/api/v2/auth/forgot-password', async (req, reply) => {
+    const rl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:forgot:${getClientIp(req)}`,
+      maxHits: 5,
+      windowSeconds: 900,
+      message: 'Too many password reset requests. Please try again later.'
+    });
+    if (rl) return rl;
+
     const body = (req.body ?? {}) as { email?: string };
     const email = (body.email || '').trim().toLowerCase();
     if (!email || !email.includes('@')) {
@@ -882,6 +918,25 @@ export function registerProductionCoreRoutes(
     if (typeof body.websiteDomain === 'string') brand.websiteDomain = body.websiteDomain.trim();
     await repo.saveUser(user);
     return { data: brand };
+  });
+
+  app.post('/api/v2/brands/:blogId/sync', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const { blogId } = req.params as { blogId: string };
+    const brand = findBrand(user.workspace, blogId);
+    if (!brand) {
+      reply.code(404);
+      return { error: 'Brand not found.' };
+    }
+    const result = await syncBrandChannelMetrics({
+      repo,
+      env: req.env,
+      workspace: user.workspace,
+      brand
+    });
+    await repo.saveUser(user);
+    return { data: result };
   });
 
   app.get('/api/v2/settings/brands/connections', async (req, reply) => {
@@ -1343,28 +1398,72 @@ export function registerProductionCoreRoutes(
       return { error: 'Report not found.' };
     }
     const brand = findBrand(user.workspace, report.blogId);
-    const headerTitle =
-      brand?.whiteLabel.enabled && brand.whiteLabel.logoText
-        ? brand.whiteLabel.logoText
-        : 'BeeloftMetric Analytics Export';
-    const text = [
-      headerTitle,
-      `Report Title: ${report.title}`,
-      `Format: ${report.format}`,
-      `Date Window: ${report.dateFrom} to ${report.dateTo}`,
-      `Generated At: ${report.createdAt}`,
-      `Total Impressions: ${report.summaryMetrics.impressions}`,
-      `Total Reach: ${report.summaryMetrics.reach}`,
-      `Audience Net Change: ${report.summaryMetrics.followersDelta}`,
-      `Published Posts: ${report.summaryMetrics.postsPublished}`,
-      brand?.whiteLabel.enabled && brand.whiteLabel.footerNote ? `\n${brand.whiteLabel.footerNote}` : ''
-    ]
-      .filter(Boolean)
-      .join('\n');
+    const brandSeries = Object.values(user.workspace.metricsSeries[String(report.blogId)] ?? {})
+      .flat()
+      .filter((pt) => pt.date >= report.dateFrom && pt.date <= report.dateTo)
+      .sort((a, b) => a.date.localeCompare(b.date));
 
-    reply.header('Content-Type', 'text/plain; charset=utf-8');
-    reply.header('Content-Disposition', `attachment; filename="${report.id}.txt"`);
-    return text;
+    const pdfBytes = buildReportPdfBytes({
+      report,
+      brand,
+      recentSeries: brandSeries
+    });
+    const safeFilename = `${report.id.replace(/[^a-zA-Z0-9_-]/g, '')}.pdf`;
+    reply.header('Content-Type', 'application/pdf');
+    reply.header('Content-Disposition', `attachment; filename="${safeFilename}"`);
+    return {
+      __binaryResponse: true,
+      bytes: pdfBytes,
+      contentType: 'application/pdf',
+      cacheControl: 'private, no-store'
+    } satisfies BinaryHttpPayload;
+  });
+
+  app.get('/api/v2/evolution/export.csv', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const q = (req.query ?? {}) as { blogId?: string; network?: string; days?: string };
+    const brand = findBrand(user.workspace, q.blogId);
+    if (!brand) {
+      reply.code(404);
+      return { error: 'Brand not found.' };
+    }
+    const network = (q.network || 'brandSummary').trim();
+    const daysNum = Math.min(365, Math.max(1, Number(q.days) || 30));
+    const cutoff = new Date(Date.now() - daysNum * 86400000).toISOString().slice(0, 10);
+    const blogSeriesMap = user.workspace.metricsSeries[String(brand.blogId)] ?? {};
+
+    let series: DailyMetricPoint[] = [];
+    if (network === 'brandSummary') {
+      const byDate = new Map<string, DailyMetricPoint>();
+      for (const pts of Object.values(blogSeriesMap)) {
+        for (const pt of pts) {
+          if (pt.date < cutoff) continue;
+          const prev = byDate.get(pt.date);
+          if (prev) {
+            prev.impressions += pt.impressions;
+            prev.reach += pt.reach;
+            prev.followers += pt.followers;
+            prev.interactions += pt.interactions;
+            prev.clicks += pt.clicks;
+          } else {
+            byDate.set(pt.date, { ...pt });
+          }
+        }
+      }
+      series = Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
+    } else {
+      series = (blogSeriesMap[network] ?? []).filter((pt) => pt.date >= cutoff);
+    }
+
+    const csv = buildMetricsCsv({ brandName: brand.name, network, series });
+    const today = new Date().toISOString().slice(0, 10);
+    reply.header('Content-Type', 'text/csv; charset=utf-8');
+    reply.header(
+      'Content-Disposition',
+      `attachment; filename="beeloftmetric-${network.replace(/[^a-zA-Z0-9_-]/g, '')}-${today}.csv"`
+    );
+    return csv;
   });
 
   // ==========================================
@@ -1501,6 +1600,7 @@ export function registerProductionCoreRoutes(
     if (body.status === 'PUBLISHED' && post.status !== 'PUBLISHED') {
       await publishPostToConnectedNetworks({
         repo,
+        env: req.env,
         workspace: user.workspace,
         post
       });
@@ -1685,7 +1785,26 @@ export function registerProductionCoreRoutes(
     if (typeof body.title === 'string') link.title = body.title.trim();
     if (typeof body.description === 'string') link.description = body.description.trim();
     if (body.theme) link.theme = { ...link.theme, ...body.theme };
-    if (Array.isArray(body.buttons)) link.buttons = body.buttons;
+    if (Array.isArray(body.buttons)) {
+      const sanitizedButtons = [];
+      for (const b of body.buttons) {
+        const cleanUrl = sanitizeExternalUrl(String(b.url || ''));
+        if (!cleanUrl) {
+          reply.code(400);
+          return {
+            error: `Invalid button URL for "${String(b.label || 'button')}". Only http://, https://, mailto:, and tel: links are permitted.`
+          };
+        }
+        sanitizedButtons.push({
+          id: String(b.id || randomToken('btn', 4)),
+          label: String(b.label || 'Link').trim().slice(0, 80),
+          url: cleanUrl,
+          active: b.active !== false,
+          clicks: Math.max(0, Number(b.clicks) || 0)
+        });
+      }
+      link.buttons = sanitizedButtons;
+    }
     await repo.saveUser(user);
     return { data: link };
   });

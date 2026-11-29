@@ -1,29 +1,40 @@
 import { publishPostToConnectedNetworks } from '../services/oauthAndSocial.js';
 import { evaluateUserTrialStatus } from '../workspaceTemplate.js';
-import type { EdgeEnv, PlatformRepository } from '../types.js';
+import type { EdgeEnv, PlatformRepository, PruneSummary } from '../types.js';
 
 export interface SchedulerRunSummary {
   checkedUsers: number;
   publishedCount: number;
   failedCount: number;
   expiredTrialsCount: number;
+  prunedRecords?: PruneSummary;
   executedAt: string;
+}
+
+export interface SchedulerRunOptions {
+  onlyUserId?: number;
+  pruneExpired?: boolean;
 }
 
 export async function runScheduledJobs(
   repo: PlatformRepository,
-  _env?: EdgeEnv
+  env?: EdgeEnv,
+  options: SchedulerRunOptions = {}
 ): Promise<SchedulerRunSummary> {
   const nowIso = new Date().toISOString();
   const nowMinute = nowIso.slice(0, 16); // YYYY-MM-DDTHH:mm
-  const users = await repo.listUsers();
+
+  const targetUserIds =
+    typeof options.onlyUserId === 'number'
+      ? [options.onlyUserId]
+      : (await repo.listUsers()).map((u) => u.userId);
 
   let publishedCount = 0;
   let failedCount = 0;
   let expiredTrialsCount = 0;
 
-  for (const summary of users) {
-    const user = await repo.getUserById(summary.userId);
+  for (const userId of targetUserIds) {
+    const user = await repo.getUserById(userId);
     if (!user || user.status !== 'ACTIVE') continue;
 
     let mutated = false;
@@ -35,6 +46,7 @@ export async function runScheduledJobs(
       if (post.status === 'SCHEDULED' && post.scheduledAt.slice(0, 16) <= nowMinute) {
         const res = await publishPostToConnectedNetworks({
           repo,
+          env,
           workspace: user.workspace,
           post
         });
@@ -69,11 +81,17 @@ export async function runScheduledJobs(
     }
   }
 
+  let prunedRecords: PruneSummary | undefined;
+  if (options.pruneExpired) {
+    prunedRecords = await repo.pruneExpiredRecords(90);
+  }
+
   return {
-    checkedUsers: users.length,
+    checkedUsers: targetUserIds.length,
     publishedCount,
     failedCount,
     expiredTrialsCount,
+    prunedRecords,
     executedAt: nowIso
   };
 }

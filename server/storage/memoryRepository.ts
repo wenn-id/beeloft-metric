@@ -10,6 +10,8 @@ import type {
   PaymentOrderRow,
   PlatformGlobalMeta,
   PlatformRepository,
+  PruneSummary,
+  RateLimitResult,
   SessionRow,
   UserAccountRow,
   WebEventRow
@@ -75,6 +77,9 @@ export class MemoryPlatformRepository implements PlatformRepository {
   driver: 'local-file' | 'memory' = 'memory';
   protected data: PlatformSnapshot;
   protected onMutate?: (snapshot: PlatformSnapshot) => Promise<void>;
+  private readonly rateLimits = new Map<string, { count: number; resetAtMs: number }>();
+  private userIdSeq = 100000;
+  private blogIdSeq = 900000;
 
   constructor(initial?: PlatformSnapshot, onMutate?: (snapshot: PlatformSnapshot) => Promise<void>) {
     this.data = initial ?? createEmptySnapshot();
@@ -136,15 +141,18 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async allocateIds(): Promise<{ userId: number; blogId: number }> {
     await this.ensureReady();
-    const maxU = this.data.users.reduce((acc, u) => Math.max(acc, u.userId), 100000);
-    const maxB = this.data.brandsIndex.reduce((acc, b) => Math.max(acc, b.blogId), 900000);
-    return { userId: maxU + 1, blogId: maxB + 1 };
+    const maxU = this.data.users.reduce((acc, u) => Math.max(acc, u.userId), this.userIdSeq);
+    const maxB = this.data.brandsIndex.reduce((acc, b) => Math.max(acc, b.blogId), this.blogIdSeq);
+    this.userIdSeq = maxU + 1;
+    this.blogIdSeq = maxB + 1;
+    return { userId: this.userIdSeq, blogId: this.blogIdSeq };
   }
 
   async allocateBlogId(): Promise<number> {
     await this.ensureReady();
-    const maxB = this.data.brandsIndex.reduce((acc, b) => Math.max(acc, b.blogId), 900000);
-    return maxB + 1;
+    const maxB = this.data.brandsIndex.reduce((acc, b) => Math.max(acc, b.blogId), this.blogIdSeq);
+    this.blogIdSeq = maxB + 1;
+    return this.blogIdSeq;
   }
 
   async saveUser(user: UserAccountRow): Promise<void> {
@@ -323,6 +331,17 @@ export class MemoryPlatformRepository implements PlatformRepository {
       .slice(0, limit);
   }
 
+  async countUniqueVisitorsSince(blogId: number, sinceIso: string): Promise<number> {
+    await this.ensureReady();
+    const visitors = new Set<string>();
+    for (const ev of this.data.webEvents) {
+      if (ev.blogId === blogId && ev.createdAt >= sinceIso) {
+        visitors.add(ev.visitorId);
+      }
+    }
+    return visitors.size;
+  }
+
   async listVisitorEvents(visitorId: string, limit = 50): Promise<WebEventRow[]> {
     await this.ensureReady();
     return this.data.webEvents.filter((e) => e.visitorId === visitorId).slice(0, limit);
@@ -429,5 +448,78 @@ export class MemoryPlatformRepository implements PlatformRepository {
     }
     await this.flush();
     return this.data.globalMeta.apiCallsToday;
+  }
+
+  async checkRateLimit(
+    bucketKey: string,
+    maxHits: number,
+    windowSeconds: number
+  ): Promise<RateLimitResult> {
+    const nowMs = Date.now();
+    const existing = this.rateLimits.get(bucketKey);
+    if (!existing || existing.resetAtMs <= nowMs) {
+      const next = { count: 1, resetAtMs: nowMs + windowSeconds * 1000 };
+      this.rateLimits.set(bucketKey, next);
+      return {
+        allowed: 1 <= maxHits,
+        remaining: Math.max(0, maxHits - 1),
+        resetAtMs: next.resetAtMs
+      };
+    }
+    existing.count += 1;
+    return {
+      allowed: existing.count <= maxHits,
+      remaining: Math.max(0, maxHits - existing.count),
+      resetAtMs: existing.resetAtMs
+    };
+  }
+
+  async pruneExpiredRecords(webEventRetentionDays = 90): Promise<PruneSummary> {
+    await this.ensureReady();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const oauthCutoffIso = new Date(nowMs - 3600 * 1000).toISOString();
+    const webCutoffIso = new Date(nowMs - webEventRetentionDays * 86400 * 1000).toISOString();
+
+    const sBefore = this.data.sessions.length;
+    this.data.sessions = this.data.sessions.filter((s) => s.expiresAt > nowIso);
+
+    const prBefore = this.data.passwordResets.length;
+    this.data.passwordResets = this.data.passwordResets.filter(
+      (r) => !r.used && r.expiresAt > nowIso
+    );
+
+    const oaBefore = this.data.oauthStates.length;
+    this.data.oauthStates = this.data.oauthStates.filter((o) => o.createdAt > oauthCutoffIso);
+
+    const weBefore = this.data.webEvents.length;
+    this.data.webEvents = this.data.webEvents.filter((w) => w.createdAt > webCutoffIso);
+
+    let deletedRateLimits = 0;
+    for (const [k, v] of this.rateLimits.entries()) {
+      if (v.resetAtMs <= nowMs) {
+        this.rateLimits.delete(k);
+        deletedRateLimits += 1;
+      }
+    }
+
+    const summary: PruneSummary = {
+      deletedSessions: sBefore - this.data.sessions.length,
+      deletedPasswordResets: prBefore - this.data.passwordResets.length,
+      deletedOAuthStates: oaBefore - this.data.oauthStates.length,
+      deletedWebEvents: weBefore - this.data.webEvents.length,
+      deletedRateLimits
+    };
+
+    if (
+      summary.deletedSessions +
+        summary.deletedPasswordResets +
+        summary.deletedOAuthStates +
+        summary.deletedWebEvents >
+      0
+    ) {
+      await this.flush();
+    }
+    return summary;
   }
 }
