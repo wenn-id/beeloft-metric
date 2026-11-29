@@ -61,15 +61,26 @@
         </a>
       </section>
 
-      <!-- 2. Full-Width Scroll-Scrubbed Obsidian Product Stage -->
-      <section id="showcase" ref="showcaseSection" class="bm-ag-stage-wrap" aria-label="Interactive product stage">
-        <div class="bm-ag-stage" :style="stageStyle">
+      <!-- 2. Full-Width Scroll-Scrubbed Antigravity Product Demo Video Stage (+ Interactive Sandbox Switch) -->
+      <section id="showcase" ref="showcaseSection" class="bm-ag-stage-wrap" aria-label="Product demo video showcase">
+        <div v-if="stageMode === 'video'" class="bm-ag-cinema-stage" :style="stageStyle">
+          <ProductDemoReel @open-sandbox="stageMode = 'sandbox'" />
+        </div>
+
+        <div v-else class="bm-ag-stage" :style="stageStyle">
           <div class="bm-ag-stage__bar">
             <div class="bm-ag-stage__brand">
               <span class="bm-stage-dot" aria-hidden="true"></span>
-              <span>BeeloftMetric Live Workspace Preview</span>
+              <span>BeeloftMetric Live Workspace Sandbox</span>
             </div>
             <div class="bm-stage-tabs" role="tablist" aria-label="Interactive preview modes">
+              <button
+                type="button"
+                class="bm-stage-tab bm-stage-tab--back"
+                @click="stageMode = 'video'"
+              >
+                ← Back to video demo
+              </button>
               <button
                 type="button"
                 role="tab"
@@ -470,6 +481,7 @@ import BrandHeaderPublic from '@/components/common/BrandHeaderPublic.vue';
 import FloatingIconWave from '@/components/common/motion/FloatingIconWave.vue';
 import HeroSignalField from '@/components/common/motion/HeroSignalField.vue';
 import InteractiveMetricChart from '@/components/common/motion/InteractiveMetricChart.vue';
+import ProductDemoReel from '@/components/common/motion/ProductDemoReel.vue';
 import TypewriterText from '@/components/common/motion/TypewriterText.vue';
 import { apiRequest } from '@/services/api';
 import { getAttributionSnapshot } from '@/services/attribution';
@@ -487,6 +499,7 @@ const reducedMotion =
 const heroTyped = ref(reducedMotion);
 const heroScroll = ref(0);
 const stageReveal = ref(0);
+const stageMode = ref<'video' | 'sandbox'>('video');
 const stageTab = ref<'analytics' | 'ai' | 'tracker'>('analytics');
 const caseIndex = ref(0);
 
@@ -830,13 +843,27 @@ onBeforeUnmount(() => {
   }
 }
 
-/* 2. Full-Width Obsidian Product Stage */
+/* 2. Full-Width Obsidian Product Demo Video Stage */
 .bm-ag-stage-wrap {
   width: 100%;
-  max-width: 1340px;
+  max-width: 1380px;
   margin-inline: auto;
-  padding: 8px clamp(14px, 2.5vw, 36px) clamp(48px, 6vw, 84px);
+  padding: 4px clamp(14px, 2.2vw, 32px) clamp(52px, 6vw, 88px);
   scroll-margin-top: 88px;
+}
+
+.bm-ag-cinema-stage {
+  will-change: transform;
+}
+
+.bm-stage-tab--back {
+  color: #8ab4f8;
+  border: 1px solid rgba(138, 180, 248, 0.28);
+}
+
+.bm-stage-tab--back:hover {
+  color: #ffffff;
+  background: rgba(138, 180, 248, 0.16);
 }
 
 .bm-ag-stage {
