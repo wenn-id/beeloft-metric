@@ -8,21 +8,31 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 12px;
+  gap: 8px;
   min-height: 44px;
-  padding: 8px 16px;
-  border: 1px solid var(--bm-control-border);
-  border-radius: var(--radius-buttons);
-  background: transparent;
+  padding: 0 22px;
+  border: 1px solid transparent;
+  border-radius: 9999px;
+  background: var(--bm-surface);
   color: var(--bm-text);
+  font-family: var(--font-display);
   font-size: 14px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
   text-align: center;
   text-decoration: none;
-  transition: background-color 160ms ease;
+  transition: background-color 180ms var(--ease-liftoff),
+    border-color 180ms var(--ease-liftoff),
+    transform 220ms var(--ease-liftoff);
 }
 
 .bm-public-button:hover {
-  background: var(--bm-surface);
+  background: color-mix(in srgb, var(--bm-surface) 78%, var(--bm-text) 8%);
+  transform: translateY(-1px);
+}
+
+.bm-public-button:active {
+  transform: translateY(0);
 }
 
 .bm-public-button--primary {
@@ -35,42 +45,48 @@
   background: var(--bm-brand-hover);
 }
 
+.bm-public-button--outline {
+  border-color: var(--bm-control-border);
+  background: transparent;
+}
+
+.bm-public-button--outline:hover {
+  background: var(--bm-surface);
+}
+
+/* Auth Pages: Centered Antigravity Weightless Layout */
 .bm-auth-page {
   display: flex;
   flex-direction: column;
+  background: var(--bm-bg);
 }
 
 .bm-auth-main {
   flex: 1;
-  display: grid;
-  grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
+  position: relative;
+  display: flex;
   align-items: center;
-  gap: clamp(32px, 6vw, 80px);
+  justify-content: center;
   width: 100%;
   max-width: 1200px;
   margin-inline: auto;
-  padding: clamp(24px, 4vw, 52px) clamp(18px, 3vw, 36px);
-}
-
-.bm-auth-main::before {
-  content: '';
-  align-self: stretch;
-  min-height: min(680px, 72svh);
-  border: 1px solid var(--bm-divider);
-  border-radius: 24px;
-  background: #101522 url('../images/landing-ocean.webp') 66% center / cover;
+  padding: clamp(40px, 7vw, 88px) clamp(18px, 3vw, 36px);
 }
 
 .bm-auth-card {
   width: min(100%, 460px);
-  margin-inline: auto;
+  padding: clamp(28px, 4vw, 44px);
+  border: 1px solid var(--bm-divider);
+  border-radius: 28px;
+  background: var(--bm-elevated);
+  box-shadow: var(--shadow-subtle-2);
 }
 
 .bm-auth-card h1 {
-  font-size: clamp(2.5rem, 4.8vw, 4.25rem);
-  font-weight: 300;
-  line-height: 1.02;
-  letter-spacing: -0.05em;
+  font-size: clamp(2rem, 4vw, 2.75rem);
+  font-weight: 500;
+  line-height: 1.08;
+  letter-spacing: -0.04em;
   overflow-wrap: anywhere;
 }
 
@@ -78,23 +94,28 @@
   margin-top: 12px;
   color: var(--bm-text-muted);
   font-size: 15px;
+  line-height: 1.55;
 }
 
 .bm-auth-form {
   display: grid;
   gap: 16px;
-  margin-top: 24px;
+  margin-top: 26px;
 }
 
 .bm-auth-form .bm-input {
+  background: var(--bm-subtle);
+}
+
+.bm-auth-form .bm-input:focus {
   background: var(--bm-elevated);
-  box-shadow: none;
 }
 
 .bm-auth-card > .bm-btn,
 .bm-auth-form .bm-btn {
   width: 100%;
   min-height: 48px;
+  border-radius: 9999px;
   white-space: normal;
 }
 
@@ -102,17 +123,12 @@
   margin-top: 24px;
 }
 
-.bm-auth-card .bm-btn:hover,
-.bm-auth-card .bm-btn:active {
-  transform: none;
-}
-
 .bm-auth-error,
 .bm-auth-ok,
 .bm-plan-note {
-  padding: 10px 12px;
+  padding: 12px 14px;
   border: 1px solid;
-  border-radius: var(--radius-inputs);
+  border-radius: 12px;
   font-size: 14px;
   overflow-wrap: anywhere;
 }
@@ -144,9 +160,10 @@
 }
 
 .bm-auth-foot {
-  margin-top: 16px;
+  margin-top: 20px;
   color: var(--bm-text-muted);
   font-size: 14px;
+  text-align: center;
 }
 
 .bm-auth-foot a,
@@ -157,8 +174,14 @@
   padding: 0;
   border: 0;
   background: transparent;
-  color: var(--bm-text);
+  color: var(--bm-accent);
   font-size: inherit;
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.bm-auth-foot a:hover,
+.bm-auth-link:hover {
   text-decoration: underline;
   text-underline-offset: 3px;
 }
@@ -177,18 +200,6 @@
 
 .bm-auth-label-row .bm-auth-link {
   font-size: 13px;
-}
-
-@media (max-width: 760px) {
-  .bm-auth-main {
-    grid-template-columns: minmax(0, 1fr);
-    align-items: start;
-    padding-block: 52px 36px;
-  }
-
-  .bm-auth-main::before {
-    display: none;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {

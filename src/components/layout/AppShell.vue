@@ -6,7 +6,19 @@
       <div class="bm-topbar__inner">
         <div class="bm-topbar__left">
           <router-link :to="brandUrl('/evolution/brandSummary')" class="bm-brand-link">
-            <span class="bm-shell-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <defs>
+                <linearGradient id="bm-shell-prism" x1="3" y1="20" x2="21" y2="4" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#4285f4" />
+                  <stop offset="52%" stop-color="#34a853" />
+                  <stop offset="100%" stop-color="#fbbc04" />
+                </linearGradient>
+              </defs>
+              <path
+                d="M4.2 19.2L10.9 4.5C11.35 3.55 12.65 3.55 13.1 4.5L19.8 19.2C20.22 20.12 19.22 21.02 18.36 20.48L13.15 17.22C12.44 16.78 11.56 16.78 10.85 17.22L5.64 20.48C4.78 21.02 3.78 20.12 4.2 19.2Z"
+                fill="url(#bm-shell-prism)"
+              />
+            </svg>
             <strong class="bm-shell-wordmark">BeeloftMetric</strong>
           </router-link>
 
@@ -537,25 +549,25 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   min-height: 44px;
-  padding: 0 10px;
-  border-radius: 8px;
+  padding: 0 12px;
+  border-radius: 9999px;
   text-decoration: none;
   color: var(--bm-chrome-muted);
+  font-family: var(--font-display);
   font-size: 14px;
-  font-weight: 400;
+  font-weight: 500;
   white-space: nowrap;
 }
 
 .bm-nav-item:hover {
   color: var(--bm-chrome-text);
-  text-decoration: underline;
-  text-underline-offset: 4px;
+  background: var(--bm-chrome-active-bg);
 }
 
 .bm-nav-item--active {
   color: var(--bm-chrome-text);
   background: var(--bm-chrome-active-bg);
-  font-weight: 500;
+  font-weight: 600;
 }
 
 .bm-topbar__right {
@@ -569,11 +581,12 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   min-height: 44px;
-  padding: 0 10px;
-  border-radius: 8px;
+  padding: 0 12px;
+  border-radius: 9999px;
   background: var(--bm-subtle);
   color: var(--bm-text);
   border: 1px solid var(--bm-divider);
+  font-family: var(--font-display);
   font-size: 12px;
   font-weight: 600;
   text-decoration: none;
@@ -585,7 +598,7 @@ onUnmounted(() => {
   border-radius: 6px;
   background: var(--bm-surface);
   border: 1px solid var(--bm-divider);
-  font-family: var(--font-sohne);
+  font-family: var(--font-data);
   font-size: 11px;
   color: var(--bm-text-muted);
 }
@@ -595,11 +608,12 @@ onUnmounted(() => {
   align-items: center;
   gap: 0.375rem;
   min-height: 44px;
-  padding: 0 12px;
-  border-radius: 8px;
+  padding: 0 14px;
+  border-radius: 9999px;
   border: 1px solid var(--bm-divider);
   background: transparent;
   color: var(--bm-chrome-text);
+  font-family: var(--font-display);
   font-size: 13px;
   font-weight: 500;
   white-space: nowrap;

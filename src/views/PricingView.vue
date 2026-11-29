@@ -1,13 +1,13 @@
 <template>
   <div class="bm-public-page bm-pricing-page">
     <a href="#pricing-main" class="bm-skip-link">Skip to content</a>
-    <BrandHeaderPublic class="bm-pub-header--editorial" />
+    <BrandHeaderPublic />
 
     <main id="pricing-main" tabindex="-1">
       <header class="bm-pricing-intro">
         <div class="bm-pricing-container">
-          <h1>Plans that fit <em>your team.</em></h1>
-          <p>Every new account starts with a 7-day Starter trial. Compare plans by the brands you manage.</p>
+          <h1>Plans built for every brand you manage.</h1>
+          <p>Every new account starts with a 7-day Starter trial. Scale from 1 brand to 50 without switching platforms.</p>
         </div>
       </header>
 
@@ -202,22 +202,24 @@ const matchedTier = computed(() => {
 }
 
 .bm-pricing-intro {
-  padding-block: clamp(56px, 7vw, 96px) clamp(32px, 4vw, 54px);
-  background:
-    linear-gradient(0deg, var(--bm-bg), color-mix(in srgb, var(--bm-bg) 78%, transparent)),
-    url('../assets/images/landing-ocean.webp') center 54% / cover;
+  padding-block: clamp(56px, 8vw, 100px) clamp(32px, 4.5vw, 52px);
+  background: var(--bm-bg);
   text-align: center;
 }
 
 .bm-pricing-intro h1,
 .bm-pricing-section h2 {
-  font-weight: 300;
-  line-height: 1.02;
-  letter-spacing: -0.05em;
+  font-family: var(--font-display);
+  font-weight: 400;
+  line-height: 1.06;
+  letter-spacing: -0.045em;
 }
 
 .bm-pricing-intro h1 {
-  font-size: clamp(3.1rem, 7.6vw, 6.25rem);
+  font-size: clamp(2.5rem, 5.8vw, 4.75rem);
+  max-width: 18ch;
+  margin-inline: auto;
+  text-wrap: balance;
 }
 
 .bm-pricing-intro p {
@@ -319,30 +321,29 @@ const matchedTier = computed(() => {
 }
 
 .bm-plan-card--matched {
-  --bm-text: var(--bm-category-text);
-  --bm-text-muted: var(--bm-category-muted);
-  --bm-divider: #afa4d9;
-  --bm-control-border: #756796;
-  --bm-surface: #c4baf7;
-  --bm-accent: #4b49aa;
-
-  border-color: transparent;
+  border-color: var(--bm-accent);
   background: var(--bm-category-bg);
-  color: var(--bm-text);
+  color: var(--bm-category-text);
+}
+
+.bm-plan-card--matched ul,
+.bm-plan-card--matched .bm-plan-conversion,
+.bm-plan-card--matched .bm-plan-price span {
+  color: var(--bm-category-muted);
 }
 
 .bm-plan-card h2 {
   margin-bottom: 12px;
-  font-family: var(--font-sohne);
-  font-size: 14px;
-  font-weight: 500;
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 600;
 }
 
 .bm-plan-price {
-  font-family: var(--font-signifier);
-  font-size: clamp(1.65rem, 2.65vw, 2.5rem);
-  font-weight: 300;
-  letter-spacing: -0.045em;
+  font-family: var(--font-display);
+  font-size: clamp(1.75rem, 2.75vw, 2.45rem);
+  font-weight: 500;
+  letter-spacing: -0.04em;
   line-height: 1.1;
 }
 

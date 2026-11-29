@@ -1,6 +1,6 @@
 <template>
   <div class="bm-public-page">
-    <BrandHeaderPublic class="bm-pub-header--editorial" />
+    <BrandHeaderPublic />
     <main class="bm-ps-main">
       <BmStateView
         v-if="loading"

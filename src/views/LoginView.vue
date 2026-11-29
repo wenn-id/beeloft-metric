@@ -1,7 +1,7 @@
 <template>
   <div class="bm-public-page bm-auth-page">
     <a href="#auth-main" class="bm-skip-link">Skip to content</a>
-    <BrandHeaderPublic class="bm-pub-header--editorial" />
+    <BrandHeaderPublic />
 
     <main id="auth-main" class="bm-auth-main" tabindex="-1">
       <!-- 1. Email Activation View (/activate-user?token=...) -->

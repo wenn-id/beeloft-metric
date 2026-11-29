@@ -1,7 +1,7 @@
 <template>
   <div class="bm-public-page">
     <a href="#legal-main" class="bm-skip-link">Skip to content</a>
-    <BrandHeaderPublic class="bm-pub-header--editorial" />
+    <BrandHeaderPublic />
     <main id="legal-main" class="bm-legal-main" tabindex="-1">
       <h1>Terms of Service and <em>Privacy Policy</em></h1>
 
