@@ -6,7 +6,7 @@
       type="button"
       class="bm-field-pause"
       :aria-pressed="paused"
-      :aria-label="paused ? 'Resume background radial bar motion' : 'Pause background radial bar motion'"
+      :aria-label="paused ? 'Resume background metric ring motion' : 'Pause background metric ring motion'"
       @click="togglePause"
     >
       <span class="bm-field-pause__dot" :class="{ 'bm-field-pause__dot--paused': paused }" aria-hidden="true"></span>
@@ -18,25 +18,31 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
-interface RadialBar {
+interface RingBar {
   index: number;
-  baseAngle: number;
-  colorIndex: number;
-  baseHeight: number;
-  shade: number;
+  theta: number;
+  cosT: number;
+  sinT: number;
+  depth01: number;
+  baseWeight: number;
+  isAccentTick: boolean;
+  jitter: number;
   phase: number;
   speed: number;
-  currentLen: number;
+  currentHeight: number;
 }
 
-interface AmbientTick {
-  nx: number;
-  ny: number;
-  len: number;
+interface ProjectedBar {
+  bar: RingBar;
+  x: number;
+  baseY: number;
+  topY: number;
+  height: number;
+  lit: number;
+  specNorm: number;
+  rgb: [number, number, number];
   alpha: number;
-  phase: number;
-  speed: number;
-  driftAmp: number;
+  lineWidth: number;
 }
 
 const props = withDefaults(
@@ -60,27 +66,21 @@ const prefersReduced = ref(false);
 const reducedMotion =
   typeof window !== 'undefined' ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
 
-// Curated 5-color editorial metric palette matching the radial equalizer reference
-// 0: Sky/Cobalt Blue, 1: Deep Indigo, 2: Coral Red, 3: Warm Golden Amber, 4: Emerald Green
-const lightPalette: Array<[number, number, number]> = [
-  [82, 136, 224],  // Cobalt sky blue
-  [86, 98, 168],   // Deep indigo
-  [217, 91, 78],   // Coral red
-  [234, 189, 64],  // Warm golden amber
-  [64, 160, 108]   // Emerald green
+// Spectrum from inner active arc edge (Cobalt Blue) toward leading crest (Coral Red)
+const lightSpectrum: Array<[number, number, number]> = [
+  [66, 133, 244],  // Cobalt blue
+  [84, 104, 206],  // Deep indigo blue
+  [52, 168, 83],   // Emerald green
+  [244, 180, 0],   // Warm amber gold
+  [234, 67, 53]    // Coral red
 ];
 
-const darkPalette: Array<[number, number, number]> = [
-  [126, 174, 248],
-  [142, 152, 232],
-  [242, 128, 118],
-  [247, 206, 92],
-  [102, 204, 144]
-];
-
-// Rhythmic multi-bar color bands around the 360-degree radial equalizer
-const clusterSequence = [
-  0, 1, 2, 3, 4, 3, 0, 2, 1, 3, 4, 3, 2, 1, 3, 0, 1, 2
+const darkSpectrum: Array<[number, number, number]> = [
+  [138, 180, 248],
+  [147, 162, 245],
+  [129, 201, 149],
+  [253, 214, 99],
+  [242, 139, 130]
 ];
 
 function seeded(n: number): number {
@@ -88,67 +88,56 @@ function seeded(n: number): number {
   return x - Math.floor(x);
 }
 
-function smoothstep(edge0: number, edge1: number, x: number): number {
-  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
-  return t * t * (3 - 2 * t);
+function normalizeAngle(rad: number): number {
+  let a = rad % (Math.PI * 2);
+  if (a > Math.PI) a -= Math.PI * 2;
+  if (a < -Math.PI) a += Math.PI * 2;
+  return a;
 }
 
-// 1. Build radial equalizer bars (126 hero bars, 96 closing bars)
-const barCount = props.variant === 'closing' ? 96 : 126;
-const radialBars: RadialBar[] = [];
+function angularDistance(a: number, b: number): number {
+  return Math.abs(normalizeAngle(a - b));
+}
+
+function sampleGradient(
+  t: number,
+  stops: Array<[number, number, number]>
+): [number, number, number] {
+  const clamped = Math.max(0, Math.min(1, t));
+  const scaled = clamped * (stops.length - 1);
+  const i0 = Math.floor(scaled);
+  const i1 = Math.min(stops.length - 1, i0 + 1);
+  const frac = scaled - i0;
+  const c0 = stops[i0];
+  const c1 = stops[i1];
+  return [
+    Math.round(c0[0] + (c1[0] - c0[0]) * frac),
+    Math.round(c0[1] + (c1[1] - c0[1]) * frac),
+    Math.round(c0[2] + (c1[2] - c0[2]) * frac)
+  ];
+}
+
+const barCount = props.variant === 'closing' ? 116 : 164;
+const bars: RingBar[] = [];
 
 for (let i = 0; i < barCount; i += 1) {
-  const baseAngle = (i / barCount) * Math.PI * 2 - Math.PI * 0.5;
-  const clusterPos = (i / barCount) * clusterSequence.length;
-  const clusterIdx = Math.floor(clusterPos) % clusterSequence.length;
-  const colorIndex = clusterSequence[clusterIdx];
-
-  const s1 = seeded(i * 17 + 1);
-  const s2 = seeded(i * 17 + 2);
-  const s3 = seeded(i * 17 + 3);
-
-  // Sculptural multi-peak profile matching crisp audio/metric equalizer clusters
-  const macroWave =
-    0.52 +
-    0.26 * Math.sin(baseAngle * 4 + 0.5) +
-    0.22 * Math.cos(baseAngle * 7 - 0.9);
-  const localJitter = 0.62 + s1 * 0.68;
-  const baseHeight = Math.max(0.22, Math.min(1.18, macroWave * localJitter));
-
-  radialBars.push({
+  const theta = (i / barCount) * Math.PI * 2 - Math.PI;
+  const s1 = seeded(i * 13 + 1);
+  const s2 = seeded(i * 13 + 2);
+  const s3 = seeded(i * 13 + 3);
+  const isAccentTick = s1 > 0.84;
+  bars.push({
     index: i,
-    baseAngle,
-    colorIndex,
-    baseHeight,
-    shade: (s2 - 0.5) * 18,
-    phase: s3 * Math.PI * 2,
-    speed: 1.15 + s2 * 0.95,
-    currentLen: 0
-  });
-}
-
-// 2. Build sparse minimalist ambient vertical micro-ticks across the canvas
-const tickCount = props.variant === 'closing' ? 28 : 54;
-const ambientTicks: AmbientTick[] = [];
-
-for (let i = 0; i < tickCount; i += 1) {
-  const cols = props.variant === 'closing' ? 7 : 9;
-  const rows = Math.ceil(tickCount / cols);
-  const r = Math.floor(i / cols);
-  const c = i % cols;
-  const jx = (seeded(i * 23 + 1) - 0.5) * 0.82;
-  const jy = (seeded(i * 23 + 2) - 0.5) * 0.82;
-  const s3 = seeded(i * 23 + 3);
-  const s4 = seeded(i * 23 + 4);
-
-  ambientTicks.push({
-    nx: Math.max(0.02, Math.min(0.98, (c + 0.5 + jx) / cols)),
-    ny: Math.max(0.04, Math.min(0.96, (r + 0.5 + jy) / rows)),
-    len: 7 + s3 * 5,
-    alpha: 0.22 + s4 * 0.34,
-    phase: s3 * Math.PI * 2,
-    speed: 0.35 + s4 * 0.45,
-    driftAmp: 3.5 + s3 * 5.5
+    theta,
+    cosT: Math.cos(theta),
+    sinT: Math.sin(theta),
+    depth01: (Math.sin(theta) + 1) * 0.5,
+    baseWeight: isAccentTick ? 0.58 + s2 * 0.42 : 0.16 + s2 * 0.42,
+    isAccentTick,
+    jitter: (s3 - 0.5) * 0.24,
+    phase: s2 * Math.PI * 2,
+    speed: 0.75 + s3 * 0.65,
+    currentHeight: 0
   });
 }
 
@@ -162,48 +151,61 @@ let visible = true;
 let width = 0;
 let height = 0;
 
+// Default illuminated arc centered gracefully on the right curve (theta ~ 0.06 rad)
+const REST_ANGLE = 0.06;
 let pointerActive = false;
-let targetX = 0;
-let targetY = 0;
-let ringX = 0;
-let ringY = 0;
-let ringVx = 0;
-let ringVy = 0;
+let pointerAngle = REST_ANGLE;
+let activeAngle = REST_ANGLE;
 let pulseAt = -Infinity;
+let pulseOriginAngle = REST_ANGLE;
+
+function computeEllipse(scrollShift: number, bloom: number) {
+  const isClosing = props.variant === 'closing';
+  const expand = (0.91 + bloom * 0.09) * (1 + scrollShift * 0.13);
+  const cx = width * 0.5;
+  const cy = height * (isClosing ? 0.56 : 0.565) - scrollShift * 28;
+  const maxRx = width < 640 ? width * 0.455 : Math.min(width * 0.44, 650);
+  const rx = maxRx * expand;
+  const maxRy = isClosing
+    ? Math.min(height * 0.31, rx * 0.42)
+    : Math.min(height * 0.365, rx * 0.505);
+  const ry = Math.max(88, maxRy) * expand;
+  return { cx, cy, rx, ry };
+}
+
+function updatePointerAngle(clientX: number, clientY: number): boolean {
+  const el = canvas.value;
+  if (!el || !width || !height) return false;
+  const rect = el.getBoundingClientRect();
+  if (
+    clientX >= rect.left &&
+    clientX <= rect.right &&
+    clientY >= rect.top &&
+    clientY <= rect.bottom
+  ) {
+    const px = clientX - rect.left;
+    const py = clientY - rect.top;
+    const { cx, cy, rx, ry } = computeEllipse(props.scrollProgress || 0, 1);
+    const nx = (px - cx) / Math.max(1, rx);
+    const ny = (py - cy) / Math.max(1, ry);
+    if (Math.hypot(nx, ny) > 0.14) {
+      pointerAngle = Math.atan2(ny, nx);
+    }
+    return true;
+  }
+  return false;
+}
 
 function onWindowPointerMove(event: PointerEvent): void {
   if (prefersReduced.value || paused.value || event.pointerType === 'touch') return;
-  const el = canvas.value;
-  if (!el) return;
-  const rect = el.getBoundingClientRect();
-  if (
-    event.clientX >= rect.left &&
-    event.clientX <= rect.right &&
-    event.clientY >= rect.top &&
-    event.clientY <= rect.bottom
-  ) {
-    targetX = event.clientX - rect.left;
-    targetY = event.clientY - rect.top;
-    pointerActive = true;
-  } else {
-    pointerActive = false;
-  }
+  pointerActive = updatePointerAngle(event.clientX, event.clientY);
 }
 
 function onWindowPointerDown(event: PointerEvent): void {
   if (prefersReduced.value || paused.value) return;
-  const el = canvas.value;
-  if (!el) return;
-  const rect = el.getBoundingClientRect();
-  if (
-    event.clientX >= rect.left &&
-    event.clientX <= rect.right &&
-    event.clientY >= rect.top &&
-    event.clientY <= rect.bottom
-  ) {
-    targetX = event.clientX - rect.left;
-    targetY = event.clientY - rect.top;
+  if (updatePointerAngle(event.clientX, event.clientY)) {
     pointerActive = true;
+    pulseOriginAngle = pointerAngle;
     pulseAt = performance.now();
   }
 }
@@ -213,189 +215,343 @@ function togglePause(): void {
   syncAnimation();
 }
 
-function headlineClearance(x: number, y: number): number {
-  if (props.variant !== 'hero') {
-    const cdx = (x - width * 0.5) / (width * 0.24);
-    const cdy = (y - height * 0.5) / (height * 0.28);
-    const d = Math.hypot(cdx, cdy);
-    return d < 1 ? 0.12 + d * d * 0.88 : 1;
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+// Continuous multi-peak analytical wave envelope so adjacent lit bars form realistic chart hills
+function litEnvelope(theta: number, active: number, time: number): number {
+  const rel = normalizeAngle(theta - active);
+  const absRel = Math.abs(rel);
+  const progress = Math.max(0, 1 - absRel / 1.48);
+
+  // Sculptural two-crest rise climbing from the blue edge up to the coral-red right peak
+  const primaryRise = Math.pow(progress, 1.32);
+  const crestWave =
+    0.5 +
+    0.5 * Math.sin(absRel * 5.6 - time * 0.95 + (rel >= 0 ? 0.35 : -0.85));
+  const subHarmonic =
+    0.5 +
+    0.5 * Math.cos(absRel * 10.4 + time * 0.65);
+
+  return Math.max(0.12, primaryRise * (0.58 + crestWave * 0.34 + subHarmonic * 0.14));
+}
+
+function drawTrendCurve(
+  c: CanvasRenderingContext2D,
+  chain: ProjectedBar[],
+  isFront: boolean,
+  bloom: number,
+  bgColor: string
+): void {
+  if (chain.length < 3 || bloom < 0.12) return;
+
+  // Build smoothed upper envelope points riding gracefully across local wave crests
+  const rawHeights = chain.map((item) => item.height);
+  const smoothed = rawHeights.map((_, i) => {
+    const hM2 = rawHeights[Math.max(0, i - 2)];
+    const hM1 = rawHeights[Math.max(0, i - 1)];
+    const h0 = rawHeights[i];
+    const hP1 = rawHeights[Math.min(rawHeights.length - 1, i + 1)];
+    const hP2 = rawHeights[Math.min(rawHeights.length - 1, i + 2)];
+    return hM2 * 0.14 + hM1 * 0.22 + h0 * 0.28 + hP1 * 0.22 + hP2 * 0.14;
+  });
+
+  const pts: Array<{
+    x: number;
+    y: number;
+    rgb: [number, number, number];
+    lit: number;
+    isCrest: boolean;
+  }> = [];
+
+  for (let i = 0; i < chain.length; i += 1) {
+    const cur = chain[i];
+    const prevS = smoothed[Math.max(0, i - 1)];
+    const curS = smoothed[i];
+    const nextS = smoothed[Math.min(smoothed.length - 1, i + 1)];
+    const envHeight = Math.max(curS + 7, cur.height + 2.5);
+    const crestCheck =
+      i > 1 &&
+      i < chain.length - 2 &&
+      curS >= prevS &&
+      curS >= nextS &&
+      cur.height >= rawHeights[i - 1] &&
+      cur.height >= rawHeights[i + 1];
+
+    pts.push({
+      x: cur.x,
+      y: cur.baseY - envHeight,
+      rgb: cur.rgb,
+      lit: cur.lit,
+      isCrest: crestCheck
+    });
   }
-  const hdx = (x - width * 0.48) / (width * 0.27);
-  const hdy = (y - height * 0.5) / (height * 0.28);
-  const hDist = Math.hypot(hdx, hdy);
-  if (hDist < 1) {
-    return 0.08 + Math.pow(hDist, 2.2) * 0.92;
+
+  const lineReveal = smoothstep(0.18, 0.95, bloom);
+  const strokeAlphaBase = (isFront ? 0.9 : 0.74) * lineReveal;
+
+  c.save();
+  c.lineCap = 'round';
+  c.lineJoin = 'round';
+  c.lineWidth = isFront ? 1.45 : 1.15;
+
+  // Lead-in segment from first endpoint to first midpoint
+  const firstAlpha = Math.min(1, strokeAlphaBase * smoothstep(0.05, 0.35, pts[0].lit));
+  if (firstAlpha >= 0.03) {
+    c.strokeStyle = `rgba(${pts[0].rgb[0]}, ${pts[0].rgb[1]}, ${pts[0].rgb[2]}, ${firstAlpha.toFixed(3)})`;
+    c.beginPath();
+    c.moveTo(pts[0].x, pts[0].y);
+    c.lineTo((pts[0].x + pts[1].x) * 0.5, (pts[0].y + pts[1].y) * 0.5);
+    c.stroke();
   }
-  return 1;
+
+  // Color-segmented smooth midpoint quadratic spline along the illuminated arc
+  for (let i = 1; i < pts.length - 1; i += 1) {
+    const pPrev = pts[i - 1];
+    const pCur = pts[i];
+    const pNext = pts[i + 1];
+
+    const mx0 = (pPrev.x + pCur.x) * 0.5;
+    const my0 = (pPrev.y + pCur.y) * 0.5;
+    const mx1 = (pCur.x + pNext.x) * 0.5;
+    const my1 = (pCur.y + pNext.y) * 0.5;
+
+    const alpha = Math.min(1, strokeAlphaBase * smoothstep(0.05, 0.35, pCur.lit));
+    if (alpha < 0.03) continue;
+
+    c.strokeStyle = `rgba(${pCur.rgb[0]}, ${pCur.rgb[1]}, ${pCur.rgb[2]}, ${alpha.toFixed(3)})`;
+    c.beginPath();
+    c.moveTo(mx0, my0);
+    c.quadraticCurveTo(pCur.x, pCur.y, mx1, my1);
+    c.stroke();
+  }
+
+  // Lead-out segment from last midpoint to final endpoint
+  const lastIdx = pts.length - 1;
+  const lastPt = pts[lastIdx];
+  const prevLastPt = pts[lastIdx - 1];
+  const lastAlpha = Math.min(1, strokeAlphaBase * smoothstep(0.05, 0.35, lastPt.lit));
+  if (lastAlpha >= 0.03) {
+    c.strokeStyle = `rgba(${lastPt.rgb[0]}, ${lastPt.rgb[1]}, ${lastPt.rgb[2]}, ${lastAlpha.toFixed(3)})`;
+    c.beginPath();
+    c.moveTo((prevLastPt.x + lastPt.x) * 0.5, (prevLastPt.y + lastPt.y) * 0.5);
+    c.lineTo(lastPt.x, lastPt.y);
+    c.stroke();
+  }
+
+  // Crisp peak nodes resting directly on key crests along the trend curve
+  for (let i = 1; i < pts.length - 1; i += 1) {
+    const p = pts[i];
+    if (!p.isCrest || p.lit < 0.25) continue;
+    const dotAlpha = Math.min(1, lineReveal * (isFront ? 0.96 : 0.8));
+    const r = isFront ? 2.5 : 2.05;
+
+    c.fillStyle = bgColor;
+    c.beginPath();
+    c.arc(p.x, p.y, r + 1.1, 0, Math.PI * 2);
+    c.fill();
+
+    c.fillStyle = `rgba(${p.rgb[0]}, ${p.rgb[1]}, ${p.rgb[2]}, ${dotAlpha.toFixed(3)})`;
+    c.beginPath();
+    c.arc(p.x, p.y, r, 0, Math.PI * 2);
+    c.fill();
+  }
+
+  c.restore();
 }
 
 function draw(now: number): void {
   if (!ctx || !width || !height) return;
 
   const still = prefersReduced.value || paused.value;
-  const elapsed = still ? 2.4 : Math.max(0, (now - mountedAt) * 0.001);
-  const bloomT = Math.min(1, elapsed / 1.45);
+  const elapsed = still ? 2.6 : Math.max(0, (now - mountedAt) * 0.001);
+  const bloomT = Math.min(1, elapsed / 1.55);
   const bloom = 1 - Math.pow(1 - bloomT, 3);
-  const time = still ? 0.35 : elapsed;
+  const time = still ? 0.45 : elapsed;
   const scrollShift = props.scrollProgress || 0;
 
-  // Idle center matches the reference composition (right-side circular radial bar ring)
-  const restX =
-    props.variant === 'closing'
-      ? width * (0.76 + Math.cos(time * 0.25) * 0.03)
-      : width < 760
-        ? width * 0.5
-        : width * 0.745 + Math.cos(time * 0.32) * 14;
-  const restY =
-    props.variant === 'closing'
-      ? height * 0.52
-      : height * 0.555 + Math.sin(time * 0.38) * 10 - scrollShift * 42;
-
-  const destX = pointerActive && !still ? targetX : restX;
-  const destY = pointerActive && !still ? targetY : restY;
-
-  if (ringX === 0 && ringY === 0) {
-    ringX = destX;
-    ringY = destY;
-  } else if (still) {
-    ringX = restX;
-    ringY = restY;
-    ringVx = 0;
-    ringVy = 0;
+  // Smooth orbital spotlight angle tracking cursor or resting on the signature right arc
+  const idleAngle = REST_ANGLE + Math.sin(time * 0.32) * 0.08;
+  const targetAngle = pointerActive && !still ? pointerAngle : idleAngle;
+  if (still) {
+    activeAngle = REST_ANGLE;
   } else {
-    const ease = pointerActive ? 0.072 : 0.028;
-    const prevX = ringX;
-    const prevY = ringY;
-    ringX += (destX - ringX) * ease;
-    ringY += (destY - ringY) * ease;
-    ringVx = ringVx * 0.8 + (ringX - prevX) * 0.2;
-    ringVy = ringVy * 0.8 + (ringY - prevY) * 0.2;
+    const diff = normalizeAngle(targetAngle - activeAngle);
+    activeAngle = normalizeAngle(activeAngle + diff * (pointerActive ? 0.075 : 0.032));
   }
 
-  const minDim = Math.min(width, height);
-  const scrollScale = 1 + scrollShift * 0.14;
-  const innerR =
-    Math.min(minDim * (props.variant === 'closing' ? 0.24 : 0.285), width < 760 ? 116 : 164) *
-    (0.78 + bloom * 0.22) *
-    scrollScale;
-  const maxBarReach =
-    Math.min(minDim * (props.variant === 'closing' ? 0.14 : 0.175), width < 760 ? 64 : 104) *
-    scrollScale;
+  const { cx, cy, rx, ry } = computeEllipse(scrollShift, bloom);
+  const litHalfSpan = 1.46; // ~84 deg above & below active angle (mirrors reference right-arc sweep)
 
   const pulseAge = still ? 99 : (now - pulseAt) * 0.001;
-  const pulseEnergy = pulseAge >= 0 && pulseAge < 0.85 ? Math.pow(1 - pulseAge / 0.85, 2) : 0;
+  const pulseActive = pulseAge >= 0 && pulseAge < 1.1;
+  const pulseThetaRadius = pulseAge * 3.2;
 
-  const palette = props.dark ? darkPalette : lightPalette;
-  const tickRgb = props.dark ? [168, 180, 204] : [104, 114, 128];
-  const scrollFade = Math.max(0.35, 1 - scrollShift * 0.55);
+  const spectrum = props.dark ? darkSpectrum : lightSpectrum;
+  const neutralLight: [number, number, number] = props.dark ? [74, 86, 108] : [206, 212, 222];
+  const neutralMid: [number, number, number] = props.dark ? [112, 126, 150] : [166, 174, 188];
+  const neutralAccent: [number, number, number] = props.dark ? [164, 178, 202] : [98, 106, 118];
+  const bgColor = props.dark ? '#0b0c10' : '#ffffff';
+
+  const maxLitBarH = Math.min(height * (props.variant === 'closing' ? 0.2 : 0.255), width < 640 ? 96 : 168);
+  const maxNeutralBarH = Math.min(height * (props.variant === 'closing' ? 0.1 : 0.125), width < 640 ? 48 : 84);
+  const scrollFade = Math.max(0.32, 1 - scrollShift * 0.58);
 
   ctx.clearRect(0, 0, width, height);
 
-  // Layer 1: Minimalist ambient vertical micro-ticks scattered across the white/dark canvas
-  ctx.lineCap = 'round';
-  ctx.lineWidth = 1.25;
-  for (const tick of ambientTicks) {
-    const tx = tick.nx * width;
-    const ty =
-      tick.ny * height +
-      Math.sin(time * tick.speed + tick.phase) * tick.driftAmp -
-      scrollShift * 26;
+  const projected: ProjectedBar[] = [];
 
-    // Keep the inside of the radial equalizer ring pure white / clean negative space
-    const distFromRing = Math.hypot(tx - ringX, ty - ringY);
-    if (distFromRing < innerR + maxBarReach * 0.92) continue;
+  for (const bar of bars) {
+    const bx = cx + rx * bar.cosT;
+    const by = cy + ry * bar.sinT;
 
-    const mask = headlineClearance(tx, ty);
-    if (mask < 0.16) continue;
+    const angDist = angularDistance(bar.theta, activeAngle);
+    const rawLit = Math.max(0, 1 - angDist / litHalfSpan);
+    const lit = rawLit * rawLit * (3 - 2 * rawLit);
 
-    const a = tick.alpha * mask * bloom * scrollFade;
-    if (a < 0.02) continue;
+    // Directional radial liftoff bloom sweeping outward from the active arc
+    const sweepDelay = (angDist / Math.PI) * 0.36;
+    const barBloom = smoothstep(sweepDelay, sweepDelay + 0.58, bloomT);
 
-    ctx.strokeStyle = `rgba(${tickRgb[0]}, ${tickRgb[1]}, ${tickRgb[2]}, ${a.toFixed(3)})`;
-    ctx.beginPath();
-    ctx.moveTo(tx, ty - tick.len * 0.5);
-    ctx.lineTo(tx, ty + tick.len * 0.5);
-    ctx.stroke();
-  }
+    // Subtle real-time breathing on neutral bars + sculptural multi-peak rise on illuminated bars
+    const idleWave = 0.88 + 0.12 * Math.sin(time * bar.speed + bar.phase);
+    const neutralH =
+      (10 + bar.baseWeight * maxNeutralBarH) *
+      (0.76 + bar.depth01 * 0.3) *
+      idleWave;
 
-  // Layer 2: Signature Radial Equalizer / Bar-Pulse Ring
-  const slowSpin = still ? 0 : time * 0.045;
-  const barWidth = width < 760 ? 2.3 : 3.1;
-  const velMag = Math.min(18, Math.hypot(ringVx, ringVy));
-  const velAngle = Math.atan2(ringVy, ringVx);
+    const env = litEnvelope(bar.theta, activeAngle, time);
+    const litTargetH =
+      (16 + env * maxLitBarH * (1 + bar.jitter * 0.38)) *
+      (0.76 + bar.depth01 * 0.34);
 
-  ctx.lineCap = 'butt';
-  ctx.lineWidth = barWidth;
-
-  for (const bar of radialBars) {
-    const angle = bar.baseAngle + slowSpin;
-    const cosA = Math.cos(angle);
-    const sinA = Math.sin(angle);
-
-    // Clockwise radial bloom stagger on page open
-    const orderNorm = bar.index / barCount;
-    const barBloom = smoothstep(orderNorm * 0.42, orderNorm * 0.42 + 0.52, bloomT);
-
-    // Subtle live equalizer breathing + directional pointer momentum stretch + click burst
-    const breathe =
-      0.86 +
-      0.14 * Math.sin(time * bar.speed + bar.phase) +
-      0.08 * Math.cos(time * 0.7 - bar.baseAngle * 3);
-    const dirBoost =
-      velMag > 0.4 ? Math.max(0, Math.cos(angle - velAngle)) * (velMag / 18) * 0.32 : 0;
-    const clickBoost =
-      pulseEnergy > 0
-        ? pulseEnergy * (0.38 + 0.22 * Math.sin(bar.baseAngle * 6 + pulseAge * 14))
-        : 0;
-
-    // Sample midpoint for smooth headline clearance fade on the left edge facing hero copy
-    const sampleX = ringX + cosA * (innerR + maxBarReach * 0.45);
-    const sampleY = ringY + sinA * (innerR + maxBarReach * 0.45);
-    const clear = headlineClearance(sampleX, sampleY);
-
-    const targetLen =
-      maxBarReach *
-      bar.baseHeight *
-      (breathe + dirBoost + clickBoost) *
-      (0.32 + clear * 0.68) *
-      barBloom;
-
-    if (still || bar.currentLen === 0) {
-      bar.currentLen = targetLen;
-    } else {
-      bar.currentLen += (targetLen - bar.currentLen) * 0.16;
+    // Click radar wave ripples symmetrically around the 360-degree bar ring
+    let pulseLift = 0;
+    if (pulseActive) {
+      const pDist = angularDistance(bar.theta, pulseOriginAngle);
+      const waveDist = Math.abs(pDist - pulseThetaRadius);
+      if (waveDist < 0.42) {
+        const decay = 1 - pulseAge / 1.1;
+        pulseLift = (1 - waveDist / 0.42) * decay;
+      }
     }
 
-    const len = Math.max(2, bar.currentLen);
-    const x0 = ringX + cosA * innerR;
-    const y0 = ringY + sinA * innerR;
-    const x1 = ringX + cosA * (innerR + len);
-    const y1 = ringY + sinA * (innerR + len);
+    let desiredH = (neutralH + (litTargetH - neutralH) * lit + pulseLift * 34) * barBloom;
 
-    const baseRgb = palette[bar.colorIndex];
-    const r = Math.max(0, Math.min(255, Math.round(baseRgb[0] + bar.shade)));
-    const g = Math.max(0, Math.min(255, Math.round(baseRgb[1] + bar.shade)));
-    const b = Math.max(0, Math.min(255, Math.round(baseRgb[2] + bar.shade)));
+    // Keep bars neatly framed inside hero bounds (never clipping top edge or crossing CTA pills)
+    if (bar.sinT < -0.5) {
+      desiredH = Math.min(desiredH, Math.max(12, by - 14));
+    }
+    if (props.variant === 'hero' && bar.sinT > 0.62 && Math.abs(bar.cosT) < 0.48) {
+      desiredH = Math.min(desiredH, height * 0.165);
+    }
 
-    // Smooth opacity taper on the left edge facing the hero title (exact reference feel)
-    const alpha = Math.min(1, (0.06 + clear * 0.92) * barBloom * scrollFade);
-    if (alpha < 0.03) continue;
+    if (still || bar.currentHeight === 0) {
+      bar.currentHeight = desiredH;
+    } else {
+      bar.currentHeight += (desiredH - bar.currentHeight) * 0.14;
+    }
 
-    ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
-    ctx.beginPath();
-    ctx.moveTo(x0, y0);
-    ctx.lineTo(x1, y1);
-    ctx.stroke();
+    const h = Math.max(0, bar.currentHeight);
+
+    // Map spectral position: 0 (Cobalt Blue) at inner lit boundary -> 1 (Coral Red) at leading crest
+    const specNorm = Math.max(0, Math.min(1, 1 - angDist / litHalfSpan));
+    const specRgb = sampleGradient(Math.pow(specNorm, 1.08), spectrum);
+    const baseRgb = bar.isAccentTick
+      ? neutralAccent
+      : bar.baseWeight > 0.42
+        ? neutralMid
+        : neutralLight;
+
+    const colorMix = Math.min(1, lit * 1.38 + pulseLift * 0.65);
+    const r = Math.round(baseRgb[0] + (specRgb[0] - baseRgb[0]) * colorMix);
+    const g = Math.round(baseRgb[1] + (specRgb[1] - baseRgb[1]) * colorMix);
+    const b = Math.round(baseRgb[2] + (specRgb[2] - baseRgb[2]) * colorMix);
+
+    const neutralAlpha = bar.isAccentTick
+      ? 0.56 + bar.depth01 * 0.34
+      : 0.38 + bar.depth01 * 0.36;
+    const litAlpha = 0.72 + bar.depth01 * 0.24;
+    const alpha =
+      (neutralAlpha + (litAlpha - neutralAlpha) * Math.min(1, lit + pulseLift * 0.4)) *
+      barBloom *
+      scrollFade;
+
+    const baseWidth = bar.isAccentTick ? 1.85 : 1.45;
+    const litWidth = 2.15 + bar.depth01 * 1.45;
+    const lineWidth = baseWidth + (litWidth - baseWidth) * lit + bar.depth01 * 0.45;
+
+    projected.push({
+      bar,
+      x: bx,
+      baseY: by,
+      topY: by - h,
+      height: h,
+      lit,
+      specNorm,
+      rgb: [r, g, b],
+      alpha,
+      lineWidth
+    });
   }
 
-  // Subtle concentric click shockwave expanding outward from the radial ring
-  if (pulseEnergy > 0.02) {
-    const waveR = innerR + (1 - pulseEnergy) * maxBarReach * 1.65;
-    ctx.strokeStyle = `rgba(66, 133, 244, ${(pulseEnergy * 0.24).toFixed(3)})`;
-    ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    ctx.arc(ringX, ringY, waveR, 0, Math.PI * 2);
-    ctx.stroke();
+  // Split into back arc (sinT < 0) and front arc (sinT >= 0) for authentic 3D depth layering
+  const backBars = projected
+    .filter((p) => p.bar.sinT < 0)
+    .sort((a, b) => a.bar.sinT - b.bar.sinT);
+  const frontBars = projected
+    .filter((p) => p.bar.sinT >= 0)
+    .sort((a, b) => a.bar.sinT - b.bar.sinT);
+
+  const drawBarSet = (items: ProjectedBar[]) => {
+    if (!ctx) return;
+    ctx.lineCap = 'round';
+    for (const item of items) {
+      if (item.height < 1 || item.alpha < 0.02) continue;
+      ctx.strokeStyle = `rgba(${item.rgb[0]}, ${item.rgb[1]}, ${item.rgb[2]}, ${Math.min(1, item.alpha).toFixed(3)})`;
+      ctx.lineWidth = item.lineWidth;
+      ctx.beginPath();
+      ctx.moveTo(item.x, item.baseY);
+      ctx.lineTo(item.x, item.topY);
+      ctx.stroke();
+    }
+  };
+
+  // Build ordered lit chains for upper (back) and lower (front) trend curves without hairpin kinks
+  const backLitChain = projected
+    .filter((p) => p.bar.sinT < 0 && p.lit > 0.04)
+    .sort((a, b) => a.bar.theta - b.bar.theta);
+  const frontLitChain = projected
+    .filter((p) => p.bar.sinT >= 0 && p.lit > 0.04)
+    .sort((a, b) => a.bar.theta - b.bar.theta);
+
+  // Split any chain that wraps across the -PI/+PI seam so curves stay continuous when orbiting left
+  const splitContinuous = (chain: ProjectedBar[]): ProjectedBar[][] => {
+    if (chain.length < 3) return [];
+    const groups: ProjectedBar[][] = [[chain[0]]];
+    for (let i = 1; i < chain.length; i += 1) {
+      const gap = Math.abs(chain[i].bar.theta - chain[i - 1].bar.theta);
+      if (gap > (Math.PI * 2 / barCount) * 2.5) {
+        groups.push([chain[i]]);
+      } else {
+        groups[groups.length - 1].push(chain[i]);
+      }
+    }
+    return groups;
+  };
+
+  // Pass 1: Background orbital bars + upper trend curve
+  drawBarSet(backBars);
+  for (const segment of splitContinuous(backLitChain)) {
+    drawTrendCurve(ctx, segment, false, bloom, bgColor);
+  }
+
+  // Pass 2: Foreground orbital bars + lower trend curve layered cleanly in front
+  drawBarSet(frontBars);
+  for (const segment of splitContinuous(frontLitChain)) {
+    drawTrendCurve(ctx, segment, true, bloom, bgColor);
   }
 }
 
@@ -428,10 +584,6 @@ function resize(): void {
   element.width = Math.round(width * ratio);
   element.height = Math.round(height * ratio);
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-  if (ringX === 0 && ringY === 0) {
-    ringX = width < 760 ? width * 0.5 : width * 0.745;
-    ringY = height * 0.555;
-  }
   draw(performance.now());
 }
 
