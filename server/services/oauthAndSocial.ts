@@ -1,3 +1,4 @@
+import { fetchWithTimeout } from '../security/authGuard.js';
 import { hmacSha256Hex, randomToken, sha256Base64Url, timingSafeEqualStr } from '../security/crypto.js';
 import type {
   BeeloftDatabase,
@@ -177,7 +178,7 @@ export async function exchangeOAuthCallback(params: {
       tokenUrl.searchParams.set('client_secret', env?.META_APP_SECRET || '');
       tokenUrl.searchParams.set('redirect_uri', callbackUri);
       tokenUrl.searchParams.set('code', params.code);
-      const tRes = await fetch(tokenUrl.toString());
+      const tRes = await fetchWithTimeout(tokenUrl.toString());
       const tJson = (await tRes.json()) as { access_token?: string; expires_in?: number; error?: { message?: string } };
       if (!tRes.ok || !tJson.access_token) {
         return { error: tJson.error?.message || 'Meta OAuth token exchange failed.' };
@@ -185,7 +186,7 @@ export async function exchangeOAuthCallback(params: {
       accessToken = tJson.access_token;
       expiresInSec = tJson.expires_in || 5184000;
 
-      const meRes = await fetch(
+      const meRes = await fetchWithTimeout(
         `https://graph.facebook.com/v20.0/me/accounts?fields=id,name,fan_count,instagram_business_account{id,username,followers_count}&access_token=${encodeURIComponent(accessToken)}`
       );
       if (meRes.ok) {
@@ -209,7 +210,7 @@ export async function exchangeOAuthCallback(params: {
         }
       }
     } else if (params.network === 'tiktok' || params.network === 'tiktokAds') {
-      const tRes = await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
+      const tRes = await fetchWithTimeout('https://open.tiktokapis.com/v2/oauth/token/', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({
@@ -227,7 +228,7 @@ export async function exchangeOAuthCallback(params: {
       expiresInSec = tJson.expires_in || 86400;
       accountId = tJson.open_id || accountId;
 
-      const uRes = await fetch('https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,follower_count', {
+      const uRes = await fetchWithTimeout('https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,follower_count', {
         headers: { Authorization: `Bearer ${accessToken}` }
       });
       if (uRes.ok) {
@@ -236,7 +237,7 @@ export async function exchangeOAuthCallback(params: {
         initialFollowers = Number(uJson.data?.user?.follower_count || 0);
       }
     } else if (params.network === 'youtube' || params.network === 'gmb' || params.network === 'googleAds') {
-      const tRes = await fetch('https://oauth2.googleapis.com/token', {
+      const tRes = await fetchWithTimeout('https://oauth2.googleapis.com/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({
@@ -254,7 +255,7 @@ export async function exchangeOAuthCallback(params: {
       expiresInSec = tJson.expires_in || 3600;
 
       if (params.network === 'youtube') {
-        const chRes = await fetch('https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics&mine=true', {
+        const chRes = await fetchWithTimeout('https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics&mine=true', {
           headers: { Authorization: `Bearer ${accessToken}` }
         });
         if (chRes.ok) {
@@ -271,7 +272,7 @@ export async function exchangeOAuthCallback(params: {
       }
     } else if (params.network === 'twitter') {
       const basic = btoa(`${env?.X_CLIENT_ID || ''}:${env?.X_CLIENT_SECRET || ''}`);
-      const tRes = await fetch('https://api.twitter.com/2/oauth2/token', {
+      const tRes = await fetchWithTimeout('https://api.twitter.com/2/oauth2/token', {
         method: 'POST',
         headers: {
           Authorization: `Basic ${basic}`,
@@ -290,7 +291,7 @@ export async function exchangeOAuthCallback(params: {
       refreshToken = tJson.refresh_token || null;
       expiresInSec = tJson.expires_in || 7200;
 
-      const meRes = await fetch('https://api.twitter.com/2/users/me?user.fields=public_metrics', {
+      const meRes = await fetchWithTimeout('https://api.twitter.com/2/users/me?user.fields=public_metrics', {
         headers: { Authorization: `Bearer ${accessToken}` }
       });
       if (meRes.ok) {
@@ -304,7 +305,7 @@ export async function exchangeOAuthCallback(params: {
         }
       }
     } else if (params.network === 'linkedin') {
-      const tRes = await fetch('https://www.linkedin.com/oauth/v2/accessToken', {
+      const tRes = await fetchWithTimeout('https://www.linkedin.com/oauth/v2/accessToken', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({
@@ -320,7 +321,7 @@ export async function exchangeOAuthCallback(params: {
       accessToken = tJson.access_token;
       expiresInSec = tJson.expires_in || 5184000;
 
-      const uRes = await fetch('https://api.linkedin.com/v2/userinfo', {
+      const uRes = await fetchWithTimeout('https://api.linkedin.com/v2/userinfo', {
         headers: { Authorization: `Bearer ${accessToken}` }
       });
       if (uRes.ok) {
@@ -414,7 +415,7 @@ export async function ensureFreshOAuthCredential(params: {
       env?.GOOGLE_CLIENT_ID &&
       env?.GOOGLE_CLIENT_SECRET
     ) {
-      const res = await fetch('https://oauth2.googleapis.com/token', {
+      const res = await fetchWithTimeout('https://oauth2.googleapis.com/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({
@@ -433,7 +434,7 @@ export async function ensureFreshOAuthCredential(params: {
       }
     } else if (cred.network === 'twitter' && env?.X_CLIENT_ID && env?.X_CLIENT_SECRET) {
       const basic = btoa(`${env.X_CLIENT_ID}:${env.X_CLIENT_SECRET}`);
-      const res = await fetch('https://api.twitter.com/2/oauth2/token', {
+      const res = await fetchWithTimeout('https://api.twitter.com/2/oauth2/token', {
         method: 'POST',
         headers: {
           Authorization: `Basic ${basic}`,
@@ -457,7 +458,7 @@ export async function ensureFreshOAuthCredential(params: {
       env?.TIKTOK_CLIENT_KEY &&
       env?.TIKTOK_CLIENT_SECRET
     ) {
-      const res = await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
+      const res = await fetchWithTimeout('https://open.tiktokapis.com/v2/oauth/token/', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({
@@ -528,7 +529,7 @@ export async function syncBrandChannelMetrics(params: {
     try {
       if ((conn.network === 'instagram' || conn.network === 'facebook') && cred.accountId) {
         const field = conn.network === 'instagram' ? 'followers_count' : 'fan_count';
-        const r = await fetch(
+        const r = await fetchWithTimeout(
           `https://graph.facebook.com/v20.0/${encodeURIComponent(cred.accountId)}?fields=${field}&access_token=${encodeURIComponent(cred.accessToken)}`
         );
         if (r.ok) {
@@ -536,7 +537,7 @@ export async function syncBrandChannelMetrics(params: {
           followers = Number(j[field] ?? 0);
         }
       } else if (conn.network === 'youtube') {
-        const r = await fetch('https://www.googleapis.com/youtube/v3/channels?part=statistics&mine=true', {
+        const r = await fetchWithTimeout('https://www.googleapis.com/youtube/v3/channels?part=statistics&mine=true', {
           headers: { Authorization: `Bearer ${cred.accessToken}` }
         });
         if (r.ok) {
@@ -544,7 +545,7 @@ export async function syncBrandChannelMetrics(params: {
           followers = Number(j.items?.[0]?.statistics?.subscriberCount ?? 0);
         }
       } else if (conn.network === 'twitter') {
-        const r = await fetch('https://api.twitter.com/2/users/me?user.fields=public_metrics', {
+        const r = await fetchWithTimeout('https://api.twitter.com/2/users/me?user.fields=public_metrics', {
           headers: { Authorization: `Bearer ${cred.accessToken}` }
         });
         if (r.ok) {
@@ -552,7 +553,7 @@ export async function syncBrandChannelMetrics(params: {
           followers = Number(j.data?.public_metrics?.followers_count ?? 0);
         }
       } else if (conn.network === 'tiktok') {
-        const r = await fetch('https://open.tiktokapis.com/v2/user/info/?fields=follower_count', {
+        const r = await fetchWithTimeout('https://open.tiktokapis.com/v2/user/info/?fields=follower_count', {
           headers: { Authorization: `Bearer ${cred.accessToken}` }
         });
         if (r.ok) {
@@ -617,7 +618,7 @@ export async function publishPostToConnectedNetworks(params: {
 
     try {
       if (net === 'twitter') {
-        const res = await fetch('https://api.twitter.com/2/tweets', {
+        const res = await fetchWithTimeout('https://api.twitter.com/2/tweets', {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${cred.accessToken}`,
@@ -632,7 +633,7 @@ export async function publishPostToConnectedNetworks(params: {
           results.push('twitter: posted live');
         }
       } else if (net === 'facebook' && cred.accountId) {
-        const res = await fetch(`https://graph.facebook.com/v20.0/${encodeURIComponent(cred.accountId)}/feed`, {
+        const res = await fetchWithTimeout(`https://graph.facebook.com/v20.0/${encodeURIComponent(cred.accountId)}/feed`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -652,7 +653,7 @@ export async function publishPostToConnectedNetworks(params: {
           anyFailure = true;
           results.push('instagram: media attachment required by Instagram Graph API');
         } else {
-          const containerRes = await fetch(
+          const containerRes = await fetchWithTimeout(
             `https://graph.facebook.com/v20.0/${encodeURIComponent(cred.accountId)}/media`,
             {
               method: 'POST',
@@ -669,7 +670,7 @@ export async function publishPostToConnectedNetworks(params: {
             anyFailure = true;
             results.push(`instagram: container error HTTP ${containerRes.status}`);
           } else {
-            const pubRes = await fetch(
+            const pubRes = await fetchWithTimeout(
               `https://graph.facebook.com/v20.0/${encodeURIComponent(cred.accountId)}/media_publish`,
               {
                 method: 'POST',
@@ -689,7 +690,7 @@ export async function publishPostToConnectedNetworks(params: {
           }
         }
       } else if (net === 'linkedin' && cred.accountId) {
-        const res = await fetch('https://api.linkedin.com/v2/ugcPosts', {
+        const res = await fetchWithTimeout('https://api.linkedin.com/v2/ugcPosts', {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${cred.accessToken}`,

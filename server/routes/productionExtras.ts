@@ -1,17 +1,20 @@
 import { runScheduledJobs } from '../jobs/scheduler.js';
 import {
   enforceRateLimit,
+  escapeHtml,
   getClientIp,
   getRequestOrigin,
   requireUser,
   resolveAuthenticatedUser,
-  sanitizeExternalUrl
+  sanitizeExternalUrl,
+  sanitizePublicHttpsUrl
 } from '../security/authGuard.js';
 import {
   buildTotpUri,
   generateTotpSecret,
   randomToken,
   timingSafeEqualStr,
+  verifyPassword,
   verifyTotpCode
 } from '../security/crypto.js';
 import { generateSocialPostDraft } from '../services/aiAssistant.js';
@@ -376,6 +379,8 @@ export function registerProductionExtraRoutes(
     }
     reply.header('Content-Type', payload.contentType);
     reply.header('Cache-Control', payload.cacheControl);
+    reply.header('Content-Security-Policy', "default-src 'none'; sandbox");
+    reply.header('Cross-Origin-Resource-Policy', 'cross-origin');
     return payload;
   });
 
@@ -815,7 +820,7 @@ export function registerProductionExtraRoutes(
         to: task.assigneeEmail,
         subject: `Post approval requested by ${user.name}`,
         text: `${user.name} requested review for a ${task.network} post scheduled at ${task.scheduledAt}:\n\n"${task.postText}"\n\nReview at: ${reviewUrl}`,
-        html: `<p><strong>${user.name}</strong> requested approval for a ${task.network} post:</p><blockquote>${task.postText}</blockquote><p><a href="${reviewUrl}">Open Tasks & Approvals</a></p>`
+        html: `<p><strong>${escapeHtml(user.name)}</strong> requested approval for a ${escapeHtml(task.network)} post:</p><blockquote>${escapeHtml(task.postText)}</blockquote><p><a href="${escapeHtml(reviewUrl)}">Open Tasks &amp; Approvals</a></p>`
       });
     }
 
@@ -1225,10 +1230,28 @@ export function registerProductionExtraRoutes(
   app.post('/api/v2/settings/users/totp/tokens', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
-    const body = (req.body ?? {}) as { code?: string; disable?: boolean };
+    const body = (req.body ?? {}) as { code?: string; currentPassword?: string; disable?: boolean };
 
     if (user.totpEnabled || body.disable) {
+      if (!user.totpEnabled) {
+        return { data: { totpEnabled: false } };
+      }
+      const codeOk =
+        Boolean(body.code?.trim()) &&
+        Boolean(user.totpSecret) &&
+        (await verifyTotpCode(user.totpSecret!, body.code!.trim()));
+      const pwdOk =
+        Boolean(body.currentPassword) &&
+        (await verifyPassword(body.currentPassword!, user.passwordHash, user.passwordSalt));
+      if (!codeOk && !pwdOk) {
+        reply.code(401);
+        return {
+          error:
+            'Enter your current 6-digit authenticator code or account password to disable two-factor authentication.'
+        };
+      }
       user.totpEnabled = false;
+      user.totpSecret = null;
       await repo.saveUser(user);
       return { data: { totpEnabled: false } };
     }
@@ -1380,7 +1403,7 @@ export function registerProductionExtraRoutes(
       to: member.email,
       subject: `${user.name} invited you to BeeloftMetric`,
       text: `You have been invited as ${member.role} to ${user.workspace.agencySettings.organizationName}.\nAccept your invitation:\n${acceptUrl}`,
-      html: `<p><strong>${user.name}</strong> invited you as <strong>${member.role}</strong> on BeeloftMetric.</p><p><a href="${acceptUrl}">Accept invitation</a></p>`
+      html: `<p><strong>${escapeHtml(user.name)}</strong> invited you as <strong>${escapeHtml(member.role)}</strong> on BeeloftMetric.</p><p><a href="${escapeHtml(acceptUrl)}">Accept invitation</a></p>`
     });
 
     return {
@@ -1415,6 +1438,17 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const body = (req.body ?? {}) as Partial<BeeloftDatabaseAgencyPatch>;
+    if (typeof body.smtpHost === 'string' && /^https?:\/\//i.test(body.smtpHost.trim())) {
+      const safeRelay = sanitizePublicHttpsUrl(body.smtpHost);
+      if (!safeRelay) {
+        reply.code(400);
+        return {
+          error:
+            'Custom mail relay URL must be a public https:// endpoint (localhost and private/IP addresses are blocked).'
+        };
+      }
+      body.smtpHost = safeRelay;
+    }
     user.workspace.agencySettings = { ...user.workspace.agencySettings, ...body };
     await repo.saveUser(user);
     return { data: user.workspace.agencySettings };
@@ -1427,14 +1461,15 @@ export function registerProductionExtraRoutes(
     const to = body.recipient?.trim() || user.email;
     const smtpHost = user.workspace.agencySettings.smtpHost;
     const customRelay = /^https?:\/\//i.test(smtpHost) ? smtpHost : undefined;
+    const orgName = user.workspace.agencySettings.organizationName;
 
     const result = await sendTransactionalEmail(req.env, {
       to,
       senderEmail: user.workspace.agencySettings.senderEmail || undefined,
       customRelayUrl: customRelay,
-      subject: `BeeloftMetric Test Email (${user.workspace.agencySettings.organizationName})`,
-      text: `This is a live test email sent from BeeloftMetric for ${user.workspace.agencySettings.organizationName}.`,
-      html: `<p>This is a live test email sent from <strong>BeeloftMetric</strong> for ${user.workspace.agencySettings.organizationName}.</p>`
+      subject: `BeeloftMetric Test Email (${orgName})`,
+      text: `This is a live test email sent from BeeloftMetric for ${orgName}.`,
+      html: `<p>This is a live test email sent from <strong>BeeloftMetric</strong> for ${escapeHtml(orgName)}.</p>`
     });
 
     user.workspace.agencySettings.lastTestStatus = `${result.delivered ? 'Delivered' : 'Not delivered'} (${result.provider}): ${result.detail}`;
@@ -1490,13 +1525,31 @@ export function registerProductionExtraRoutes(
           quotaPerDay: 100000
         },
         buildInfo: {
-          version: 'beeloft-2.0.0-production',
-          referenceBuild: '375438893013',
+          version: 'beeloft-2.1.0-production',
+          referenceBuild: 'beeloft-edge-2026',
           runtime: req.env?.DB
             ? 'Cloudflare Workers + D1 Edge SQLite'
             : nodeVer
               ? `Node ${nodeVer} (${repo.driver})`
               : `Edge (${repo.driver})`
+        },
+        readiness: {
+          d1Bound: Boolean(req.env?.DB),
+          r2Bound: Boolean(req.env?.MEDIA_BUCKET),
+          aiBound: Boolean(req.env?.AI || req.env?.GEMINI_API_KEY || req.env?.OPENAI_API_KEY),
+          emailConfigured: Boolean(
+            req.env?.RESEND_API_KEY || req.env?.MAILCHANNELS_API_KEY || req.env?.SMTP_RELAY_URL
+          ),
+          webhookConfigured: Boolean(
+            req.env?.META_APP_SECRET && req.env?.META_WEBHOOK_VERIFY_TOKEN
+          ),
+          billingProviders: {
+            midtrans: Boolean(req.env?.MIDTRANS_SERVER_KEY),
+            stripe: Boolean(req.env?.STRIPE_SECRET_KEY)
+          },
+          oauthConfiguredCount: listOAuthProviderStatuses(req.env).filter(
+            (p) => p.oauthSupported && p.configured
+          ).length
         }
       }
     };

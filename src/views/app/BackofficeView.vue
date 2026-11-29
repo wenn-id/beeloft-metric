@@ -172,10 +172,67 @@
             </article>
 
             <article class="bm-card bm-bo-card">
-              <h2>Build & Parity Info</h2>
+              <h2>Edge Build &amp; Runtime</h2>
               <p>App Version: <strong>{{ overview.buildInfo.version }}</strong></p>
-              <p>Metricool Reference Build: <code>{{ overview.buildInfo.referenceBuild }}</code></p>
+              <p>Build Channel: <code>{{ overview.buildInfo.referenceBuild }}</code></p>
               <p>Runtime: <code>{{ overview.buildInfo.runtime }}</code></p>
+            </article>
+
+            <article v-if="overview.readiness" class="bm-card bm-bo-card">
+              <h2>Production Readiness</h2>
+              <div class="bm-bo-readiness">
+                <div class="bm-bo-card__head">
+                  <span>Cloudflare D1 Database</span>
+                  <BmBadge :tone="overview.readiness.d1Bound ? 'success' : 'warning'">
+                    {{ overview.readiness.d1Bound ? 'Bound' : 'Local' }}
+                  </BmBadge>
+                </div>
+                <div class="bm-bo-card__head">
+                  <span>Workers AI / LLM</span>
+                  <BmBadge :tone="overview.readiness.aiBound ? 'success' : 'warning'">
+                    {{ overview.readiness.aiBound ? 'Active' : 'Fallback' }}
+                  </BmBadge>
+                </div>
+                <div class="bm-bo-card__head">
+                  <span>Cloudflare R2 Media</span>
+                  <BmBadge :tone="overview.readiness.r2Bound ? 'success' : 'neutral'">
+                    {{ overview.readiness.r2Bound ? 'Bound' : 'D1 Fallback (<=1.5MB)' }}
+                  </BmBadge>
+                </div>
+                <div class="bm-bo-card__head">
+                  <span>Transactional Email</span>
+                  <BmBadge :tone="overview.readiness.emailConfigured ? 'success' : 'neutral'">
+                    {{ overview.readiness.emailConfigured ? 'Configured' : 'Secret Pending' }}
+                  </BmBadge>
+                </div>
+                <div class="bm-bo-card__head">
+                  <span>Social Webhooks (HMAC)</span>
+                  <BmBadge :tone="overview.readiness.webhookConfigured ? 'success' : 'neutral'">
+                    {{ overview.readiness.webhookConfigured ? 'Active' : 'Fail-Closed (503)' }}
+                  </BmBadge>
+                </div>
+                <div class="bm-bo-card__head">
+                  <span>Billing &amp; OAuth Secrets</span>
+                  <BmBadge
+                    :tone="
+                      overview.readiness.billingProviders.midtrans ||
+                      overview.readiness.billingProviders.stripe
+                        ? 'success'
+                        : 'neutral'
+                    "
+                  >
+                    {{ overview.readiness.oauthConfiguredCount }} OAuth /
+                    {{
+                      [
+                        overview.readiness.billingProviders.midtrans ? 'Midtrans' : '',
+                        overview.readiness.billingProviders.stripe ? 'Stripe' : ''
+                      ]
+                        .filter(Boolean)
+                        .join('+') || 'Pending'
+                    }}
+                  </BmBadge>
+                </div>
+              </div>
             </article>
           </div>
 
@@ -334,6 +391,13 @@ onMounted(loadBackoffice);
   justify-content: space-between;
   align-items: center;
   gap: 0.5rem;
+}
+
+.bm-bo-readiness {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  font-size: 0.875rem;
 }
 
 .bm-bo-form {

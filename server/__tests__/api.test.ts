@@ -622,5 +622,237 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
     const resTracker = await workerEntry.fetch(reqTracker, {});
     expect(resTracker.status).toBe(200);
     expect(await resTracker.text()).toContain('https://beeloftmetric.biz.id/s/collect');
+
+    // Oversized JSON payload rejected with 413
+    const reqTooLarge = new Request('https://beeloftmetric.biz.id/api/v2/auth/login', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': String(2 * 1024 * 1024)
+      },
+      body: '{}'
+    });
+    const resTooLarge = await workerEntry.fetch(reqTooLarge, {});
+    expect(resTooLarge.status).toBe(413);
+  });
+
+  it('blocks invite account takeover, SSRF mail relays, spoofed media magic bytes, webhook replays, and unverified 2FA disable', async () => {
+    const stripeSecret = 'whsec_test_replay_123';
+    const midtransKey = 'SB-Mid-server-tamper-123';
+    const repo = new NodeFilePlatformRepository(dbFile);
+    const app = await buildApp(repo, {
+      STRIPE_WEBHOOK_SECRET: stripeSecret,
+      MIDTRANS_SERVER_KEY: midtransKey
+    });
+
+    // 1. Register Victim Admin + Attacker User
+    const regVictim = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/register',
+      payload: { name: 'Victim Admin', email: 'victim@beeloftmetric.biz.id', password: 'VictimPassword123' }
+    });
+    const victimCookie1 = extractCookieHeader(regVictim.headers['set-cookie']);
+    const victimBlogId = regVictim.json().primaryBlogId as number;
+
+    const regAttacker = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/register',
+      payload: { name: 'Attacker', email: 'attacker@evil.test', password: 'AttackerPassword123' }
+    });
+    const attackerCookie = extractCookieHeader(regAttacker.headers['set-cookie']);
+
+    // 2. Invite takeover attack: attacker invites victim's email & tries accept-invite with wrong password
+    const invRes = await app.inject({
+      method: 'POST',
+      url: '/api/v2/user-management/invite',
+      headers: { cookie: attackerCookie },
+      payload: { name: 'Victim', email: 'victim@beeloftmetric.biz.id', role: 'EDITOR' }
+    });
+    expect(invRes.statusCode).toBe(200);
+    const inviteUrl = new URL(invRes.json().inviteUrl as string);
+    const inviteToken = inviteUrl.searchParams.get('token')!;
+
+    const hijackAttempt = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/accept-invite',
+      payload: { token: inviteToken, password: 'WrongGuessPassword' }
+    });
+    expect(hijackAttempt.statusCode).toBe(401);
+
+    // 3. SSRF protection on custom mail relay URL
+    const ssrfMeta = await app.inject({
+      method: 'PUT',
+      url: '/api/v2/agency-CK/org-1/smtp-configuration',
+      headers: { cookie: attackerCookie },
+      payload: { smtpHost: 'http://169.254.169.254/latest/meta-data/' }
+    });
+    expect(ssrfMeta.statusCode).toBe(400);
+
+    const ssrfLocal = await app.inject({
+      method: 'PUT',
+      url: '/api/v2/agency-CK/org-1/smtp-configuration',
+      headers: { cookie: attackerCookie },
+      payload: { smtpHost: 'https://127.0.0.1/internal' }
+    });
+    expect(ssrfLocal.statusCode).toBe(400);
+
+    // 4. Spoofed MIME upload (HTML script claiming to be image/png) blocked by magic-byte check
+    const spoofedB64 = Buffer.from('<script>alert(1)</script>').toString('base64');
+    const spoofedUpload = await app.inject({
+      method: 'POST',
+      url: '/api/v2/media/upload',
+      headers: { cookie: victimCookie1 },
+      payload: {
+        blogId: victimBlogId,
+        filename: 'evil.png',
+        mimeType: 'image/png',
+        dataBase64: spoofedB64
+      }
+    });
+    expect(spoofedUpload.statusCode).toBe(400);
+
+    // Real PNG passes and serves with sandbox CSP header
+    const tinyPngB64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    const validUpload = await app.inject({
+      method: 'POST',
+      url: '/api/v2/media/upload',
+      headers: { cookie: victimCookie1 },
+      payload: {
+        blogId: victimBlogId,
+        filename: 'safe.png',
+        mimeType: 'image/png',
+        dataBase64: tinyPngB64
+      }
+    });
+    expect(validUpload.statusCode).toBe(200);
+    const mediaFetch = await app.inject({
+      method: 'GET',
+      url: `/api/v2/media/${validUpload.json().data.id}`
+    });
+    expect(mediaFetch.statusCode).toBe(200);
+    expect(mediaFetch.headers['content-security-policy']).toContain('sandbox');
+
+    // 5. Stripe webhook stale timestamp (>5 min old) rejected as replay
+    const staleTs = String(Math.floor(Date.now() / 1000) - 600);
+    const stripeBody = JSON.stringify({ type: 'checkout.session.completed', data: { object: {} } });
+    const staleSig = await hmacSha256Hex(stripeSecret, `${staleTs}.${stripeBody}`);
+    const stripeReplay = await app.inject({
+      method: 'POST',
+      url: '/api/v2/webhooks/billing/stripe',
+      headers: {
+        'content-type': 'application/json',
+        'stripe-signature': `t=${staleTs},v1=${staleSig}`
+      },
+      payload: stripeBody
+    });
+    expect(stripeReplay.statusCode).toBe(400);
+    expect(stripeReplay.json().error).toContain('replay');
+
+    // 6. Midtrans gross_amount tamper rejected even with valid signature_key
+    const tamperOrderId = 'BM-TAMPER-001';
+    await repo.savePaymentOrder({
+      orderId: tamperOrderId,
+      userId: regAttacker.json().user.userId as number,
+      plan: 'STARTER',
+      amountIdr: 285000,
+      amountUsd: 18,
+      provider: 'midtrans',
+      providerRef: 'snap',
+      checkoutUrl: 'https://app.sandbox.midtrans.com/snap/v2/vtweb/t',
+      status: 'PENDING',
+      couponCode: null,
+      createdAt: new Date().toISOString(),
+      paidAt: null
+    });
+    const tamperedSig = await sha512Hex(`${tamperOrderId}2001000.00${midtransKey}`);
+    const midtransTamper = await app.inject({
+      method: 'POST',
+      url: '/api/v2/webhooks/billing/midtrans',
+      payload: {
+        order_id: tamperOrderId,
+        status_code: '200',
+        gross_amount: '1000.00',
+        transaction_status: 'settlement',
+        fraud_status: 'accept',
+        signature_key: tamperedSig
+      }
+    });
+    expect(midtransTamper.statusCode).toBe(400);
+
+    // 7. Password rotation revokes other active sessions + keeps rotated session valid
+    const loginSession2 = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/login',
+      payload: { email: 'victim@beeloftmetric.biz.id', password: 'VictimPassword123' }
+    });
+    const victimCookie2 = extractCookieHeader(loginSession2.headers['set-cookie']);
+
+    const pwdChange = await app.inject({
+      method: 'PATCH',
+      url: '/api/v2/settings/users/profile',
+      headers: { cookie: victimCookie1 },
+      payload: {
+        currentPassword: 'VictimPassword123',
+        newPassword: 'VictimPasswordNew456',
+        notificationPrefs: { weeklyDigest: false, publishFailure: true }
+      }
+    });
+    expect(pwdChange.statusCode).toBe(200);
+    expect(pwdChange.json().data.notificationPrefs.weeklyDigest).toBe(false);
+    const rotatedCookie = extractCookieHeader(pwdChange.headers['set-cookie']);
+
+    // Old second session must be immediately revoked
+    const oldSessCheck = await app.inject({
+      method: 'GET',
+      url: '/api/admin/userstatus',
+      headers: { cookie: victimCookie2 }
+    });
+    expect(oldSessCheck.statusCode).toBe(401);
+
+    // Rotated session works and enables/guards 2FA disable
+    const setup2fa = await app.inject({
+      method: 'POST',
+      url: '/api/v2/settings/users/totp/setup',
+      headers: { cookie: rotatedCookie }
+    });
+    const totpCode = await generateCurrentTotpCode(setup2fa.json().data.secret as string);
+    const enable2fa = await app.inject({
+      method: 'POST',
+      url: '/api/v2/settings/users/totp/tokens',
+      headers: { cookie: rotatedCookie },
+      payload: { code: totpCode }
+    });
+    expect(enable2fa.statusCode).toBe(200);
+
+    // Unverified disable must fail with 401
+    const unverifiedDisable = await app.inject({
+      method: 'POST',
+      url: '/api/v2/settings/users/totp/tokens',
+      headers: { cookie: rotatedCookie },
+      payload: { disable: true }
+    });
+    expect(unverifiedDisable.statusCode).toBe(401);
+
+    // Verified disable with currentPassword succeeds
+    const verifiedDisable = await app.inject({
+      method: 'POST',
+      url: '/api/v2/settings/users/totp/tokens',
+      headers: { cookie: rotatedCookie },
+      payload: { disable: true, currentPassword: 'VictimPasswordNew456' }
+    });
+    expect(verifiedDisable.statusCode).toBe(200);
+    expect(verifiedDisable.json().data.totpEnabled).toBe(false);
+
+    // Backoffice overview includes live readiness telemetry
+    const bo = await app.inject({
+      method: 'GET',
+      url: '/api/v2/backoffice/overview',
+      headers: { cookie: rotatedCookie }
+    });
+    expect(bo.statusCode).toBe(200);
+    expect(bo.json().data.readiness.billingProviders.midtrans).toBe(true);
+
+    await app.close();
   });
 });

@@ -1,3 +1,4 @@
+import { fetchWithTimeout } from '../security/authGuard.js';
 import type { EdgeEnv, NetworkKey } from '../types.js';
 
 export interface AiDraftParams {
@@ -109,7 +110,7 @@ export async function generateSocialPostDraft(
   // 2. Gemini API
   if (env?.GEMINI_API_KEY) {
     try {
-      const res = await fetch(
+      const res = await fetchWithTimeout(
         `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`,
         {
           method: 'POST',
@@ -118,7 +119,8 @@ export async function generateSocialPostDraft(
             systemInstruction: { parts: [{ text: systemInstruction }] },
             contents: [{ role: 'user', parts: [{ text: params.prompt.trim() }] }]
           })
-        }
+        },
+        12000
       );
       if (res.ok) {
         const data = (await res.json()) as {
@@ -145,7 +147,7 @@ export async function generateSocialPostDraft(
   // 3. OpenAI API
   if (env?.OPENAI_API_KEY) {
     try {
-      const res = await fetch('https://api.openai.com/v1/chat/completions', {
+      const res = await fetchWithTimeout('https://api.openai.com/v1/chat/completions', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${env.OPENAI_API_KEY}`,
@@ -159,7 +161,7 @@ export async function generateSocialPostDraft(
           ],
           max_tokens: 280
         })
-      });
+      }, 12000);
       if (res.ok) {
         const data = (await res.json()) as {
           choices?: Array<{ message?: { content?: string } }>;

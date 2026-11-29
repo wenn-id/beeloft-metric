@@ -208,7 +208,25 @@ export async function handleEdgeApiRequest(
   let rawBody = '';
   let parsedBody: unknown = undefined;
   if (request.method !== 'GET' && request.method !== 'HEAD') {
+    const maxBytes = url.pathname === '/api/v2/media/upload' ? 15 * 1024 * 1024 : 1 * 1024 * 1024;
+    const declaredLen = Number(request.headers.get('content-length') || '0');
+    if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+      const tooLargeHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
+      applySecurityHeaders(tooLargeHeaders, isHttps);
+      return new Response(
+        JSON.stringify({ error: `Request payload exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB limit.` }),
+        { status: 413, headers: tooLargeHeaders }
+      );
+    }
     rawBody = await request.text();
+    if (rawBody.length > maxBytes) {
+      const tooLargeHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
+      applySecurityHeaders(tooLargeHeaders, isHttps);
+      return new Response(
+        JSON.stringify({ error: `Request payload exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB limit.` }),
+        { status: 413, headers: tooLargeHeaders }
+      );
+    }
     if (rawBody.length > 0) {
       try {
         parsedBody = JSON.parse(rawBody);
@@ -296,11 +314,12 @@ export async function handleEdgeApiRequest(
     }
     return new Response(JSON.stringify(result), { status: statusCode, headers: responseHeaders });
   } catch (err) {
+    console.error('[beeloft-edge] Unhandled route error:', url.pathname, err);
     const errHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
     applySecurityHeaders(errHeaders, isHttps);
     return new Response(
       JSON.stringify({
-        error: err instanceof Error ? err.message : 'Internal edge server error.'
+        error: 'Internal edge server error.'
       }),
       {
         status: 500,

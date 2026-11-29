@@ -1,6 +1,7 @@
 import {
   destroyUserSession,
   enforceRateLimit,
+  escapeHtml,
   getClientIp,
   getCookieValue,
   getRequestOrigin,
@@ -512,13 +513,14 @@ export function registerProductionCoreRoutes(
     }
 
     const verifyUrl = `${origin}/activate-user?token=${encodeURIComponent(verificationToken)}`;
+    const safeName = escapeHtml(name);
     const emailDelivery = isAdmin
       ? { delivered: false, provider: 'none' as const, detail: 'Owner account auto-verified' }
       : await sendTransactionalEmail(req.env, {
           to: email,
           subject: 'Verify your BeeloftMetric account (7-day free trial active)',
           text: `Welcome to BeeloftMetric, ${name}.\n\nYour 7-day Starter free trial is now active.\nVerify your email address by opening:\n${verifyUrl}`,
-          html: `<p>Welcome to <strong>BeeloftMetric</strong>, ${name}. Your <strong>7-day Starter free trial</strong> is now active.</p><p><a href="${verifyUrl}">Verify your email address</a> to confirm account ownership.</p>`
+          html: `<p>Welcome to <strong>BeeloftMetric</strong>, ${safeName}. Your <strong>7-day Starter free trial</strong> is now active.</p><p><a href="${escapeHtml(verifyUrl)}">Verify your email address</a> to confirm account ownership.</p>`
         });
 
     await issueUserSession({ repo, req, reply, userId });
@@ -705,6 +707,26 @@ export function registerProductionCoreRoutes(
       return { error: 'Invitation token is invalid or has already been accepted.' };
     }
 
+    let collaborator = await repo.getUserByEmail(inv.email);
+    if (collaborator) {
+      if (collaborator.status !== 'ACTIVE') {
+        reply.code(403);
+        return { error: 'This existing account is currently suspended.' };
+      }
+      const validExistingPwd = await verifyPassword(
+        body.password,
+        collaborator.passwordHash,
+        collaborator.passwordSalt
+      );
+      if (!validExistingPwd) {
+        reply.code(401);
+        return {
+          error:
+            'An account already exists for this email. Enter your existing account password to accept this invitation.'
+        };
+      }
+    }
+
     const owner = await repo.getUserById(inv.ownerUserId);
     if (owner) {
       const member = owner.workspace.teamMembers.find(
@@ -715,7 +737,6 @@ export function registerProductionCoreRoutes(
     }
     await repo.markInvitationAccepted(inv.token);
 
-    let collaborator = await repo.getUserByEmail(inv.email);
     if (!collaborator) {
       const { userId, blogId } = await repo.allocateIds();
       const { hashHex, saltHex } = await hashPassword(body.password);
@@ -763,7 +784,13 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
 
-    const body = (req.body ?? {}) as { name?: string; email?: string; currentPassword?: string; newPassword?: string };
+    const body = (req.body ?? {}) as {
+      name?: string;
+      email?: string;
+      currentPassword?: string;
+      newPassword?: string;
+      notificationPrefs?: { weeklyDigest?: boolean; publishFailure?: boolean };
+    };
     if (typeof body.name === 'string' && body.name.trim().length >= 2) {
       user.name = body.name.trim();
       user.workspace.user.name = user.name;
@@ -780,6 +807,20 @@ export function registerProductionCoreRoutes(
         user.workspace.user.email = nextEmail;
       }
     }
+    if (body.notificationPrefs && typeof body.notificationPrefs === 'object') {
+      user.workspace.user.notificationPrefs = {
+        weeklyDigest:
+          typeof body.notificationPrefs.weeklyDigest === 'boolean'
+            ? body.notificationPrefs.weeklyDigest
+            : user.workspace.user.notificationPrefs?.weeklyDigest ?? true,
+        publishFailure:
+          typeof body.notificationPrefs.publishFailure === 'boolean'
+            ? body.notificationPrefs.publishFailure
+            : user.workspace.user.notificationPrefs?.publishFailure ?? true
+      };
+    }
+
+    let passwordRotated = false;
     if (body.newPassword) {
       if (!body.currentPassword) {
         reply.code(400);
@@ -797,9 +838,14 @@ export function registerProductionCoreRoutes(
       const { hashHex, saltHex } = await hashPassword(body.newPassword);
       user.passwordHash = hashHex;
       user.passwordSalt = saltHex;
+      passwordRotated = true;
     }
 
     await repo.saveUser(user);
+    if (passwordRotated) {
+      await repo.deleteUserSessions(user.userId);
+      await issueUserSession({ repo, req, reply, userId: user.userId });
+    }
     const { passwordHash: _ignored, ...safeUser } = user.workspace.user;
     return { data: safeUser };
   });

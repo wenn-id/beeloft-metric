@@ -53,6 +53,10 @@ export interface UserStatus {
   role?: 'ADMIN' | 'USER';
   validUntil: string;
   brandLimit: number;
+  notificationPrefs?: {
+    weeklyDigest: boolean;
+    publishFailure: boolean;
+  };
   features: Record<string, boolean>;
   brands: BrandSummary[];
 }
@@ -516,5 +520,17 @@ export interface BackofficeOverview {
     version: string;
     referenceBuild: string;
     runtime: string;
+  };
+  readiness?: {
+    d1Bound: boolean;
+    r2Bound: boolean;
+    aiBound: boolean;
+    emailConfigured: boolean;
+    webhookConfigured: boolean;
+    billingProviders: {
+      midtrans: boolean;
+      stripe: boolean;
+    };
+    oauthConfiguredCount: number;
   };
 }

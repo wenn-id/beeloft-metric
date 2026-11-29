@@ -86,6 +86,10 @@ export interface UserProfile {
   apiToken: string;
   totpEnabled: boolean;
   approvedMcpScopes: string[];
+  notificationPrefs?: {
+    weeklyDigest: boolean;
+    publishFailure: boolean;
+  };
   features: Record<string, boolean>;
   authorities: string[];
 }

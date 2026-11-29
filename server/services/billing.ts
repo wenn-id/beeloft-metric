@@ -1,4 +1,5 @@
 import { PLAN_QUOTAS, UNLIMITED_BRAND_LIMIT } from '../workspaceTemplate.js';
+import { fetchWithTimeout } from '../security/authGuard.js';
 import { hmacSha256Hex, randomToken, sha512Hex, timingSafeEqualStr } from '../security/crypto.js';
 import type {
   EdgeEnv,
@@ -83,7 +84,7 @@ export async function createSubscriptionCheckout(params: {
       : 'https://app.sandbox.midtrans.com/snap/v1/transactions';
     const authHeader = btoa(`${params.env.MIDTRANS_SERVER_KEY}:`);
 
-    const res = await fetch(snapEndpoint, {
+    const res = await fetchWithTimeout(snapEndpoint, {
       method: 'POST',
       headers: {
         Authorization: `Basic ${authHeader}`,
@@ -162,7 +163,7 @@ export async function createSubscriptionCheckout(params: {
   form.set('line_items[0][quantity]', '1');
   form.set('metadata[order_id]', orderId);
 
-  const res = await fetch('https://api.stripe.com/v1/checkout/sessions', {
+  const res = await fetchWithTimeout('https://api.stripe.com/v1/checkout/sessions', {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${params.env.STRIPE_SECRET_KEY}`,
@@ -254,6 +255,11 @@ export async function handleMidtransWebhook(params: {
   const order = await params.repo.getPaymentOrder(orderId);
   if (!order) return { ok: false, error: 'Order not found.' };
 
+  const numericGross = Number(grossAmount);
+  if (!Number.isFinite(numericGross) || Math.round(numericGross) !== order.amountIdr) {
+    return { ok: false, error: 'Midtrans gross_amount does not match expected order total.' };
+  }
+
   const txStatus = String(params.payload.transaction_status || '');
   const fraudStatus = String(params.payload.fraud_status || 'accept');
 
@@ -292,6 +298,12 @@ export async function handleStripeWebhook(params: {
   const timestamp = parts.t;
   const v1 = parts.v1;
   if (!timestamp || !v1) return { ok: false, error: 'Malformed Stripe-Signature header.' };
+
+  const tsNum = Number(timestamp);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(tsNum) || Math.abs(nowSec - tsNum) > 300) {
+    return { ok: false, error: 'Stripe webhook timestamp is outside the 5-minute replay tolerance.' };
+  }
 
   const expected = await hmacSha256Hex(secret, `${timestamp}.${params.rawBody}`);
   if (!timingSafeEqualStr(v1.toLowerCase(), expected.toLowerCase())) {

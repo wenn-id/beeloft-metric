@@ -198,7 +198,7 @@
             <BmBadge :tone="totpEnabled ? 'success' : 'warning'">
               2FA {{ totpEnabled ? 'Enabled' : 'Disabled' }}
             </BmBadge>
-            <BmButton v-if="totpEnabled" variant="secondary" size="sm" @click="disableTotp">
+            <BmButton v-if="totpEnabled" variant="secondary" size="sm" @click="openDisableTotpModal">
               Disable 2FA
             </BmButton>
             <BmButton v-else variant="primary" size="sm" @click="beginTotpSetup">
@@ -257,11 +257,46 @@
           <span>Notify immediately when a scheduled post fails</span>
         </label>
         <div>
-          <BmButton variant="primary" size="sm" @click="savedMsg = 'Notification preferences saved.'">
+          <BmButton variant="primary" size="sm" :loading="saving" @click="saveNotificationPrefs">
             Save preferences
           </BmButton>
         </div>
       </section>
+
+      <BmModal :open="disableTotpOpen" title="Confirm disable 2FA" @close="disableTotpOpen = false">
+        <form class="bm-form-stack" @submit.prevent="confirmDisableTotp">
+          <p class="bm-page-sub">
+            Verify ownership using either your current 6-digit authenticator code or your account password.
+          </p>
+          <div>
+            <label for="disable-totp-code" class="bm-label">6-digit authenticator code (optional if using password)</label>
+            <input
+              id="disable-totp-code"
+              v-model="disableTotpCode"
+              type="text"
+              inputmode="numeric"
+              maxlength="6"
+              class="bm-input tabular-nums"
+              placeholder="000000"
+            />
+          </div>
+          <div>
+            <label for="disable-totp-pwd" class="bm-label">Or account password</label>
+            <input
+              id="disable-totp-pwd"
+              v-model="disableTotpPassword"
+              type="password"
+              autocomplete="current-password"
+              class="bm-input"
+              placeholder="Current password"
+            />
+          </div>
+          <div class="bm-modal-actions">
+            <BmButton variant="secondary" @click="disableTotpOpen = false">Cancel</BmButton>
+            <BmButton type="submit" variant="danger" :loading="saving">Disable 2FA</BmButton>
+          </div>
+        </form>
+      </BmModal>
 
       <BmModal :open="regenOpen" title="Regenerate API token" @close="regenOpen = false">
         <form class="bm-form-stack" @submit.prevent="confirmRegen">
@@ -345,6 +380,9 @@ const totpVerifyCode = ref('');
 const approvedScopes = ref<string[]>([]);
 const regenOpen = ref(false);
 const regenWord = ref('');
+const disableTotpOpen = ref(false);
+const disableTotpCode = ref('');
+const disableTotpPassword = ref('');
 const notifPrefs = ref({ weeklyDigest: true, publishFailure: true });
 
 const plans = [
@@ -368,6 +406,12 @@ function isPermanentActivePlan(planId: string): boolean {
 async function syncInputs(): Promise<void> {
   nameInput.value = store.user?.name || '';
   emailInput.value = store.user?.email || '';
+  if (store.user?.notificationPrefs) {
+    notifPrefs.value = {
+      weeklyDigest: store.user.notificationPrefs.weeklyDigest,
+      publishFailure: store.user.notificationPrefs.publishFailure
+    };
+  }
   const [tokRes, ordRes] = await Promise.all([
     apiRequest<{
       data: { token: string; totpEnabled: boolean; approvedMcpScopes: string[] };
@@ -497,16 +541,55 @@ async function confirmTotpEnable(): Promise<void> {
   }
 }
 
-async function disableTotp(): Promise<void> {
-  const res = await apiRequest<{ data: { totpEnabled: boolean } }>(
-    '/api/v2/settings/users/totp/tokens',
-    {
-      method: 'POST',
-      body: JSON.stringify({ disable: true })
-    }
-  );
-  totpEnabled.value = res.data.totpEnabled;
-  savedMsg.value = 'Two-factor authentication disabled.';
+function openDisableTotpModal(): void {
+  disableTotpCode.value = '';
+  disableTotpPassword.value = '';
+  errMsg.value = '';
+  disableTotpOpen.value = true;
+}
+
+async function confirmDisableTotp(): Promise<void> {
+  saving.value = true;
+  errMsg.value = '';
+  savedMsg.value = '';
+  try {
+    const res = await apiRequest<{ data: { totpEnabled: boolean } }>(
+      '/api/v2/settings/users/totp/tokens',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          disable: true,
+          code: disableTotpCode.value.trim() || undefined,
+          currentPassword: disableTotpPassword.value || undefined
+        })
+      }
+    );
+    totpEnabled.value = res.data.totpEnabled;
+    disableTotpOpen.value = false;
+    savedMsg.value = 'Two-factor authentication disabled.';
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : 'Unable to disable 2FA.';
+  } finally {
+    saving.value = false;
+  }
+}
+
+async function saveNotificationPrefs(): Promise<void> {
+  saving.value = true;
+  errMsg.value = '';
+  savedMsg.value = '';
+  try {
+    await apiRequest('/api/v2/settings/users/profile', {
+      method: 'PATCH',
+      body: JSON.stringify({ notificationPrefs: notifPrefs.value })
+    });
+    await store.bootstrap();
+    savedMsg.value = 'Notification preferences saved to your account.';
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : 'Unable to save preferences.';
+  } finally {
+    saving.value = false;
+  }
 }
 
 watch(() => route.path, (p) => {

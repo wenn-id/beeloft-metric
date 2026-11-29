@@ -1,3 +1,4 @@
+import { fetchWithTimeout, sanitizePublicHttpsUrl } from '../security/authGuard.js';
 import type { EdgeEnv } from '../types.js';
 
 export interface EmailSendParams {
@@ -26,7 +27,7 @@ export async function sendTransactionalEmail(
 
   if (env?.RESEND_API_KEY) {
     try {
-      const res = await fetch('https://api.resend.com/emails', {
+      const res = await fetchWithTimeout('https://api.resend.com/emails', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${env.RESEND_API_KEY}`,
@@ -65,7 +66,7 @@ export async function sendTransactionalEmail(
 
   if (env?.MAILCHANNELS_API_KEY) {
     try {
-      const res = await fetch('https://api.mailchannels.net/tx/v1/send', {
+      const res = await fetchWithTimeout('https://api.mailchannels.net/tx/v1/send', {
         method: 'POST',
         headers: {
           'X-Api-Key': env.MAILCHANNELS_API_KEY,
@@ -103,10 +104,18 @@ export async function sendTransactionalEmail(
     }
   }
 
-  const relay = params.customRelayUrl?.trim() || env?.SMTP_RELAY_URL?.trim();
-  if (relay && /^https?:\/\//i.test(relay)) {
+  const rawRelay = params.customRelayUrl?.trim() || env?.SMTP_RELAY_URL?.trim();
+  if (rawRelay) {
+    const safeRelay = sanitizePublicHttpsUrl(rawRelay);
+    if (!safeRelay) {
+      return {
+        delivered: false,
+        provider: 'webhook-relay',
+        detail: 'Blocked mail relay URL: only public https:// hostnames are allowed.'
+      };
+    }
     try {
-      const res = await fetch(relay, {
+      const res = await fetchWithTimeout(safeRelay, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -121,7 +130,7 @@ export async function sendTransactionalEmail(
         return {
           delivered: true,
           provider: 'webhook-relay',
-          detail: `Dispatched to mail relay (${relay})`
+          detail: `Dispatched to mail relay (${safeRelay})`
         };
       }
       return {

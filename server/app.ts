@@ -59,6 +59,22 @@ export async function buildApp(
   await app.register(cors, { origin: true, credentials: true });
   await app.register(cookie);
 
+  app.addHook('onSend', async (_req, reply, payload) => {
+    if (!reply.getHeader('x-content-type-options')) {
+      reply.header('X-Content-Type-Options', 'nosniff');
+    }
+    if (!reply.getHeader('referrer-policy')) {
+      reply.header('Referrer-Policy', 'strict-origin-when-cross-origin');
+    }
+    if (!reply.getHeader('permissions-policy')) {
+      reply.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    }
+    if (!reply.getHeader('x-frame-options')) {
+      reply.header('X-Frame-Options', 'SAMEORIGIN');
+    }
+    return payload;
+  });
+
   // Preserve raw JSON body string for Stripe / Meta HMAC webhook verification
   app.addContentTypeParser('application/json', { parseAs: 'string' }, (req, body, done) => {
     const raw = typeof body === 'string' ? body : body.toString('utf-8');

@@ -28,7 +28,7 @@ jobs:
       - name: Build production SPA bundle
         run: npm run build
 
-      - name: Deploy Worker & Assets to Cloudflare (when CLOUDFLARE_API_TOKEN secret is configured)
+      - name: Apply D1 Migrations & Deploy Worker to Cloudflare (when CLOUDFLARE_API_TOKEN secret is configured)
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -37,4 +37,8 @@ jobs:
             echo "::warning::Cloudflare deploy skipped because CLOUDFLARE_API_TOKEN is unset."
             exit 0
           fi
+          for mig in migrations/*.sql; do
+            echo "Applying D1 migration: $mig"
+            npx --yes wrangler d1 execute beeloft-metric-db --remote --file="$mig"
+          done
           npx --yes wrangler deploy --keep-vars
