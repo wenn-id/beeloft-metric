@@ -18,15 +18,17 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
-interface FieldParticle {
+type GlyphKind = 'crosshair' | 'ring' | 'chevron' | 'sparkline';
+
+interface GlyphParticle {
   nx: number;
   ny: number;
+  kind: GlyphKind;
   baseAngle: number;
   phase: number;
   driftSpeed: number;
   driftAmp: number;
-  size: number;
-  baseLen: number;
+  scale: number;
   depth: number;
   ringNoise: number;
   ox: number;
@@ -56,23 +58,21 @@ const prefersReduced = ref(false);
 const reducedMotion =
   typeof window !== 'undefined' ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
 
-// Angular spectrum stops mirroring antigravity.google magnetic field halo
+// Google-inspired telemetry spectrum stops for Data-Lens illumination
 const lightStops: Array<[number, number, number]> = [
   [66, 133, 244],  // Cobalt blue
-  [94, 106, 210],  // Indigo
-  [147, 83, 211],  // Violet
+  [52, 168, 83],   // Emerald
+  [245, 158, 11],  // Amber gold
   [234, 67, 53],   // Coral red
-  [245, 158, 11],  // Warm amber
-  [52, 168, 83]    // Emerald
+  [139, 92, 246]   // Vivid violet
 ];
 
 const darkStops: Array<[number, number, number]> = [
   [138, 180, 248],
-  [154, 165, 255],
-  [197, 138, 249],
-  [242, 139, 130],
+  [129, 201, 149],
   [253, 214, 99],
-  [129, 201, 149]
+  [242, 139, 130],
+  [197, 138, 249]
 ];
 
 function seeded(n: number): number {
@@ -98,29 +98,43 @@ function sampleSpectrum(
   ];
 }
 
-// Evenly distributed jittered grid across 100% of the viewport so particles feel crisp & airy with zero clumping
-const cols = props.variant === 'closing' ? 22 : 30;
-const rows = props.variant === 'closing' ? 12 : 20;
-const particles: FieldParticle[] = [];
+// Balanced telemetry glyph mix: crosshairs (+), hollow peak rings (o), chevrons (^), mini-sparklines
+const glyphDistribution: GlyphKind[] = [
+  'crosshair',
+  'ring',
+  'crosshair',
+  'chevron',
+  'sparkline',
+  'ring',
+  'crosshair',
+  'chevron',
+  'sparkline'
+];
+
+const cols = props.variant === 'closing' ? 14 : 19;
+const rows = props.variant === 'closing' ? 8 : 12;
+const particles: GlyphParticle[] = [];
+
 for (let r = 0; r < rows; r += 1) {
   for (let c = 0; c < cols; c += 1) {
     const idx = r * cols + c + 1;
-    const jx = (seeded(idx * 5 + 1) - 0.5) * 0.86;
-    const jy = (seeded(idx * 5 + 2) - 0.5) * 0.86;
-    const s3 = seeded(idx * 5 + 3);
-    const s4 = seeded(idx * 5 + 4);
-    const s5 = seeded(idx * 5 + 5);
+    const jx = (seeded(idx * 7 + 1) - 0.5) * 0.78;
+    const jy = (seeded(idx * 7 + 2) - 0.5) * 0.78;
+    const s3 = seeded(idx * 7 + 3);
+    const s4 = seeded(idx * 7 + 4);
+    const s5 = seeded(idx * 7 + 5);
+    const kind = glyphDistribution[Math.floor(s3 * glyphDistribution.length)];
     particles.push({
       nx: (c + 0.5 + jx) / cols,
       ny: (r + 0.5 + jy) / rows,
-      baseAngle: s3 * Math.PI * 2,
-      phase: s4 * Math.PI * 2,
-      driftSpeed: 0.45 + s5 * 0.65,
-      driftAmp: 5 + s3 * 9,
-      size: 1.05 + s4 * 1.15,
-      baseLen: 1.8 + s5 * 2.8,
-      depth: 0.5 + s3 * 0.75,
-      ringNoise: (s4 - 0.5) * 0.26,
+      kind,
+      baseAngle: (s4 - 0.5) * 0.7,
+      phase: s5 * Math.PI * 2,
+      driftSpeed: 0.35 + s4 * 0.5,
+      driftAmp: 4.5 + s3 * 7.5,
+      scale: 0.82 + s5 * 0.42,
+      depth: 0.55 + s3 * 0.65,
+      ringNoise: (s4 - 0.5) * 0.2,
       ox: 0,
       oy: 0,
       vx: 0,
@@ -139,7 +153,6 @@ let visible = true;
 let width = 0;
 let height = 0;
 
-// Smooth-lerped gravitational attractor: drifts gracefully on idle, springs smoothly toward cursor anywhere in hero
 let pointerActive = false;
 let targetX = 0;
 let targetY = 0;
@@ -193,26 +206,72 @@ function togglePause(): void {
   syncAnimation();
 }
 
+function drawGlyph(
+  c: CanvasRenderingContext2D,
+  kind: GlyphKind,
+  x: number,
+  y: number,
+  angle: number,
+  scale: number,
+  lineWidth: number,
+  strokeStyle: string
+): void {
+  c.save();
+  c.translate(x, y);
+  if (angle !== 0) c.rotate(angle);
+  c.strokeStyle = strokeStyle;
+  c.lineWidth = lineWidth;
+  c.lineCap = 'round';
+  c.lineJoin = 'round';
+  c.beginPath();
+
+  if (kind === 'crosshair') {
+    const arm = 4.6 * scale;
+    c.moveTo(-arm, 0);
+    c.lineTo(arm, 0);
+    c.moveTo(0, -arm);
+    c.lineTo(0, arm);
+  } else if (kind === 'ring') {
+    c.arc(0, 0, 3.8 * scale, 0, Math.PI * 2);
+  } else if (kind === 'chevron') {
+    const w = 4.1 * scale;
+    const h = 2.6 * scale;
+    c.moveTo(-w, h);
+    c.lineTo(0, -h);
+    c.lineTo(w, h);
+  } else {
+    // Crisp 4-point mini-sparkline trend glyph
+    const s = scale;
+    c.moveTo(-7.2 * s, 3.4 * s);
+    c.lineTo(-2.4 * s, -2.2 * s);
+    c.lineTo(1.8 * s, 1.4 * s);
+    c.lineTo(7.2 * s, -4.2 * s);
+  }
+
+  c.stroke();
+  c.restore();
+}
+
 function draw(now: number): void {
   if (!ctx || !width || !height) return;
 
   const still = prefersReduced.value || paused.value;
   const elapsed = still ? 2.2 : Math.max(0, (now - mountedAt) * 0.001);
-  // Smooth page-open radial liftoff bloom (0s -> 1.6s)
-  const bloomT = Math.min(1, elapsed / 1.6);
+  // Smooth page-open radial liftoff bloom (0s -> 1.5s)
+  const bloomT = Math.min(1, elapsed / 1.5);
   const bloom = 1 - Math.pow(1 - bloomT, 3);
-  const time = still ? 0.6 : elapsed;
+  const time = still ? 0.5 : elapsed;
   const scrollShift = props.scrollProgress || 0;
 
-  // Idle figure-8 gravitational orbit sitting across the right arc (just like antigravity.google)
+  // Idle inspection lens floats gently across the right/center-right arc
   const idleX =
     props.variant === 'closing'
-      ? width * (0.5 + Math.sin(time * 0.28) * 0.22)
-      : width * (0.74 + Math.cos(time * 0.32) * 0.14);
+      ? width * (0.5 + Math.sin(time * 0.25) * 0.2)
+      : width * (0.68 + Math.cos(time * 0.28) * 0.14);
   const idleY =
     props.variant === 'closing'
-      ? height * (0.52 + Math.cos(time * 0.24) * 0.14)
-      : height * (0.54 + Math.sin(time * 0.42) * 0.16) - scrollShift * 40;
+      ? height * (0.52 + Math.cos(time * 0.22) * 0.12)
+      : height * (0.52 + Math.sin(time * 0.36) * 0.14) - scrollShift * 40;
 
   const destX = pointerActive && !still ? targetX : idleX;
   const destY = pointerActive && !still ? targetY : idleY;
@@ -221,142 +280,161 @@ function draw(now: number): void {
     attractorX = destX;
     attractorY = destY;
   } else if (!still) {
-    // Silky weightless spring-lerp follow
-    const ease = pointerActive ? 0.075 : 0.028;
+    const ease = pointerActive ? 0.075 : 0.025;
     attractorX += (destX - attractorX) * ease;
     attractorY += (destY - attractorY) * ease;
   }
 
   const minDim = Math.min(width, height);
-  // Hollow magnetic ring radius that expands gently during page-open bloom & scroll liftoff
-  const ringRadius = minDim * (0.29 + scrollShift * 0.12) * (0.65 + bloom * 0.35);
-  const ringBand = minDim * 0.23;
-  const innerPocket = ringRadius * 0.42;
+  const lensRadius = minDim * (0.31 + scrollShift * 0.11) * (0.68 + bloom * 0.32);
+  const lensBand = minDim * 0.22;
+  const innerPocket = lensRadius * 0.44;
 
-  const pulse = still ? 0 : Math.max(0, 1 - (now - pulseAt) / 900);
-  const pulseRadius = (1 - pulse) * minDim * 0.48;
+  const pulse = still ? 0 : Math.max(0, 1 - (now - pulseAt) / 920);
+  const pulseRadius = (1 - pulse) * minDim * 0.5;
 
   const stops = props.dark ? darkStops : lightStops;
-  const baseRgb = props.dark ? [210, 218, 232] : [28, 32, 38];
+  const baseRgb = props.dark ? [174, 186, 206] : [102, 112, 128];
 
   ctx.clearRect(0, 0, width, height);
-  ctx.lineCap = 'round';
+
+  // Subtle translucent Data-Lens rim aura matching Option 3 inspection lens feel
+  const rimGrad = ctx.createRadialGradient(
+    attractorX,
+    attractorY,
+    Math.max(1, lensRadius - lensBand * 0.7),
+    attractorX,
+    attractorY,
+    lensRadius + lensBand * 0.7
+  );
+  const auraAlpha = (props.dark ? 0.12 : 0.075) * bloom;
+  rimGrad.addColorStop(0, 'rgba(66, 133, 244, 0)');
+  rimGrad.addColorStop(0.5, `rgba(66, 133, 244, ${auraAlpha.toFixed(3)})`);
+  rimGrad.addColorStop(1, 'rgba(66, 133, 244, 0)');
+  ctx.fillStyle = rimGrad;
+  ctx.beginPath();
+  ctx.arc(attractorX, attractorY, lensRadius + lensBand * 0.7, 0, Math.PI * 2);
+  ctx.fill();
 
   for (const p of particles) {
-    // Organic zero-gravity floating position
     const bx =
       p.nx * width +
       Math.sin(time * p.driftSpeed + p.phase) * p.driftAmp * p.depth;
     const by =
       p.ny * height +
       Math.cos(time * (p.driftSpeed * 0.85) + p.phase) * (p.driftAmp * 0.8) * p.depth -
-      scrollShift * 48 * p.depth;
+      scrollShift * 44 * p.depth;
 
     const dx = bx - attractorX;
     const dy = by - attractorY;
     const dist = Math.hypot(dx, dy);
     const dirAngle = Math.atan2(dy, dx);
 
-    // Organic wobble around the magnetic ring perimeter
     const organicRadius =
-      ringRadius * (1 + Math.sin(dirAngle * 3 + time * 0.9) * 0.09 + p.ringNoise);
+      lensRadius * (1 + Math.sin(dirAngle * 3 + time * 0.8) * 0.07 + p.ringNoise);
     const bandDist = Math.abs(dist - organicRadius);
-    const haloEnergy = Math.max(0, 1 - bandDist / ringBand);
+    const haloEnergy = Math.max(0, 1 - bandDist / lensBand);
     const smoothHalo = haloEnergy * haloEnergy * (3 - 2 * haloEnergy);
 
-    // Gentle weightless push away from the inner cursor core (creates clean breathing pocket)
+    // Click radar pulse briefly illuminates & nudges glyphs as the ring passes through them
+    let pulseBoost = 0;
+    if (pulse > 0.01) {
+      const rdx = bx - pulseX;
+      const rdy = by - pulseY;
+      const rdist = Math.hypot(rdx, rdy);
+      if (rdist > 1 && Math.abs(rdist - pulseRadius) < 46) {
+        const wave = (1 - Math.abs(rdist - pulseRadius) / 46) * pulse;
+        pulseBoost = wave;
+        p.vx += (rdx / rdist) * wave * 12;
+        p.vy += (rdy / rdist) * wave * 12;
+      }
+    }
+
     if (!still && dist > 1 && dist < organicRadius * 1.15) {
       const pushFactor =
-        dist < innerPocket
-          ? (1 - dist / innerPocket) * 28
-          : smoothHalo * 12;
+        dist < innerPocket ? (1 - dist / innerPocket) * 24 : smoothHalo * 10;
       const desiredOx = (dx / dist) * pushFactor * p.depth;
       const desiredOy = (dy / dist) * pushFactor * p.depth;
-      p.vx += (desiredOx - p.ox) * 0.12;
-      p.vy += (desiredOy - p.oy) * 0.12;
+      p.vx += (desiredOx - p.ox) * 0.11;
+      p.vy += (desiredOy - p.oy) * 0.11;
     } else if (!still) {
       p.vx += (0 - p.ox) * 0.08;
       p.vy += (0 - p.oy) * 0.08;
     }
 
-    // Click ripple impulse
-    if (pulse > 0.01) {
-      const rdx = bx - pulseX;
-      const rdy = by - pulseY;
-      const rdist = Math.hypot(rdx, rdy);
-      if (rdist > 1 && Math.abs(rdist - pulseRadius) < 42) {
-        const wave = (1 - Math.abs(rdist - pulseRadius) / 42) * pulse * 14;
-        p.vx += (rdx / rdist) * wave;
-        p.vy += (rdy / rdist) * wave;
-      }
-    }
-
-    p.vx *= 0.8;
-    p.vy *= 0.8;
+    p.vx *= 0.82;
+    p.vy *= 0.82;
     p.ox += p.vx;
     p.oy += p.vy;
 
     const fx = bx + p.ox;
     const fy = by + p.oy;
-    if (fx < -20 || fx > width + 20 || fy < -20 || fy > height + 20) continue;
+    if (fx < -24 || fx > width + 24 || fy < -24 || fy > height + 24) continue;
 
-    // Orient radially along magnetic field lines inside the halo, calm gentle tilt outside
-    const radialAngle = dirAngle + Math.sin(time * 0.7 + p.phase) * 0.18;
-    const idleAngle = p.baseAngle + Math.sin(time * 0.4 + p.phase) * 0.35;
-    // Shortest angular interpolation
-    let angleDiff = radialAngle - idleAngle;
-    while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
-    while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
-    const finalAngle = idleAngle + angleDiff * smoothHalo;
+    const lensStrength = Math.min(1, smoothHalo + pulseBoost * 0.75);
 
-    // Length & stroke weight grow crisply inside the magnetic halo ring
-    const len = (p.baseLen + smoothHalo * (6.5 + p.depth * 3.8)) * (0.7 + bloom * 0.3);
-    const strokeW = p.size + smoothHalo * 1.15;
+    // Keep centered hero headline & CTA pills ultra-clean & razor legible
+    let centerMask = 1;
+    if (props.variant === 'hero') {
+      const hdx = (fx - width * 0.5) / (width * 0.29);
+      const hdy = (fy - height * 0.47) / (height * 0.26);
+      const hDist = Math.hypot(hdx, hdy);
+      if (hDist < 1) {
+        centerMask = 0.08 + hDist * hDist * 0.92;
+      }
+    }
 
-    // Color transitions smoothly from crisp dark neutral specks to multi-spectrum Google palette inside the halo
-    const colorBlend = Math.min(1, smoothHalo * 1.25);
-    const specT = (dirAngle / (Math.PI * 2) + 0.62 + time * 0.03) % 1;
+    if (centerMask < 0.11) continue;
+
+    // Color transitions from subtle neutral charcoal into vivid Google telemetry spectrum inside the Data-Lens
+    const colorBlend = Math.min(1, lensStrength * 1.25);
+    const specT = (dirAngle / (Math.PI * 2) + 0.7 + time * 0.025) % 1;
     const specRgb = sampleSpectrum(specT, stops);
     const r = Math.round(baseRgb[0] + (specRgb[0] - baseRgb[0]) * colorBlend);
     const g = Math.round(baseRgb[1] + (specRgb[1] - baseRgb[1]) * colorBlend);
     const b = Math.round(baseRgb[2] + (specRgb[2] - baseRgb[2]) * colorBlend);
 
-    // Subtle soft clearance over the exact headline center so typography stays razor-sharp
-    let centerMask = 1;
-    if (props.variant === 'hero') {
-      const hdx = (fx - width * 0.5) / (width * 0.28);
-      const hdy = (fy - height * 0.47) / (height * 0.24);
-      const hDist = Math.hypot(hdx, hdy);
-      if (hDist < 1) {
-        centerMask = 0.22 + hDist * 0.78;
-      }
-    }
-
-    // Inner pocket softly fades specks immediately under the pointer tip
     const pocketFade =
-      dist < innerPocket ? 0.18 + (dist / innerPocket) * 0.82 : 1;
+      dist < innerPocket ? 0.25 + (dist / innerPocket) * 0.75 : 1;
 
-    const baseAlpha = 0.26 + p.depth * 0.26;
-    const haloAlpha = 0.55 + smoothHalo * 0.42;
+    const idleAlpha = 0.24 + p.depth * 0.18;
+    const activeAlpha = 0.55 + lensStrength * 0.43;
     const finalAlpha =
-      (baseAlpha + (haloAlpha - baseAlpha) * smoothHalo) *
+      (idleAlpha + (activeAlpha - idleAlpha) * lensStrength) *
       centerMask *
       pocketFade *
       bloom;
 
-    const half = len * 0.5;
-    const cos = Math.cos(finalAngle);
-    const sin = Math.sin(finalAngle);
+    // Subtle orientation shift: chevrons align radially along lens arc; crosshairs stay crisp upright; sparklines tilt gently
+    let glyphAngle = 0;
+    if (p.kind === 'chevron') {
+      glyphAngle = p.baseAngle + (dirAngle + Math.PI * 0.5 - p.baseAngle) * lensStrength;
+    } else if (p.kind === 'sparkline') {
+      glyphAngle = p.baseAngle * 0.5 + Math.sin(time * 0.5 + p.phase) * 0.18 + lensStrength * 0.22;
+    }
 
-    ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${Math.min(1, finalAlpha).toFixed(3)})`;
-    ctx.lineWidth = strokeW;
-    ctx.beginPath();
-    ctx.moveTo(fx - cos * half, fy - sin * half);
-    ctx.lineTo(fx + cos * half, fy + sin * half);
-    ctx.stroke();
+    const glyphScale = p.scale * (0.92 + lensStrength * 0.28) * (0.8 + bloom * 0.2);
+    const strokeW = (1.25 + lensStrength * 0.7) * (p.kind === 'ring' ? 1.15 : 1);
+
+    drawGlyph(
+      ctx,
+      p.kind,
+      fx,
+      fy,
+      glyphAngle,
+      glyphScale,
+      strokeW,
+      `rgba(${r}, ${g}, ${b}, ${Math.min(1, finalAlpha).toFixed(3)})`
+    );
   }
 
-  ctx.globalAlpha = 1;
+  if (pulse > 0.01) {
+    ctx.strokeStyle = `rgba(66, 133, 244, ${(pulse * 0.24).toFixed(3)})`;
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.arc(pulseX, pulseY, pulseRadius, 0, Math.PI * 2);
+    ctx.stroke();
+  }
 }
 
 function animate(now: number): void {
@@ -389,8 +467,8 @@ function resize(): void {
   element.height = Math.round(height * ratio);
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
   if (attractorX === 0 && attractorY === 0) {
-    attractorX = width * (props.variant === 'closing' ? 0.5 : 0.74);
-    attractorY = height * 0.54;
+    attractorX = width * (props.variant === 'closing' ? 0.5 : 0.68);
+    attractorY = height * 0.52;
   }
   draw(performance.now());
 }
