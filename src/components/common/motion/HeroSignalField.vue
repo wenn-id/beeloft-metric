@@ -1,14 +1,6 @@
 <template>
   <div class="bm-ag-field-wrap" :class="{ 'bm-ag-field-wrap--compact': variant === 'closing' }">
-    <canvas
-      ref="canvas"
-      class="bm-hero-signal-field"
-      aria-hidden="true"
-      @pointermove="movePointer"
-      @pointerdown="pressPointer"
-      @pointerleave="hovering = false"
-      @pointercancel="clearPointer"
-    />
+    <canvas ref="canvas" class="bm-hero-signal-field" aria-hidden="true" />
     <button
       v-if="showControls && !prefersReduced"
       type="button"
@@ -26,23 +18,21 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
-interface Particle {
+interface FieldParticle {
+  nx: number;
+  ny: number;
   baseAngle: number;
-  baseRadius: number;
-  radialSpread: number;
-  angularSpeed: number;
-  driftPhase: number;
-  colorIdx: number;
-  isAmbient: boolean;
-  ambientX: number;
-  ambientY: number;
+  phase: number;
+  driftSpeed: number;
+  driftAmp: number;
   size: number;
-  dashLen: number;
+  baseLen: number;
   depth: number;
-  vx: number;
-  vy: number;
+  ringNoise: number;
   ox: number;
   oy: number;
+  vx: number;
+  vy: number;
 }
 
 const props = withDefaults(
@@ -66,41 +56,78 @@ const prefersReduced = ref(false);
 const reducedMotion =
   typeof window !== 'undefined' ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
 
-const palettes = {
-  light: ['#4285f4', '#5e6ad2', '#ea4335', '#fbbc04', '#34a853', '#9b72cb'],
-  dark: ['#8ab4f8', '#9aa5ff', '#f28b82', '#fdd663', '#81c995', '#c58af9']
-};
+// Angular spectrum stops mirroring antigravity.google magnetic field halo
+const lightStops: Array<[number, number, number]> = [
+  [66, 133, 244],  // Cobalt blue
+  [94, 106, 210],  // Indigo
+  [147, 83, 211],  // Violet
+  [234, 67, 53],   // Coral red
+  [245, 158, 11],  // Warm amber
+  [52, 168, 83]    // Emerald
+];
 
-function seededRandom(index: number): number {
-  const x = Math.sin(index * 12.9898 + 78.233) * 43758.5453;
+const darkStops: Array<[number, number, number]> = [
+  [138, 180, 248],
+  [154, 165, 255],
+  [197, 138, 249],
+  [242, 139, 130],
+  [253, 214, 99],
+  [129, 201, 149]
+];
+
+function seeded(n: number): number {
+  const x = Math.sin(n * 127.1 + 311.7) * 43758.5453123;
   return x - Math.floor(x);
 }
 
-const count = props.variant === 'closing' ? 240 : 420;
-const particles: Particle[] = Array.from({ length: count }, (_, i) => {
-  const r1 = seededRandom(i * 3 + 1);
-  const r2 = seededRandom(i * 3 + 2);
-  const r3 = seededRandom(i * 3 + 3);
-  const isAmbient = i % 3 === 0;
-  return {
-    baseAngle: r1 * Math.PI * 2,
-    baseRadius: 0.2 + r2 * 0.54,
-    radialSpread: (r3 - 0.5) * 0.14,
-    angularSpeed: (0.045 + r3 * 0.065) * (i % 7 === 0 ? -1 : 1),
-    driftPhase: r2 * Math.PI * 2,
-    colorIdx: Math.floor(r1 * palettes.light.length),
-    isAmbient,
-    ambientX: r1,
-    ambientY: r2,
-    size: isAmbient ? 0.9 + r3 * 1.15 : 1.35 + r3 * 2.1,
-    dashLen: isAmbient ? 1.4 + r3 * 2.4 : 4.5 + r3 * 8.5,
-    depth: 0.45 + r3 * 0.85,
-    vx: 0,
-    vy: 0,
-    ox: 0,
-    oy: 0
-  };
-});
+function sampleSpectrum(
+  t: number,
+  stops: Array<[number, number, number]>
+): [number, number, number] {
+  const wrapped = ((t % 1) + 1) % 1;
+  const scaled = wrapped * stops.length;
+  const i0 = Math.floor(scaled) % stops.length;
+  const i1 = (i0 + 1) % stops.length;
+  const frac = scaled - Math.floor(scaled);
+  const c0 = stops[i0];
+  const c1 = stops[i1];
+  return [
+    Math.round(c0[0] + (c1[0] - c0[0]) * frac),
+    Math.round(c0[1] + (c1[1] - c0[1]) * frac),
+    Math.round(c0[2] + (c1[2] - c0[2]) * frac)
+  ];
+}
+
+// Evenly distributed jittered grid across 100% of the viewport so particles feel crisp & airy with zero clumping
+const cols = props.variant === 'closing' ? 22 : 30;
+const rows = props.variant === 'closing' ? 12 : 20;
+const particles: FieldParticle[] = [];
+for (let r = 0; r < rows; r += 1) {
+  for (let c = 0; c < cols; c += 1) {
+    const idx = r * cols + c + 1;
+    const jx = (seeded(idx * 5 + 1) - 0.5) * 0.86;
+    const jy = (seeded(idx * 5 + 2) - 0.5) * 0.86;
+    const s3 = seeded(idx * 5 + 3);
+    const s4 = seeded(idx * 5 + 4);
+    const s5 = seeded(idx * 5 + 5);
+    particles.push({
+      nx: (c + 0.5 + jx) / cols,
+      ny: (r + 0.5 + jy) / rows,
+      baseAngle: s3 * Math.PI * 2,
+      phase: s4 * Math.PI * 2,
+      driftSpeed: 0.45 + s5 * 0.65,
+      driftAmp: 5 + s3 * 9,
+      size: 1.05 + s4 * 1.15,
+      baseLen: 1.8 + s5 * 2.8,
+      depth: 0.5 + s3 * 0.75,
+      ringNoise: (s4 - 0.5) * 0.26,
+      ox: 0,
+      oy: 0,
+      vx: 0,
+      vy: 0
+    });
+  }
+}
 
 let ctx: CanvasRenderingContext2D | null = null;
 let resizeObserver: ResizeObserver | undefined;
@@ -111,34 +138,54 @@ let mountedAt = 0;
 let visible = true;
 let width = 0;
 let height = 0;
-let pointerX = 0;
-let pointerY = 0;
-let hovering = false;
+
+// Smooth-lerped gravitational attractor: drifts gracefully on idle, springs smoothly toward cursor anywhere in hero
+let pointerActive = false;
+let targetX = 0;
+let targetY = 0;
+let attractorX = 0;
+let attractorY = 0;
 let pulseAt = -Infinity;
-let influence = 0;
+let pulseX = 0;
+let pulseY = 0;
 
-function setPointer(event: PointerEvent): void {
-  const bounds = canvas.value?.getBoundingClientRect();
-  if (!bounds) return;
-  pointerX = event.clientX - bounds.left;
-  pointerY = event.clientY - bounds.top;
-}
-
-function movePointer(event: PointerEvent): void {
+function onWindowPointerMove(event: PointerEvent): void {
   if (prefersReduced.value || paused.value || event.pointerType === 'touch') return;
-  setPointer(event);
-  hovering = true;
+  const el = canvas.value;
+  if (!el) return;
+  const rect = el.getBoundingClientRect();
+  if (
+    event.clientX >= rect.left &&
+    event.clientX <= rect.right &&
+    event.clientY >= rect.top &&
+    event.clientY <= rect.bottom
+  ) {
+    targetX = event.clientX - rect.left;
+    targetY = event.clientY - rect.top;
+    pointerActive = true;
+  } else {
+    pointerActive = false;
+  }
 }
 
-function pressPointer(event: PointerEvent): void {
+function onWindowPointerDown(event: PointerEvent): void {
   if (prefersReduced.value || paused.value) return;
-  setPointer(event);
-  pulseAt = performance.now();
-}
-
-function clearPointer(): void {
-  hovering = false;
-  pulseAt = -Infinity;
+  const el = canvas.value;
+  if (!el) return;
+  const rect = el.getBoundingClientRect();
+  if (
+    event.clientX >= rect.left &&
+    event.clientX <= rect.right &&
+    event.clientY >= rect.top &&
+    event.clientY <= rect.bottom
+  ) {
+    pulseX = event.clientX - rect.left;
+    pulseY = event.clientY - rect.top;
+    targetX = pulseX;
+    targetY = pulseY;
+    pointerActive = true;
+    pulseAt = performance.now();
+  }
 }
 
 function togglePause(): void {
@@ -150,102 +197,162 @@ function draw(now: number): void {
   if (!ctx || !width || !height) return;
 
   const still = prefersReduced.value || paused.value;
-  const elapsed = still ? 1.2 : Math.max(0, (now - mountedAt) * 0.001);
-  // Smooth liftoff radial bloom during the first 1.1s on page entrance
-  const bloomT = Math.min(1, elapsed / 1.1);
+  const elapsed = still ? 2.2 : Math.max(0, (now - mountedAt) * 0.001);
+  // Smooth page-open radial liftoff bloom (0s -> 1.6s)
+  const bloomT = Math.min(1, elapsed / 1.6);
   const bloom = 1 - Math.pow(1 - bloomT, 3);
-  const time = still ? 0.4 : elapsed;
-
-  const pulse = still ? 0 : Math.max(0, 1 - (now - pulseAt) / 900);
-  influence += ((hovering && !still ? 1 : 0) - influence) * 0.14;
-  const force = Math.max(influence, pulse);
-  const interactRadius = Math.min(width * 0.24, 210);
-
-  const palette = props.dark ? palettes.dark : palettes.light;
-  const ambientColor = props.dark ? 'rgba(198, 208, 224, 0.34)' : 'rgba(130, 140, 156, 0.34)';
-  const minDim = Math.min(width, height);
+  const time = still ? 0.6 : elapsed;
   const scrollShift = props.scrollProgress || 0;
 
-  // Sweep focus sits toward the right-center matching antigravity.google hero framing
-  const centerX = props.variant === 'closing' ? width * 0.5 : width * 0.72;
-  const centerY =
-    (props.variant === 'closing' ? height * 0.52 : height * 0.56) - scrollShift * 56;
-  const ringScale = minDim * (0.72 + scrollShift * 0.22) * (0.86 + bloom * 0.14);
+  // Idle figure-8 gravitational orbit sitting across the right arc (just like antigravity.google)
+  const idleX =
+    props.variant === 'closing'
+      ? width * (0.5 + Math.sin(time * 0.28) * 0.22)
+      : width * (0.74 + Math.cos(time * 0.32) * 0.14);
+  const idleY =
+    props.variant === 'closing'
+      ? height * (0.52 + Math.cos(time * 0.24) * 0.14)
+      : height * (0.54 + Math.sin(time * 0.42) * 0.16) - scrollShift * 40;
+
+  const destX = pointerActive && !still ? targetX : idleX;
+  const destY = pointerActive && !still ? targetY : idleY;
+
+  if (attractorX === 0 && attractorY === 0) {
+    attractorX = destX;
+    attractorY = destY;
+  } else if (!still) {
+    // Silky weightless spring-lerp follow
+    const ease = pointerActive ? 0.075 : 0.028;
+    attractorX += (destX - attractorX) * ease;
+    attractorY += (destY - attractorY) * ease;
+  }
+
+  const minDim = Math.min(width, height);
+  // Hollow magnetic ring radius that expands gently during page-open bloom & scroll liftoff
+  const ringRadius = minDim * (0.29 + scrollShift * 0.12) * (0.65 + bloom * 0.35);
+  const ringBand = minDim * 0.23;
+  const innerPocket = ringRadius * 0.42;
+
+  const pulse = still ? 0 : Math.max(0, 1 - (now - pulseAt) / 900);
+  const pulseRadius = (1 - pulse) * minDim * 0.48;
+
+  const stops = props.dark ? darkStops : lightStops;
+  const baseRgb = props.dark ? [210, 218, 232] : [28, 32, 38];
 
   ctx.clearRect(0, 0, width, height);
   ctx.lineCap = 'round';
 
   for (const p of particles) {
-    let x: number;
-    let y: number;
-    let angle: number;
-    let alpha: number;
+    // Organic zero-gravity floating position
+    const bx =
+      p.nx * width +
+      Math.sin(time * p.driftSpeed + p.phase) * p.driftAmp * p.depth;
+    const by =
+      p.ny * height +
+      Math.cos(time * (p.driftSpeed * 0.85) + p.phase) * (p.driftAmp * 0.8) * p.depth -
+      scrollShift * 48 * p.depth;
 
-    if (p.isAmbient) {
-      x = p.ambientX * width + Math.sin(time * 0.35 + p.driftPhase) * 14 * p.depth;
-      y =
-        p.ambientY * height +
-        Math.cos(time * 0.28 + p.driftPhase) * 10 * p.depth -
-        scrollShift * 36 * p.depth;
-      angle = p.baseAngle + time * 0.12;
-      alpha = (0.18 + p.depth * 0.28) * bloom;
-    } else {
-      const a = p.baseAngle + time * p.angularSpeed;
-      const radialWave = Math.sin(time * 0.65 + p.driftPhase) * 0.035;
-      const rx = (p.baseRadius + p.radialSpread + radialWave) * ringScale * 1.18;
-      const ry = (p.baseRadius + p.radialSpread - radialWave) * ringScale * 0.96;
-      x = centerX + Math.cos(a) * rx;
-      y = centerY + Math.sin(a) * ry;
-      // Tangent directional orientation so dashes sweep gracefully along orbital vectors
-      angle = Math.atan2(Math.cos(a) * ry, -Math.sin(a) * rx);
+    const dx = bx - attractorX;
+    const dy = by - attractorY;
+    const dist = Math.hypot(dx, dy);
+    const dirAngle = Math.atan2(dy, dx);
 
-      // Keep center headline zone crisp and legible while letting right sweep shine vividly
-      const centerDist = Math.hypot((x - width * 0.5) / (width * 0.32), (y - height * 0.48) / (height * 0.3));
-      const headlineClearance =
-        props.variant === 'hero' ? Math.min(1, Math.max(0.14, (centerDist - 0.55) / 0.75)) : 0.75;
-      alpha = (0.38 + p.depth * 0.56) * headlineClearance * bloom;
+    // Organic wobble around the magnetic ring perimeter
+    const organicRadius =
+      ringRadius * (1 + Math.sin(dirAngle * 3 + time * 0.9) * 0.09 + p.ringNoise);
+    const bandDist = Math.abs(dist - organicRadius);
+    const haloEnergy = Math.max(0, 1 - bandDist / ringBand);
+    const smoothHalo = haloEnergy * haloEnergy * (3 - 2 * haloEnergy);
+
+    // Gentle weightless push away from the inner cursor core (creates clean breathing pocket)
+    if (!still && dist > 1 && dist < organicRadius * 1.15) {
+      const pushFactor =
+        dist < innerPocket
+          ? (1 - dist / innerPocket) * 28
+          : smoothHalo * 12;
+      const desiredOx = (dx / dist) * pushFactor * p.depth;
+      const desiredOy = (dy / dist) * pushFactor * p.depth;
+      p.vx += (desiredOx - p.ox) * 0.12;
+      p.vy += (desiredOy - p.oy) * 0.12;
+    } else if (!still) {
+      p.vx += (0 - p.ox) * 0.08;
+      p.vy += (0 - p.oy) * 0.08;
     }
 
-    if (force > 0.01) {
-      const dx = x + p.ox - pointerX;
-      const dy = y + p.oy - pointerY;
-      const dist = Math.hypot(dx, dy);
-      if (dist > 0.1 && dist < interactRadius) {
-        const push = Math.pow(1 - dist / interactRadius, 2) * force * 34 * p.depth;
-        p.vx += (dx / dist) * push * 0.18;
-        p.vy += (dy / dist) * push * 0.18;
+    // Click ripple impulse
+    if (pulse > 0.01) {
+      const rdx = bx - pulseX;
+      const rdy = by - pulseY;
+      const rdist = Math.hypot(rdx, rdy);
+      if (rdist > 1 && Math.abs(rdist - pulseRadius) < 42) {
+        const wave = (1 - Math.abs(rdist - pulseRadius) / 42) * pulse * 14;
+        p.vx += (rdx / rdist) * wave;
+        p.vy += (rdy / rdist) * wave;
       }
     }
 
-    p.vx *= 0.84;
-    p.vy *= 0.84;
-    p.ox = (p.ox + p.vx) * 0.9;
-    p.oy = (p.oy + p.vy) * 0.9;
+    p.vx *= 0.8;
+    p.vy *= 0.8;
+    p.ox += p.vx;
+    p.oy += p.vy;
 
-    const fx = x + p.ox;
-    const fy = y + p.oy;
-    if (fx < -24 || fx > width + 24 || fy < -24 || fy > height + 24) continue;
+    const fx = bx + p.ox;
+    const fy = by + p.oy;
+    if (fx < -20 || fx > width + 20 || fy < -20 || fy > height + 20) continue;
 
-    const len = p.dashLen * (0.75 + p.depth * 0.45);
+    // Orient radially along magnetic field lines inside the halo, calm gentle tilt outside
+    const radialAngle = dirAngle + Math.sin(time * 0.7 + p.phase) * 0.18;
+    const idleAngle = p.baseAngle + Math.sin(time * 0.4 + p.phase) * 0.35;
+    // Shortest angular interpolation
+    let angleDiff = radialAngle - idleAngle;
+    while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
+    while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
+    const finalAngle = idleAngle + angleDiff * smoothHalo;
+
+    // Length & stroke weight grow crisply inside the magnetic halo ring
+    const len = (p.baseLen + smoothHalo * (6.5 + p.depth * 3.8)) * (0.7 + bloom * 0.3);
+    const strokeW = p.size + smoothHalo * 1.15;
+
+    // Color transitions smoothly from crisp dark neutral specks to multi-spectrum Google palette inside the halo
+    const colorBlend = Math.min(1, smoothHalo * 1.25);
+    const specT = (dirAngle / (Math.PI * 2) + 0.62 + time * 0.03) % 1;
+    const specRgb = sampleSpectrum(specT, stops);
+    const r = Math.round(baseRgb[0] + (specRgb[0] - baseRgb[0]) * colorBlend);
+    const g = Math.round(baseRgb[1] + (specRgb[1] - baseRgb[1]) * colorBlend);
+    const b = Math.round(baseRgb[2] + (specRgb[2] - baseRgb[2]) * colorBlend);
+
+    // Subtle soft clearance over the exact headline center so typography stays razor-sharp
+    let centerMask = 1;
+    if (props.variant === 'hero') {
+      const hdx = (fx - width * 0.5) / (width * 0.28);
+      const hdy = (fy - height * 0.47) / (height * 0.24);
+      const hDist = Math.hypot(hdx, hdy);
+      if (hDist < 1) {
+        centerMask = 0.22 + hDist * 0.78;
+      }
+    }
+
+    // Inner pocket softly fades specks immediately under the pointer tip
+    const pocketFade =
+      dist < innerPocket ? 0.18 + (dist / innerPocket) * 0.82 : 1;
+
+    const baseAlpha = 0.26 + p.depth * 0.26;
+    const haloAlpha = 0.55 + smoothHalo * 0.42;
+    const finalAlpha =
+      (baseAlpha + (haloAlpha - baseAlpha) * smoothHalo) *
+      centerMask *
+      pocketFade *
+      bloom;
+
     const half = len * 0.5;
-    const cos = Math.cos(angle);
-    const sin = Math.sin(angle);
+    const cos = Math.cos(finalAngle);
+    const sin = Math.sin(finalAngle);
 
-    ctx.strokeStyle = p.isAmbient ? ambientColor : palette[p.colorIdx];
-    ctx.globalAlpha = Math.min(1, alpha);
-    ctx.lineWidth = p.size;
+    ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${Math.min(1, finalAlpha).toFixed(3)})`;
+    ctx.lineWidth = strokeW;
     ctx.beginPath();
     ctx.moveTo(fx - cos * half, fy - sin * half);
     ctx.lineTo(fx + cos * half, fy + sin * half);
-    ctx.stroke();
-  }
-
-  if (pulse > 0) {
-    ctx.strokeStyle = palette[0];
-    ctx.globalAlpha = pulse * 0.22;
-    ctx.lineWidth = 1.25;
-    ctx.beginPath();
-    ctx.arc(pointerX, pointerY, (1 - pulse) * interactRadius * 1.1, 0, Math.PI * 2);
     ctx.stroke();
   }
 
@@ -253,7 +360,7 @@ function draw(now: number): void {
 }
 
 function animate(now: number): void {
-  if (now - lastDraw >= 1000 / 48) {
+  if (now - lastDraw >= 1000 / 60) {
     draw(now);
     lastDraw = now;
   }
@@ -263,7 +370,9 @@ function animate(now: number): void {
 function syncAnimation(): void {
   cancelAnimationFrame(frame);
   prefersReduced.value = Boolean(reducedMotion?.matches);
-  if (!visible || prefersReduced.value || paused.value) clearPointer();
+  if (!visible || prefersReduced.value || paused.value) {
+    pointerActive = false;
+  }
   draw(performance.now());
   if (visible && !prefersReduced.value && !paused.value) {
     frame = requestAnimationFrame(animate);
@@ -279,6 +388,10 @@ function resize(): void {
   element.width = Math.round(width * ratio);
   element.height = Math.round(height * ratio);
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  if (attractorX === 0 && attractorY === 0) {
+    attractorX = width * (props.variant === 'closing' ? 0.5 : 0.74);
+    attractorY = height * 0.54;
+  }
   draw(performance.now());
 }
 
@@ -294,6 +407,9 @@ onMounted(() => {
   if (!element || !ctx) return;
   prefersReduced.value = Boolean(reducedMotion?.matches);
   resize();
+
+  window.addEventListener('pointermove', onWindowPointerMove, { passive: true });
+  window.addEventListener('pointerdown', onWindowPointerDown, { passive: true });
 
   if (typeof ResizeObserver !== 'undefined') {
     resizeObserver = new ResizeObserver(resize);
@@ -312,6 +428,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   cancelAnimationFrame(frame);
+  window.removeEventListener('pointermove', onWindowPointerMove);
+  window.removeEventListener('pointerdown', onWindowPointerDown);
   resizeObserver?.disconnect();
   visibilityObserver?.disconnect();
   reducedMotion?.removeEventListener('change', syncAnimation);
@@ -323,6 +441,7 @@ onBeforeUnmount(() => {
   position: absolute;
   inset: 0;
   overflow: hidden;
+  pointer-events: none;
 }
 
 .bm-hero-signal-field {
@@ -338,6 +457,7 @@ onBeforeUnmount(() => {
   right: clamp(16px, 2.5vw, 32px);
   bottom: clamp(16px, 2.5vw, 28px);
   z-index: 4;
+  pointer-events: auto;
   display: inline-flex;
   align-items: center;
   gap: 8px;

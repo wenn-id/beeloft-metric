@@ -4,12 +4,12 @@
     <BrandHeaderPublic :show-announcement="true" />
 
     <main id="landing-main" tabindex="-1">
-      <!-- 1. Centered Weightless Liftoff Hero (Antigravity Signature) -->
+      <!-- 1. Centered Weightless Hero (Typewriter Entrance -> Lockup & Pill CTAs Bloom) -->
       <section ref="heroSection" class="bm-ag-hero" aria-labelledby="landing-title">
         <HeroSignalField :dark="store.theme === 'dark'" :scroll-progress="heroScroll" variant="hero" />
 
         <div class="bm-ag-hero__content" :style="heroLiftStyle">
-          <div class="bm-ag-hero__lockup bm-enter-1">
+          <div class="bm-ag-hero__lockup" :class="{ 'bm-is-visible': heroTyped }">
             <svg width="26" height="26" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <defs>
                 <linearGradient id="bm-hero-prism" x1="3" y1="20" x2="21" y2="4" gradientUnits="userSpaceOnUse">
@@ -27,15 +27,16 @@
           </div>
 
           <h1 id="landing-title" class="bm-ag-hero__title">
-            <span class="bm-line-mask"><span class="bm-line-inner bm-enter-2">Experience clarity across</span></span>
-            <span class="bm-line-mask"><span class="bm-line-inner bm-enter-3">every brand you publish</span></span>
+            <TypewriterText
+              :lines="['Experience clarity across', 'every brand you publish']"
+              trigger="mount"
+              :char-delay-ms="26"
+              :start-delay-ms="60"
+              @complete="heroTyped = true"
+            />
           </h1>
 
-          <p class="bm-ag-hero__sub bm-enter-4">
-            Real-time social analytics, multi-brand scheduling, and 3D visitor tracking on Cloudflare Edge.
-          </p>
-
-          <div class="bm-ag-hero__actions bm-enter-5">
+          <div class="bm-ag-hero__actions" :class="{ 'bm-is-visible': heroTyped }">
             <a href="#showcase" class="bm-public-button">
               Try live demo
             </a>
@@ -52,15 +53,16 @@
         <a
           href="#showcase"
           class="bm-scroll-cue"
-          :style="{ opacity: Math.max(0, 1 - heroScroll * 3.2) }"
+          :class="{ 'bm-is-visible': heroTyped }"
+          :style="{ opacity: heroTyped ? Math.max(0, 1 - heroScroll * 3.2) : 0 }"
         >
           <span>Scroll to explore</span>
           <span aria-hidden="true">↓</span>
         </a>
       </section>
 
-      <!-- 2. Scroll-Scrubbed Obsidian Live Product Stage -->
-      <section id="showcase" ref="showcaseSection" class="bm-ag-container bm-ag-stage-section" aria-label="Interactive product stage">
+      <!-- 2. Full-Width Scroll-Scrubbed Obsidian Product Stage -->
+      <section id="showcase" ref="showcaseSection" class="bm-ag-stage-wrap" aria-label="Interactive product stage">
         <div class="bm-ag-stage" :style="stageStyle">
           <div class="bm-ag-stage__bar">
             <div class="bm-ag-stage__brand">
@@ -102,7 +104,7 @@
           </div>
 
           <div class="bm-ag-stage__body">
-            <!-- Stage Tab 1: Interactive Analytics Demo -->
+            <!-- Tab 1: Interactive Analytics Demo -->
             <section
               v-if="stageTab === 'analytics'"
               id="analytics-demo"
@@ -141,7 +143,7 @@
               <InteractiveMetricChart :key="demoDays" :series="demoSeries" />
             </section>
 
-            <!-- Stage Tab 2: Live Workers AI Caption Composer -->
+            <!-- Tab 2: Live Workers AI Caption Composer -->
             <section v-else-if="stageTab === 'ai'" class="bm-stage-pane" aria-label="Live caption composer">
               <div class="bm-stage-pane__head">
                 <div>
@@ -180,7 +182,7 @@
               <div v-if="aiResult" class="bm-stage-output" role="status">{{ aiResult }}</div>
             </section>
 
-            <!-- Stage Tab 3: Live First-Party Web Tracker -->
+            <!-- Tab 3: Live First-Party Web Tracker -->
             <section v-else class="bm-stage-pane" aria-label="Live web attribution tracker">
               <div class="bm-stage-pane__head">
                 <div>
@@ -193,7 +195,7 @@
               </div>
 
               <p class="bm-stage-desc">
-                Your current browser session is captured directly via <code>/tracker.js</code> and persisted in Cloudflare D1.
+                Your current browser session is captured directly via <code>/tracker.js</code> and stored in Cloudflare D1.
               </p>
 
               <dl class="bm-stage-telemetry">
@@ -222,107 +224,184 @@
         </div>
       </section>
 
-      <!-- 3. Sticky Split Narrative Chapters (Antigravity Scroll Storytelling) -->
-      <section id="capabilities" class="bm-ag-container bm-ag-sticky-section" aria-labelledby="cap-heading">
-        <div class="bm-ag-sticky-rail">
-          <p class="bm-ag-eyebrow">Platform architecture</p>
-          <h2 id="cap-heading">From live signal to scheduled post.</h2>
-          <p class="bm-ag-sticky-sub">
-            Every workflow lives in one isolated multi-brand workspace with zero spreadsheet copy-pasting.
-          </p>
-
-          <ol class="bm-chapter-nav" aria-label="Platform capabilities">
-            <li v-for="(chapter, idx) in chapters" :key="chapter.id">
-              <button
-                type="button"
-                class="bm-chapter-btn"
-                :class="{ 'bm-chapter-btn--active': activeChapter === idx }"
-                @click="scrollToChapter(chapter.id)"
-              >
-                <span class="bm-chapter-num tabular-nums">0{{ idx + 1 }}</span>
-                <span>{{ chapter.shortTitle }}</span>
-              </button>
-            </li>
-          </ol>
-        </div>
-
-        <div class="bm-ag-chapters">
-          <article
-            v-for="(chapter, idx) in chapters"
-            :id="chapter.id"
-            :key="chapter.id"
-            :data-chapter-index="idx"
-            data-scroll-reveal
-            class="bm-chapter-card"
-            :class="{ 'bm-chapter-card--active': activeChapter === idx }"
-          >
-            <div class="bm-chapter-card__meta">
-              <span class="bm-chapter-index tabular-nums">0{{ idx + 1 }}</span>
-              <span class="bm-chapter-tag">{{ chapter.tag }}</span>
-            </div>
-            <h3>{{ chapter.title }}</h3>
-            <p class="bm-chapter-body">{{ chapter.description }}</p>
-
-            <ul class="bm-chapter-list">
-              <li v-for="point in chapter.points" :key="point">{{ point }}</li>
-            </ul>
-
-            <router-link :to="workspaceLink(chapter.to)" class="bm-chapter-link">
-              <span>{{ chapter.cta }}</span>
-              <span aria-hidden="true">↗</span>
-            </router-link>
-          </article>
+      <!-- 3. Undulating Floating Icon Wave + Scroll-Triggered Typewriter Statement -->
+      <section class="bm-ag-wave-section" aria-labelledby="platform-statement">
+        <FloatingIconWave />
+        <div class="bm-ag-container bm-statement-wrap">
+          <h2 id="platform-statement" class="bm-statement-text">
+            <TypewriterText
+              :lines="[
+                'BeeloftMetric is our real-time analytics and',
+                'publishing platform, letting teams manage',
+                'every brand from one Cloudflare Edge workspace.'
+              ]"
+              trigger="scroll"
+              :char-delay-ms="18"
+              :start-delay-ms="60"
+            />
+          </h2>
         </div>
       </section>
 
-      <!-- 4. Asymmetric Use Cases Band -->
-      <section id="use-cases" class="bm-ag-container bm-ag-usecases" aria-labelledby="usecases-heading">
-        <div class="bm-ag-section-head" data-scroll-reveal>
-          <p class="bm-ag-eyebrow">Built for real teams</p>
-          <h2 id="usecases-heading">One workspace across every workflow.</h2>
-        </div>
-
-        <div class="bm-usecase-row">
-          <article class="bm-usecase-card bm-usecase-card--lead" data-scroll-reveal>
-            <span class="bm-usecase-kicker">Agencies &amp; Studios</span>
-            <h3>Manage every client brand in isolated workspaces.</h3>
+      <!-- 4. Open-Canvas Split Feature Rows (Antigravity Product Surfaces) -->
+      <section id="capabilities" class="bm-ag-container bm-ag-surfaces" aria-label="Product surfaces">
+        <!-- Row 1: Analytics & 3D Telemetry (Light Atmospheric Frame) -->
+        <article class="bm-surface-row" data-scroll-reveal>
+          <div class="bm-surface-copy">
+            <h3>BeeloftMetric Analytics</h3>
             <p>
-              Switch brands with Ctrl+K, assign team approval tasks, share public Reporting Studio decks, and export white-label PDF 1.4 or CSV summaries in one click.
+              Compare impressions, reach, followers, and paid ROAS across 15 channels. Inspect active website visitors on a live 3D globe backed by Cloudflare country headers.
             </p>
-            <router-link :to="workspaceLink('/reporting')" class="bm-usecase-link">
-              Explore Reporting &amp; Studio ↗
+            <router-link :to="workspaceLink('/evolution/web/real-time')" class="bm-surface-link">
+              Open Real-Time Analytics <span aria-hidden="true">↗</span>
             </router-link>
-          </article>
-
-          <article class="bm-usecase-card" data-scroll-reveal>
-            <span class="bm-usecase-kicker">Creators &amp; Founders</span>
-            <h3>Turn bio clicks into measurable growth.</h3>
-            <p>
-              Publish custom SmartLinks at <code>/bio/:slug</code>, monitor every outbound tap, and reply to comments automatically with Comment-to-DM flows.
-            </p>
-            <router-link :to="workspaceLink('/smartlink')" class="bm-usecase-link">
-              Open SmartLinks Studio ↗
-            </router-link>
-          </article>
-        </div>
-
-        <article class="bm-usecase-wide" data-scroll-reveal>
-          <div>
-            <span class="bm-usecase-kicker">Paid Media &amp; Growth Operators</span>
-            <h3>Compare ad ROAS next to organic reach and live site visits.</h3>
           </div>
-          <div class="bm-usecase-wide__right">
+          <div class="bm-surface-frame bm-surface-frame--mist">
+            <div class="bm-preview-card">
+              <div class="bm-preview-card__top">
+                <span class="bm-preview-pill">tracker.js · Live 5s</span>
+                <span class="bm-preview-meta">{{ readiness || 'Cloudflare D1 Edge' }}</span>
+              </div>
+              <div class="bm-preview-rows">
+                <div class="bm-preview-item">
+                  <strong>First-party attribution</strong>
+                  <span>Captures pageviews, UTMs, referrers, and country codes without third-party cookies.</span>
+                </div>
+                <div class="bm-preview-item">
+                  <strong>Competitor benchmark &amp; hashtags</strong>
+                  <span>Compare public profile cadence alongside your brand trend series.</span>
+                </div>
+                <div class="bm-preview-item">
+                  <strong>RFC 4180 CSV exports</strong>
+                  <span>Download clean daily breakdowns for any 7, 14, or 30 day window.</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Row 2: Planner, Cron & Comment-to-DM (Dark Obsidian Surface) -->
+        <article class="bm-surface-row" data-scroll-reveal>
+          <div class="bm-surface-copy">
+            <h3>BeeloftMetric Planner</h3>
             <p>
-              Connect Meta Ads, Google Ads, and TikTok Ads alongside your first-party <code>tracker.js</code> web events to evaluate real campaign return in one view.
+              Schedule campaigns across networks from one calendar, automate evergreen queues with AutoLists, and answer comments instantly via signed Comment-to-DM webhooks.
             </p>
-            <router-link :to="workspaceLink('/advertising/campaigns')" class="bm-usecase-link">
-              Open Advertising Suite ↗
+            <router-link :to="workspaceLink('/planner')" class="bm-surface-link">
+              Open Planning Calendar <span aria-hidden="true">↗</span>
             </router-link>
+          </div>
+          <div class="bm-surface-frame bm-surface-frame--obsidian">
+            <div class="bm-obsidian-grid">
+              <div class="bm-obsidian-pane">
+                <span class="bm-stage-kicker">Cloudflare Cron · */5 * * * *</span>
+                <h4>Automated Publishing Queue</h4>
+                <ul>
+                  <li>OAuth2 auto-refresh for Google/YouTube, X, and TikTok tokens</li>
+                  <li>Single-tenant workspace isolation on manual trigger</li>
+                  <li>Workers AI caption drafting with brand voice &amp; banned words</li>
+                </ul>
+              </div>
+              <div class="bm-obsidian-pane">
+                <span class="bm-stage-kicker">HMAC-SHA256 Webhooks</span>
+                <h4>Comment-to-DM Automation</h4>
+                <ul>
+                  <li>Fail-closed webhook signature verification</li>
+                  <li>Keyword-matched instant DM &amp; link dispatch</li>
+                  <li>Execution timeline log &amp; Unified Inbox sync</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Row 3: SmartLinks & Reporting Studio (Crisp White Surface) -->
+        <article class="bm-surface-row" data-scroll-reveal>
+          <div class="bm-surface-copy">
+            <h3>BeeloftMetric Studio &amp; SmartLinks</h3>
+            <p>
+              Publish custom bio pages at <code>/bio/:slug</code> with outbound click tracking, assemble modular Reporting Studio decks, and export binary PDF 1.4 client reports.
+            </p>
+            <router-link :to="workspaceLink('/smartlink')" class="bm-surface-link">
+              Open SmartLinks &amp; Studio <span aria-hidden="true">↗</span>
+            </router-link>
+          </div>
+          <div class="bm-surface-frame bm-surface-frame--clean">
+            <div class="bm-preview-card bm-preview-card--flat">
+              <div class="bm-preview-card__top">
+                <span class="bm-preview-pill">/bio/:slug &amp; PDF 1.4</span>
+                <span class="bm-preview-meta">White-label ready</span>
+              </div>
+              <div class="bm-preview-rows">
+                <div class="bm-preview-item">
+                  <strong>Global SmartLink resolution</strong>
+                  <span>Public bio links resolve globally from Cloudflare D1 and record every click.</span>
+                </div>
+                <div class="bm-preview-item">
+                  <strong>Binary PDF 1.4 reports</strong>
+                  <span>Generate executive KPI summaries and daily breakdowns with custom brand headers.</span>
+                </div>
+                <div class="bm-preview-item">
+                  <strong>Unified Inbox &amp; Approvals</strong>
+                  <span>Review posts with team members and triage DMs, comments, and reviews in one queue.</span>
+                </div>
+              </div>
+            </div>
           </div>
         </article>
       </section>
 
-      <!-- 5. Expandable Channel Compatibility Specification -->
+      <!-- 5. Split Editorial Header + Interactive Use-Case Switcher -->
+      <section id="use-cases" class="bm-ag-container bm-ag-usecases" aria-labelledby="usecases-heading">
+        <div class="bm-usecases-head" data-scroll-reveal>
+          <h2 id="usecases-heading">Built for teams managing multiple brands</h2>
+          <p>
+            BeeloftMetric scales cleanly whether you run a solo creator channel, an agency portfolio, or cross-network paid media campaigns.
+          </p>
+        </div>
+
+        <div class="bm-carousel-stage" data-scroll-reveal>
+          <article class="bm-case-slide">
+            <div class="bm-case-slide__visual">
+              <span class="bm-case-badge">{{ activeCase.badge }}</span>
+              <h3>{{ activeCase.headline }}</h3>
+              <ul class="bm-case-metrics">
+                <li v-for="pt in activeCase.highlights" :key="pt">{{ pt }}</li>
+              </ul>
+            </div>
+            <div class="bm-case-slide__footer">
+              <div>
+                <h4>{{ activeCase.title }}</h4>
+                <p>{{ activeCase.description }}</p>
+                <router-link :to="workspaceLink(activeCase.to)" class="bm-surface-link">
+                  {{ activeCase.cta }} <span aria-hidden="true">↗</span>
+                </router-link>
+              </div>
+              <div class="bm-case-controls" aria-label="Switch use case">
+                <button
+                  type="button"
+                  class="bm-circle-btn"
+                  aria-label="Previous use case"
+                  @click="stepCase(-1)"
+                >
+                  &lt;
+                </button>
+                <span class="bm-case-counter tabular-nums">{{ caseIndex + 1 }} / {{ useCases.length }}</span>
+                <button
+                  type="button"
+                  class="bm-circle-btn"
+                  aria-label="Next use case"
+                  @click="stepCase(1)"
+                >
+                  &gt;
+                </button>
+              </div>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <!-- 6. Expandable Supported Channels Table -->
       <section id="channels" class="bm-ag-container bm-ag-channels" aria-label="Supported channels">
         <details class="bm-ag-details" data-scroll-reveal>
           <summary>Supported channels and sync architecture (15 integrations)</summary>
@@ -347,15 +426,15 @@
         </details>
       </section>
 
-      <!-- 6. Full-Bleed Weightless Closing Liftoff Band -->
+      <!-- 7. Closing Weightless Liftoff Band -->
       <section class="bm-ag-closing" aria-labelledby="closing-title">
         <HeroSignalField :dark="store.theme === 'dark'" variant="closing" :show-controls="false" />
         <div class="bm-ag-closing__content" data-scroll-reveal>
           <h2 id="closing-title">Ready for liftoff?</h2>
           <p>
-            Every new workspace starts with a 7-day Starter free trial: up to 5 brands, 2,000 monthly posts, and real-time analytics.
+            Start with a 7-day Starter free trial: up to 5 brands, 2,000 monthly scheduled posts, PDF/CSV exports, and real-time analytics.
           </p>
-          <div class="bm-ag-hero__actions">
+          <div class="bm-ag-hero__actions bm-is-visible">
             <router-link to="/pricing" class="bm-public-button">Compare plans</router-link>
             <router-link
               :to="store.isAuthenticated ? '/evolution/brandSummary' : '/register'"
@@ -375,9 +454,9 @@
         <nav aria-label="Footer navigation">
           <a href="#showcase" class="bm-footer-link">Live Demo</a>
           <a href="#capabilities" class="bm-footer-link">Capabilities</a>
+          <a href="#use-cases" class="bm-footer-link">Use Cases</a>
           <router-link to="/pricing" class="bm-footer-link">Pricing</router-link>
           <router-link to="/login" class="bm-footer-link">Sign in</router-link>
-          <router-link to="/register" class="bm-footer-link">Create account</router-link>
           <router-link to="/legal" class="bm-footer-link">Security &amp; Legal</router-link>
         </nav>
       </div>
@@ -388,8 +467,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import BrandHeaderPublic from '@/components/common/BrandHeaderPublic.vue';
+import FloatingIconWave from '@/components/common/motion/FloatingIconWave.vue';
 import HeroSignalField from '@/components/common/motion/HeroSignalField.vue';
 import InteractiveMetricChart from '@/components/common/motion/InteractiveMetricChart.vue';
+import TypewriterText from '@/components/common/motion/TypewriterText.vue';
 import { apiRequest } from '@/services/api';
 import { getAttributionSnapshot } from '@/services/attribution';
 import { useAppStore } from '@/stores/appStore';
@@ -400,20 +481,21 @@ const landing = ref<HTMLElement | null>(null);
 const heroSection = ref<HTMLElement | null>(null);
 const showcaseSection = ref<HTMLElement | null>(null);
 
+const reducedMotion =
+  typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+const heroTyped = ref(reducedMotion);
 const heroScroll = ref(0);
 const stageReveal = ref(0);
 const stageTab = ref<'analytics' | 'ai' | 'tracker'>('analytics');
-const activeChapter = ref(0);
-
-const reducedMotion =
-  typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+const caseIndex = ref(0);
 
 const heroLiftStyle = computed(() => {
   if (reducedMotion) return {};
   const p = heroScroll.value;
   return {
-    transform: `translate3d(0, ${Math.round(-p * 34)}px, 0) scale(${(1 - p * 0.03).toFixed(4)})`,
-    opacity: String(Math.max(0.25, 1 - p * 0.9))
+    transform: `translate3d(0, ${Math.round(-p * 32)}px, 0) scale(${(1 - p * 0.025).toFixed(4)})`,
+    opacity: String(Math.max(0.28, 1 - p * 0.85))
   };
 });
 
@@ -427,53 +509,56 @@ const stageStyle = computed(() => {
   };
 });
 
-const chapters = [
+const useCases = [
   {
-    id: 'chapter-analytics',
-    shortTitle: 'Analytics & 3D Globe',
-    tag: 'Real-Time Telemetry',
-    title: 'Measure what moved impressions, reach, and live site traffic.',
+    badge: 'Multi-Brand Agencies',
+    headline: 'Isolated client workspaces, review approvals, and white-label PDF decks.',
+    title: 'Agency & Studio Operations',
     description:
-      'Compare channel trends across 7, 14, or 30 days, benchmark competitor handles, and inspect active website visitors on an interactive 3D globe backed by Cloudflare country headers.',
-    points: [
-      'First-party /tracker.js script with live 5-second visitor refresh',
-      'Per-channel breakdown across organic social, web, and paid ads',
-      'Instant RFC 4180 CSV export for any selected period'
+      'Switch between client brands with Ctrl+K, collect stakeholder approvals before publishing, and deliver branded PDF 1.4 and CSV reports.',
+    highlights: [
+      'Up to 50 isolated client brands with role-based permissions',
+      'Public shareable Reporting Studio decks & binary PDF exports',
+      'Centralized Unified Inbox per client brand'
     ],
-    cta: 'Open Real-Time Analytics',
-    to: '/evolution/web/real-time'
+    cta: 'Open Reporting & Studio',
+    to: '/reporting'
   },
   {
-    id: 'chapter-publishing',
-    shortTitle: 'Planner & Comment-to-DM',
-    tag: 'Publishing Automation',
-    title: 'Schedule weeks of content from one visual calendar.',
+    badge: 'Creators & Founders',
+    headline: 'Turn every bio click and comment into measurable growth.',
+    title: 'Solo Creators & Brands',
     description:
-      'Draft posts with Workers AI, recycle evergreen queues in AutoLists, inspect best-time engagement heatmaps, and trigger automated DMs whenever viewers comment your keywords.',
-    points: [
-      'Cloudflare Cron dispatcher executes due scheduled posts every 5 minutes',
-      'Signed HMAC webhook ingestion for Instagram, Facebook, and TikTok events',
-      'Built-in review approval tasks and trash recovery'
-    ],
-    cta: 'Open Planning Calendar',
-    to: '/planner'
-  },
-  {
-    id: 'chapter-client',
-    shortTitle: 'SmartLinks & PDF Studio',
-    tag: 'Client Delivery',
-    title: 'Ship branded bio hubs and executive PDF reports.',
-    description:
-      'Build custom SmartLink bio pages at /bio/:slug with live click tracking, assemble modular Reporting Studio decks, and download binary PDF 1.4 client reports.',
-    points: [
-      'Real-time outbound click attribution per bio button',
-      'Public shareable Reporting Studio decks with custom commentary',
-      'Unified Inbox triaging DMs, comments, and reviews in one stream'
+      'Launch a custom SmartLink at /bio/:slug, schedule weeks of posts with Workers AI captions, and reply automatically to comments.',
+    highlights: [
+      '7-day Starter free trial active on every new account',
+      'Live outbound click counts on every SmartLink button',
+      'Automated Comment-to-DM flows with execution history'
     ],
     cta: 'Open SmartLinks Studio',
     to: '/smartlink'
+  },
+  {
+    badge: 'Paid Media Operators',
+    headline: 'Evaluate Meta, Google, and TikTok ROAS beside live organic visits.',
+    title: 'Growth & Performance Teams',
+    description:
+      'Pair paid campaign metrics, ad groups, and keyword CPCs with first-party tracker.js web traffic on Cloudflare Edge.',
+    highlights: [
+      'Cross-network campaigns, ad groups, creatives, and keywords',
+      'Real-time country breakdown from Cloudflare headers',
+      'REST API token access for Looker Studio connectors'
+    ],
+    cta: 'Open Advertising Suite',
+    to: '/advertising/campaigns'
   }
 ];
+
+const activeCase = computed(() => useCases[caseIndex.value]);
+
+function stepCase(delta: number): void {
+  caseIndex.value = (caseIndex.value + delta + useCases.length) % useCases.length;
+}
 
 const demoDays = ref(14);
 const demoSample: DailyMetricPoint[] = [
@@ -526,13 +611,6 @@ function workspaceLink(path: string): string {
   return store.isAuthenticated ? path : '/register';
 }
 
-function scrollToChapter(id: string): void {
-  const el = document.getElementById(id);
-  if (el) {
-    el.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'center' });
-  }
-}
-
 async function runAiComposer(): Promise<void> {
   if (!aiPrompt.value.trim() || aiLoading.value) return;
   aiLoading.value = true;
@@ -570,7 +648,6 @@ async function loadTelemetry(): Promise<void> {
 }
 
 let revealObserver: IntersectionObserver | undefined;
-let chapterObserver: IntersectionObserver | undefined;
 let rafScroll = 0;
 
 function updateScrollDynamics(): void {
@@ -618,29 +695,12 @@ onMounted(() => {
       revealObserver?.observe(el);
     }
   });
-
-  chapterObserver = new IntersectionObserver(
-    (entries) => {
-      for (const entry of entries) {
-        if (entry.isIntersecting) {
-          const idx = Number((entry.target as HTMLElement).dataset.chapterIndex || 0);
-          activeChapter.value = idx;
-        }
-      }
-    },
-    { rootMargin: '-35% 0px -45% 0px', threshold: 0.05 }
-  );
-
-  landing.value?.querySelectorAll('[data-chapter-index]').forEach((el) => {
-    chapterObserver?.observe(el);
-  });
 });
 
 onBeforeUnmount(() => {
   window.removeEventListener('scroll', onScroll);
   if (rafScroll) cancelAnimationFrame(rafScroll);
   revealObserver?.disconnect();
-  chapterObserver?.disconnect();
 });
 </script>
 
@@ -652,7 +712,7 @@ onBeforeUnmount(() => {
   padding-inline: clamp(18px, 3vw, 40px);
 }
 
-/* 1. Antigravity Full-Viewport Centered Hero */
+/* 1. Centered Antigravity Hero */
 .bm-ag-hero {
   position: relative;
   min-height: calc(100svh - 104px);
@@ -666,7 +726,7 @@ onBeforeUnmount(() => {
 .bm-ag-hero__content {
   position: relative;
   z-index: 2;
-  max-width: 960px;
+  max-width: 980px;
   text-align: center;
   display: flex;
   flex-direction: column;
@@ -678,40 +738,29 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 10px;
-  margin-bottom: 22px;
+  margin-bottom: 20px;
   font-family: var(--font-display);
   font-size: clamp(1.05rem, 1.8vw, 1.3rem);
   font-weight: 500;
   letter-spacing: -0.02em;
   color: var(--bm-text);
+  opacity: 0;
+  transform: translateY(10px);
+  transition: opacity 640ms var(--ease-liftoff), transform 680ms var(--ease-liftoff);
+}
+
+.bm-ag-hero__lockup.bm-is-visible {
+  opacity: 1;
+  transform: translateY(0);
 }
 
 .bm-ag-hero__title {
   font-family: var(--font-display);
-  font-size: clamp(2.65rem, 6.2vw, 5.25rem);
+  font-size: clamp(2.55rem, 6.2vw, 5.25rem);
   font-weight: 400;
-  line-height: 1.07;
+  line-height: 1.08;
   letter-spacing: -0.045em;
   color: var(--bm-text);
-  text-wrap: balance;
-}
-
-.bm-line-mask {
-  display: block;
-  overflow: hidden;
-  padding-bottom: 0.08em;
-}
-
-.bm-line-inner {
-  display: block;
-}
-
-.bm-ag-hero__sub {
-  max-width: 54ch;
-  margin-top: 22px;
-  color: var(--bm-text-muted);
-  font-size: clamp(1rem, 1.7vw, 1.15rem);
-  line-height: 1.55;
 }
 
 .bm-ag-hero__actions {
@@ -720,6 +769,14 @@ onBeforeUnmount(() => {
   justify-content: center;
   gap: 12px;
   margin-top: 34px;
+  opacity: 0;
+  transform: translateY(16px);
+  transition: opacity 680ms var(--ease-liftoff) 90ms, transform 720ms var(--ease-liftoff) 90ms;
+}
+
+.bm-ag-hero__actions.bm-is-visible {
+  opacity: 1;
+  transform: translateY(0);
 }
 
 .bm-ag-hero__actions .bm-public-button {
@@ -744,35 +801,14 @@ onBeforeUnmount(() => {
   font-size: 13px;
   font-weight: 500;
   text-decoration: none;
-  transition: color 160ms ease;
+  transition: opacity 500ms ease, color 160ms ease;
 }
 
 .bm-scroll-cue:hover {
   color: var(--bm-text);
 }
 
-/* Choreographed Page Entrance Keyframes */
 @media (prefers-reduced-motion: no-preference) {
-  .bm-enter-1 {
-    animation: bm-liftoff-fade 720ms var(--ease-liftoff) 60ms both;
-  }
-
-  .bm-enter-2 {
-    animation: bm-line-rise 820ms var(--ease-liftoff) 140ms both;
-  }
-
-  .bm-enter-3 {
-    animation: bm-line-rise 820ms var(--ease-liftoff) 230ms both;
-  }
-
-  .bm-enter-4 {
-    animation: bm-liftoff-fade 760ms var(--ease-liftoff) 340ms both;
-  }
-
-  .bm-enter-5 {
-    animation: bm-liftoff-fade 760ms var(--ease-liftoff) 420ms both;
-  }
-
   [data-scroll-reveal] {
     opacity: 0;
     transform: translateY(34px) scale(0.988);
@@ -785,32 +821,21 @@ onBeforeUnmount(() => {
   }
 }
 
-@keyframes bm-liftoff-fade {
-  from {
-    opacity: 0;
-    transform: translateY(18px);
-  }
-  to {
+@media (prefers-reduced-motion: reduce) {
+  .bm-ag-hero__lockup,
+  .bm-ag-hero__actions {
     opacity: 1;
-    transform: translateY(0);
+    transform: none;
+    transition: none;
   }
 }
 
-@keyframes bm-line-rise {
-  from {
-    opacity: 0;
-    transform: translateY(105%);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-/* 2. Scroll-Scrubbed Obsidian Live Stage */
-.bm-ag-stage-section {
-  padding-top: 8px;
-  padding-bottom: clamp(64px, 8vw, 120px);
+/* 2. Full-Width Obsidian Product Stage */
+.bm-ag-stage-wrap {
+  width: 100%;
+  max-width: 1340px;
+  margin-inline: auto;
+  padding: 8px clamp(14px, 2.5vw, 36px) clamp(48px, 6vw, 84px);
   scroll-margin-top: 88px;
 }
 
@@ -829,9 +854,9 @@ onBeforeUnmount(() => {
 
   border-radius: 28px;
   border: 1px solid #262b3a;
-  background: #0f1118;
+  background: #0c0e14;
   color: #f5f7fa;
-  box-shadow: 0 24px 68px -20px rgba(11, 12, 16, 0.28);
+  box-shadow: 0 28px 72px -20px rgba(11, 12, 16, 0.32);
   overflow: hidden;
   will-change: transform;
   color-scheme: dark;
@@ -844,8 +869,8 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 12px 20px;
   padding: 14px clamp(16px, 2.5vw, 28px);
-  border-bottom: 1px solid #232836;
-  background: #141720;
+  border-bottom: 1px solid #222634;
+  background: #12151f;
 }
 
 .bm-ag-stage__brand {
@@ -900,7 +925,7 @@ onBeforeUnmount(() => {
 }
 
 .bm-ag-stage__body {
-  padding: clamp(20px, 3.2vw, 38px);
+  padding: clamp(22px, 3.2vw, 40px);
 }
 
 .bm-stage-pane {
@@ -1100,157 +1125,57 @@ onBeforeUnmount(() => {
   overflow-wrap: anywhere;
 }
 
-/* 3. Sticky Split Narrative Section */
-.bm-ag-sticky-section {
+/* 3. Undulating Icon Wave + Scroll-Triggered Typewriter Statement */
+.bm-ag-wave-section {
+  padding-block: clamp(24px, 4vw, 56px) clamp(56px, 8vw, 112px);
+}
+
+.bm-statement-wrap {
+  margin-top: clamp(32px, 5vw, 64px);
+}
+
+.bm-statement-text {
+  max-width: 980px;
+  font-family: var(--font-display);
+  font-size: clamp(1.75rem, 3.8vw, 3.25rem);
+  font-weight: 400;
+  line-height: 1.18;
+  letter-spacing: -0.038em;
+  color: var(--bm-text);
+}
+
+/* 4. Open-Canvas Split Feature Surfaces */
+.bm-ag-surfaces {
   display: grid;
-  grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr);
-  gap: clamp(32px, 5vw, 72px);
-  align-items: start;
-  padding-block: clamp(56px, 8vw, 112px);
-  border-top: 1px solid var(--bm-divider);
+  gap: clamp(64px, 9vw, 128px);
+  padding-block: clamp(32px, 5vw, 72px) clamp(64px, 9vw, 120px);
   scroll-margin-top: 88px;
 }
 
-.bm-ag-sticky-rail {
-  position: sticky;
-  top: 116px;
-}
-
-.bm-ag-eyebrow {
-  font-family: var(--font-data);
-  font-size: 12px;
-  font-weight: 500;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--bm-accent);
-  margin-bottom: 12px;
-}
-
-.bm-ag-sticky-rail h2,
-.bm-ag-section-head h2 {
-  font-family: var(--font-display);
-  font-size: clamp(2.1rem, 4.2vw, 3.5rem);
-  font-weight: 400;
-  line-height: 1.08;
-  letter-spacing: -0.04em;
-}
-
-.bm-ag-sticky-sub {
-  margin-top: 16px;
-  max-width: 38ch;
-  color: var(--bm-text-muted);
-  font-size: 16px;
-  line-height: 1.6;
-}
-
-.bm-chapter-nav {
-  list-style: none;
-  margin: 32px 0 0;
-  padding: 0;
+.bm-surface-row {
   display: grid;
-  gap: 6px;
-}
-
-.bm-chapter-btn {
-  width: 100%;
-  min-height: 48px;
-  padding: 0 14px;
-  border: 1px solid transparent;
-  border-radius: 14px;
-  background: transparent;
-  display: flex;
+  grid-template-columns: minmax(0, 0.72fr) minmax(0, 1.28fr);
+  gap: clamp(28px, 5vw, 72px);
   align-items: center;
-  gap: 12px;
-  text-align: left;
-  color: var(--bm-text-muted);
+}
+
+.bm-surface-copy h3 {
   font-family: var(--font-display);
-  font-size: 15px;
+  font-size: clamp(1.65rem, 3vw, 2.35rem);
   font-weight: 500;
-  transition: background-color 180ms ease, color 180ms ease, border-color 180ms ease;
+  line-height: 1.14;
+  letter-spacing: -0.035em;
 }
 
-.bm-chapter-btn:hover {
-  background: var(--bm-subtle);
-  color: var(--bm-text);
-}
-
-.bm-chapter-btn--active {
-  background: var(--bm-surface);
-  border-color: var(--bm-divider);
-  color: var(--bm-text);
-}
-
-.bm-chapter-num {
-  font-family: var(--font-data);
-  font-size: 12px;
-  color: var(--bm-accent);
-}
-
-.bm-ag-chapters {
-  display: grid;
-  gap: 24px;
-}
-
-.bm-chapter-card {
-  padding: clamp(26px, 3.5vw, 44px);
-  border: 1px solid var(--bm-divider);
-  border-radius: 28px;
-  background: var(--bm-subtle);
-  transition: border-color 240ms var(--ease-liftoff), background-color 240ms var(--ease-liftoff);
-}
-
-.bm-chapter-card--active {
-  background: var(--bm-elevated);
-  border-color: var(--bm-control-border);
-  box-shadow: var(--shadow-subtle);
-}
-
-.bm-chapter-card__meta {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 14px;
-}
-
-.bm-chapter-index {
-  font-family: var(--font-data);
-  font-size: 12px;
-  color: var(--bm-accent);
-}
-
-.bm-chapter-tag {
-  font-family: var(--font-display);
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--bm-text-muted);
-}
-
-.bm-chapter-card h3 {
-  font-size: clamp(1.5rem, 2.7vw, 2.15rem);
-  font-weight: 500;
-  line-height: 1.15;
-  letter-spacing: -0.03em;
-}
-
-.bm-chapter-body {
-  margin-top: 12px;
+.bm-surface-copy p {
+  margin-top: 14px;
+  max-width: 40ch;
   color: var(--bm-text-muted);
   font-size: 15.5px;
   line-height: 1.62;
 }
 
-.bm-chapter-list {
-  margin: 20px 0 0;
-  padding: 18px 0 0 18px;
-  border-top: 1px solid var(--bm-divider);
-  display: grid;
-  gap: 8px;
-  color: var(--bm-text);
-  font-size: 14.5px;
-}
-
-.bm-chapter-link,
-.bm-usecase-link {
+.bm-surface-link {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -1263,84 +1188,267 @@ onBeforeUnmount(() => {
   text-decoration: none;
 }
 
-.bm-chapter-link:hover,
-.bm-usecase-link:hover {
+.bm-surface-link:hover {
   text-decoration: underline;
   text-underline-offset: 4px;
 }
 
-/* 4. Asymmetric Use Cases Band */
-.bm-ag-usecases {
-  padding-block: clamp(48px, 7vw, 100px);
-  border-top: 1px solid var(--bm-divider);
-  display: grid;
-  gap: 20px;
-  scroll-margin-top: 88px;
-}
-
-.bm-ag-section-head {
-  margin-bottom: 12px;
-}
-
-.bm-usecase-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1.22fr) minmax(0, 0.78fr);
-  gap: 20px;
-}
-
-.bm-usecase-card,
-.bm-usecase-wide {
-  padding: clamp(26px, 3.4vw, 42px);
-  border: 1px solid var(--bm-divider);
+.bm-surface-frame {
   border-radius: 28px;
+  padding: clamp(22px, 3vw, 40px);
+  border: 1px solid var(--bm-divider);
+}
+
+.bm-surface-frame--mist {
+  background: linear-gradient(145deg, var(--bm-subtle), var(--bm-category-bg));
+}
+
+.bm-surface-frame--obsidian {
+  background: #0d1017;
+  border-color: #232836;
+  color: #f5f7fa;
+  color-scheme: dark;
+}
+
+.bm-surface-frame--clean {
   background: var(--bm-subtle);
 }
 
-.bm-usecase-card--lead {
-  background: var(--bm-category-bg);
-  border-color: transparent;
-  color: var(--bm-category-text);
+.bm-preview-card {
+  background: var(--bm-elevated);
+  border: 1px solid var(--bm-divider);
+  border-radius: 20px;
+  padding: clamp(18px, 2.4vw, 28px);
+  box-shadow: var(--shadow-subtle-2);
 }
 
-.bm-usecase-card--lead p {
-  color: var(--bm-category-muted);
+.bm-preview-card--flat {
+  box-shadow: var(--shadow-subtle);
 }
 
-.bm-usecase-kicker {
-  display: inline-block;
+.bm-preview-card__top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--bm-divider);
+}
+
+.bm-preview-pill {
+  padding: 4px 10px;
+  border-radius: 9999px;
+  background: var(--bm-accent-soft);
+  color: var(--bm-accent-soft-text);
   font-family: var(--font-data);
   font-size: 11.5px;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--bm-text-muted);
-  margin-bottom: 12px;
-}
-
-.bm-usecase-card h3,
-.bm-usecase-wide h3 {
-  font-size: clamp(1.45rem, 2.6vw, 2.05rem);
   font-weight: 500;
-  line-height: 1.15;
-  letter-spacing: -0.03em;
 }
 
-.bm-usecase-card p,
-.bm-usecase-wide p {
-  margin-top: 12px;
+.bm-preview-meta {
+  font-family: var(--font-data);
+  font-size: 11.5px;
   color: var(--bm-text-muted);
-  font-size: 15px;
-  line-height: 1.6;
 }
 
-.bm-usecase-wide {
+.bm-preview-rows {
+  display: grid;
+  gap: 14px;
+  margin-top: 16px;
+}
+
+.bm-preview-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.bm-preview-item strong {
+  font-family: var(--font-display);
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--bm-text);
+}
+
+.bm-preview-item span {
+  color: var(--bm-text-muted);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+.bm-obsidian-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.bm-obsidian-pane {
+  padding: 20px;
+  border: 1px solid #242a3a;
+  border-radius: 18px;
+  background: #141824;
+}
+
+.bm-obsidian-pane h4 {
+  margin-top: 8px;
+  color: #ffffff;
+  font-size: 17px;
+  font-weight: 500;
+}
+
+.bm-obsidian-pane ul {
+  margin: 14px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 8px;
+  color: #a9b2c3;
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+/* 5. Split Header + Interactive Use-Case Switcher */
+.bm-ag-usecases {
+  padding-block: clamp(56px, 8vw, 108px);
+  border-top: 1px solid var(--bm-divider);
+  display: grid;
+  gap: 36px;
+  scroll-margin-top: 88px;
+}
+
+.bm-usecases-head {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: clamp(20px, 4vw, 48px);
-  align-items: center;
-  background: var(--bm-elevated);
+  gap: clamp(20px, 4vw, 64px);
+  align-items: start;
 }
 
-/* 5. Expandable Channel Spec */
+.bm-usecases-head h2 {
+  font-family: var(--font-display);
+  font-size: clamp(2rem, 4vw, 3.25rem);
+  font-weight: 400;
+  line-height: 1.08;
+  letter-spacing: -0.04em;
+}
+
+.bm-usecases-head p {
+  max-width: 46ch;
+  color: var(--bm-text-muted);
+  font-size: 16px;
+  line-height: 1.62;
+  padding-top: 6px;
+}
+
+.bm-case-slide {
+  border: 1px solid var(--bm-divider);
+  border-radius: 28px;
+  background: var(--bm-subtle);
+  overflow: hidden;
+}
+
+.bm-case-slide__visual {
+  padding: clamp(30px, 4.5vw, 56px);
+  background: linear-gradient(135deg, #10131c 0%, #172138 100%);
+  color: #f5f7fa;
+  color-scheme: dark;
+}
+
+.bm-case-badge {
+  display: inline-block;
+  padding: 5px 12px;
+  border-radius: 9999px;
+  background: rgba(138, 180, 248, 0.16);
+  color: #a8c7fa;
+  font-family: var(--font-data);
+  font-size: 11.5px;
+  font-weight: 500;
+  margin-bottom: 16px;
+}
+
+.bm-case-slide__visual h3 {
+  max-width: 24ch;
+  color: #ffffff;
+  font-family: var(--font-display);
+  font-size: clamp(1.65rem, 3.2vw, 2.5rem);
+  font-weight: 400;
+  line-height: 1.14;
+  letter-spacing: -0.035em;
+}
+
+.bm-case-metrics {
+  margin: 24px 0 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.bm-case-metrics li {
+  padding: 14px 16px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.04);
+  color: #d6deed;
+  font-size: 13.5px;
+  line-height: 1.45;
+}
+
+.bm-case-slide__footer {
+  padding: clamp(20px, 3vw, 32px);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 20px;
+}
+
+.bm-case-slide__footer h4 {
+  font-size: 19px;
+  font-weight: 500;
+}
+
+.bm-case-slide__footer p {
+  margin-top: 6px;
+  max-width: 56ch;
+  color: var(--bm-text-muted);
+  font-size: 14.5px;
+  line-height: 1.55;
+}
+
+.bm-case-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.bm-circle-btn {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  border: 1px solid var(--bm-control-border);
+  background: var(--bm-elevated);
+  color: var(--bm-text);
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 500;
+  transition: background-color 160ms ease, transform 160ms ease;
+}
+
+.bm-circle-btn:hover {
+  background: var(--bm-surface);
+  transform: translateY(-1px);
+}
+
+.bm-case-counter {
+  font-family: var(--font-data);
+  font-size: 12.5px;
+  color: var(--bm-text-muted);
+  min-width: 38px;
+  text-align: center;
+}
+
+/* 6. Channels Accordion */
 .bm-ag-channels {
   padding-bottom: clamp(56px, 7vw, 96px);
   scroll-margin-top: 88px;
@@ -1385,7 +1493,7 @@ onBeforeUnmount(() => {
   color: var(--bm-text-muted);
 }
 
-/* 6. Weightless Closing Liftoff Band */
+/* 7. Closing Liftoff Band */
 .bm-ag-closing {
   position: relative;
   padding: clamp(80px, 11vw, 148px) clamp(18px, 4vw, 40px);
@@ -1464,18 +1572,11 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 960px) {
-  .bm-ag-sticky-section,
-  .bm-usecase-row,
-  .bm-usecase-wide {
+  .bm-surface-row,
+  .bm-usecases-head,
+  .bm-obsidian-grid,
+  .bm-case-metrics {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .bm-ag-sticky-rail {
-    position: static;
-  }
-
-  .bm-chapter-nav {
-    display: none;
   }
 }
 
