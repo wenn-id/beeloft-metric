@@ -42,7 +42,6 @@ import type {
   AdGroup,
   AdKeyword,
   AutomationFlow,
-  BeeloftDatabase,
   Brand,
   CampaignDashboardItem,
   CompetitorProfile,
@@ -56,14 +55,6 @@ import type {
   TeamMember,
   UserProfile
 } from '../types.js';
-
-function resolveBlogId(workspace: BeeloftDatabase, raw: unknown): number {
-  const n = Number(raw);
-  if (Number.isFinite(n) && n > 0 && workspace.brands.some((b) => b.blogId === n && !b.deleted)) {
-    return n;
-  }
-  return workspace.brands.find((b) => !b.deleted)?.blogId ?? 0;
-}
 
 export interface RedirectHttpPayload {
   __redirectUrl: string;
@@ -195,13 +186,14 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string };
-    const blogId = resolveBlogId(user.workspace, q.blogId);
-    const brand = user.workspace.brands.find((b) => b.blogId === blogId);
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
     const map: Record<string, string | null> = {};
-    if (brand) {
-      for (const conn of Object.values(brand.connections)) {
-        if (conn.connected) map[conn.network] = conn.lastSync;
-      }
+    for (const conn of Object.values(access.brand.connections)) {
+      if (conn.connected) map[conn.network] = conn.lastSync;
     }
     return map;
   });
@@ -316,8 +308,12 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string; network?: string };
-    const blogId = resolveBlogId(user.workspace, q.blogId);
-    let list = user.workspace.competitors.filter((c) => c.blogId === blogId);
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    let list = access.owner.workspace.competitors.filter((c) => c.blogId === access.brand.blogId);
     if (q.network && q.network !== 'ALL') {
       list = list.filter((c) => c.network === q.network);
     }
@@ -341,10 +337,15 @@ export function registerProductionExtraRoutes(
       reply.code(400);
       return { error: 'Competitor handle is required.' };
     }
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
     const handle = body.handle.trim().startsWith('@') ? body.handle.trim() : `@${body.handle.trim()}`;
     const item: CompetitorProfile = {
       id: randomToken('comp', 4),
-      blogId: resolveBlogId(user.workspace, body.blogId),
+      blogId: access.brand.blogId,
       network: body.network || 'instagram',
       handle,
       name: body.name?.trim() || handle,
@@ -353,8 +354,8 @@ export function registerProductionExtraRoutes(
       likesPerPost: Math.max(0, Number(body.likesPerPost) || 0),
       engagementRate: Math.max(0, Number(body.engagementRate) || 0)
     };
-    user.workspace.competitors.unshift(item);
-    await repo.saveUser(user);
+    access.owner.workspace.competitors.unshift(item);
+    await repo.saveUser(access.owner);
     return { data: item };
   });
 
@@ -388,12 +389,16 @@ export function registerProductionExtraRoutes(
       reply.code(400);
       return { error: 'mimeType and dataBase64 are required.' };
     }
-    const blogId = resolveBlogId(user.workspace, body.blogId);
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
     const uploaded = await uploadMediaObject({
       repo,
       env: req.env,
-      userId: user.userId,
-      blogId,
+      userId: access.owner.userId,
+      blogId: access.brand.blogId,
       filename: body.filename || 'media',
       mimeType: body.mimeType,
       dataBase64: body.dataBase64,
@@ -410,9 +415,13 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string };
-    const blogId = resolveBlogId(user.workspace, q.blogId);
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
     const origin = getRequestOrigin(req);
-    const items = await repo.listMediaAssets(blogId);
+    const items = await repo.listMediaAssets(access.brand.blogId);
     return {
       data: items.map((m) => ({
         ...m,
@@ -916,8 +925,12 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string };
-    const blogId = resolveBlogId(user.workspace, q.blogId);
-    return { data: user.workspace.libraryPosts.filter((l) => l.blogId === blogId) };
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    return { data: access.owner.workspace.libraryPosts.filter((l) => l.blogId === access.brand.blogId) };
   });
 
   app.post('/api/v2/planner/library', async (req, reply) => {
@@ -928,17 +941,22 @@ export function registerProductionExtraRoutes(
       reply.code(400);
       return { error: 'Library template title and caption text are required.' };
     }
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
     const item: LibraryPostTemplate = {
       id: randomToken('lib', 4),
-      blogId: resolveBlogId(user.workspace, body.blogId),
+      blogId: access.brand.blogId,
       title: body.title.trim(),
       text: body.text.trim(),
       networks: body.networks?.length ? body.networks : ['instagram'],
       tags: body.tags?.length ? body.tags : ['Saved'],
       createdAt: new Date().toISOString()
     };
-    user.workspace.libraryPosts.unshift(item);
-    await repo.saveUser(user);
+    access.owner.workspace.libraryPosts.unshift(item);
+    await repo.saveUser(access.owner);
     return { data: item };
   });
 
@@ -955,8 +973,12 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string };
-    const blogId = resolveBlogId(user.workspace, q.blogId);
-    return { data: user.workspace.deletedPosts.filter((p) => p.blogId === blogId) };
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    return { data: access.owner.workspace.deletedPosts.filter((p) => p.blogId === access.brand.blogId) };
   });
 
   app.post('/api/v2/planner/deleted/:id/restore', async (req, reply) => {
@@ -980,8 +1002,12 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string };
-    const blogId = resolveBlogId(user.workspace, q.blogId);
-    return { data: user.workspace.flows.filter((f) => f.blogId === blogId) };
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    return { data: access.owner.workspace.flows.filter((f) => f.blogId === access.brand.blogId) };
   });
 
   app.get('/api/v2/flows/templates', async (req, reply) => {
@@ -998,9 +1024,14 @@ export function registerProductionExtraRoutes(
       reply.code(400);
       return { error: 'Flow name and DM message are required.' };
     }
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
     const origin = getRequestOrigin(req);
-    const blogId = resolveBlogId(user.workspace, body.blogId);
-    const firstLink = user.workspace.smartLinks.find((s) => s.blogId === blogId);
+    const blogId = access.brand.blogId;
+    const firstLink = access.owner.workspace.smartLinks.find((s) => s.blogId === blogId);
     const defaultUrl = firstLink ? `${origin}/bio/${firstLink.slug}` : origin;
     const rawButtonUrl = body.buttonUrl?.trim() || defaultUrl;
     const safeButtonUrl = sanitizeExternalUrl(rawButtonUrl);
@@ -1025,8 +1056,8 @@ export function registerProductionExtraRoutes(
       executionsCount: 0,
       executions: []
     };
-    user.workspace.flows.unshift(flow);
-    await repo.saveUser(user);
+    access.owner.workspace.flows.unshift(flow);
+    await repo.saveUser(access.owner);
     return { data: flow };
   });
 
@@ -1087,8 +1118,20 @@ export function registerProductionExtraRoutes(
     });
     if (rl) return rl;
 
-    const blogId = authUser ? resolveBlogId(authUser.workspace, body.blogId) : 0;
-    const brand = authUser?.workspace.brands.find((b) => b.blogId === blogId);
+    let brand: Brand | undefined;
+    if (authUser) {
+      const hasExplicitBlogId =
+        body.blogId !== undefined && body.blogId !== null && String(body.blogId).trim() !== '';
+      const access = await resolveBrandAccess(repo, authUser, body.blogId);
+      if (!access.ok) {
+        if (hasExplicitBlogId) {
+          reply.code(access.status);
+          return { error: access.error };
+        }
+      } else {
+        brand = access.brand;
+      }
+    }
 
     const draft = await generateSocialPostDraft(req.env, {
       prompt: body.prompt.trim(),
@@ -1107,8 +1150,12 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string; filter?: string };
-    const blogId = resolveBlogId(user.workspace, q.blogId);
-    let list = user.workspace.reviewTasks.filter((t) => t.blogId === blogId);
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    let list = access.owner.workspace.reviewTasks.filter((t) => t.blogId === access.brand.blogId);
     if (q.filter === 'received' || q.filter === 'sent') {
       list = list.filter((t) => t.direction === q.filter);
     }
@@ -1123,25 +1170,45 @@ export function registerProductionExtraRoutes(
       reply.code(400);
       return { error: 'Post copy is required to create an approval task.' };
     }
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+
+    const assigneeEmail = body.assigneeEmail?.trim() || user.email;
+    const sendsExternalMail = Boolean(assigneeEmail && assigneeEmail.toLowerCase() !== user.email.toLowerCase());
+    if (sendsExternalMail) {
+      const rl = await enforceRateLimit({
+        repo,
+        reply,
+        bucketKey: `rl:email:task:${user.userId}`,
+        maxHits: 5,
+        windowSeconds: 900,
+        message: 'Too many approval notification emails sent. Please wait 15 minutes.'
+      });
+      if (rl) return rl;
+    }
+
     const defaultScheduled = new Date(Date.now() + 24 * 3600 * 1000).toISOString().slice(0, 16);
     const task: ReviewTask = {
       id: randomToken('tsk', 4),
-      blogId: resolveBlogId(user.workspace, body.blogId),
+      blogId: access.brand.blogId,
       postId: body.postId || randomToken('pln', 4),
       postText: body.postText.trim(),
       network: body.network || 'instagram',
       scheduledAt: body.scheduledAt || defaultScheduled,
       requesterEmail: user.email,
-      assigneeEmail: body.assigneeEmail?.trim() || user.email,
+      assigneeEmail,
       direction: 'sent',
       status: 'PENDING',
       reviewerNote: '',
       createdAt: new Date().toISOString()
     };
-    user.workspace.reviewTasks.unshift(task);
-    await repo.saveUser(user);
+    access.owner.workspace.reviewTasks.unshift(task);
+    await repo.saveUser(access.owner);
 
-    if (task.assigneeEmail && task.assigneeEmail !== user.email) {
+    if (sendsExternalMail) {
       const reviewUrl = `${getRequestOrigin(req)}/my-tasks`;
       await sendTransactionalEmail(req.env, {
         to: task.assigneeEmail,
@@ -1181,8 +1248,12 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string };
-    const blogId = resolveBlogId(user.workspace, q.blogId);
-    return { data: user.workspace.adGroups.filter((g) => g.blogId === blogId) };
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    return { data: access.owner.workspace.adGroups.filter((g) => g.blogId === access.brand.blogId) };
   });
 
   app.post('/api/v2/advertising/adgroups', async (req, reply) => {
@@ -1193,8 +1264,13 @@ export function registerProductionExtraRoutes(
       reply.code(400);
       return { error: 'Ad group name is required.' };
     }
-    const blogId = resolveBlogId(user.workspace, body.blogId);
-    const firstCamp = user.workspace.adCampaigns.find((c) => c.blogId === blogId);
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const blogId = access.brand.blogId;
+    const firstCamp = access.owner.workspace.adCampaigns.find((c) => c.blogId === blogId);
     const item: AdGroup = {
       id: randomToken('ag', 4),
       blogId,
@@ -1209,8 +1285,8 @@ export function registerProductionExtraRoutes(
       cpa: 0,
       status: 'ACTIVE'
     };
-    user.workspace.adGroups.unshift(item);
-    await repo.saveUser(user);
+    access.owner.workspace.adGroups.unshift(item);
+    await repo.saveUser(access.owner);
     return { data: item };
   });
 
@@ -1233,8 +1309,12 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string };
-    const blogId = resolveBlogId(user.workspace, q.blogId);
-    return { data: user.workspace.adCreatives.filter((a) => a.blogId === blogId) };
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    return { data: access.owner.workspace.adCreatives.filter((a) => a.blogId === access.brand.blogId) };
   });
 
   app.patch('/api/v2/advertising/ads/:id', async (req, reply) => {
@@ -1255,8 +1335,12 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string };
-    const blogId = resolveBlogId(user.workspace, q.blogId);
-    return { data: user.workspace.adKeywords.filter((k) => k.blogId === blogId) };
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    return { data: access.owner.workspace.adKeywords.filter((k) => k.blogId === access.brand.blogId) };
   });
 
   app.post('/api/v2/advertising/keywords', async (req, reply) => {
@@ -1267,9 +1351,14 @@ export function registerProductionExtraRoutes(
       reply.code(400);
       return { error: 'Keyword text is required.' };
     }
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
     const kw: AdKeyword = {
       id: randomToken('kw', 4),
-      blogId: resolveBlogId(user.workspace, body.blogId),
+      blogId: access.brand.blogId,
       keyword: body.keyword.trim(),
       matchType: body.matchType || 'PHRASE',
       cpc: Number(body.cpc) || 0.35,
@@ -1278,8 +1367,8 @@ export function registerProductionExtraRoutes(
       conversions: 0,
       qualityScore: 8
     };
-    user.workspace.adKeywords.unshift(kw);
-    await repo.saveUser(user);
+    access.owner.workspace.adKeywords.unshift(kw);
+    await repo.saveUser(access.owner);
     return { data: kw };
   });
 
@@ -1287,8 +1376,14 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string };
-    const blogId = resolveBlogId(user.workspace, q.blogId);
-    return { data: user.workspace.adRecommendations.filter((r) => r.blogId === blogId) };
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    return {
+      data: access.owner.workspace.adRecommendations.filter((r) => r.blogId === access.brand.blogId)
+    };
   });
 
   app.post('/api/v2/advertising/recommendations/:id/apply', async (req, reply) => {
@@ -1323,8 +1418,12 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string };
-    const blogId = resolveBlogId(user.workspace, q.blogId);
-    return { data: user.workspace.studioReports.filter((r) => r.blogId === blogId) };
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    return { data: access.owner.workspace.studioReports.filter((r) => r.blogId === access.brand.blogId) };
   });
 
   app.get('/api/v2/reporting/studio/reports/:id', async (req, reply) => {
@@ -1354,16 +1453,21 @@ export function registerProductionExtraRoutes(
       reply.code(400);
       return { error: 'Studio report title is required.' };
     }
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
     const report: StudioReport = {
       id: randomToken('stu', 5),
-      blogId: resolveBlogId(user.workspace, body.blogId),
+      blogId: access.brand.blogId,
       title: body.title.trim(),
       updatedAt: new Date().toISOString(),
       publicEnabled: true,
       blocks: [{ id: `blk-${Date.now()}`, type: 'KPI_GRID', title: 'Core Metrics Overview' }]
     };
-    user.workspace.studioReports.unshift(report);
-    await repo.saveUser(user);
+    access.owner.workspace.studioReports.unshift(report);
+    await repo.saveUser(access.owner);
     return { data: report };
   });
 
@@ -1403,8 +1507,14 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string };
-    const blogId = resolveBlogId(user.workspace, q.blogId);
-    return { data: user.workspace.campaignsDashboard.filter((c) => c.blogId === blogId) };
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    return {
+      data: access.owner.workspace.campaignsDashboard.filter((c) => c.blogId === access.brand.blogId)
+    };
   });
 
   app.post('/api/v2/reporting/campaigns-dashboard', async (req, reply) => {
@@ -1415,11 +1525,16 @@ export function registerProductionExtraRoutes(
       reply.code(400);
       return { error: 'Campaign name and tag are required.' };
     }
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
     const today = new Date().toISOString().slice(0, 10);
     const nextMonth = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
-    const blogId = resolveBlogId(user.workspace, body.blogId);
+    const blogId = access.brand.blogId;
     const cleanTag = body.tag.trim();
-    const taggedPosts = user.workspace.plannerPosts.filter(
+    const taggedPosts = access.owner.workspace.plannerPosts.filter(
       (p) => p.blogId === blogId && p.text.toLowerCase().includes(cleanTag.toLowerCase())
     ).length;
 
@@ -1435,8 +1550,8 @@ export function registerProductionExtraRoutes(
       clicks: 0,
       archived: false
     };
-    user.workspace.campaignsDashboard.unshift(item);
-    await repo.saveUser(user);
+    access.owner.workspace.campaignsDashboard.unshift(item);
+    await repo.saveUser(access.owner);
     return { data: item };
   });
 
@@ -1743,13 +1858,37 @@ export function registerProductionExtraRoutes(
   app.post('/api/v2/user-management/invite', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
+
+    const rl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:email:invite:${user.userId}`,
+      maxHits: 5,
+      windowSeconds: 900,
+      message: 'Too many team invitation emails sent. Please wait 15 minutes.'
+    });
+    if (rl) return rl;
+
     const body = (req.body ?? {}) as Partial<TeamMember>;
     if (!body.email?.includes('@') || !body.name?.trim()) {
       reply.code(400);
       return { error: 'Name and valid email are required.' };
     }
-    const defaultBlogId = resolveBlogId(user.workspace, undefined);
-    const assignedBrands = body.assignedBrands?.length ? body.assignedBrands : [defaultBlogId];
+    const activeBrandIds = new Set(
+      user.workspace.brands.filter((b) => !b.deleted).map((b) => b.blogId)
+    );
+    const defaultBlogId = user.workspace.brands.find((b) => !b.deleted)?.blogId ?? 0;
+    let assignedBrands: number[];
+    if (Array.isArray(body.assignedBrands) && body.assignedBrands.length > 0) {
+      const normalized = body.assignedBrands.map((id) => Number(id));
+      if (normalized.some((id) => !Number.isFinite(id) || !activeBrandIds.has(id))) {
+        reply.code(404);
+        return { error: 'One or more assigned brands were not found.' };
+      }
+      assignedBrands = Array.from(new Set(normalized));
+    } else {
+      assignedBrands = defaultBlogId ? [defaultBlogId] : [];
+    }
     const member: TeamMember = {
       id: randomToken('tm', 4),
       name: body.name.trim(),
@@ -1848,6 +1987,17 @@ export function registerProductionExtraRoutes(
   app.post('/api/v2/agency-CK/:id/test-mail', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
+
+    const rl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:email:test:${user.userId}`,
+      maxHits: 5,
+      windowSeconds: 900,
+      message: 'Too many test email triggers. Please wait 15 minutes.'
+    });
+    if (rl) return rl;
+
     const body = (req.body ?? {}) as { recipient?: string };
     const to = body.recipient?.trim() || user.email;
     const smtpHost = user.workspace.agencySettings.smtpHost;

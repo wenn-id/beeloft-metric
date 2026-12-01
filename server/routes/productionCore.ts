@@ -37,6 +37,11 @@ import {
   verifyAndConnectRealChannel,
   verifyLiveWebsiteTracker
 } from '../services/oauthAndSocial.js';
+import {
+  computeCanonicalBrandMetrics,
+  computeRollingDateWindow,
+  isIsoDateString
+} from '../services/analyticsMetrics.js';
 import { buildMetricsCsv, buildReportPdfBytes } from '../services/reportExport.js';
 import { zonedLocalToUtcIso } from '../services/timezone.js';
 import {
@@ -59,8 +64,6 @@ import type {
   AdCampaign,
   AutoList,
   BeeloftDatabase,
-  Brand,
-  DailyMetricPoint,
   NetworkKey,
   PlannerPost,
   PlatformRepository,
@@ -70,19 +73,6 @@ import type {
   UserAccountRow,
   UserProfile
 } from '../types.js';
-
-function resolveTargetBlogId(workspace: BeeloftDatabase, raw: unknown): number {
-  const n = Number(raw);
-  if (Number.isFinite(n) && n > 0 && workspace.brands.some((b) => b.blogId === n && !b.deleted)) {
-    return n;
-  }
-  return workspace.brands.find((b) => !b.deleted)?.blogId ?? 0;
-}
-
-function findBrand(workspace: BeeloftDatabase, rawBlogId: unknown): Brand | undefined {
-  const id = resolveTargetBlogId(workspace, rawBlogId);
-  return workspace.brands.find((b) => b.blogId === id && !b.deleted);
-}
 
 function computeBestTimesMatrix(workspace: BeeloftDatabase, blogId: number, network: string): number[][] {
   const matrix: number[][] = Array.from({ length: 7 }, () => Array(24).fill(0));
@@ -134,12 +124,32 @@ export function registerProductionCoreRoutes(
 
   app.post('/s/collect', async (req, reply) => {
     reply.header('Access-Control-Allow-Origin', '*');
+    const ipLimit = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:collect:ip:${getClientIp(req)}`,
+      maxHits: 120,
+      windowSeconds: 60,
+      message: 'Too many tracking events from this IP. Please slow down.'
+    });
+    if (ipLimit) return ipLimit;
+
     const body = (req.body ?? {}) as Record<string, unknown>;
     const trackingKey = typeof body.trackingKey === 'string' ? body.trackingKey.trim() : '';
     if (!trackingKey) {
       reply.code(400);
       return { error: 'Missing trackingKey.' };
     }
+
+    const keyLimit = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:collect:key:${trackingKey}`,
+      maxHits: 600,
+      windowSeconds: 60,
+      message: 'Tracking key ingestion rate limit reached. Please retry shortly.'
+    });
+    if (keyLimit) return keyLimit;
 
     const brandIdx = await repo.getBrandByTrackingKey(trackingKey);
     if (!brandIdx) {
@@ -253,7 +263,17 @@ export function registerProductionCoreRoutes(
     return { ok: true, id: ev.id };
   });
 
-  app.post('/p', async (req) => {
+  app.post('/p', async (req, reply) => {
+    const rl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:telemetry:ip:${getClientIp(req)}`,
+      maxHits: 120,
+      windowSeconds: 60,
+      message: 'Too many telemetry events from this IP. Please slow down.'
+    });
+    if (rl) return rl;
+
     const body = (req.body ?? {}) as Record<string, unknown>;
     const visitorId = typeof body.visitorId === 'string' ? body.visitorId.slice(0, 64) : 'vis-anon';
     const sessionId = typeof body.sessionId === 'string' ? body.sessionId.slice(0, 64) : 'ses-anon';
@@ -571,6 +591,16 @@ export function registerProductionCoreRoutes(
   });
 
   app.post('/api/v2/auth/verify-email', async (req, reply) => {
+    const rl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:token:verify:${getClientIp(req)}`,
+      maxHits: 10,
+      windowSeconds: 900,
+      message: 'Too many email verification attempts. Please try again in 15 minutes.'
+    });
+    if (rl) return rl;
+
     const body = (req.body ?? {}) as { token?: string };
     if (!body.token?.trim()) {
       reply.code(400);
@@ -713,6 +743,16 @@ export function registerProductionCoreRoutes(
   });
 
   app.post('/api/v2/auth/reset-password', async (req, reply) => {
+    const rl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:token:reset:${getClientIp(req)}`,
+      maxHits: 10,
+      windowSeconds: 900,
+      message: 'Too many password reset attempts. Please try again in 15 minutes.'
+    });
+    if (rl) return rl;
+
     const body = (req.body ?? {}) as { token?: string; newPassword?: string };
     if (!body.token?.trim() || !body.newPassword || body.newPassword.length < 6) {
       reply.code(400);
@@ -743,6 +783,16 @@ export function registerProductionCoreRoutes(
   });
 
   app.post('/api/v2/auth/accept-invite', async (req, reply) => {
+    const rl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:token:invite:${getClientIp(req)}`,
+      maxHits: 10,
+      windowSeconds: 900,
+      message: 'Too many invitation acceptance attempts. Please try again in 15 minutes.'
+    });
+    if (rl) return rl;
+
     const body = (req.body ?? {}) as { token?: string; password?: string; totpCode?: string };
     if (!body.token?.trim() || !body.password || body.password.length < 6) {
       reply.code(400);
@@ -1275,7 +1325,13 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
 
-    const q = (req.query ?? {}) as { blogId?: string; network?: string; days?: string };
+    const q = (req.query ?? {}) as {
+      blogId?: string;
+      network?: string;
+      days?: string;
+      dateFrom?: string;
+      dateTo?: string;
+    };
     const access = await resolveBrandAccess(repo, user, q.blogId);
     if (!access.ok) {
       reply.code(access.status);
@@ -1284,74 +1340,46 @@ export function registerProductionCoreRoutes(
     const workspace = access.owner.workspace;
     const brand = access.brand;
 
+    const network = (q.network || 'brandSummary').trim();
+    const hasCustomRange = isIsoDateString(q.dateFrom) && isIsoDateString(q.dateTo) && q.dateFrom <= q.dateTo;
     const days = Math.min(30, Math.max(7, Number(q.days) || 30));
-    const network = q.network || 'brandSummary';
-    const hasLiveWeb =
-      Boolean(brand.connections.web?.connected) || (await repo.hasBrandWebEvents(brand.blogId));
-    const connectedNetworks = Object.values(brand.connections).filter(
-      (c) => c.connected || (c.network === 'web' && hasLiveWeb)
-    );
+    const rolling = computeRollingDateWindow(days);
+    const dateFrom = hasCustomRange ? q.dateFrom!.trim() : rolling.dateFrom;
+    const dateTo = hasCustomRange ? q.dateTo!.trim() : rolling.dateTo;
+    const rangeDays = hasCustomRange
+      ? Math.max(
+          1,
+          Math.round((Date.parse(`${dateTo}T00:00:00.000Z`) - Date.parse(`${dateFrom}T00:00:00.000Z`)) / 86400000) +
+            1
+        )
+      : days;
+    const prevDateTo = hasCustomRange
+      ? new Date(Date.parse(`${dateFrom}T00:00:00.000Z`) - 86400000).toISOString().slice(0, 10)
+      : rolling.prevDateTo;
+    const prevDateFrom = hasCustomRange
+      ? new Date(Date.parse(`${dateFrom}T00:00:00.000Z`) - rangeDays * 86400000).toISOString().slice(0, 10)
+      : rolling.prevDateFrom;
 
-    // Reconcile live Website & Blog daily telemetry directly from real web_events in D1
-    const buildLiveWebSeries = async (): Promise<DailyMetricPoint[]> => {
-      const stored = workspace.metricsSeries[String(brand.blogId)]?.web ?? [];
-      const map = new Map<string, DailyMetricPoint>();
-      for (const pt of stored) {
-        map.set(pt.date, { ...pt });
-      }
-      const sinceIso = new Date(Date.now() - days * 86400000).toISOString();
-      const events = await repo.listWebEventsSince(brand.blogId, sinceIso, 3000);
-      const dayVisitors = new Map<string, Set<string>>();
-      const dayHits = new Map<string, { impressions: number; clicks: number; interactions: number }>();
-
-      for (const ev of events) {
-        const d = ev.createdAt.slice(0, 10);
-        if (!dayVisitors.has(d)) dayVisitors.set(d, new Set());
-        dayVisitors.get(d)!.add(ev.visitorId);
-        const cur = dayHits.get(d) ?? { impressions: 0, clicks: 0, interactions: 0 };
-        if (ev.eventType === 'pageview' || ev.eventType === 'session') {
-          cur.impressions += 1;
-        }
-        if (ev.eventType === 'smartlink_click' || ev.eventName.includes('click')) {
-          cur.clicks += 1;
-          cur.interactions += 1;
-        } else if (ev.eventType === 'event') {
-          cur.interactions += 1;
-        }
-        dayHits.set(d, cur);
-      }
-
-      for (const [d, stats] of dayHits.entries()) {
-        const visitors = dayVisitors.get(d)?.size ?? 0;
-        const existing = map.get(d) ?? {
-          date: d,
-          impressions: 0,
-          reach: 0,
-          followers: 0,
-          interactions: 0,
-          clicks: 0
-        };
-        existing.impressions = Math.max(existing.impressions, stats.impressions);
-        existing.reach = Math.max(existing.reach, visitors);
-        existing.followers = Math.max(existing.followers, visitors);
-        existing.clicks = Math.max(existing.clicks, stats.clicks);
-        existing.interactions = Math.max(existing.interactions, stats.interactions);
-        map.set(d, existing);
-      }
-
-      return Array.from(map.values()).sort((a, b) => a.date.localeCompare(b.date));
-    };
+    const current = await computeCanonicalBrandMetrics({
+      repo,
+      workspace,
+      brand,
+      network,
+      dateFrom,
+      dateTo,
+      fillMissingDates: true
+    });
 
     if (network === 'brandSummary') {
-      if (connectedNetworks.length === 0) {
+      if (!current.connected) {
         return {
           data: {
             connected: false,
             network,
             brandName: brand.name,
             isSample: false,
-            periodLabel: `Last ${days} days`,
-            comparisonPeriodLabel: `Previous ${days} days`,
+            periodLabel: hasCustomRange ? `${dateFrom} to ${dateTo}` : `Last ${days} days`,
+            comparisonPeriodLabel: `Previous ${rangeDays} days`,
             connectedCount: 0,
             kpis: [],
             series: [],
@@ -1360,51 +1388,23 @@ export function registerProductionCoreRoutes(
         };
       }
 
-      const brandSeriesMap = workspace.metricsSeries[String(brand.blogId)] ?? {};
-      const liveWebSeries = hasLiveWeb ? await buildLiveWebSeries() : [];
-      const allDates = new Map<string, DailyMetricPoint>();
+      const previous = await computeCanonicalBrandMetrics({
+        repo,
+        workspace,
+        brand,
+        network: 'brandSummary',
+        dateFrom: prevDateFrom,
+        dateTo: prevDateTo,
+        fillMissingDates: false
+      });
 
-      // Ensure continuous date window for clean chart rendering with real 0s where no events arrived
-      for (let i = days - 1; i >= 0; i -= 1) {
-        const d = new Date(Date.now() - i * 86400000).toISOString().slice(0, 10);
-        allDates.set(d, { date: d, impressions: 0, reach: 0, followers: 0, interactions: 0, clicks: 0 });
-      }
-
-      for (const conn of connectedNetworks) {
-        const netSeries = conn.network === 'web' ? liveWebSeries : (brandSeriesMap[conn.network] ?? []);
-        for (const pt of netSeries) {
-          const existing = allDates.get(pt.date);
-          if (existing) {
-            existing.impressions += pt.impressions;
-            existing.reach += pt.reach;
-            existing.followers += pt.followers;
-            existing.interactions += pt.interactions;
-            existing.clicks += pt.clicks;
-          } else {
-            allDates.set(pt.date, { ...pt });
-          }
-        }
-      }
-
-      const sorted = Array.from(allDates.values()).sort((a, b) => a.date.localeCompare(b.date));
-      const slice = sorted.slice(-days);
-      const prevSlice = sorted.slice(Math.max(0, sorted.length - days * 2), sorted.length - days);
-
-      const sumField = (arr: DailyMetricPoint[], key: keyof DailyMetricPoint) =>
-        arr.reduce((sum, item) => sum + Number(item[key]), 0);
-
-      const totalImpr = sumField(slice, 'impressions');
-      const totalReach = sumField(slice, 'reach');
-      const totalInter = sumField(slice, 'interactions');
-      const latestFollowers = slice.reduce((mx, pt) => Math.max(mx, pt.followers), 0);
-      const firstFollowers = slice.length ? slice[0].followers : 0;
-      const followersDelta = latestFollowers - firstFollowers;
-
-      const prevImpr = sumField(prevSlice, 'impressions');
+      const prevImpr = previous.impressions;
       const imprPct =
-        prevImpr > 0 ? (((totalImpr - prevImpr) / prevImpr) * 100).toFixed(1) : '0.0';
-      const denominator = brand.engagementRatioMode === 'FOLLOWERS' ? latestFollowers : totalReach;
-      const engagementRate = denominator > 0 ? ((totalInter / denominator) * 100).toFixed(2) : '0.00';
+        prevImpr > 0 ? (((current.impressions - prevImpr) / prevImpr) * 100).toFixed(1) : '0.0';
+      const denominator =
+        brand.engagementRatioMode === 'FOLLOWERS' ? current.latestFollowers : current.reach;
+      const engagementRate =
+        denominator > 0 ? ((current.interactions / denominator) * 100).toFixed(2) : '0.00';
 
       return {
         data: {
@@ -1412,47 +1412,46 @@ export function registerProductionCoreRoutes(
           network,
           brandName: brand.name,
           isSample: false,
-          periodLabel: `Last ${days} days`,
-          comparisonPeriodLabel: `Previous ${days} days`,
-          connectedCount: connectedNetworks.length,
+          periodLabel: hasCustomRange ? `${dateFrom} to ${dateTo}` : `Last ${days} days`,
+          comparisonPeriodLabel: `Previous ${rangeDays} days`,
+          connectedCount: current.connectedNetworks.length,
           kpis: [
             {
               id: 'impressions',
               label: 'Total Impressions',
-              value: totalImpr,
+              value: current.impressions,
               deltaText:
                 prevImpr > 0
-                  ? `${Number(imprPct) >= 0 ? '+' : ''}${imprPct}% vs previous ${days} days`
-                  : `Recorded over last ${days} days`
+                  ? `${Number(imprPct) >= 0 ? '+' : ''}${imprPct}% vs previous ${rangeDays} days`
+                  : `Recorded over ${hasCustomRange ? `${dateFrom} to ${dateTo}` : `last ${days} days`}`
             },
             {
               id: 'reach',
               label: 'Total Reach',
-              value: totalReach,
-              deltaText: `Across ${connectedNetworks.length} connected channel(s)`
+              value: current.reach,
+              deltaText: `Across ${current.connectedNetworks.length} connected channel(s)`
             },
             {
               id: 'followers',
               label: 'Audience / Visitors',
-              value: latestFollowers,
-              deltaText: `${followersDelta >= 0 ? '+' : ''}${followersDelta} net in last ${days} days`
+              value: current.latestFollowers,
+              deltaText: `${current.followersDelta >= 0 ? '+' : ''}${current.followersDelta} net in ${hasCustomRange ? 'window' : `last ${days} days`}`
             },
             {
               id: 'engagement',
               label: 'Engagement Rate',
               value: `${engagementRate}%`,
-              deltaText: `${totalInter} recorded interactions`
+              deltaText: `${current.interactions} recorded interactions`
             }
           ],
-          series: slice,
+          series: current.series,
           topPosts: workspace.topPosts.filter((p) => p.blogId === brand.blogId)
         }
       };
     }
 
     const targetConn = brand.connections[network as NetworkKey];
-    const targetConnected = Boolean(targetConn?.connected || (network === 'web' && hasLiveWeb));
-    if (!targetConn || !targetConnected) {
+    if (!targetConn || !current.connected) {
       return {
         data: {
           connected: false,
@@ -1460,8 +1459,8 @@ export function registerProductionCoreRoutes(
           networkLabel: targetConn?.label ?? network,
           brandName: brand.name,
           isSample: false,
-          periodLabel: `Last ${days} days`,
-          comparisonPeriodLabel: `Previous ${days} days`,
+          periodLabel: hasCustomRange ? `${dateFrom} to ${dateTo}` : `Last ${days} days`,
+          comparisonPeriodLabel: `Previous ${rangeDays} days`,
           kpis: [],
           series: [],
           topPosts: []
@@ -1469,27 +1468,8 @@ export function registerProductionCoreRoutes(
       };
     }
 
-    const dateMap = new Map<string, DailyMetricPoint>();
-    for (let i = days - 1; i >= 0; i -= 1) {
-      const d = new Date(Date.now() - i * 86400000).toISOString().slice(0, 10);
-      dateMap.set(d, { date: d, impressions: 0, reach: 0, followers: 0, interactions: 0, clicks: 0 });
-    }
-    const sourceSeries =
-      network === 'web'
-        ? await buildLiveWebSeries()
-        : (workspace.metricsSeries[String(brand.blogId)]?.[network] ?? []);
-    for (const pt of sourceSeries) {
-      dateMap.set(pt.date, { ...pt });
-    }
-    const netSeries = Array.from(dateMap.values())
-      .sort((a, b) => a.date.localeCompare(b.date))
-      .slice(-days);
-
-    const totalImpr = netSeries.reduce((s, p) => s + p.impressions, 0);
-    const totalReach = netSeries.reduce((s, p) => s + p.reach, 0);
-    const totalInter = netSeries.reduce((s, p) => s + p.interactions, 0);
-    const latestFollowers = netSeries.reduce((mx, p) => Math.max(mx, p.followers), 0);
-    const engagementRate = totalReach > 0 ? ((totalInter / totalReach) * 100).toFixed(2) : '0.00';
+    const engagementRate =
+      current.reach > 0 ? ((current.interactions / current.reach) * 100).toFixed(2) : '0.00';
 
     return {
       data: {
@@ -1499,35 +1479,35 @@ export function registerProductionCoreRoutes(
         accountHandle: targetConn.accountHandle,
         brandName: brand.name,
         isSample: false,
-        periodLabel: `Last ${days} days`,
-        comparisonPeriodLabel: `Previous ${days} days`,
+        periodLabel: hasCustomRange ? `${dateFrom} to ${dateTo}` : `Last ${days} days`,
+        comparisonPeriodLabel: `Previous ${rangeDays} days`,
         kpis: [
           {
             id: 'impressions',
             label: `${targetConn.label} Impressions`,
-            value: totalImpr,
-            deltaText: `Last ${days} days`
+            value: current.impressions,
+            deltaText: hasCustomRange ? `${dateFrom} to ${dateTo}` : `Last ${days} days`
           },
           {
             id: 'reach',
             label: network === 'web' ? 'Unique Visitors' : 'Accounts Reached',
-            value: totalReach,
+            value: current.reach,
             deltaText: `${targetConn.accountHandle}`
           },
           {
             id: 'followers',
             label: network === 'web' ? 'Tracked Visitors' : 'Followers',
-            value: latestFollowers,
-            deltaText: `Synced ${targetConn.lastSync?.slice(0, 10) ?? 'today'}`
+            value: current.latestFollowers,
+            deltaText: `${current.followersDelta >= 0 ? '+' : ''}${current.followersDelta} net · synced ${targetConn.lastSync?.slice(0, 10) ?? 'today'}`
           },
           {
             id: 'engagement',
             label: 'Engagement Rate',
             value: `${engagementRate}%`,
-            deltaText: `${totalInter} interactions`
+            deltaText: `${current.interactions} interactions`
           }
         ],
-        series: netSeries,
+        series: current.series,
         topPosts: workspace.topPosts.filter((p) => p.blogId === brand.blogId && p.network === network)
       }
     };
@@ -1537,8 +1517,12 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string };
-    const blogId = resolveTargetBlogId(user.workspace, q.blogId);
-    return { data: user.workspace.hashtags.filter((h) => h.blogId === blogId) };
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    return { data: access.owner.workspace.hashtags.filter((h) => h.blogId === access.brand.blogId) };
   });
 
   app.post('/api/v2/hashtags/historical', async (req, reply) => {
@@ -1549,13 +1533,18 @@ export function registerProductionCoreRoutes(
       hashtag?: string;
       network?: 'instagram' | 'twitter' | 'tiktok';
     };
-    const blogId = resolveTargetBlogId(user.workspace, body.blogId);
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
     const cleanTag = body.hashtag?.trim().replace(/^#?/, '#');
     if (!cleanTag || cleanTag.length < 2) {
       reply.code(400);
       return { error: 'Hashtag cannot be empty.' };
     }
-    const matchingPosts = user.workspace.plannerPosts.filter(
+    const blogId = access.brand.blogId;
+    const matchingPosts = access.owner.workspace.plannerPosts.filter(
       (p) => p.blogId === blogId && p.text.toLowerCase().includes(cleanTag.toLowerCase())
     ).length;
 
@@ -1568,8 +1557,8 @@ export function registerProductionCoreRoutes(
       impressions: 0,
       trackedAt: new Date().toISOString()
     };
-    user.workspace.hashtags.unshift(created);
-    await repo.saveUser(user);
+    access.owner.workspace.hashtags.unshift(created);
+    await repo.saveUser(access.owner);
     return { data: created };
   });
 
@@ -1612,8 +1601,12 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string };
-    const blogId = resolveTargetBlogId(user.workspace, q.blogId);
-    return { data: user.workspace.reportsHistory.filter((r) => r.blogId === blogId) };
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    return { data: access.owner.workspace.reportsHistory.filter((r) => r.blogId === access.brand.blogId) };
   });
 
   app.post('/api/v2/reports/generate', async (req, reply) => {
@@ -1624,7 +1617,7 @@ export function registerProductionCoreRoutes(
       blogId?: number;
       title?: string;
       templateId?: string;
-      format?: 'PDF' | 'PPTX';
+      format?: string;
       dateFrom?: string;
       dateTo?: string;
     };
@@ -1632,52 +1625,52 @@ export function registerProductionCoreRoutes(
       reply.code(403);
       return { error: 'Report exports require Starter plan or higher. Upgrade in Subscription & Plan.' };
     }
-    if (user.role !== 'ADMIN' && body.format === 'PPTX' && !PLAN_QUOTAS[user.plan].allowPptxExport) {
-      reply.code(403);
-      return { error: 'PPTX deck exports require Advanced or Enterprise plan.' };
+    const requestedFormat = typeof body.format === 'string' && body.format.trim() ? body.format.trim().toUpperCase() : 'PDF';
+    if (requestedFormat !== 'PDF') {
+      reply.code(400);
+      return { error: 'Only PDF report exports are currently supported. PPTX export is not yet available.' };
     }
 
-    const brand = findBrand(user.workspace, body.blogId);
-    if (!brand) {
-      reply.code(404);
-      return { error: 'Brand not found.' };
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
     }
+    const brand = access.brand;
 
-    const today = new Date().toISOString().slice(0, 10);
-    const thirtyAgo = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
-    const from = body.dateFrom || thirtyAgo;
-    const to = body.dateTo || today;
+    const defaultWindow = computeRollingDateWindow(30);
+    const from = isIsoDateString(body.dateFrom) ? body.dateFrom.trim() : defaultWindow.dateFrom;
+    const to = isIsoDateString(body.dateTo) ? body.dateTo.trim() : defaultWindow.dateTo;
 
-    const brandSeries = Object.values(user.workspace.metricsSeries[String(brand.blogId)] ?? {})
-      .flat()
-      .filter((pt) => pt.date >= from && pt.date <= to);
-    const impressions = brandSeries.reduce((s, p) => s + p.impressions, 0);
-    const reach = brandSeries.reduce((s, p) => s + p.reach, 0);
-    const maxFollowers = brandSeries.reduce((mx, p) => Math.max(mx, p.followers), 0);
-    const minFollowers = brandSeries.length ? brandSeries[0].followers : 0;
-    const postsPublished = user.workspace.plannerPosts.filter(
-      (p) => p.blogId === brand.blogId && p.status === 'PUBLISHED'
-    ).length;
+    const metrics = await computeCanonicalBrandMetrics({
+      repo,
+      workspace: access.owner.workspace,
+      brand,
+      network: 'brandSummary',
+      dateFrom: from,
+      dateTo: to,
+      fillMissingDates: false
+    });
 
     const report: ReportArchiveItem = {
       id: randomToken('rep', 4),
       blogId: brand.blogId,
       title: body.title?.trim() || `${brand.name} Performance Report`,
       templateId: body.templateId || 'tpl-monthly',
-      format: body.format === 'PPTX' ? 'PPTX' : 'PDF',
+      format: 'PDF',
       dateFrom: from,
       dateTo: to,
       createdAt: new Date().toISOString(),
       status: 'READY',
       summaryMetrics: {
-        impressions,
-        reach,
-        followersDelta: maxFollowers - minFollowers,
-        postsPublished
+        impressions: metrics.impressions,
+        reach: metrics.reach,
+        followersDelta: metrics.followersDelta,
+        postsPublished: metrics.postsPublished
       }
     };
-    user.workspace.reportsHistory.unshift(report);
-    await repo.saveUser(user);
+    access.owner.workspace.reportsHistory.unshift(report);
+    await repo.saveUser(access.owner);
     return { data: report };
   });
 
@@ -1685,21 +1678,34 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
-    const report = user.workspace.reportsHistory.find((r) => r.id === id);
-    if (!report) {
-      reply.code(404);
-      return { error: 'Report not found.' };
+    const found = await findWorkspaceOwnerForItem(repo, user, (owner) => {
+      const hit = owner.workspace.reportsHistory.find((r) => r.id === id);
+      return hit ? { item: hit, blogId: hit.blogId } : null;
+    });
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Report not found.' : found.error };
     }
-    const brand = findBrand(user.workspace, report.blogId);
-    const brandSeries = Object.values(user.workspace.metricsSeries[String(report.blogId)] ?? {})
-      .flat()
-      .filter((pt) => pt.date >= report.dateFrom && pt.date <= report.dateTo)
-      .sort((a, b) => a.date.localeCompare(b.date));
+    const report = found.item;
+    const brand = found.owner.workspace.brands.find((b) => b.blogId === report.blogId);
+    const recentSeries = brand
+      ? (
+          await computeCanonicalBrandMetrics({
+            repo,
+            workspace: found.owner.workspace,
+            brand,
+            network: 'brandSummary',
+            dateFrom: report.dateFrom,
+            dateTo: report.dateTo,
+            fillMissingDates: false
+          })
+        ).series
+      : [];
 
     const pdfBytes = buildReportPdfBytes({
       report,
       brand,
-      recentSeries: brandSeries
+      recentSeries
     });
     const safeFilename = `${report.id.replace(/[^a-zA-Z0-9_-]/g, '')}.pdf`;
     reply.header('Content-Type', 'application/pdf');
@@ -1715,41 +1721,37 @@ export function registerProductionCoreRoutes(
   app.get('/api/v2/evolution/export.csv', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
-    const q = (req.query ?? {}) as { blogId?: string; network?: string; days?: string };
-    const brand = findBrand(user.workspace, q.blogId);
-    if (!brand) {
-      reply.code(404);
-      return { error: 'Brand not found.' };
+    const q = (req.query ?? {}) as {
+      blogId?: string;
+      network?: string;
+      days?: string;
+      dateFrom?: string;
+      dateTo?: string;
+    };
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
     }
+    const brand = access.brand;
     const network = (q.network || 'brandSummary').trim();
     const daysNum = Math.min(365, Math.max(1, Number(q.days) || 30));
-    const cutoff = new Date(Date.now() - daysNum * 86400000).toISOString().slice(0, 10);
-    const blogSeriesMap = user.workspace.metricsSeries[String(brand.blogId)] ?? {};
+    const rolling = computeRollingDateWindow(daysNum);
+    const hasCustomRange = isIsoDateString(q.dateFrom) && isIsoDateString(q.dateTo) && q.dateFrom <= q.dateTo;
+    const dateFrom = hasCustomRange ? q.dateFrom!.trim() : rolling.dateFrom;
+    const dateTo = hasCustomRange ? q.dateTo!.trim() : rolling.dateTo;
 
-    let series: DailyMetricPoint[] = [];
-    if (network === 'brandSummary') {
-      const byDate = new Map<string, DailyMetricPoint>();
-      for (const pts of Object.values(blogSeriesMap)) {
-        for (const pt of pts) {
-          if (pt.date < cutoff) continue;
-          const prev = byDate.get(pt.date);
-          if (prev) {
-            prev.impressions += pt.impressions;
-            prev.reach += pt.reach;
-            prev.followers += pt.followers;
-            prev.interactions += pt.interactions;
-            prev.clicks += pt.clicks;
-          } else {
-            byDate.set(pt.date, { ...pt });
-          }
-        }
-      }
-      series = Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
-    } else {
-      series = (blogSeriesMap[network] ?? []).filter((pt) => pt.date >= cutoff);
-    }
+    const metrics = await computeCanonicalBrandMetrics({
+      repo,
+      workspace: access.owner.workspace,
+      brand,
+      network,
+      dateFrom,
+      dateTo,
+      fillMissingDates: false
+    });
 
-    const csv = buildMetricsCsv({ brandName: brand.name, network, series });
+    const csv = buildMetricsCsv({ brandName: brand.name, network, series: metrics.series });
     const today = new Date().toISOString().slice(0, 10);
     reply.header('Content-Type', 'text/csv; charset=utf-8');
     reply.header(
@@ -2143,13 +2145,17 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string; network?: string };
-    const blogId = resolveTargetBlogId(user.workspace, q.blogId);
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
     const network = q.network || 'instagram';
     return {
       data: {
         network,
         days: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'],
-        matrix: computeBestTimesMatrix(user.workspace, blogId, network)
+        matrix: computeBestTimesMatrix(access.owner.workspace, access.brand.blogId, network)
       }
     };
   });
@@ -2158,8 +2164,12 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string };
-    const blogId = resolveTargetBlogId(user.workspace, q.blogId);
-    return { data: user.workspace.autolists.filter((a) => a.blogId === blogId) };
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    return { data: access.owner.workspace.autolists.filter((a) => a.blogId === access.brand.blogId) };
   });
 
   app.post('/api/v2/planner/autolists', async (req, reply) => {
@@ -2170,18 +2180,22 @@ export function registerProductionCoreRoutes(
       reply.code(400);
       return { error: 'AutoList name is required.' };
     }
-    const blogId = resolveTargetBlogId(user.workspace, body.blogId);
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
     const item: AutoList = {
       id: randomToken('al', 4),
-      blogId,
+      blogId: access.brand.blogId,
       name: body.name.trim(),
       active: true,
       networks: body.networks?.length ? body.networks : ['instagram'],
       scheduleRule: body.scheduleRule?.trim() || 'Every Wednesday at 10:00',
       postsCount: 0
     };
-    user.workspace.autolists.unshift(item);
-    await repo.saveUser(user);
+    access.owner.workspace.autolists.unshift(item);
+    await repo.saveUser(access.owner);
     return { data: item };
   });
 
@@ -2208,27 +2222,39 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string };
-    const blogId = resolveTargetBlogId(user.workspace, q.blogId);
-    return { data: user.workspace.smartLinks.filter((s) => s.blogId === blogId) };
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    return { data: access.owner.workspace.smartLinks.filter((s) => s.blogId === access.brand.blogId) };
   });
 
   app.get('/api/v2/smart-links/links/:id', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
-    const link = user.workspace.smartLinks.find((s) => s.id === id);
-    if (!link) {
-      reply.code(404);
-      return { error: 'SmartLink not found.' };
+    const found = await findWorkspaceOwnerForItem(repo, user, (owner) => {
+      const hit = owner.workspace.smartLinks.find((s) => s.id === id);
+      return hit ? { item: hit, blogId: hit.blogId } : null;
+    });
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'SmartLink not found.' : found.error };
     }
-    return { data: link };
+    return { data: found.item };
   });
 
   app.post('/api/v2/smart-links/links', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const body = (req.body ?? {}) as { blogId?: number; title?: string; slug?: string };
-    const blogId = resolveTargetBlogId(user.workspace, body.blogId);
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const blogId = access.brand.blogId;
     const slug = (body.slug || `brand-${blogId}`)
       .trim()
       .toLowerCase()
@@ -2261,8 +2287,8 @@ export function registerProductionCoreRoutes(
       buttons: [],
       views: 0
     };
-    user.workspace.smartLinks.push(created);
-    await repo.saveUser(user);
+    access.owner.workspace.smartLinks.push(created);
+    await repo.saveUser(access.owner);
     return { data: created };
   });
 
@@ -2414,12 +2440,17 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string; platform?: string };
-    const brand = findBrand(user.workspace, q.blogId);
-    const blogId = brand?.blogId ?? 0;
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const brand = access.brand;
+    const blogId = brand.blogId;
     const connectedAdPlatforms = (['metaAds', 'googleAds', 'tiktokAds'] as const).filter(
-      (p) => brand?.connections[p]?.connected
+      (p) => brand.connections[p]?.connected
     );
-    let campaigns = user.workspace.adCampaigns.filter((c) => c.blogId === blogId);
+    let campaigns = access.owner.workspace.adCampaigns.filter((c) => c.blogId === blogId);
     if (q.platform && q.platform !== 'ALL') {
       campaigns = campaigns.filter((c) => c.platform === q.platform);
     }
@@ -2439,10 +2470,14 @@ export function registerProductionCoreRoutes(
       reply.code(400);
       return { error: 'Campaign name and platform are required.' };
     }
-    const blogId = resolveTargetBlogId(user.workspace, body.blogId);
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
     const campaign: AdCampaign = {
       id: randomToken('cmp', 4),
-      blogId,
+      blogId: access.brand.blogId,
       platform: body.platform,
       name: body.name.trim(),
       objective: body.objective?.trim() || 'Traffic',
@@ -2454,8 +2489,8 @@ export function registerProductionCoreRoutes(
       conversions: 0,
       revenue: 0
     };
-    user.workspace.adCampaigns.unshift(campaign);
-    await repo.saveUser(user);
+    access.owner.workspace.adCampaigns.unshift(campaign);
+    await repo.saveUser(access.owner);
     return { data: campaign };
   });
 

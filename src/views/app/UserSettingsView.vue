@@ -73,7 +73,7 @@
           <div>
             <strong>Unlimited Owner Account Active</strong>
             <p class="bm-trial-sub">
-              All BeeloftMetric features, brands, scheduled posts, PDF/PPTX report exports, Reporting
+              All BeeloftMetric features, brands, scheduled posts, PDF report exports, Reporting
               Studio, White Label branding, and Operator Backoffice are permanently unlocked without limits.
             </p>
           </div>
@@ -388,7 +388,7 @@ const notifPrefs = ref({ weeklyDigest: true, publishFailure: true });
 const plans = [
   { id: 'FREE', label: 'Free', price: 'Rp 0 / mo', desc: 'Includes 1 brand and 20 monthly posts.' },
   { id: 'STARTER', label: 'Starter', price: 'Rp 285k ($18) / mo', desc: 'Up to 5 brands, report exports, and SmartLinks.' },
-  { id: 'ADVANCED', label: 'Advanced', price: 'Rp 715k ($45) / mo', desc: 'Up to 15 brands, PPTX decks, and Ads ROAS.' },
+  { id: 'ADVANCED', label: 'Advanced', price: 'Rp 715k ($45) / mo', desc: 'Up to 15 brands, custom PDF templates, and Ads ROAS.' },
   {
     id: 'ENTERPRISE_CUSTOM',
     label: 'Enterprise Custom',

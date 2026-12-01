@@ -278,7 +278,6 @@
               <label for="rep-fmt" class="bm-label">Format</label>
               <select id="rep-fmt" v-model="form.format" class="bm-select">
                 <option value="PDF">PDF</option>
-                <option value="PPTX">PPTX</option>
               </select>
             </div>
           </div>
@@ -402,7 +401,7 @@ const apiOrigin = typeof window !== 'undefined' ? window.location.origin : 'http
 const form = ref({
   title: 'Monthly Performance Summary',
   templateId: 'tpl-monthly',
-  format: 'PDF' as 'PDF' | 'PPTX',
+  format: 'PDF' as 'PDF',
   dateFrom: thirtyAgoStr,
   dateTo: todayStr
 });

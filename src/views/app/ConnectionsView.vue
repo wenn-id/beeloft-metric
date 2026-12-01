@@ -242,7 +242,7 @@
         <form class="bm-form-stack" @submit.prevent="saveDetails('White Label settings saved.')">
           <label for="wl-en" class="bm-check-inline">
             <input id="wl-en" v-model="details.whiteLabel.enabled" type="checkbox" />
-            <span>Enable custom brand identity on PDF, PPTX, and Studio reports</span>
+            <span>Enable custom brand identity on PDF and Studio reports</span>
           </label>
           <div>
             <label for="wl-logo" class="bm-label">Custom header title</label>

@@ -223,69 +223,15 @@ export async function computeRealtimeAnalytics(
   const since30mIso = new Date(nowMs - 30 * 60 * 1000).toISOString();
   const since5mIso = new Date(nowMs - 5 * 60 * 1000).toISOString();
 
-  const events30m = await repo.listWebEventsSince(blogId, since30mIso, 1000);
-  const activeSet5m = new Set<string>();
-  const pageVisitors = new Map<string, Set<string>>();
-  const referrerVisitors = new Map<string, Set<string>>();
-  const countryVisitors = new Map<string, { country: string; code: string; set: Set<string> }>();
-
-  let pageViews30m = 0;
-
-  for (const ev of events30m) {
-    if (ev.createdAt >= since5mIso) {
-      activeSet5m.add(ev.visitorId);
-    }
-    if (ev.eventType === 'pageview' || ev.eventType === 'session' || ev.eventType === 'smartlink_click') {
-      pageViews30m += 1;
-    }
-
-    const p = ev.path || '/';
-    if (!pageVisitors.has(p)) pageVisitors.set(p, new Set());
-    pageVisitors.get(p)!.add(ev.visitorId);
-
-    let refLabel = 'Direct / None';
-    if (ev.utmSource && ev.utmSource !== 'direct') {
-      refLabel = ev.utmSource;
-    } else if (ev.referrer) {
-      try {
-        refLabel = new URL(ev.referrer).hostname || ev.referrer;
-      } catch {
-        refLabel = ev.referrer;
-      }
-    }
-    if (!referrerVisitors.has(refLabel)) referrerVisitors.set(refLabel, new Set());
-    referrerVisitors.get(refLabel)!.add(ev.visitorId);
-
-    const cCode = ev.countryCode || 'UN';
-    const cName = ev.countryName || 'Unknown';
-    if (!countryVisitors.has(cCode)) {
-      countryVisitors.set(cCode, { country: cName, code: cCode, set: new Set() });
-    }
-    countryVisitors.get(cCode)!.set.add(ev.visitorId);
-  }
-
-  const topActivePages = Array.from(pageVisitors.entries())
-    .map(([path, set]) => ({ path, visitors: set.size }))
-    .sort((a, b) => b.visitors - a.visitors)
-    .slice(0, 8);
-
-  const topReferrers = Array.from(referrerVisitors.entries())
-    .map(([source, set]) => ({ source, visitors: set.size }))
-    .sort((a, b) => b.visitors - a.visitors)
-    .slice(0, 8);
-
-  const countries = Array.from(countryVisitors.values())
-    .map((c) => ({ country: c.country, code: c.code, visitors: c.set.size }))
-    .sort((a, b) => b.visitors - a.visitors)
-    .slice(0, 8);
+  const aggregated = await repo.aggregateRealtimeWebEvents(blogId, since30mIso, since5mIso);
 
   return {
     connected: true,
     isSample: false,
-    activeVisitors: activeSet5m.size,
-    pageViewsLast30m: pageViews30m,
-    topActivePages,
-    topReferrers,
-    countries
+    activeVisitors: aggregated.activeVisitors,
+    pageViewsLast30m: aggregated.pageViewsLast30m,
+    topActivePages: aggregated.topActivePages,
+    topReferrers: aggregated.topReferrers,
+    countries: aggregated.countries
   };
 }

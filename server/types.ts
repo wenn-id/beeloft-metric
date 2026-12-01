@@ -809,6 +809,14 @@ export interface BrandMembershipRow {
   createdAt: string;
 }
 
+export interface RealtimeAggregation {
+  activeVisitors: number;
+  pageViewsLast30m: number;
+  topActivePages: Array<{ path: string; visitors: number }>;
+  topReferrers: Array<{ source: string; visitors: number }>;
+  countries: Array<{ country: string; code: string; visitors: number }>;
+}
+
 export interface PlatformRepository {
   readonly driver: 'd1' | 'local-file' | 'memory';
   ensureReady(): Promise<void>;
@@ -844,6 +852,16 @@ export interface PlatformRepository {
   insertWebEvent(ev: WebEventRow): Promise<void>;
   hasBrandWebEvents(blogId: number): Promise<boolean>;
   listWebEventsSince(blogId: number, sinceIso: string, limit?: number): Promise<WebEventRow[]>;
+  aggregateRealtimeWebEvents(
+    blogId: number,
+    since30mIso: string,
+    since5mIso: string
+  ): Promise<RealtimeAggregation>;
+  aggregateWebDailyMetrics(
+    blogId: number,
+    sinceIso: string,
+    untilIso: string
+  ): Promise<DailyMetricPoint[]>;
   listRecentBrandEvents(blogIds: number[], limit?: number): Promise<WebEventRow[]>;
   countUniqueVisitorsSince(blogId: number, sinceIso: string): Promise<number>;
   listVisitorEvents(blogIds: number[], visitorId: string, limit?: number): Promise<WebEventRow[]>;

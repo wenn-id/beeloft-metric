@@ -52,7 +52,7 @@ export const PLAN_QUOTAS: Record<UserProfile['plan'], PlanQuotaSpec> = {
     monthlyScheduledPostLimit: null,
     priceIdr: 715_000,
     priceUsd: 45,
-    allowPptxExport: true,
+    allowPptxExport: false,
     allowWhiteLabel: false
   },
   ENTERPRISE_CUSTOM: {
@@ -62,7 +62,7 @@ export const PLAN_QUOTAS: Record<UserProfile['plan'], PlanQuotaSpec> = {
     monthlyScheduledPostLimit: null,
     priceIdr: 2_350_000,
     priceUsd: 149,
-    allowPptxExport: true,
+    allowPptxExport: false,
     allowWhiteLabel: true
   }
 };
@@ -295,7 +295,7 @@ export function createCleanUserWorkspace(params: {
             ? '7-day Starter free trial active'
             : 'Workspace ready on BeeloftMetric',
         body: params.isAdmin
-          ? 'All BeeloftMetric features, brands, scheduled posts, PDF/PPTX reports, White Label branding, and Operator Backoffice are permanently unlocked without limits.'
+          ? 'All BeeloftMetric features, brands, scheduled posts, PDF reports, White Label branding, and Operator Backoffice are permanently unlocked without limits.'
           : useTrial
             ? `Your 7-day Starter free trial is active until ${trialEndsAt!.slice(0, 10)} (up to 5 brands, 2,000 monthly posts, and report exports).`
             : 'Connect your website tracker or social channels in Brand Connections to start recording live telemetry.',

@@ -171,7 +171,7 @@ const tiers = [
     brandsLabel: 'Up to 15 brands',
     postsLabel: 'Unlimited',
     smartLinks: 'Unlimited links + Studio',
-    reports: 'PDF + PPTX + Custom templates',
+    reports: 'PDF + Custom templates',
     ads: 'Full attribution + ROAS'
   },
   {

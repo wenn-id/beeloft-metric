@@ -5,6 +5,7 @@ import {
   type BrandIndexRow,
   type BrandMembershipRow,
   type D1DatabaseLike,
+  type DailyMetricPoint,
   type InvitationRow,
   type MediaAssetRow,
   type NetworkKey,
@@ -16,6 +17,7 @@ import {
   type PlatformRepository,
   type PruneSummary,
   type RateLimitResult,
+  type RealtimeAggregation,
   type ScheduledPostIndexRow,
   type SessionRow,
   type TeamMember,
@@ -918,6 +920,160 @@ export class D1PlatformRepository implements PlatformRepository {
       .bind(blogId, sinceIso, limit)
       .all<Record<string, unknown>>();
     return res.results.map(mapWebEventRow);
+  }
+
+  async aggregateRealtimeWebEvents(
+    blogId: number,
+    since30mIso: string,
+    since5mIso: string
+  ): Promise<RealtimeAggregation> {
+    await this.ensureReady();
+    const batchResults = await this.db.batch([
+      this.db
+        .prepare(
+          `SELECT
+             COUNT(DISTINCT CASE WHEN created_at >= ? THEN visitor_id END) AS active_visitors,
+             COALESCE(SUM(CASE WHEN event_type IN ('pageview', 'session', 'smartlink_click') THEN 1 ELSE 0 END), 0) AS page_views_30m
+           FROM web_events
+           WHERE blog_id = ? AND created_at >= ?`
+        )
+        .bind(since5mIso, blogId, since30mIso),
+      this.db
+        .prepare(
+          `SELECT
+             COALESCE(NULLIF(path, ''), '/') AS path,
+             COUNT(DISTINCT visitor_id) AS visitors
+           FROM web_events
+           WHERE blog_id = ? AND created_at >= ?
+           GROUP BY COALESCE(NULLIF(path, ''), '/')
+           ORDER BY visitors DESC, path ASC
+           LIMIT 8`
+        )
+        .bind(blogId, since30mIso),
+      this.db
+        .prepare(
+          `SELECT source, COUNT(DISTINCT visitor_id) AS visitors
+           FROM (
+             SELECT
+               visitor_id,
+               CASE
+                 WHEN is_utm = 1 THEN raw_source
+                 WHEN raw_source IS NULL OR raw_source = '' THEN 'Direct / None'
+                 ELSE lower(
+                   CASE
+                     WHEN instr(host_and_port, ':') > 0 THEN substr(host_and_port, 1, instr(host_and_port, ':') - 1)
+                     ELSE host_and_port
+                   END
+                 )
+               END AS source
+             FROM (
+               SELECT
+                 visitor_id,
+                 is_utm,
+                 raw_source,
+                 CASE
+                   WHEN raw_source IS NULL THEN ''
+                   WHEN instr(raw_source, '/') > 0 THEN substr(raw_source, 1, instr(raw_source, '/') - 1)
+                   ELSE raw_source
+                 END AS host_and_port
+               FROM (
+                 SELECT
+                   visitor_id,
+                   CASE
+                     WHEN utm_source IS NOT NULL AND trim(utm_source) != '' AND lower(trim(utm_source)) != 'direct' THEN 1
+                     ELSE 0
+                   END AS is_utm,
+                   CASE
+                     WHEN utm_source IS NOT NULL AND trim(utm_source) != '' AND lower(trim(utm_source)) != 'direct'
+                       THEN trim(utm_source)
+                     WHEN referrer IS NOT NULL AND trim(referrer) != ''
+                       THEN CASE
+                         WHEN instr(referrer, '://') > 0 THEN substr(referrer, instr(referrer, '://') + 3)
+                         ELSE trim(referrer)
+                       END
+                     ELSE NULL
+                   END AS raw_source
+                 FROM web_events
+                 WHERE blog_id = ? AND created_at >= ?
+               )
+             )
+           )
+           GROUP BY source
+           ORDER BY visitors DESC, source ASC
+           LIMIT 8`
+        )
+        .bind(blogId, since30mIso),
+      this.db
+        .prepare(
+          `SELECT
+             COALESCE(NULLIF(country_code, ''), 'UN') AS code,
+             COALESCE(NULLIF(MAX(country_name), ''), 'Unknown') AS country,
+             COUNT(DISTINCT visitor_id) AS visitors
+           FROM web_events
+           WHERE blog_id = ? AND created_at >= ?
+           GROUP BY COALESCE(NULLIF(country_code, ''), 'UN')
+           ORDER BY visitors DESC, code ASC
+           LIMIT 8`
+        )
+        .bind(blogId, since30mIso)
+    ]);
+
+    const summaryRes = batchResults[0] as { results?: Array<Record<string, unknown>> } | undefined;
+    const pagesRes = batchResults[1] as { results?: Array<Record<string, unknown>> } | undefined;
+    const refsRes = batchResults[2] as { results?: Array<Record<string, unknown>> } | undefined;
+    const countriesRes = batchResults[3] as { results?: Array<Record<string, unknown>> } | undefined;
+
+    const summaryRow = summaryRes?.results?.[0];
+    return {
+      activeVisitors: Number(summaryRow?.active_visitors ?? 0),
+      pageViewsLast30m: Number(summaryRow?.page_views_30m ?? 0),
+      topActivePages: (pagesRes?.results ?? []).map((r) => ({
+        path: String(r.path || '/'),
+        visitors: Number(r.visitors ?? 0)
+      })),
+      topReferrers: (refsRes?.results ?? []).map((r) => ({
+        source: String(r.source || 'Direct / None'),
+        visitors: Number(r.visitors ?? 0)
+      })),
+      countries: (countriesRes?.results ?? []).map((r) => ({
+        country: String(r.country || 'Unknown'),
+        code: String(r.code || 'UN'),
+        visitors: Number(r.visitors ?? 0)
+      }))
+    };
+  }
+
+  async aggregateWebDailyMetrics(
+    blogId: number,
+    sinceIso: string,
+    untilIso: string
+  ): Promise<DailyMetricPoint[]> {
+    await this.ensureReady();
+    const res = await this.db
+      .prepare(
+        `SELECT
+           substr(created_at, 1, 10) AS date,
+           COALESCE(SUM(CASE WHEN event_type IN ('pageview', 'session') THEN 1 ELSE 0 END), 0) AS impressions,
+           COUNT(DISTINCT visitor_id) AS reach,
+           COUNT(DISTINCT visitor_id) AS followers,
+           COALESCE(SUM(CASE WHEN event_type = 'smartlink_click' OR instr(lower(event_name), 'click') > 0 OR event_type = 'event' THEN 1 ELSE 0 END), 0) AS interactions,
+           COALESCE(SUM(CASE WHEN event_type = 'smartlink_click' OR instr(lower(event_name), 'click') > 0 THEN 1 ELSE 0 END), 0) AS clicks
+         FROM web_events
+         WHERE blog_id = ? AND created_at >= ? AND created_at <= ?
+         GROUP BY substr(created_at, 1, 10)
+         ORDER BY date ASC`
+      )
+      .bind(blogId, sinceIso, untilIso)
+      .all<Record<string, unknown>>();
+
+    return res.results.map((r) => ({
+      date: String(r.date),
+      impressions: Number(r.impressions ?? 0),
+      reach: Number(r.reach ?? 0),
+      followers: Number(r.followers ?? 0),
+      interactions: Number(r.interactions ?? 0),
+      clicks: Number(r.clicks ?? 0)
+    }));
   }
 
   async listRecentBrandEvents(blogIds: number[], limit = 15): Promise<WebEventRow[]> {

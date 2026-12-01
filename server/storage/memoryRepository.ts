@@ -4,6 +4,7 @@ import {
   WorkspaceConflictError,
   type BrandIndexRow,
   type BrandMembershipRow,
+  type DailyMetricPoint,
   type InvitationRow,
   type MediaAssetRow,
   type NetworkKey,
@@ -15,6 +16,7 @@ import {
   type PlatformRepository,
   type PruneSummary,
   type RateLimitResult,
+  type RealtimeAggregation,
   type ScheduledPostIndexRow,
   type SessionRow,
   type UserAccountRow,
@@ -400,8 +402,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
   async insertWebEvent(ev: WebEventRow): Promise<void> {
     await this.ensureReady();
     this.data.webEvents.unshift({ ...ev });
-    if (this.data.webEvents.length > 5000) {
-      this.data.webEvents = this.data.webEvents.slice(0, 5000);
+    if (this.data.webEvents.length > 20000) {
+      this.data.webEvents = this.data.webEvents.slice(0, 20000);
     }
     await this.flush();
   }
@@ -416,6 +418,122 @@ export class MemoryPlatformRepository implements PlatformRepository {
     return this.data.webEvents
       .filter((e) => e.blogId === blogId && e.createdAt >= sinceIso)
       .slice(0, limit);
+  }
+
+  async aggregateRealtimeWebEvents(
+    blogId: number,
+    since30mIso: string,
+    since5mIso: string
+  ): Promise<RealtimeAggregation> {
+    await this.ensureReady();
+    const activeSet5m = new Set<string>();
+    const pageVisitors = new Map<string, Set<string>>();
+    const referrerVisitors = new Map<string, Set<string>>();
+    const countryVisitors = new Map<string, { country: string; code: string; set: Set<string> }>();
+    let pageViewsLast30m = 0;
+
+    for (const ev of this.data.webEvents) {
+      if (ev.blogId !== blogId || ev.createdAt < since30mIso) continue;
+      if (ev.createdAt >= since5mIso) {
+        activeSet5m.add(ev.visitorId);
+      }
+      if (ev.eventType === 'pageview' || ev.eventType === 'session' || ev.eventType === 'smartlink_click') {
+        pageViewsLast30m += 1;
+      }
+
+      const p = ev.path || '/';
+      if (!pageVisitors.has(p)) pageVisitors.set(p, new Set());
+      pageVisitors.get(p)!.add(ev.visitorId);
+
+      let refLabel = 'Direct / None';
+      const utm = ev.utmSource?.trim() || '';
+      if (utm && utm.toLowerCase() !== 'direct') {
+        refLabel = utm;
+      } else if (ev.referrer?.trim()) {
+        try {
+          refLabel = (new URL(ev.referrer).hostname || ev.referrer).toLowerCase();
+        } catch {
+          const clean = ev.referrer.trim();
+          const noScheme = clean.includes('://') ? clean.slice(clean.indexOf('://') + 3) : clean;
+          const hostAndPort = noScheme.split('/')[0] || clean;
+          refLabel = (hostAndPort.split(':')[0] || hostAndPort).toLowerCase();
+        }
+      }
+      if (!referrerVisitors.has(refLabel)) referrerVisitors.set(refLabel, new Set());
+      referrerVisitors.get(refLabel)!.add(ev.visitorId);
+
+      const cCode = ev.countryCode || 'UN';
+      const cName = ev.countryName || 'Unknown';
+      if (!countryVisitors.has(cCode)) {
+        countryVisitors.set(cCode, { country: cName, code: cCode, set: new Set() });
+      }
+      countryVisitors.get(cCode)!.set.add(ev.visitorId);
+    }
+
+    const topActivePages = Array.from(pageVisitors.entries())
+      .map(([path, set]) => ({ path, visitors: set.size }))
+      .sort((a, b) => b.visitors - a.visitors || a.path.localeCompare(b.path))
+      .slice(0, 8);
+
+    const topReferrers = Array.from(referrerVisitors.entries())
+      .map(([source, set]) => ({ source, visitors: set.size }))
+      .sort((a, b) => b.visitors - a.visitors || a.source.localeCompare(b.source))
+      .slice(0, 8);
+
+    const countries = Array.from(countryVisitors.values())
+      .map((c) => ({ country: c.country, code: c.code, visitors: c.set.size }))
+      .sort((a, b) => b.visitors - a.visitors || a.code.localeCompare(b.code))
+      .slice(0, 8);
+
+    return {
+      activeVisitors: activeSet5m.size,
+      pageViewsLast30m,
+      topActivePages,
+      topReferrers,
+      countries
+    };
+  }
+
+  async aggregateWebDailyMetrics(
+    blogId: number,
+    sinceIso: string,
+    untilIso: string
+  ): Promise<DailyMetricPoint[]> {
+    await this.ensureReady();
+    const dayVisitors = new Map<string, Set<string>>();
+    const dayHits = new Map<string, { impressions: number; clicks: number; interactions: number }>();
+
+    for (const ev of this.data.webEvents) {
+      if (ev.blogId !== blogId || ev.createdAt < sinceIso || ev.createdAt > untilIso) continue;
+      const d = ev.createdAt.slice(0, 10);
+      if (!dayVisitors.has(d)) dayVisitors.set(d, new Set());
+      dayVisitors.get(d)!.add(ev.visitorId);
+      const cur = dayHits.get(d) ?? { impressions: 0, clicks: 0, interactions: 0 };
+      if (ev.eventType === 'pageview' || ev.eventType === 'session') {
+        cur.impressions += 1;
+      }
+      if (ev.eventType === 'smartlink_click' || ev.eventName.toLowerCase().includes('click')) {
+        cur.clicks += 1;
+        cur.interactions += 1;
+      } else if (ev.eventType === 'event') {
+        cur.interactions += 1;
+      }
+      dayHits.set(d, cur);
+    }
+
+    return Array.from(dayHits.entries())
+      .map(([date, stats]) => {
+        const visitors = dayVisitors.get(date)?.size ?? 0;
+        return {
+          date,
+          impressions: stats.impressions,
+          reach: visitors,
+          followers: visitors,
+          interactions: stats.interactions,
+          clicks: stats.clicks
+        };
+      })
+      .sort((a, b) => a.date.localeCompare(b.date));
   }
 
   async listRecentBrandEvents(blogIds: number[], limit = 15): Promise<WebEventRow[]> {

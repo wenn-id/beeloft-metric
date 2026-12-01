@@ -128,7 +128,7 @@ const allItems = computed<PaletteAction[]>(() => {
     {
       id: 'nav-reports',
       category: 'Reports',
-      label: 'PDF/PPTX Reports & Reporting Studio',
+      label: 'PDF Reports & Reporting Studio',
       hint: '/reporting',
       run: () => go('/reporting')
     },

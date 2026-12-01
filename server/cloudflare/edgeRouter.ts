@@ -16,6 +16,15 @@ import {
   type RouteReply
 } from '../types.js';
 
+export class MalformedUriError extends Error {
+  readonly statusCode = 400;
+
+  constructor(message = 'Malformed percent-encoded URL path.') {
+    super(message);
+    this.name = 'MalformedUriError';
+  }
+}
+
 interface EdgeRouteEntry {
   method: string;
   segments: string[];
@@ -53,6 +62,15 @@ class EdgeRouteMatcher implements RouteRegistry {
     pathname: string
   ): { handler: RouteHandler; params: Record<string, string> } | null {
     const targetSegs = pathname.split('/').filter(Boolean);
+    const decodedSegs: string[] = [];
+    for (const seg of targetSegs) {
+      try {
+        decodedSegs.push(decodeURIComponent(seg));
+      } catch {
+        throw new MalformedUriError();
+      }
+    }
+
     const upper = method.toUpperCase();
     let best: { literalCount: number; handler: RouteHandler; params: Record<string, string> } | null =
       null;
@@ -67,7 +85,7 @@ class EdgeRouteMatcher implements RouteRegistry {
         const exp = route.segments[i];
         const act = targetSegs[i];
         if (exp.startsWith(':')) {
-          params[exp.slice(1)] = decodeURIComponent(act);
+          params[exp.slice(1)] = decodedSegs[i];
         } else if (exp !== act) {
           ok = false;
           break;
@@ -239,7 +257,21 @@ export async function handleEdgeApiRequest(
   }
   const matcher = resolveRouteMatcher(repo);
 
-  const hit = matcher.match(request.method, url.pathname);
+  let hit: { handler: RouteHandler; params: Record<string, string> } | null;
+  try {
+    hit = matcher.match(request.method, url.pathname);
+  } catch (err) {
+    if (err instanceof MalformedUriError || err instanceof URIError) {
+      const badReqHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
+      applySecurityHeaders(badReqHeaders, isHttps);
+      return new Response(JSON.stringify({ error: 'Malformed percent-encoded URL path.' }), {
+        status: 400,
+        headers: badReqHeaders
+      });
+    }
+    throw err;
+  }
+
   if (!hit) {
     const notFoundHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
     applySecurityHeaders(notFoundHeaders, isHttps);

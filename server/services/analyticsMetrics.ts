@@ -1,0 +1,261 @@
+import type {
+  BeeloftDatabase,
+  Brand,
+  DailyMetricPoint,
+  NetworkKey,
+  PlatformRepository
+} from '../types.js';
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+export function isIsoDateString(val: unknown): val is string {
+  return typeof val === 'string' && ISO_DATE_RE.test(val.trim());
+}
+
+export function computeRollingDateWindow(
+  days: number,
+  nowMs = Date.now()
+): {
+  dateFrom: string;
+  dateTo: string;
+  prevDateFrom: string;
+  prevDateTo: string;
+} {
+  const safeDays = Math.max(1, Math.min(365, Math.floor(days)));
+  const dateTo = new Date(nowMs).toISOString().slice(0, 10);
+  const dateFrom = new Date(nowMs - (safeDays - 1) * 86400000).toISOString().slice(0, 10);
+  const prevDateTo = new Date(nowMs - safeDays * 86400000).toISOString().slice(0, 10);
+  const prevDateFrom = new Date(nowMs - (safeDays * 2 - 1) * 86400000).toISOString().slice(0, 10);
+  return { dateFrom, dateTo, prevDateFrom, prevDateTo };
+}
+
+function enumerateDatesInclusive(dateFrom: string, dateTo: string): string[] {
+  const startMs = Date.parse(`${dateFrom}T00:00:00.000Z`);
+  const endMs = Date.parse(`${dateTo}T00:00:00.000Z`);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) {
+    return [];
+  }
+  const out: string[] = [];
+  const maxDays = 366;
+  for (let ms = startMs, count = 0; ms <= endMs && count < maxDays; ms += 86400000, count += 1) {
+    out.push(new Date(ms).toISOString().slice(0, 10));
+  }
+  return out;
+}
+
+export async function buildLiveWebDailySeries(params: {
+  repo: PlatformRepository;
+  workspace: BeeloftDatabase;
+  blogId: number;
+  dateFrom: string;
+  dateTo: string;
+}): Promise<DailyMetricPoint[]> {
+  const { repo, workspace, blogId, dateFrom, dateTo } = params;
+  const stored = (workspace.metricsSeries[String(blogId)]?.web ?? []).filter(
+    (pt) => pt.date >= dateFrom && pt.date <= dateTo
+  );
+  const byDate = new Map<string, DailyMetricPoint>();
+  for (const pt of stored) {
+    byDate.set(pt.date, { ...pt });
+  }
+
+  const liveDays = await repo.aggregateWebDailyMetrics(
+    blogId,
+    `${dateFrom}T00:00:00.000Z`,
+    `${dateTo}T23:59:59.999Z`
+  );
+
+  for (const live of liveDays) {
+    if (live.date < dateFrom || live.date > dateTo) continue;
+    const existing = byDate.get(live.date) ?? {
+      date: live.date,
+      impressions: 0,
+      reach: 0,
+      followers: 0,
+      interactions: 0,
+      clicks: 0
+    };
+    existing.impressions = Math.max(existing.impressions, live.impressions);
+    existing.reach = Math.max(existing.reach, live.reach);
+    existing.followers = Math.max(existing.followers, live.followers);
+    existing.interactions = Math.max(existing.interactions, live.interactions);
+    existing.clicks = Math.max(existing.clicks, live.clicks);
+    byDate.set(live.date, existing);
+  }
+
+  return Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
+}
+
+export function countPublishedPostsInRange(
+  workspace: BeeloftDatabase,
+  blogId: number,
+  dateFrom: string,
+  dateTo: string
+): number {
+  return workspace.plannerPosts.filter((p) => {
+    if (p.blogId !== blogId || p.status !== 'PUBLISHED') return false;
+    const day = (p.scheduledAt || '').slice(0, 10);
+    return day >= dateFrom && day <= dateTo;
+  }).length;
+}
+
+export interface CanonicalBrandMetrics {
+  connected: boolean;
+  connectedNetworks: NetworkKey[];
+  hasLiveWeb: boolean;
+  dateFrom: string;
+  dateTo: string;
+  series: DailyMetricPoint[];
+  impressions: number;
+  reach: number;
+  interactions: number;
+  clicks: number;
+  latestFollowers: number;
+  followersDelta: number;
+  postsPublished: number;
+}
+
+export async function computeCanonicalBrandMetrics(params: {
+  repo: PlatformRepository;
+  workspace: BeeloftDatabase;
+  brand: Brand;
+  network?: string;
+  dateFrom: string;
+  dateTo: string;
+  fillMissingDates?: boolean;
+}): Promise<CanonicalBrandMetrics> {
+  const { repo, workspace, brand, dateFrom, dateTo } = params;
+  const network = (params.network || 'brandSummary').trim();
+  const fillMissingDates = params.fillMissingDates === true;
+
+  const hasLiveWeb =
+    Boolean(brand.connections.web?.connected) || (await repo.hasBrandWebEvents(brand.blogId));
+  const connectedConns = Object.values(brand.connections).filter(
+    (c) => c.connected || (c.network === 'web' && hasLiveWeb)
+  );
+  const connectedNetworks = connectedConns.map((c) => c.network);
+  const postsPublished = countPublishedPostsInRange(workspace, brand.blogId, dateFrom, dateTo);
+
+  let selectedNetworks: NetworkKey[];
+  if (network === 'brandSummary') {
+    if (connectedNetworks.length === 0) {
+      return {
+        connected: false,
+        connectedNetworks,
+        hasLiveWeb,
+        dateFrom,
+        dateTo,
+        series: [],
+        impressions: 0,
+        reach: 0,
+        interactions: 0,
+        clicks: 0,
+        latestFollowers: 0,
+        followersDelta: 0,
+        postsPublished
+      };
+    }
+    selectedNetworks = connectedNetworks;
+  } else {
+    const targetConn = brand.connections[network as NetworkKey];
+    const targetConnected = Boolean(targetConn?.connected || (network === 'web' && hasLiveWeb));
+    if (!targetConn || !targetConnected) {
+      return {
+        connected: false,
+        connectedNetworks,
+        hasLiveWeb,
+        dateFrom,
+        dateTo,
+        series: [],
+        impressions: 0,
+        reach: 0,
+        interactions: 0,
+        clicks: 0,
+        latestFollowers: 0,
+        followersDelta: 0,
+        postsPublished
+      };
+    }
+    selectedNetworks = [network as NetworkKey];
+  }
+
+  const brandSeriesMap = workspace.metricsSeries[String(brand.blogId)] ?? {};
+  const needsWeb = selectedNetworks.includes('web');
+  const liveWebSeries = needsWeb
+    ? await buildLiveWebDailySeries({
+        repo,
+        workspace,
+        blogId: brand.blogId,
+        dateFrom,
+        dateTo
+      })
+    : [];
+
+  const byDate = new Map<string, DailyMetricPoint>();
+  if (fillMissingDates) {
+    for (const d of enumerateDatesInclusive(dateFrom, dateTo)) {
+      byDate.set(d, { date: d, impressions: 0, reach: 0, followers: 0, interactions: 0, clicks: 0 });
+    }
+  }
+
+  let latestFollowers = 0;
+  let followersDelta = 0;
+
+  for (const net of selectedNetworks) {
+    const rawPts = net === 'web' ? liveWebSeries : (brandSeriesMap[net] ?? []);
+    const inWindow = rawPts
+      .filter((pt) => pt.date >= dateFrom && pt.date <= dateTo)
+      .sort((a, b) => a.date.localeCompare(b.date));
+
+    // Deduplicate same-date snapshots within one channel by keeping the latest entry
+    const perChannelByDate = new Map<string, DailyMetricPoint>();
+    for (const pt of inWindow) {
+      perChannelByDate.set(pt.date, pt);
+    }
+    const cleanChannelPts = Array.from(perChannelByDate.values()).sort((a, b) =>
+      a.date.localeCompare(b.date)
+    );
+
+    if (cleanChannelPts.length > 0) {
+      const firstPt = cleanChannelPts[0];
+      const lastPt = cleanChannelPts[cleanChannelPts.length - 1];
+      latestFollowers += lastPt.followers;
+      followersDelta += lastPt.followers - firstPt.followers;
+    }
+
+    for (const pt of cleanChannelPts) {
+      const existing = byDate.get(pt.date);
+      if (existing) {
+        existing.impressions += pt.impressions;
+        existing.reach += pt.reach;
+        existing.followers += pt.followers;
+        existing.interactions += pt.interactions;
+        existing.clicks += pt.clicks;
+      } else {
+        byDate.set(pt.date, { ...pt });
+      }
+    }
+  }
+
+  const series = Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
+  const impressions = series.reduce((sum, pt) => sum + pt.impressions, 0);
+  const reach = series.reduce((sum, pt) => sum + pt.reach, 0);
+  const interactions = series.reduce((sum, pt) => sum + pt.interactions, 0);
+  const clicks = series.reduce((sum, pt) => sum + pt.clicks, 0);
+
+  return {
+    connected: true,
+    connectedNetworks,
+    hasLiveWeb,
+    dateFrom,
+    dateTo,
+    series,
+    impressions,
+    reach,
+    interactions,
+    clicks,
+    latestFollowers,
+    followersDelta,
+    postsPublished
+  };
+}
