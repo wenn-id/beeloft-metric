@@ -480,14 +480,15 @@ onUnmounted(() => {
 }
 
 .bm-topbar__inner {
-  max-width: 1440px;
-  margin: 0 auto;
+  width: 100%;
+  max-width: 100%;
+  margin: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
   min-height: 68px;
-  padding: 8px clamp(20px, 2.5vw, 36px);
+  padding: 8px 24px;
 }
 
 .bm-topbar__left {
@@ -767,14 +768,15 @@ onUnmounted(() => {
 .bm-main {
   flex: 1;
   width: 100%;
-  max-width: 1240px;
-  margin: 0 auto;
-  padding: 32px 20px;
+  max-width: 100%;
+  margin: 0;
+  padding: 28px clamp(20px, 2.5vw, 36px);
 }
 
-:is(.bm-shell--analytics, .bm-shell--editorial) .bm-main {
-  max-width: 1440px;
-  padding-inline: clamp(16px, 2.5vw, 36px);
+.bm-shell--analytics .bm-main {
+  padding: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 .bm-drawer-backdrop {
@@ -1020,6 +1022,10 @@ onUnmounted(() => {
 
   .bm-main {
     padding: 20px 14px;
+  }
+
+  .bm-shell--analytics .bm-main {
+    padding: 0;
   }
 }
 </style>

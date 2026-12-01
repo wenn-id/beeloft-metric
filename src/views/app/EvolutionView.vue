@@ -56,7 +56,7 @@
 
       <aside
         id="analytics-sections"
-        class="bm-evo-sidebar bm-card"
+        class="bm-evo-sidebar"
         :class="{ 'bm-evo-sidebar--open': mobileSectionsOpen }"
         aria-label="Analytics sections"
       >
@@ -937,11 +937,13 @@ onUnmounted(() => {
 
 <style scoped>
 .bm-evo-layout {
+  flex: 1;
   display: grid;
   grid-template:
     'sidebar header' max-content
-    'sidebar content' 1fr / 216px minmax(0, 1fr);
-  gap: 24px;
+    'sidebar content' 1fr / 256px minmax(0, 1fr);
+  gap: 0;
+  min-height: calc(100dvh - 69px);
   align-items: start;
 }
 
@@ -951,12 +953,19 @@ onUnmounted(() => {
 
 .bm-evo-sidebar {
   grid-area: sidebar;
-  padding: 14px 12px;
+  position: sticky;
+  top: 69px;
+  height: calc(100dvh - 69px);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  padding: 18px 14px 28px;
   display: flex;
   flex-direction: column;
   gap: 10px;
-  border: 1px solid var(--bm-divider);
-  border-radius: var(--radius-cards);
+  background: var(--bm-subtle);
+  border: 0;
+  border-right: 1px solid var(--bm-divider);
+  border-radius: 0;
   box-shadow: none;
 }
 
@@ -984,22 +993,22 @@ onUnmounted(() => {
 .bm-side-item {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   width: 100%;
   min-height: 44px;
-  padding: 5px 8px;
+  padding: 5px 10px;
   border: 1px solid transparent;
-  border-radius: 8px;
+  border-radius: 10px;
   background: transparent;
   color: var(--bm-text-muted);
   text-align: left;
   text-decoration: none;
-  font-size: 13px;
+  font-size: 13.5px;
   font-weight: 500;
 }
 
 .bm-side-item:hover {
-  background: var(--bm-subtle);
+  background: color-mix(in srgb, var(--bm-text) 5%, transparent);
   color: var(--bm-text);
 }
 
@@ -1007,7 +1016,7 @@ onUnmounted(() => {
 .bm-side-item--active:hover {
   background: var(--bm-surface);
   color: var(--bm-text);
-  font-weight: 500;
+  font-weight: 600;
 }
 
 .bm-side-item:active {
@@ -1031,6 +1040,7 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 20px;
+  padding: 0 clamp(20px, 2.5vw, 36px) 36px;
 }
 
 .bm-page-head {
@@ -1040,6 +1050,7 @@ onUnmounted(() => {
   justify-content: space-between;
   align-items: flex-end;
   gap: 14px;
+  padding: 28px clamp(20px, 2.5vw, 36px) 22px;
 }
 
 .bm-page-head h1 {
@@ -1167,7 +1178,7 @@ onUnmounted(() => {
 
 @media (min-width: 1180px) {
   .bm-performance-grid--channels {
-    grid-template-columns: minmax(0, 1fr) 230px;
+    grid-template-columns: minmax(0, 1fr) clamp(240px, 18vw, 300px);
   }
 }
 
@@ -1408,7 +1419,8 @@ onUnmounted(() => {
     grid-template:
       'header' max-content
       'content' 1fr / minmax(0, 1fr);
-    gap: 16px;
+    min-height: 0;
+    gap: 0;
   }
 
   .bm-evo-layout:has(.bm-evo-sidebar--open) {
@@ -1416,6 +1428,14 @@ onUnmounted(() => {
       'header' max-content
       'sidebar' max-content
       'content' 1fr / minmax(0, 1fr);
+  }
+
+  .bm-page-head {
+    padding: 20px 16px 14px;
+  }
+
+  .bm-evo-content {
+    padding: 0 16px 28px;
   }
 
   .bm-page-controls > .bm-evo-sidebar-toggle {
@@ -1431,6 +1451,14 @@ onUnmounted(() => {
   }
 
   .bm-evo-sidebar {
+    position: static;
+    top: auto;
+    height: auto;
+    overflow-y: visible;
+    border-right: 0;
+    border-bottom: 1px solid var(--bm-divider);
+    padding: 14px 16px;
+    margin-bottom: 16px;
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(min(100%, 195px), 1fr));
   }
@@ -1549,7 +1577,7 @@ onUnmounted(() => {
   align-items: center;
   justify-content: center;
   border-radius: 6px;
-  background: var(--bm-subtle);
+  background: var(--bm-surface);
   color: var(--bm-text-muted);
   flex-shrink: 0;
 }
@@ -1603,7 +1631,7 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   gap: 14px;
-  max-width: 56ch;
+  max-width: 68ch;
 }
 
 .bm-connect-banner__left :deep(.bm-net-svg) {
