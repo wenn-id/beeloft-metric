@@ -20,10 +20,13 @@ export async function sendTransactionalEmail(
   env: EdgeEnv | undefined,
   params: EmailSendParams
 ): Promise<EmailSendResult> {
-  const fromEmail =
+  const rawFrom =
     params.senderEmail?.trim() ||
     env?.EMAIL_FROM?.trim() ||
-    'noreply@beeloftmetric.biz.id';
+    'no-reply@beeloftmetric.biz.id';
+  const resendFrom = rawFrom.includes('<') ? rawFrom : `BeeloftMetric <${rawFrom}>`;
+  const bareFromMatch = rawFrom.match(/<([^>]+)>/);
+  const fromEmail = (bareFromMatch ? bareFromMatch[1] : rawFrom).trim();
 
   if (env?.RESEND_API_KEY) {
     try {
@@ -34,7 +37,7 @@ export async function sendTransactionalEmail(
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({
-          from: `BeeloftMetric <${fromEmail}>`,
+          from: resendFrom,
           to: [params.to],
           subject: params.subject,
           text: params.text,

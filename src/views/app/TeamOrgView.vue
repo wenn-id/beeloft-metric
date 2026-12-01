@@ -260,6 +260,7 @@ async function saveAgency(): Promise<void> {
 
 async function sendTestMail(): Promise<void> {
   if (!agency.value) return;
+  await saveAgency();
   const res = await apiRequest<{ data: { status: string } }>(
     `/api/v2/agency-CK/${agency.value.id}/test-mail`,
     { method: 'POST', body: JSON.stringify({}) }
