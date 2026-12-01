@@ -342,3 +342,19 @@ export function evaluateUserTrialStatus(user: UserAccountRow, nowMs = Date.now()
   u.trialDaysRemaining = Math.max(1, Math.ceil((endMs - nowMs) / 86400000));
   return false;
 }
+
+export function applyAdminEntitlements(user: UserAccountRow): void {
+  user.role = 'ADMIN';
+  user.plan = 'ENTERPRISE_CUSTOM';
+  user.workspace.user.role = 'ADMIN';
+  user.workspace.user.plan = 'ENTERPRISE_CUSTOM';
+  user.workspace.user.trialActive = false;
+  user.workspace.user.trialEndsAt = null;
+  user.workspace.user.trialDaysRemaining = 0;
+  user.workspace.user.brandLimit = UNLIMITED_BRAND_LIMIT;
+  user.workspace.user.validUntil = '2099-12-31T23:59:59.000Z';
+  user.workspace.user.features.ENABLE_BACKOFFICE = true;
+  const auths = new Set(user.workspace.user.authorities);
+  auths.add('ROLE_ADMIN');
+  user.workspace.user.authorities = Array.from(auths);
+}

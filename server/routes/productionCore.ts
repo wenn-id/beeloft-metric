@@ -17,6 +17,7 @@ import {
   hashPassword,
   randomToken,
   sha256Hex,
+  timingSafeEqualStr,
   verifyPassword,
   verifyTotpCode
 } from '../security/crypto.js';
@@ -36,6 +37,7 @@ import {
   resolveCountryName
 } from '../services/trackerScript.js';
 import {
+  applyAdminEntitlements,
   createBrandRecord,
   createCleanUserWorkspace,
   NEW_USER_TRIAL_PLAN,
@@ -454,18 +456,14 @@ export function registerProductionCoreRoutes(
       return { error: 'An account with this email address already exists. Please sign in.' };
     }
 
-    const existingCount = await repo.countUsers();
-    const adminEmail = req.env?.ADMIN_EMAIL?.trim().toLowerCase();
-    const isAdmin = existingCount === 0 || Boolean(adminEmail && adminEmail === email);
-
     const { userId, blogId } = await repo.allocateIds();
     const { hashHex, saltHex } = await hashPassword(password);
     const apiToken = `bm_live_${userId}_${randomToken('', 12)}`;
     const verificationToken = randomToken('vrf', 18);
     const origin = getRequestOrigin(req);
 
-    // New public accounts start on a 7-day Starter free trial (unless first admin)
-    const initialPlan: UserProfile['plan'] = isAdmin ? 'ENTERPRISE_CUSTOM' : NEW_USER_TRIAL_PLAN;
+    // Public signup always creates a standard unverified USER on a 7-day Starter free trial
+    const initialPlan: UserProfile['plan'] = NEW_USER_TRIAL_PLAN;
 
     const workspace = createCleanUserWorkspace({
       userId,
@@ -474,9 +472,9 @@ export function registerProductionCoreRoutes(
       name,
       apiToken,
       plan: initialPlan,
-      startTrial: !isAdmin,
-      isAdmin,
-      emailVerified: isAdmin,
+      startTrial: true,
+      isAdmin: false,
+      emailVerified: false,
       origin
     });
 
@@ -492,9 +490,9 @@ export function registerProductionCoreRoutes(
       totpEnabled: false,
       plan: initialPlan,
       status: 'ACTIVE',
-      emailVerified: isAdmin,
-      verificationToken: isAdmin ? null : verificationToken,
-      role: isAdmin ? 'ADMIN' : 'USER',
+      emailVerified: false,
+      verificationToken,
+      role: 'USER',
       workspace,
       createdAt: nowIso,
       updatedAt: nowIso
@@ -516,14 +514,12 @@ export function registerProductionCoreRoutes(
 
     const verifyUrl = `${origin}/activate-user?token=${encodeURIComponent(verificationToken)}`;
     const safeName = escapeHtml(name);
-    const emailDelivery = isAdmin
-      ? { delivered: false, provider: 'none' as const, detail: 'Owner account auto-verified' }
-      : await sendTransactionalEmail(req.env, {
-          to: email,
-          subject: 'Verify your BeeloftMetric account (7-day free trial active)',
-          text: `Welcome to BeeloftMetric, ${name}.\n\nYour 7-day Starter free trial is now active.\nVerify your email address by opening:\n${verifyUrl}`,
-          html: `<p>Welcome to <strong>BeeloftMetric</strong>, ${safeName}. Your <strong>7-day Starter free trial</strong> is now active.</p><p><a href="${escapeHtml(verifyUrl)}">Verify your email address</a> to confirm account ownership.</p>`
-        });
+    const emailDelivery = await sendTransactionalEmail(req.env, {
+      to: email,
+      subject: 'Verify your BeeloftMetric account (7-day free trial active)',
+      text: `Welcome to BeeloftMetric, ${name}.\n\nYour 7-day Starter free trial is now active.\nVerify your email address by opening:\n${verifyUrl}`,
+      html: `<p>Welcome to <strong>BeeloftMetric</strong>, ${safeName}. Your <strong>7-day Starter free trial</strong> is now active.</p><p><a href="${escapeHtml(verifyUrl)}">Verify your email address</a> to confirm account ownership.</p>`
+    });
 
     await issueUserSession({ repo, req, reply, userId });
     const { passwordHash: _ignored, ...safeUser } = workspace.user;
@@ -610,6 +606,77 @@ export function registerProductionCoreRoutes(
     user.verificationToken = null;
     await repo.saveUser(user);
     return { ok: true, email: user.email };
+  });
+
+  app.post('/api/v2/auth/bootstrap-admin', async (req, reply) => {
+    const rl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:bootstrap-admin:${getClientIp(req)}`,
+      maxHits: 5,
+      windowSeconds: 900,
+      message: 'Too many admin bootstrap attempts. Please wait 15 minutes.'
+    });
+    if (rl) return rl;
+
+    const configuredToken = req.env?.ADMIN_BOOTSTRAP_TOKEN?.trim() || '';
+    if (configuredToken.length < 24) {
+      reply.code(503);
+      return {
+        error:
+          'Admin bootstrap is disabled. Set ADMIN_BOOTSTRAP_TOKEN (minimum 24 characters) in Cloudflare secrets to promote the initial verified admin.'
+      };
+    }
+
+    const body = (req.body ?? {}) as { email?: string; bootstrapToken?: string };
+    const providedToken = (req.headers?.['x-bootstrap-token'] || body.bootstrapToken || '').trim();
+    if (!providedToken || !timingSafeEqualStr(providedToken, configuredToken)) {
+      reply.code(403);
+      return { error: 'Invalid admin bootstrap token.' };
+    }
+
+    const existingUsers = await repo.listUsers();
+    if (existingUsers.some((u) => u.role === 'ADMIN')) {
+      reply.code(409);
+      return {
+        error: 'An administrator account is already provisioned. Use Operator Backoffice to manage roles.'
+      };
+    }
+
+    const email = (body.email || '').trim().toLowerCase();
+    if (!email) {
+      reply.code(400);
+      return { error: 'Target account email is required.' };
+    }
+
+    const target = await repo.getUserByEmail(email);
+    if (!target) {
+      reply.code(404);
+      return { error: 'Target account not found. Register and verify the email first.' };
+    }
+    if (target.status !== 'ACTIVE') {
+      reply.code(403);
+      return { error: 'Target account is not active.' };
+    }
+    if (!target.emailVerified) {
+      reply.code(400);
+      return {
+        error: 'Target account must verify its email address before being promoted to ADMIN.'
+      };
+    }
+
+    applyAdminEntitlements(target);
+    await repo.saveUser(target);
+    return {
+      ok: true,
+      user: {
+        userId: target.userId,
+        email: target.email,
+        name: target.name,
+        role: target.role,
+        plan: target.plan
+      }
+    };
   });
 
   app.post('/api/v2/auth/forgot-password', async (req, reply) => {

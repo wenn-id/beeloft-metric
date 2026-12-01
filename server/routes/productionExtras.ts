@@ -34,7 +34,7 @@ import {
   verifyWebhookSignature
 } from '../services/oauthAndSocial.js';
 import { computeRealtimeAnalytics } from '../services/trackerScript.js';
-import { createBrandRecord, PLAN_QUOTAS, UNLIMITED_BRAND_LIMIT } from '../workspaceTemplate.js';
+import { applyAdminEntitlements, createBrandRecord, PLAN_QUOTAS, UNLIMITED_BRAND_LIMIT } from '../workspaceTemplate.js';
 import type {
   AdGroup,
   AdKeyword,
@@ -1826,14 +1826,22 @@ export function registerProductionExtraRoutes(
       return { error: 'You cannot remove your own ADMIN role.' };
     }
 
-    if (body.role === 'ADMIN' || body.role === 'USER') {
-      target.role = body.role;
-      target.workspace.user.role = body.role;
-      target.workspace.user.features.ENABLE_BACKOFFICE = body.role === 'ADMIN';
+    if (body.role === 'ADMIN') {
+      if (!target.emailVerified) {
+        reply.code(400);
+        return {
+          error: 'Target account must verify its email address before being promoted to ADMIN.'
+        };
+      }
+      applyAdminEntitlements(target);
+    } else if (body.role === 'USER') {
+      target.role = 'USER';
+      target.workspace.user.role = 'USER';
+      target.workspace.user.features.ENABLE_BACKOFFICE = false;
       const auths = new Set(target.workspace.user.authorities);
-      if (body.role === 'ADMIN') auths.add('ROLE_ADMIN');
-      else auths.delete('ROLE_ADMIN');
+      auths.delete('ROLE_ADMIN');
       target.workspace.user.authorities = Array.from(auths);
+      target.workspace.user.brandLimit = PLAN_QUOTAS[target.plan].brandLimit;
     }
 
     if (body.plan && PLAN_QUOTAS[body.plan]) {

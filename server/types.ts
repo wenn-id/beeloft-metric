@@ -588,7 +588,7 @@ export interface EdgeEnv {
   MEDIA_BUCKET?: R2BucketLike;
   AI?: WorkersAiLike;
   PUBLIC_APP_URL?: string;
-  ADMIN_EMAIL?: string;
+  ADMIN_BOOTSTRAP_TOKEN?: string;
   META_APP_ID?: string;
   META_APP_SECRET?: string;
   META_WEBHOOK_VERIFY_TOKEN?: string;

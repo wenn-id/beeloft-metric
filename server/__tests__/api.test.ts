@@ -7,10 +7,48 @@ import { NodeFilePlatformRepository } from '../storage/nodeFileRepository.js';
 import { generateCurrentTotpCode, hmacSha256Hex, sha512Hex } from '../security/crypto.js';
 import workerEntry from '../../worker/index.js';
 
+const TEST_BOOTSTRAP_TOKEN = 'bm_test_bootstrap_secret_token_2026_x9k2';
+
 function extractCookieHeader(setCookieHeader: string | string[] | undefined): string {
   if (!setCookieHeader) return '';
   const list = Array.isArray(setCookieHeader) ? setCookieHeader : [setCookieHeader];
   return list.map((item) => item.split(';')[0]).join('; ');
+}
+
+async function provisionVerifiedAdmin(
+  app: Awaited<ReturnType<typeof buildApp>>,
+  repo: NodeFilePlatformRepository,
+  creds: { name: string; email: string; password: string }
+): Promise<{ cookie: string; primaryBlogId: number; userId: number }> {
+  const reg = await app.inject({
+    method: 'POST',
+    url: '/api/v2/auth/register',
+    payload: creds
+  });
+  expect(reg.statusCode).toBe(200);
+  const cookie = extractCookieHeader(reg.headers['set-cookie']);
+  const primaryBlogId = reg.json().primaryBlogId as number;
+  const userId = reg.json().user.userId as number;
+
+  const stored = await repo.getUserByEmail(creds.email);
+  expect(stored?.verificationToken).toBeTruthy();
+
+  const ver = await app.inject({
+    method: 'POST',
+    url: '/api/v2/auth/verify-email',
+    payload: { token: stored!.verificationToken }
+  });
+  expect(ver.statusCode).toBe(200);
+
+  const boot = await app.inject({
+    method: 'POST',
+    url: '/api/v2/auth/bootstrap-admin',
+    headers: { 'x-bootstrap-token': TEST_BOOTSTRAP_TOKEN },
+    payload: { email: creds.email }
+  });
+  expect(boot.statusCode).toBe(200);
+
+  return { cookie, primaryBlogId, userId };
 }
 
 describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billing', { timeout: 15000 }, () => {
@@ -26,8 +64,9 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
-  it('enforces 401 on unauthenticated workspace endpoints and isolates multi-tenant accounts + RBAC', async () => {
-    const app = await buildApp(new NodeFilePlatformRepository(dbFile));
+  it('enforces 401 on unauthenticated workspace endpoints, blocks public admin signup, and isolates multi-tenant accounts + RBAC', async () => {
+    const repo = new NodeFilePlatformRepository(dbFile);
+    const app = await buildApp(repo, { ADMIN_BOOTSTRAP_TOKEN: TEST_BOOTSTRAP_TOKEN });
 
     const hc = await app.inject({ method: 'GET', url: '/api/admin/healthcheck' });
     expect(hc.statusCode).toBe(200);
@@ -36,16 +75,93 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
     const unauth = await app.inject({ method: 'GET', url: '/api/admin/userstatus' });
     expect(unauth.statusCode).toBe(401);
 
-    // First account becomes ADMIN on ENTERPRISE_CUSTOM with unlimited entitlements
-    const regAdmin = await app.inject({
-      method: 'POST',
-      url: '/api/v2/auth/register',
-      payload: { name: 'Founder Admin', email: 'founder@beeloftmetric.biz.id', password: 'StrongPassword123' }
-    });
+    // Concurrent first public signups on an empty DB must BOTH receive standard unverified USER accounts
+    const [regAdmin, regUser] = await Promise.all([
+      app.inject({
+        method: 'POST',
+        url: '/api/v2/auth/register',
+        payload: { name: 'Founder Admin', email: 'founder@beeloftmetric.biz.id', password: 'StrongPassword123' }
+      }),
+      app.inject({
+        method: 'POST',
+        url: '/api/v2/auth/register',
+        payload: { name: 'Client Studio', email: 'client@agency.id', password: 'ClientPassword123' }
+      })
+    ]);
     expect(regAdmin.statusCode).toBe(200);
+    expect(regUser.statusCode).toBe(200);
+
     const adminCookie = extractCookieHeader(regAdmin.headers['set-cookie']);
     expect(adminCookie).toContain('_bm_session=');
-    const adminBlogId = regAdmin.json().primaryBlogId;
+    const adminBlogId = regAdmin.json().primaryBlogId as number;
+    const userCookie = extractCookieHeader(regUser.headers['set-cookie']);
+    const userBlogId = regUser.json().primaryBlogId as number;
+    const clientUserId = regUser.json().user.userId as number;
+    expect(userBlogId).not.toBe(adminBlogId);
+
+    // Before bootstrap, even the first account is a standard USER and gets 403 on Backoffice
+    const preBootStatus = await app.inject({
+      method: 'GET',
+      url: '/api/admin/userstatus',
+      headers: { cookie: adminCookie }
+    });
+    expect(preBootStatus.statusCode).toBe(200);
+    expect(preBootStatus.json().role).toBe('USER');
+    expect(preBootStatus.json().emailVerified).toBe(false);
+    expect(preBootStatus.json().plan).toBe('STARTER');
+    expect(preBootStatus.json().trialActive).toBe(true);
+
+    const preBootBo = await app.inject({
+      method: 'GET',
+      url: '/api/v2/backoffice/overview',
+      headers: { cookie: adminCookie }
+    });
+    expect(preBootBo.statusCode).toBe(403);
+
+    // Bootstrap rejects wrong token (403) and rejects unverified email (400)
+    const badBootToken = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/bootstrap-admin',
+      headers: { 'x-bootstrap-token': 'wrong-token-value-1234567890' },
+      payload: { email: 'founder@beeloftmetric.biz.id' }
+    });
+    expect(badBootToken.statusCode).toBe(403);
+
+    const unverifiedBoot = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/bootstrap-admin',
+      headers: { 'x-bootstrap-token': TEST_BOOTSTRAP_TOKEN },
+      payload: { email: 'founder@beeloftmetric.biz.id' }
+    });
+    expect(unverifiedBoot.statusCode).toBe(400);
+
+    // Verify email ownership, then bootstrap initial ADMIN via out-of-band token
+    const storedFounder = await repo.getUserByEmail('founder@beeloftmetric.biz.id');
+    expect(storedFounder?.verificationToken).toBeTruthy();
+    const verFounder = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/verify-email',
+      payload: { token: storedFounder!.verificationToken }
+    });
+    expect(verFounder.statusCode).toBe(200);
+
+    const bootOk = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/bootstrap-admin',
+      headers: { 'x-bootstrap-token': TEST_BOOTSTRAP_TOKEN },
+      payload: { email: 'founder@beeloftmetric.biz.id' }
+    });
+    expect(bootOk.statusCode).toBe(200);
+    expect(bootOk.json().user.role).toBe('ADMIN');
+
+    // Second bootstrap attempt is permanently rejected with 409 once an admin exists
+    const bootReplay = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/bootstrap-admin',
+      headers: { 'x-bootstrap-token': TEST_BOOTSTRAP_TOKEN },
+      payload: { email: 'client@agency.id' }
+    });
+    expect(bootReplay.statusCode).toBe(409);
 
     const adminStatus = await app.inject({
       method: 'GET',
@@ -67,17 +183,6 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
     });
     expect(adminLimits.statusCode).toBe(200);
     expect(adminLimits.json().data.maxStudioReports).toBe(999999);
-
-    // Second public signup starts on a 7-day STARTER free trial with USER role
-    const regUser = await app.inject({
-      method: 'POST',
-      url: '/api/v2/auth/register',
-      payload: { name: 'Client Studio', email: 'client@agency.id', password: 'ClientPassword123' }
-    });
-    expect(regUser.statusCode).toBe(200);
-    const userCookie = extractCookieHeader(regUser.headers['set-cookie']);
-    const userBlogId = regUser.json().primaryBlogId;
-    expect(userBlogId).not.toBe(adminBlogId);
 
     const userStatus = await app.inject({
       method: 'GET',
@@ -101,6 +206,15 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
       headers: { cookie: userCookie }
     });
     expect(forbiddenBo.statusCode).toBe(403);
+
+    // Admin cannot promote an unverified account to ADMIN in Backoffice
+    const unverifiedPromote = await app.inject({
+      method: 'PATCH',
+      url: `/api/v2/backoffice/users/${clientUserId}`,
+      headers: { cookie: adminCookie },
+      payload: { role: 'ADMIN' }
+    });
+    expect(unverifiedPromote.statusCode).toBe(400);
 
     // Admin user accesses Backoffice cleanly
     const okBo = await app.inject({
@@ -473,7 +587,8 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
   });
 
   it('enforces fail-closed webhooks, AI rate limits, URL XSS protection, tenant-scoped scheduler, binary PDF/CSV exports, and Backoffice controls', async () => {
-    const app = await buildApp(new NodeFilePlatformRepository(dbFile));
+    const repo = new NodeFilePlatformRepository(dbFile);
+    const app = await buildApp(repo, { ADMIN_BOOTSTRAP_TOKEN: TEST_BOOTSTRAP_TOKEN });
 
     // 1. Fail-closed webhook when META_APP_SECRET is not configured
     const unconfiguredWh = await app.inject({
@@ -500,14 +615,14 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
     expect(limitedAi.statusCode).toBe(429);
     expect(limitedAi.headers['retry-after']).toBeDefined();
 
-    // 3. Register Admin + Standard User
-    const regAdmin = await app.inject({
-      method: 'POST',
-      url: '/api/v2/auth/register',
-      payload: { name: 'Owner', email: 'owner@beeloftmetric.biz.id', password: 'OwnerPassword123' }
+    // 3. Provision verified Admin + register Standard User
+    const admin = await provisionVerifiedAdmin(app, repo, {
+      name: 'Owner',
+      email: 'owner@beeloftmetric.biz.id',
+      password: 'OwnerPassword123'
     });
-    const adminCookie = extractCookieHeader(regAdmin.headers['set-cookie']);
-    const adminBlogId = regAdmin.json().primaryBlogId as number;
+    const adminCookie = admin.cookie;
+    const adminBlogId = admin.primaryBlogId;
 
     const regMember = await app.inject({
       method: 'POST',
@@ -642,17 +757,18 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
     const repo = new NodeFilePlatformRepository(dbFile);
     const app = await buildApp(repo, {
       STRIPE_WEBHOOK_SECRET: stripeSecret,
-      MIDTRANS_SERVER_KEY: midtransKey
+      MIDTRANS_SERVER_KEY: midtransKey,
+      ADMIN_BOOTSTRAP_TOKEN: TEST_BOOTSTRAP_TOKEN
     });
 
-    // 1. Register Victim Admin + Attacker User
-    const regVictim = await app.inject({
-      method: 'POST',
-      url: '/api/v2/auth/register',
-      payload: { name: 'Victim Admin', email: 'victim@beeloftmetric.biz.id', password: 'VictimPassword123' }
+    // 1. Provision verified Victim Admin + register Attacker User
+    const victim = await provisionVerifiedAdmin(app, repo, {
+      name: 'Victim Admin',
+      email: 'victim@beeloftmetric.biz.id',
+      password: 'VictimPassword123'
     });
-    const victimCookie1 = extractCookieHeader(regVictim.headers['set-cookie']);
-    const victimBlogId = regVictim.json().primaryBlogId as number;
+    const victimCookie1 = victim.cookie;
+    const victimBlogId = victim.primaryBlogId;
 
     const regAttacker = await app.inject({
       method: 'POST',
@@ -857,15 +973,16 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
   });
 
   it('enforces real account verification, SSRF-safe website checks, live web_events summary reconciliation, and admin OAuth2 config', async () => {
-    const app = await buildApp(new NodeFilePlatformRepository(dbFile));
+    const repo = new NodeFilePlatformRepository(dbFile);
+    const app = await buildApp(repo, { ADMIN_BOOTSTRAP_TOKEN: TEST_BOOTSTRAP_TOKEN });
 
-    const regAdmin = await app.inject({
-      method: 'POST',
-      url: '/api/v2/auth/register',
-      payload: { name: 'Real Owner', email: 'owner@beeloftmetric.biz.id', password: 'OwnerPassword123' }
+    const admin = await provisionVerifiedAdmin(app, repo, {
+      name: 'Real Owner',
+      email: 'owner@beeloftmetric.biz.id',
+      password: 'OwnerPassword123'
     });
-    const adminCookie = extractCookieHeader(regAdmin.headers['set-cookie']);
-    const blogId = regAdmin.json().primaryBlogId as number;
+    const adminCookie = admin.cookie;
+    const blogId = admin.primaryBlogId;
 
     const regMember = await app.inject({
       method: 'POST',
@@ -1036,6 +1153,28 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
     expect(summary.json().data.connected).toBe(true);
     const imprKpi = summary.json().data.kpis.find((k: { id: string }) => k.id === 'impressions');
     expect(Number(imprKpi.value)).toBeGreaterThanOrEqual(1);
+
+    await app.close();
+  });
+
+  it('fails closed on /api/v2/auth/bootstrap-admin when ADMIN_BOOTSTRAP_TOKEN is unset or weak', async () => {
+    const app = await buildApp(new NodeFilePlatformRepository(dbFile));
+
+    const reg = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/register',
+      payload: { name: 'First Public User', email: 'first@public.test', password: 'PublicPassword123' }
+    });
+    expect(reg.statusCode).toBe(200);
+    expect(reg.json().user.role).toBe('USER');
+
+    const disabledBoot = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/bootstrap-admin',
+      headers: { 'x-bootstrap-token': 'any-token-value-1234567890123456' },
+      payload: { email: 'first@public.test' }
+    });
+    expect(disabledBoot.statusCode).toBe(503);
 
     await app.close();
   });
