@@ -203,3 +203,89 @@ export function buildTotpUri(email: string, secretBase32: string): string {
   const label = encodeURIComponent(`BeeloftMetric:${email}`);
   return `otpauth://totp/${label}?secret=${secretBase32}&issuer=${issuer}&algorithm=SHA1&digits=6&period=30`;
 }
+
+export const ENCRYPTED_VALUE_PREFIX = 'enc:v1:';
+const aesKeyCache = new Map<string, Promise<CryptoKey>>();
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function base64UrlToBytes(b64u: string): Uint8Array {
+  const normalized = b64u.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+  const binary = atob(padded);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+function deriveAesGcmKey(secretMaterial: string): Promise<CryptoKey> {
+  const cached = aesKeyCache.get(secretMaterial);
+  if (cached) return cached;
+  const promise = (async () => {
+    const raw = new TextEncoder().encode(secretMaterial);
+    const keyHash = await globalThis.crypto.subtle.digest('SHA-256', raw);
+    return globalThis.crypto.subtle.importKey('raw', keyHash, { name: 'AES-GCM' }, false, [
+      'encrypt',
+      'decrypt'
+    ]);
+  })();
+  aesKeyCache.set(secretMaterial, promise);
+  return promise;
+}
+
+export function isEncryptedValue(value: string | null | undefined): boolean {
+  return typeof value === 'string' && value.startsWith(ENCRYPTED_VALUE_PREFIX);
+}
+
+export async function encryptAtRest(
+  plaintext: string,
+  secretKey?: string | null
+): Promise<string> {
+  const trimmedKey = secretKey?.trim();
+  if (!trimmedKey || !plaintext) return plaintext;
+  if (isEncryptedValue(plaintext)) return plaintext;
+
+  const key = await deriveAesGcmKey(trimmedKey);
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+  const plainBytes = new TextEncoder().encode(plaintext);
+  const cipherBuf = await globalThis.crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: iv as BufferSource },
+    key,
+    plainBytes as BufferSource
+  );
+  return `${ENCRYPTED_VALUE_PREFIX}${bytesToBase64Url(iv)}.${bytesToBase64Url(new Uint8Array(cipherBuf))}`;
+}
+
+export async function decryptAtRest(
+  stored: string,
+  secretKey?: string | null
+): Promise<string> {
+  if (!stored || !isEncryptedValue(stored)) return stored;
+  const trimmedKey = secretKey?.trim();
+  if (!trimmedKey) {
+    throw new Error('APP_ENCRYPTION_KEY is required to decrypt stored credentials.');
+  }
+
+  const payload = stored.slice(ENCRYPTED_VALUE_PREFIX.length);
+  const dotIdx = payload.indexOf('.');
+  if (dotIdx <= 0) {
+    throw new Error('Malformed encrypted credential payload.');
+  }
+  const iv = base64UrlToBytes(payload.slice(0, dotIdx));
+  const cipherBytes = base64UrlToBytes(payload.slice(dotIdx + 1));
+  const key = await deriveAesGcmKey(trimmedKey);
+  const plainBuf = await globalThis.crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: iv as BufferSource },
+    key,
+    cipherBytes as BufferSource
+  );
+  return new TextDecoder().decode(plainBuf);
+}

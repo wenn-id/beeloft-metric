@@ -60,7 +60,7 @@ withDefaults(
 .bm-badge--accent {
   background: var(--bm-accent-soft);
   color: var(--bm-accent-soft-text);
-  border-color: rgba(140, 47, 20, 0.3);
+  border-color: rgba(21, 88, 214, 0.28);
 }
 
 .bm-badge__dot {

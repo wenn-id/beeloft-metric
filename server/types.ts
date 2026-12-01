@@ -334,6 +334,13 @@ export interface ReviewTask {
   createdAt: string;
 }
 
+export interface AutoListEntry {
+  id: string;
+  text: string;
+  firstComment?: string;
+  media?: Array<{ url: string; type: 'IMAGE' | 'VIDEO' }>;
+}
+
 export interface AutoList {
   id: string;
   blogId: number;
@@ -342,6 +349,10 @@ export interface AutoList {
   networks: NetworkKey[];
   scheduleRule: string;
   postsCount: number;
+  entries?: AutoListEntry[];
+  cursor?: number;
+  nextRunAt?: string | null;
+  lastRunAt?: string | null;
 }
 
 export interface SmartLinkButton {
@@ -603,6 +614,7 @@ export interface EdgeEnv {
   ALLOW_EPHEMERAL_MEMORY_FALLBACK?: string;
   PUBLIC_APP_URL?: string;
   ADMIN_BOOTSTRAP_TOKEN?: string;
+  APP_ENCRYPTION_KEY?: string;
   META_APP_ID?: string;
   META_APP_SECRET?: string;
   META_WEBHOOK_VERIFY_TOKEN?: string;
@@ -801,6 +813,13 @@ export interface ScheduledPostIndexRow {
   claimedAt: string | null;
 }
 
+export interface AutoListScheduleIndexRow {
+  autolistId: string;
+  userId: number;
+  blogId: number;
+  nextRunAt: string;
+}
+
 export interface BrandMembershipRow {
   userId: number;
   ownerUserId: number;
@@ -886,6 +905,10 @@ export interface PlatformRepository {
     claimToken: string,
     finalStatus: 'PUBLISHED' | 'FAILED'
   ): Promise<void>;
+  listDueAutoLists(
+    nowIso: string,
+    options?: { onlyUserId?: number; limit?: number }
+  ): Promise<AutoListScheduleIndexRow[]>;
   listExpiredPlanUserIds(nowIso: string, onlyUserId?: number): Promise<number[]>;
 
   claimWebhookEvent(eventKey: string, network: NetworkKey, blogId: number): Promise<boolean>;

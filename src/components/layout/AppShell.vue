@@ -111,7 +111,7 @@
           <button
             type="button"
             class="bm-topbar-btn bm-notif-btn"
-            aria-label="Open notifications drawer"
+            aria-label="Alerts and notifications"
             :aria-expanded="notifDrawerOpen"
             @click="openNotifDrawer"
           >

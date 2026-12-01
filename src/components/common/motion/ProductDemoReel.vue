@@ -1155,7 +1155,7 @@ onBeforeUnmount(() => {
   font-family: var(--font-mono);
   font-size: 9.5px;
   letter-spacing: 0.08em;
-  color: #6b7485;
+  color: #4b5563;
 }
 
 .bm-demo-pane__title {
@@ -1205,7 +1205,7 @@ onBeforeUnmount(() => {
 
 .bm-demo-kpi__label {
   font-size: 11px;
-  color: #656e7e;
+  color: #4b5563;
 }
 
 .bm-demo-kpi__val {
@@ -1218,7 +1218,7 @@ onBeforeUnmount(() => {
 .bm-demo-kpi__delta {
   font-size: 11px;
   font-weight: 600;
-  color: #188038;
+  color: #137333;
 }
 
 /* Analytics Bar Chart */
@@ -1267,7 +1267,7 @@ onBeforeUnmount(() => {
 .bm-demo-bar-lbl {
   font-family: var(--font-mono);
   font-size: 10px;
-  color: #7b8494;
+  color: #4b5563;
 }
 
 .bm-demo-tooltip {
@@ -1400,7 +1400,7 @@ onBeforeUnmount(() => {
 }
 
 .bm-demo-ai-placeholder {
-  color: #8c95a6;
+  color: #4b5563;
 }
 
 .bm-demo-cal {
@@ -1419,7 +1419,7 @@ onBeforeUnmount(() => {
   text-align: center;
   font-size: 10.5px;
   font-weight: 600;
-  color: #6b7485;
+  color: #4b5563;
 }
 
 .bm-demo-cal__slots {
@@ -1439,7 +1439,7 @@ onBeforeUnmount(() => {
 }
 
 .bm-cal-card--blue { background: #e8f0fe; color: #1967d2; }
-.bm-cal-card--amber { background: #fef7e0; color: #b06000; }
+.bm-cal-card--amber { background: #fef7e0; color: #8c4d00; }
 
 .bm-cal-card--new {
   background: #eef2ff;
@@ -1568,7 +1568,7 @@ onBeforeUnmount(() => {
 }
 
 .bm-demo-log__row small {
-  color: #6b7485;
+  color: #4b5563;
   font-size: 10px;
 }
 

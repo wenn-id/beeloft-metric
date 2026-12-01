@@ -1,3 +1,5 @@
+import { randomToken } from '../security/crypto.js';
+import { computeNextAutoListRunIso } from '../services/autolistSchedule.js';
 import { publishPostToConnectedNetworks } from '../services/oauthAndSocial.js';
 import { zonedLocalToUtcIso } from '../services/timezone.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
@@ -8,6 +10,7 @@ export interface SchedulerRunSummary {
   checkedUsers: number;
   publishedCount: number;
   failedCount: number;
+  enqueuedAutoListPosts: number;
   expiredTrialsCount: number;
   prunedRecords?: PruneSummary;
   executedAt: string;
@@ -28,6 +31,7 @@ export async function runScheduledJobs(
 
   let publishedCount = 0;
   let failedCount = 0;
+  let enqueuedAutoListPosts = 0;
   let expiredTrialsCount = 0;
   const touchedUserIds = new Set<number>();
 
@@ -42,6 +46,50 @@ export async function runScheduledJobs(
     });
     if (updated?.value) {
       expiredTrialsCount += 1;
+    }
+  }
+
+  // 1.5. Evaluate due active evergreen AutoLists and enqueue their next post into plannerPosts
+  const dueAutoLists = await repo.listDueAutoLists(nowIso, {
+    onlyUserId: options.onlyUserId,
+    limit: 50
+  });
+  for (const dueAl of dueAutoLists) {
+    touchedUserIds.add(dueAl.userId);
+    const enqueued = await runAtomicUserMutation(repo, dueAl.userId, (fresh) => {
+      if (fresh.status !== 'ACTIVE') return { save: false, value: false };
+      const al = fresh.workspace.autolists.find((item) => item.id === dueAl.autolistId);
+      if (!al || !al.active || !al.nextRunAt) return { save: false, value: false };
+      const entries = al.entries ?? [];
+      if (entries.length === 0) return { save: false, value: false };
+      const nextMs = Date.parse(al.nextRunAt);
+      if (!Number.isFinite(nextMs) || nextMs > nowMs) return { save: false, value: false };
+
+      const brand = fresh.workspace.brands.find((b) => b.blogId === al.blogId && !b.deleted);
+      if (!brand) return { save: false, value: false };
+
+      const cursor = Math.max(0, Number(al.cursor) || 0) % entries.length;
+      const entry = entries[cursor];
+      al.cursor = (cursor + 1) % entries.length;
+      al.postsCount = entries.length;
+      al.lastRunAt = nowIso;
+      al.nextRunAt = computeNextAutoListRunIso(al.scheduleRule, brand.timezone || 'UTC', nowMs + 60_000);
+
+      fresh.workspace.plannerPosts.push({
+        id: randomToken('alpost', 5),
+        blogId: al.blogId,
+        scheduledAt: nowIso,
+        text: entry.text,
+        firstComment: entry.firstComment || '',
+        media: entry.media ? [...entry.media] : [],
+        networks: al.networks.length ? [...al.networks] : ['instagram'],
+        status: 'SCHEDULED',
+        notes: `Enqueued by AutoList "${al.name}"`
+      });
+      return { save: true, value: true };
+    });
+    if (enqueued?.value) {
+      enqueuedAutoListPosts += 1;
     }
   }
 
@@ -157,6 +205,7 @@ export async function runScheduledJobs(
     checkedUsers: typeof options.onlyUserId === 'number' ? 1 : touchedUserIds.size,
     publishedCount,
     failedCount,
+    enqueuedAutoListPosts,
     expiredTrialsCount,
     prunedRecords,
     executedAt: nowIso

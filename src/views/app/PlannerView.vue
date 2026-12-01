@@ -183,9 +183,37 @@
               </BmBadge>
             </div>
             <p class="bm-al-card__rule">{{ al.scheduleRule }}</p>
+            <p v-if="al.nextRunAt" class="bm-al-card__meta">
+              Next scheduled run:
+              <span class="tabular-nums">{{ formatScheduleForDisplay(al.nextRunAt) }}</span>
+              <span v-if="al.lastRunAt"> · Last run: {{ formatScheduleForDisplay(al.lastRunAt) }}</span>
+            </p>
             <div class="bm-net-list">
               <NetworkBadge v-for="n in al.networks" :key="n" :network="n" />
             </div>
+            <ul v-if="al.entries?.length" class="bm-al-entries">
+              <li v-for="entry in al.entries" :key="entry.id" class="bm-al-entry">
+                <span>{{ entry.text }}</span>
+                <button
+                  type="button"
+                  class="bm-al-entry__del"
+                  aria-label="Remove queued post"
+                  @click="removeAutoListEntry(al, entry.id)"
+                >
+                  Remove
+                </button>
+              </li>
+            </ul>
+            <form class="bm-al-entry-form" @submit.prevent="addAutoListEntry(al)">
+              <input
+                v-model="autoEntryDrafts[al.id]"
+                type="text"
+                class="bm-input"
+                placeholder="Add evergreen caption to this queue..."
+                required
+              />
+              <BmButton type="submit" variant="secondary" size="sm">+ Queue</BmButton>
+            </form>
             <div class="bm-al-card__foot">
               <span class="tabular-nums">{{ al.postsCount }} queued posts</span>
               <BmButton variant="secondary" size="sm" @click="toggleAutoList(al)">
@@ -628,6 +656,7 @@ const flowTemplates = ref<FlowTemplate[]>([]);
 
 const autoName = ref('');
 const autoRule = ref('Every Monday and Thursday at 09:30');
+const autoEntryDrafts = ref<Record<string, string>>({});
 const libTitle = ref('');
 const libText = ref('');
 
@@ -642,6 +671,10 @@ function computeDefaultLocalSchedule(): string {
     new Date(Date.now() + 2 * 3600 * 1000).toISOString(),
     brandTimeZone.value
   );
+}
+
+function formatScheduleForDisplay(iso: string): string {
+  return `${utcIsoToZonedLocal(iso, brandTimeZone.value).replace('T', ' ')} (${brandTimeZone.value})`;
 }
 
 const composerNetworks: NetworkKey[] = ['instagram', 'tiktok', 'youtube', 'linkedin', 'twitter', 'facebook'];
@@ -930,6 +963,24 @@ async function toggleAutoList(al: AutoList): Promise<void> {
   await apiRequest(`/api/v2/planner/autolists/${al.id}`, {
     method: 'PATCH',
     body: JSON.stringify({ active: !al.active })
+  });
+  await loadPlanner();
+}
+
+async function addAutoListEntry(al: AutoList): Promise<void> {
+  const caption = (autoEntryDrafts.value[al.id] || '').trim();
+  if (!caption) return;
+  await apiRequest(`/api/v2/planner/autolists/${al.id}/entries`, {
+    method: 'POST',
+    body: JSON.stringify({ text: caption })
+  });
+  autoEntryDrafts.value[al.id] = '';
+  await loadPlanner();
+}
+
+async function removeAutoListEntry(al: AutoList, entryId: string): Promise<void> {
+  await apiRequest(`/api/v2/planner/autolists/${al.id}/entries/${entryId}`, {
+    method: 'DELETE'
   });
   await loadPlanner();
 }
@@ -1402,6 +1453,46 @@ onMounted(loadPlanner);
   margin-top: 6px;
   font-size: 11.5px;
   color: #5a5550;
+}
+
+.bm-al-card__meta {
+  font-size: 0.78rem;
+  color: var(--bm-text-muted);
+}
+
+.bm-al-entries {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bm-al-entry {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--bm-radius-sm);
+  background: var(--bm-subtle);
+  font-size: 0.82rem;
+}
+
+.bm-al-entry__del {
+  border: 0;
+  background: transparent;
+  color: var(--bm-danger-text);
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.bm-al-entry-form {
+  display: flex;
+  gap: 8px;
+  align-items: center;
 }
 
 @media (max-width: 820px) {

@@ -1,7 +1,8 @@
-import { randomToken } from '../security/crypto.js';
+import { decryptAtRest, encryptAtRest, randomToken } from '../security/crypto.js';
 import { zonedLocalToUtcIso } from '../services/timezone.js';
 import {
   WorkspaceConflictError,
+  type AutoListScheduleIndexRow,
   type BrandIndexRow,
   type BrandMembershipRow,
   type D1DatabaseLike,
@@ -9,6 +10,7 @@ import {
   type InvitationRow,
   type MediaAssetRow,
   type NetworkKey,
+  type OAuthAppProviderKey,
   type OAuthCredentialRow,
   type OAuthStateRow,
   type PasswordResetRow,
@@ -228,7 +230,16 @@ const SCHEMA_STATEMENTS = [
     PRIMARY KEY (user_id, blog_id)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_brand_memberships_owner ON brand_memberships(owner_user_id, user_id)`,
-  `CREATE INDEX IF NOT EXISTS idx_oauth_credentials_account ON oauth_credentials(network, account_id)`
+  `CREATE INDEX IF NOT EXISTS idx_oauth_credentials_account ON oauth_credentials(network, account_id)`,
+  `CREATE TABLE IF NOT EXISTS autolist_schedules (
+    autolist_id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    blog_id INTEGER NOT NULL,
+    next_run_at TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_autolist_schedules_due ON autolist_schedules(active, next_run_at)`
 ];
 
 function defaultGlobalMeta(): PlatformGlobalMeta {
@@ -257,8 +268,13 @@ function defaultGlobalMeta(): PlatformGlobalMeta {
   };
 }
 
-function mapUserRow(raw: Record<string, unknown>): UserAccountRow {
+async function mapUserRow(
+  raw: Record<string, unknown>,
+  encryptionKey?: string
+): Promise<UserAccountRow> {
   const workspace = JSON.parse(String(raw.workspace_json));
+  const rawTotp = raw.totp_secret ? String(raw.totp_secret) : null;
+  const totpSecret = rawTotp ? await decryptAtRest(rawTotp, encryptionKey) : null;
   return {
     userId: Number(raw.user_id),
     email: String(raw.email),
@@ -266,7 +282,7 @@ function mapUserRow(raw: Record<string, unknown>): UserAccountRow {
     passwordHash: String(raw.password_hash),
     passwordSalt: String(raw.password_salt),
     apiToken: String(raw.api_token),
-    totpSecret: raw.totp_secret ? String(raw.totp_secret) : null,
+    totpSecret,
     totpEnabled: Boolean(raw.totp_enabled),
     plan: String(raw.plan) as UserAccountRow['plan'],
     status: String(raw.status) as UserAccountRow['status'],
@@ -282,8 +298,21 @@ function mapUserRow(raw: Record<string, unknown>): UserAccountRow {
 
 export class D1PlatformRepository implements PlatformRepository {
   readonly driver = 'd1' as const;
+  private encryptionKey?: string;
 
-  constructor(private readonly db: D1DatabaseLike) {}
+  constructor(
+    private readonly db: D1DatabaseLike,
+    options?: { encryptionKey?: string }
+  ) {
+    this.encryptionKey = options?.encryptionKey?.trim() || undefined;
+  }
+
+  setEncryptionKey(key?: string): void {
+    const clean = key?.trim();
+    if (clean) {
+      this.encryptionKey = clean;
+    }
+  }
 
   async ensureReady(): Promise<void> {
     if (READY_DBS.has(this.db)) return;
@@ -324,7 +353,7 @@ export class D1PlatformRepository implements PlatformRepository {
       )
       .bind(userId)
       .first<Record<string, unknown>>();
-    return row ? mapUserRow(row) : null;
+    return row ? mapUserRow(row, this.encryptionKey) : null;
   }
 
   async getUserByEmail(email: string): Promise<UserAccountRow | null> {
@@ -338,7 +367,7 @@ export class D1PlatformRepository implements PlatformRepository {
       )
       .bind(email.trim().toLowerCase())
       .first<Record<string, unknown>>();
-    return row ? mapUserRow(row) : null;
+    return row ? mapUserRow(row, this.encryptionKey) : null;
   }
 
   async getUserByApiToken(apiToken: string): Promise<UserAccountRow | null> {
@@ -352,7 +381,7 @@ export class D1PlatformRepository implements PlatformRepository {
       )
       .bind(apiToken.trim())
       .first<Record<string, unknown>>();
-    return row ? mapUserRow(row) : null;
+    return row ? mapUserRow(row, this.encryptionKey) : null;
   }
 
   async getUserByVerificationToken(token: string): Promise<UserAccountRow | null> {
@@ -366,7 +395,7 @@ export class D1PlatformRepository implements PlatformRepository {
       )
       .bind(token.trim())
       .first<Record<string, unknown>>();
-    return row ? mapUserRow(row) : null;
+    return row ? mapUserRow(row, this.encryptionKey) : null;
   }
 
   private async nextSequenceValue(
@@ -437,6 +466,9 @@ export class D1PlatformRepository implements PlatformRepository {
 
     const emailLower = user.email.trim().toLowerCase();
     const workspaceJson = JSON.stringify(user.workspace);
+    const storedTotpSecret = user.totpSecret
+      ? await encryptAtRest(user.totpSecret, this.encryptionKey)
+      : null;
     const revStmt =
       expectedVersion === 0
         ? this.db
@@ -471,7 +503,7 @@ export class D1PlatformRepository implements PlatformRepository {
           user.passwordHash,
           user.passwordSalt,
           user.apiToken,
-          user.totpSecret,
+          storedTotpSecret,
           user.totpEnabled ? 1 : 0,
           user.plan,
           user.status,
@@ -510,7 +542,7 @@ export class D1PlatformRepository implements PlatformRepository {
           user.passwordHash,
           user.passwordSalt,
           user.apiToken,
-          user.totpSecret,
+          storedTotpSecret,
           user.totpEnabled ? 1 : 0,
           user.plan,
           user.status,
@@ -576,14 +608,20 @@ export class D1PlatformRepository implements PlatformRepository {
     }
 
     for (const link of user.workspace.smartLinks) {
+      const normalizedSlug = link.slug.trim().toLowerCase();
       stmts.push(
         this.db
           .prepare(
-            `INSERT OR REPLACE INTO public_smartlinks (slug, user_id, blog_id, link_id, updated_at)
+            `INSERT INTO public_smartlinks (slug, user_id, blog_id, link_id, updated_at)
              SELECT ?, ?, ?, ?, ?
-             WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+             WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)
+             ON CONFLICT(slug) DO UPDATE SET
+               blog_id = excluded.blog_id,
+               link_id = excluded.link_id,
+               updated_at = excluded.updated_at
+             WHERE public_smartlinks.user_id = excluded.user_id`
           )
-          .bind(link.slug, user.userId, link.blogId, link.id, now, user.userId, writeToken)
+          .bind(normalizedSlug, user.userId, link.blogId, link.id, now, user.userId, writeToken)
       );
     }
 
@@ -592,13 +630,43 @@ export class D1PlatformRepository implements PlatformRepository {
         stmts.push(
           this.db
             .prepare(
-              `INSERT OR REPLACE INTO public_studio_reports (report_id, user_id, blog_id, updated_at)
+              `INSERT INTO public_studio_reports (report_id, user_id, blog_id, updated_at)
                SELECT ?, ?, ?, ?
-               WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+               WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)
+               ON CONFLICT(report_id) DO UPDATE SET
+                 blog_id = excluded.blog_id,
+                 updated_at = excluded.updated_at
+               WHERE public_studio_reports.user_id = excluded.user_id`
             )
             .bind(rep.id, user.userId, rep.blogId, now, user.userId, writeToken)
         );
       }
+    }
+
+    // Sync lightweight autolist_schedules index so cron only loads accounts with due evergreen AutoLists
+    stmts.push(
+      this.db
+        .prepare(
+          `DELETE FROM autolist_schedules
+           WHERE user_id = ?
+             AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+        )
+        .bind(user.userId, user.userId, writeToken)
+    );
+    for (const al of user.workspace.autolists) {
+      const entryCount = al.entries?.length ?? 0;
+      if (!al.active || entryCount === 0 || !al.nextRunAt) continue;
+      stmts.push(
+        this.db
+          .prepare(
+            `INSERT OR REPLACE INTO autolist_schedules (
+               autolist_id, user_id, blog_id, next_run_at, active, updated_at
+             )
+             SELECT ?, ?, ?, ?, 1, ?
+             WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+          )
+          .bind(al.id, user.userId, al.blogId, al.nextRunAt, now, user.userId, writeToken)
+      );
     }
 
     // Sync lightweight scheduled_posts index (never overwrite active PUBLISHING claims)
@@ -1134,12 +1202,16 @@ export class D1PlatformRepository implements PlatformRepository {
 
   async consumeOAuthState(state: string): Promise<OAuthStateRow | null> {
     await this.ensureReady();
+    const cutoffIso = new Date(Date.now() - 15 * 60 * 1000).toISOString();
     const row = await this.db
-      .prepare('SELECT * FROM oauth_states WHERE state = ?')
-      .bind(state)
+      .prepare(
+        `DELETE FROM oauth_states
+         WHERE state = ? AND created_at > ?
+         RETURNING state, user_id, blog_id, network, code_verifier, redirect_origin, created_at`
+      )
+      .bind(state, cutoffIso)
       .first<Record<string, unknown>>();
     if (!row) return null;
-    await this.db.prepare('DELETE FROM oauth_states WHERE state = ?').bind(state).run();
     return {
       state: String(row.state),
       userId: Number(row.user_id),
@@ -1153,6 +1225,10 @@ export class D1PlatformRepository implements PlatformRepository {
 
   async saveOAuthCredential(row: OAuthCredentialRow): Promise<void> {
     await this.ensureReady();
+    const storedAccessToken = await encryptAtRest(row.accessToken, this.encryptionKey);
+    const storedRefreshToken = row.refreshToken
+      ? await encryptAtRest(row.refreshToken, this.encryptionKey)
+      : null;
     await this.db
       .prepare(
         `INSERT OR REPLACE INTO oauth_credentials (
@@ -1163,8 +1239,8 @@ export class D1PlatformRepository implements PlatformRepository {
         row.blogId,
         row.userId,
         row.network,
-        row.accessToken,
-        row.refreshToken,
+        storedAccessToken,
+        storedRefreshToken,
         row.expiresAt,
         row.accountId,
         row.accountHandle,
@@ -1180,12 +1256,16 @@ export class D1PlatformRepository implements PlatformRepository {
       .bind(blogId, network)
       .first<Record<string, unknown>>();
     if (!row) return null;
+    const accessToken = await decryptAtRest(String(row.access_token), this.encryptionKey);
+    const refreshToken = row.refresh_token
+      ? await decryptAtRest(String(row.refresh_token), this.encryptionKey)
+      : null;
     return {
       blogId: Number(row.blog_id),
       userId: Number(row.user_id),
       network: String(row.network) as NetworkKey,
-      accessToken: String(row.access_token),
-      refreshToken: row.refresh_token ? String(row.refresh_token) : null,
+      accessToken,
+      refreshToken,
       expiresAt: row.expires_at ? String(row.expires_at) : null,
       accountId: row.account_id ? String(row.account_id) : null,
       accountHandle: row.account_handle ? String(row.account_handle) : null,
@@ -1213,12 +1293,16 @@ export class D1PlatformRepository implements PlatformRepository {
       .bind(network, cleanId)
       .first<Record<string, unknown>>();
     if (!row) return null;
+    const accessToken = await decryptAtRest(String(row.access_token), this.encryptionKey);
+    const refreshToken = row.refresh_token
+      ? await decryptAtRest(String(row.refresh_token), this.encryptionKey)
+      : null;
     return {
       blogId: Number(row.blog_id),
       userId: Number(row.user_id),
       network: String(row.network) as NetworkKey,
-      accessToken: String(row.access_token),
-      refreshToken: row.refresh_token ? String(row.refresh_token) : null,
+      accessToken,
+      refreshToken,
       expiresAt: row.expires_at ? String(row.expires_at) : null,
       accountId: row.account_id ? String(row.account_id) : null,
       accountHandle: row.account_handle ? String(row.account_handle) : null,
@@ -1311,6 +1395,43 @@ export class D1PlatformRepository implements PlatformRepository {
       )
       .bind(finalStatus, nowIso, postId, claimToken)
       .run();
+  }
+
+  async listDueAutoLists(
+    nowIso: string,
+    options?: { onlyUserId?: number; limit?: number }
+  ): Promise<AutoListScheduleIndexRow[]> {
+    await this.ensureReady();
+    const limit = Math.max(1, Math.min(200, options?.limit ?? 50));
+    const res =
+      typeof options?.onlyUserId === 'number'
+        ? await this.db
+            .prepare(
+              `SELECT autolist_id, user_id, blog_id, next_run_at
+               FROM autolist_schedules
+               WHERE user_id = ? AND active = 1 AND next_run_at <= ?
+               ORDER BY next_run_at ASC
+               LIMIT ?`
+            )
+            .bind(options.onlyUserId, nowIso, limit)
+            .all<Record<string, unknown>>()
+        : await this.db
+            .prepare(
+              `SELECT autolist_id, user_id, blog_id, next_run_at
+               FROM autolist_schedules
+               WHERE active = 1 AND next_run_at <= ?
+               ORDER BY next_run_at ASC
+               LIMIT ?`
+            )
+            .bind(nowIso, limit)
+            .all<Record<string, unknown>>();
+
+    return res.results.map((r) => ({
+      autolistId: String(r.autolist_id),
+      userId: Number(r.user_id),
+      blogId: Number(r.blog_id),
+      nextRunAt: String(r.next_run_at)
+    }));
   }
 
   async listExpiredPlanUserIds(nowIso: string, onlyUserId?: number): Promise<number[]> {
@@ -1631,6 +1752,14 @@ export class D1PlatformRepository implements PlatformRepository {
     } else {
       meta = { ...defaultGlobalMeta(), ...JSON.parse(row.value_json) };
     }
+    if (meta.oauthAppConfig) {
+      for (const provider of Object.keys(meta.oauthAppConfig) as OAuthAppProviderKey[]) {
+        const pair = meta.oauthAppConfig[provider];
+        if (pair?.clientSecret) {
+          pair.clientSecret = await decryptAtRest(pair.clientSecret, this.encryptionKey);
+        }
+      }
+    }
     const prevDate = meta.apiCallsDate;
     meta.apiCallsDate = today;
     meta.apiCallsToday =
@@ -1644,9 +1773,18 @@ export class D1PlatformRepository implements PlatformRepository {
 
   async saveGlobalMeta(meta: PlatformGlobalMeta): Promise<void> {
     await this.ensureReady();
+    const toStore: PlatformGlobalMeta = JSON.parse(JSON.stringify(meta));
+    if (toStore.oauthAppConfig) {
+      for (const provider of Object.keys(toStore.oauthAppConfig) as OAuthAppProviderKey[]) {
+        const pair = toStore.oauthAppConfig[provider];
+        if (pair?.clientSecret) {
+          pair.clientSecret = await encryptAtRest(pair.clientSecret, this.encryptionKey);
+        }
+      }
+    }
     await this.db
       .prepare("INSERT OR REPLACE INTO platform_meta (key, value_json) VALUES ('global', ?)")
-      .bind(JSON.stringify(meta))
+      .bind(JSON.stringify(toStore))
       .run();
   }
 

@@ -3,6 +3,7 @@ import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { evaluateUserTrialStatus } from '../workspaceTemplate.js';
 import {
   WorkspaceConflictError,
+  type EdgeEnv,
   type PlatformRepository,
   type RouteReply,
   type RouteRequest,
@@ -12,13 +13,65 @@ import {
 export const SESSION_COOKIE_NAME = '_bm_session';
 const SESSION_TTL_SECONDS = 30 * 24 * 3600; // 30 days
 
+function parseConfiguredOrigin(rawUrl?: string | null): string | null {
+  const clean = rawUrl?.trim();
+  if (!clean) return null;
+  try {
+    const parsed = new URL(clean);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.origin.toLowerCase();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function isTrustedOrigin(originHeader: string | null | undefined, env?: EdgeEnv): boolean {
+  if (!originHeader) return false;
+  const clean = originHeader.replace(/\/+$/, '').toLowerCase();
+  const configured = parseConfiguredOrigin(env?.PUBLIC_APP_URL);
+  if (configured && clean === configured) return true;
+  if (
+    clean === 'https://beeloftmetric.biz.id' ||
+    clean === 'https://www.beeloftmetric.biz.id' ||
+    /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(clean)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function resolveTrustedHostOrigin(
+  headers?: Record<string, string | undefined>,
+  env?: EdgeEnv
+): string {
+  const configured = parseConfiguredOrigin(env?.PUBLIC_APP_URL);
+  if (configured) return configured;
+
+  const rawHost = headers?.host?.trim().toLowerCase() || '';
+  if (rawHost) {
+    const isLocal = /^(127\.0\.0\.1|localhost)(:\d+)?$/.test(rawHost);
+    const isProdDomain = rawHost === 'beeloftmetric.biz.id' || rawHost === 'www.beeloftmetric.biz.id';
+    if (isLocal) {
+      return `http://${rawHost}`;
+    }
+    if (isProdDomain) {
+      return `https://${rawHost}`;
+    }
+  }
+
+  return 'http://127.0.0.1:4000';
+}
+
 export function getRequestOrigin(req: RouteRequest): string {
-  if (req.origin) return req.origin.replace(/\/+$/, '');
-  const envUrl = req.env?.PUBLIC_APP_URL;
-  if (envUrl) return envUrl.replace(/\/+$/, '');
-  const host = req.headers?.['x-forwarded-host'] || req.headers?.host;
-  const proto = req.headers?.['x-forwarded-proto'] || (host?.includes('127.0.0.1') || host?.includes('localhost') ? 'http' : 'https');
-  if (host) return `${proto}://${host}`;
+  const configured = parseConfiguredOrigin(req.env?.PUBLIC_APP_URL);
+  if (configured) return configured;
+  if (req.origin && isTrustedOrigin(req.origin, req.env)) {
+    return req.origin.replace(/\/+$/, '');
+  }
+  const resolved = resolveTrustedHostOrigin(req.headers, req.env);
+  if (resolved) return resolved;
   return 'https://beeloftmetric.biz.id';
 }
 

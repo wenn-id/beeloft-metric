@@ -188,6 +188,13 @@ export interface PlannerPost {
   deliveryResults?: PostDeliveryResult[];
 }
 
+export interface AutoListEntry {
+  id: string;
+  text: string;
+  firstComment?: string;
+  media?: Array<{ url: string; type: 'IMAGE' | 'VIDEO' }>;
+}
+
 export interface AutoList {
   id: string;
   blogId: number;
@@ -196,6 +203,10 @@ export interface AutoList {
   networks: NetworkKey[];
   scheduleRule: string;
   postsCount: number;
+  entries?: AutoListEntry[];
+  cursor?: number;
+  nextRunAt?: string | null;
+  lastRunAt?: string | null;
 }
 
 export interface SmartLinkButton {

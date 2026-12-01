@@ -42,6 +42,7 @@ import {
   computeRollingDateWindow,
   isIsoDateString
 } from '../services/analyticsMetrics.js';
+import { computeNextAutoListRunIso } from '../services/autolistSchedule.js';
 import { buildMetricsCsv, buildReportPdfBytes } from '../services/reportExport.js';
 import { zonedLocalToUtcIso } from '../services/timezone.js';
 import {
@@ -63,6 +64,7 @@ import {
 import type {
   AdCampaign,
   AutoList,
+  AutoListEntry,
   BeeloftDatabase,
   NetworkKey,
   PlannerPost,
@@ -925,16 +927,37 @@ export function registerProductionCoreRoutes(
       user.name = body.name.trim();
       user.workspace.user.name = user.name;
     }
+
+    let emailChanged = false;
+    let freshVerificationToken: string | null = null;
     if (typeof body.email === 'string' && body.email.includes('@')) {
       const nextEmail = body.email.trim().toLowerCase();
       if (nextEmail !== user.email) {
+        if (!body.currentPassword) {
+          reply.code(400);
+          return { error: 'Current password is required to change your email address.' };
+        }
+        const validCurrentPwd = await verifyPassword(
+          body.currentPassword,
+          user.passwordHash,
+          user.passwordSalt
+        );
+        if (!validCurrentPwd) {
+          reply.code(401);
+          return { error: 'Current password is incorrect.' };
+        }
         const conflict = await repo.getUserByEmail(nextEmail);
         if (conflict && conflict.userId !== user.userId) {
           reply.code(409);
           return { error: 'That email address is already registered to another account.' };
         }
+        freshVerificationToken = randomToken('vfy', 20);
         user.email = nextEmail;
         user.workspace.user.email = nextEmail;
+        user.emailVerified = false;
+        user.workspace.user.emailVerified = false;
+        user.verificationToken = freshVerificationToken;
+        emailChanged = true;
       }
     }
     if (body.notificationPrefs && typeof body.notificationPrefs === 'object') {
@@ -972,12 +995,22 @@ export function registerProductionCoreRoutes(
     }
 
     await repo.saveUser(user);
+    if (emailChanged && freshVerificationToken) {
+      const origin = getRequestOrigin(req);
+      const verifyUrl = `${origin}/verify-email?token=${encodeURIComponent(freshVerificationToken)}`;
+      await sendTransactionalEmail(req.env, {
+        to: user.email,
+        subject: 'Verify your new BeeloftMetric email address',
+        text: `Your BeeloftMetric account email was updated. Confirm this new address:\n${verifyUrl}`,
+        html: `<p>Your BeeloftMetric account email was updated.</p><p><a href="${escapeHtml(verifyUrl)}">Verify your new email address</a></p>`
+      });
+    }
     if (passwordRotated) {
       await repo.deleteUserSessions(user.userId);
       await issueUserSession({ repo, req, reply, userId: user.userId });
     }
     const { passwordHash: _ignored, ...safeUser } = user.workspace.user;
-    return { data: safeUser };
+    return { data: safeUser, emailVerificationRequired: emailChanged };
   });
 
   app.get('/api/v2/settings/users/location-from-ip', async (req) => {
@@ -2175,7 +2208,9 @@ export function registerProductionCoreRoutes(
   app.post('/api/v2/planner/autolists', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
-    const body = (req.body ?? {}) as Partial<AutoList>;
+    const body = (req.body ?? {}) as Partial<AutoList> & {
+      entries?: Array<{ text?: string; firstComment?: string; media?: Array<{ url: string; type: 'IMAGE' | 'VIDEO' }> }>;
+    };
     if (!body.name?.trim()) {
       reply.code(400);
       return { error: 'AutoList name is required.' };
@@ -2185,14 +2220,35 @@ export function registerProductionCoreRoutes(
       reply.code(access.status);
       return { error: access.error };
     }
+    const scheduleRule = body.scheduleRule?.trim() || 'Every Wednesday at 10:00';
+    const entries: AutoListEntry[] = Array.isArray(body.entries)
+      ? body.entries
+          .filter((e) => typeof e?.text === 'string' && e.text.trim().length > 0)
+          .map((e) => ({
+            id: randomToken('ale', 4),
+            text: e.text!.trim(),
+            firstComment: typeof e.firstComment === 'string' ? e.firstComment.trim() : '',
+            media: Array.isArray(e.media) ? e.media : []
+          }))
+      : [];
+    const active = body.active !== false;
+    const nextRunAt =
+      typeof body.nextRunAt === 'string' && Number.isFinite(Date.parse(body.nextRunAt))
+        ? new Date(body.nextRunAt).toISOString()
+        : computeNextAutoListRunIso(scheduleRule, access.brand.timezone || 'UTC');
+
     const item: AutoList = {
       id: randomToken('al', 4),
       blogId: access.brand.blogId,
       name: body.name.trim(),
-      active: true,
+      active,
       networks: body.networks?.length ? body.networks : ['instagram'],
-      scheduleRule: body.scheduleRule?.trim() || 'Every Wednesday at 10:00',
-      postsCount: 0
+      scheduleRule,
+      postsCount: entries.length,
+      entries,
+      cursor: 0,
+      nextRunAt,
+      lastRunAt: null
     };
     access.owner.workspace.autolists.unshift(item);
     await repo.saveUser(access.owner);
@@ -2204,14 +2260,115 @@ export function registerProductionCoreRoutes(
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as Partial<AutoList>;
-    const item = user.workspace.autolists.find((a) => a.id === id);
-    if (!item) {
-      reply.code(404);
-      return { error: 'AutoList not found.' };
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = owner.workspace.autolists.find((a) => a.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'AutoList not found.' : found.error };
     }
+    const item = found.item;
+    const brand = found.owner.workspace.brands.find((b) => b.blogId === item.blogId);
     if (typeof body.active === 'boolean') item.active = body.active;
-    if (typeof body.name === 'string') item.name = body.name.trim();
-    await repo.saveUser(user);
+    if (typeof body.name === 'string' && body.name.trim()) item.name = body.name.trim();
+    if (typeof body.scheduleRule === 'string' && body.scheduleRule.trim()) {
+      item.scheduleRule = body.scheduleRule.trim();
+      item.nextRunAt = computeNextAutoListRunIso(item.scheduleRule, brand?.timezone || 'UTC');
+    }
+    if (Array.isArray(body.networks) && body.networks.length > 0) {
+      item.networks = body.networks;
+    }
+    if (typeof body.nextRunAt === 'string' && Number.isFinite(Date.parse(body.nextRunAt))) {
+      item.nextRunAt = new Date(body.nextRunAt).toISOString();
+    } else if (item.active && !item.nextRunAt) {
+      item.nextRunAt = computeNextAutoListRunIso(item.scheduleRule, brand?.timezone || 'UTC');
+    }
+    if (Array.isArray(body.entries)) {
+      item.entries = body.entries
+        .filter((e) => typeof e?.text === 'string' && e.text.trim().length > 0)
+        .map((e) => ({
+          id: e.id || randomToken('ale', 4),
+          text: e.text.trim(),
+          firstComment: typeof e.firstComment === 'string' ? e.firstComment.trim() : '',
+          media: Array.isArray(e.media) ? e.media : []
+        }));
+      item.postsCount = item.entries.length;
+    }
+    await repo.saveUser(found.owner);
+    return { data: item };
+  });
+
+  app.post('/api/v2/planner/autolists/:id/entries', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as {
+      text?: string;
+      firstComment?: string;
+      media?: Array<{ url: string; type: 'IMAGE' | 'VIDEO' }>;
+    };
+    if (!body.text?.trim()) {
+      reply.code(400);
+      return { error: 'Queue post caption text is required.' };
+    }
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = owner.workspace.autolists.find((a) => a.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'AutoList not found.' : found.error };
+    }
+    const item = found.item;
+    if (!Array.isArray(item.entries)) item.entries = [];
+    const entry: AutoListEntry = {
+      id: randomToken('ale', 4),
+      text: body.text.trim(),
+      firstComment: body.firstComment?.trim() || '',
+      media: Array.isArray(body.media) ? body.media : []
+    };
+    item.entries.push(entry);
+    item.postsCount = item.entries.length;
+    if (!item.nextRunAt) {
+      const brand = found.owner.workspace.brands.find((b) => b.blogId === item.blogId);
+      item.nextRunAt = computeNextAutoListRunIso(item.scheduleRule, brand?.timezone || 'UTC');
+    }
+    await repo.saveUser(found.owner);
+    return { data: item, entry };
+  });
+
+  app.delete('/api/v2/planner/autolists/:id/entries/:entryId', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const { id, entryId } = req.params as { id: string; entryId: string };
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = owner.workspace.autolists.find((a) => a.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'AutoList not found.' : found.error };
+    }
+    const item = found.item;
+    item.entries = (item.entries ?? []).filter((e) => e.id !== entryId);
+    item.postsCount = item.entries.length;
+    await repo.saveUser(found.owner);
     return { data: item };
   });
 
@@ -2289,6 +2446,14 @@ export function registerProductionCoreRoutes(
     };
     access.owner.workspace.smartLinks.push(created);
     await repo.saveUser(access.owner);
+
+    const verifiedOwner = await repo.getPublicSmartLinkOwner(slug);
+    if (!verifiedOwner || verifiedOwner.userId !== access.owner.userId || verifiedOwner.linkId !== created.id) {
+      access.owner.workspace.smartLinks = access.owner.workspace.smartLinks.filter((s) => s.id !== created.id);
+      await repo.saveUser(access.owner);
+      reply.code(409);
+      return { error: `The public URL /bio/${slug} is already taken. Choose another slug.` };
+    }
     return { data: created };
   });
 

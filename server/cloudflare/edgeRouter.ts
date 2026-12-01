@@ -1,5 +1,5 @@
 import { runScheduledJobs } from '../jobs/scheduler.js';
-import { parseCookieHeader } from '../security/authGuard.js';
+import { isTrustedOrigin, parseCookieHeader } from '../security/authGuard.js';
 import { isBinaryHttpPayload } from '../services/media.js';
 import { isRedirectHttpPayload, registerProductionExtraRoutes } from '../routes/productionExtras.js';
 import { registerProductionCoreRoutes } from '../routes/productionCore.js';
@@ -108,8 +108,10 @@ export function resolveEdgeRepository(env?: EdgeEnv): PlatformRepository | null 
   if (env?.DB) {
     let cached = d1RepoCache.get(env.DB);
     if (!cached) {
-      cached = new D1PlatformRepository(env.DB);
+      cached = new D1PlatformRepository(env.DB, { encryptionKey: env.APP_ENCRYPTION_KEY });
       d1RepoCache.set(env.DB, cached);
+    } else if (env.APP_ENCRYPTION_KEY) {
+      cached.setEncryptionKey(env.APP_ENCRYPTION_KEY);
     }
     return cached;
   }
@@ -146,22 +148,6 @@ export function applySecurityHeaders(headers: Headers, isHttps: boolean): void {
   if (isHttps && !headers.has('Strict-Transport-Security')) {
     headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   }
-}
-
-function isTrustedOrigin(originHeader: string | null, env?: EdgeEnv): boolean {
-  if (!originHeader) return false;
-  const clean = originHeader.replace(/\/+$/, '').toLowerCase();
-  const configured = env?.PUBLIC_APP_URL?.replace(/\/+$/, '').toLowerCase();
-  if (configured && clean === configured) return true;
-  if (
-    clean === 'https://beeloftmetric.biz.id' ||
-    clean === 'https://www.beeloftmetric.biz.id' ||
-    clean.startsWith('http://127.0.0.1:') ||
-    clean.startsWith('http://localhost:')
-  ) {
-    return true;
-  }
-  return false;
 }
 
 function serializeSetCookie(name: string, val: string, opts?: CookieOptions): string {

@@ -29,14 +29,14 @@
             <input id="us-email" v-model="emailInput" type="email" class="bm-input" required />
           </div>
           <div>
-            <label for="us-cur-pwd" class="bm-label">Current password (only if changing password)</label>
+            <label for="us-cur-pwd" class="bm-label">Current password (required to change email or password)</label>
             <input
               id="us-cur-pwd"
               v-model="currentPasswordInput"
               type="password"
               autocomplete="current-password"
               class="bm-input"
-              placeholder="Leave blank to keep current password"
+              placeholder="Required when updating email or password"
             />
           </div>
           <div>
@@ -429,24 +429,30 @@ async function saveProfile(): Promise<void> {
   savedMsg.value = '';
   errMsg.value = '';
   try {
+    const emailChanged =
+      emailInput.value.trim().toLowerCase() !== (store.user?.email || '').trim().toLowerCase();
     const payload: Record<string, string> = {
       name: nameInput.value,
       email: emailInput.value
     };
-    if (newPasswordInput.value) {
+    if (emailChanged || newPasswordInput.value) {
       payload.currentPassword = currentPasswordInput.value;
+    }
+    if (newPasswordInput.value) {
       payload.newPassword = newPasswordInput.value;
     }
-    await apiRequest('/api/v2/settings/users/profile', {
+    const res = await apiRequest<{ emailVerificationRequired?: boolean }>('/api/v2/settings/users/profile', {
       method: 'PATCH',
       body: JSON.stringify(payload)
     });
     currentPasswordInput.value = '';
     newPasswordInput.value = '';
     await store.bootstrap();
-    savedMsg.value = payload.newPassword
-      ? 'Account profile and password updated.'
-      : 'Account profile updated.';
+    savedMsg.value = res.emailVerificationRequired
+      ? 'Email updated. Please verify your new email address via the link sent to your inbox.'
+      : payload.newPassword
+        ? 'Account profile and password updated.'
+        : 'Account profile updated.';
   } catch (err) {
     errMsg.value = err instanceof Error ? err.message : 'Unable to update profile.';
   } finally {

@@ -1,6 +1,7 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import cors from '@fastify/cors';
 import cookie from '@fastify/cookie';
+import { isTrustedOrigin, resolveTrustedHostOrigin } from './security/authGuard.js';
 import { isBinaryHttpPayload } from './services/media.js';
 import { isRedirectHttpPayload, registerProductionExtraRoutes } from './routes/productionExtras.js';
 import { registerProductionCoreRoutes } from './routes/productionCore.js';
@@ -20,6 +21,7 @@ function envFromNodeProcess(overrides?: EdgeEnv): EdgeEnv {
   return {
     PUBLIC_APP_URL: p.PUBLIC_APP_URL,
     ADMIN_BOOTSTRAP_TOKEN: p.ADMIN_BOOTSTRAP_TOKEN,
+    APP_ENCRYPTION_KEY: p.APP_ENCRYPTION_KEY,
     META_APP_ID: p.META_APP_ID,
     META_APP_SECRET: p.META_APP_SECRET,
     META_WEBHOOK_VERIFY_TOKEN: p.META_WEBHOOK_VERIFY_TOKEN,
@@ -60,12 +62,23 @@ export async function buildApp(
 ): Promise<FastifyInstance> {
   await repo.ensureReady();
 
+  const mergedEnv = envFromNodeProcess(envOverride);
+
   const app = Fastify({
     logger: false,
     bodyLimit: 15 * 1024 * 1024
   });
 
-  await app.register(cors, { origin: true, credentials: true });
+  await app.register(cors, {
+    credentials: true,
+    origin(origin, cb) {
+      if (!origin) {
+        cb(null, true);
+        return;
+      }
+      cb(null, isTrustedOrigin(origin, mergedEnv));
+    }
+  });
   await app.register(cookie);
 
   app.setErrorHandler((err, _req, reply) => {
@@ -109,8 +122,6 @@ export async function buildApp(
     }
   });
 
-  const mergedEnv = envFromNodeProcess(envOverride);
-
   const bindMethod = (
     method: 'get' | 'post' | 'put' | 'patch' | 'delete',
     path: string,
@@ -122,8 +133,7 @@ export async function buildApp(
         headersObj[k.toLowerCase()] = Array.isArray(v) ? v[0] : v;
       }
 
-      const host = headersObj['x-forwarded-host'] || headersObj.host || '127.0.0.1:4000';
-      const proto = headersObj['x-forwarded-proto'] || 'http';
+      const trustedOrigin = resolveTrustedHostOrigin(headersObj, mergedEnv);
 
       const replyAdapter: RouteReply = {
         code(s: number) {
@@ -165,7 +175,7 @@ export async function buildApp(
           cookies: fReq.cookies,
           ip: fReq.ip,
           countryCode: headersObj['cf-ipcountry'],
-          origin: `${proto}://${host}`,
+          origin: trustedOrigin,
           env: mergedEnv
         },
         replyAdapter

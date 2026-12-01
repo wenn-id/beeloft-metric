@@ -2,6 +2,7 @@ import { randomToken } from '../security/crypto.js';
 import { zonedLocalToUtcIso } from '../services/timezone.js';
 import {
   WorkspaceConflictError,
+  type AutoListScheduleIndexRow,
   type BrandIndexRow,
   type BrandMembershipRow,
   type DailyMetricPoint,
@@ -40,6 +41,7 @@ export interface PlatformSnapshot {
   billingFulfillmentLocks?: Array<{ orderId: string; claimToken: string; claimedAt: string }>;
   dailyApiCounters?: Record<string, number>;
   scheduledPosts?: Array<ScheduledPostIndexRow & { claimToken: string | null; updatedAt: string }>;
+  autolistSchedules?: AutoListScheduleIndexRow[];
   userPlanExpiries?: Array<{ userId: number; expiresAt: string }>;
   processedWebhookEvents?: Array<{ eventKey: string; network: NetworkKey; blogId: number; receivedAt: string }>;
   brandMemberships?: BrandMembershipRow[];
@@ -231,8 +233,13 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
     this.data.publicSmartlinks = this.data.publicSmartlinks.filter((s) => s.userId !== copy.userId);
     for (const link of copy.workspace.smartLinks) {
+      const normalizedSlug = link.slug.trim().toLowerCase();
+      const takenByOther = this.data.publicSmartlinks.some(
+        (s) => s.slug === normalizedSlug && s.userId !== copy.userId
+      );
+      if (takenByOther) continue;
       this.data.publicSmartlinks.push({
-        slug: link.slug.toLowerCase(),
+        slug: normalizedSlug,
         userId: copy.userId,
         blogId: link.blogId,
         linkId: link.id,
@@ -243,6 +250,10 @@ export class MemoryPlatformRepository implements PlatformRepository {
     this.data.publicStudioReports = this.data.publicStudioReports.filter((r) => r.userId !== copy.userId);
     for (const rep of copy.workspace.studioReports) {
       if (rep.publicEnabled) {
+        const takenByOther = this.data.publicStudioReports.some(
+          (r) => r.reportId === rep.id && r.userId !== copy.userId
+        );
+        if (takenByOther) continue;
         this.data.publicStudioReports.push({
           reportId: rep.id,
           userId: copy.userId,
@@ -250,6 +261,22 @@ export class MemoryPlatformRepository implements PlatformRepository {
           updatedAt: now
         });
       }
+    }
+
+    // Sync autolistSchedules index
+    if (!this.data.autolistSchedules) this.data.autolistSchedules = [];
+    this.data.autolistSchedules = this.data.autolistSchedules.filter(
+      (a) => a.userId !== copy.userId
+    );
+    for (const al of copy.workspace.autolists) {
+      const entryCount = al.entries?.length ?? 0;
+      if (!al.active || entryCount === 0 || !al.nextRunAt) continue;
+      this.data.autolistSchedules.push({
+        autolistId: al.id,
+        userId: copy.userId,
+        blogId: al.blogId,
+        nextRunAt: al.nextRunAt
+      });
     }
 
     if (pos >= 0) this.data.users[pos] = copy;
@@ -572,10 +599,12 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async consumeOAuthState(state: string): Promise<OAuthStateRow | null> {
     await this.ensureReady();
+    const cutoffIso = new Date(Date.now() - 15 * 60 * 1000).toISOString();
     const idx = this.data.oauthStates.findIndex((s) => s.state === state);
     if (idx === -1) return null;
     const [hit] = this.data.oauthStates.splice(idx, 1);
     await this.flush();
+    if (hit.createdAt <= cutoffIso) return null;
     return hit;
   }
 
@@ -674,6 +703,24 @@ export class MemoryPlatformRepository implements PlatformRepository {
     row.claimToken = null;
     row.updatedAt = new Date().toISOString();
     await this.flush();
+  }
+
+  async listDueAutoLists(
+    nowIso: string,
+    options?: { onlyUserId?: number; limit?: number }
+  ): Promise<AutoListScheduleIndexRow[]> {
+    await this.ensureReady();
+    const limit = Math.max(1, Math.min(200, options?.limit ?? 50));
+    return (this.data.autolistSchedules ?? [])
+      .filter((row) => {
+        if (typeof options?.onlyUserId === 'number' && row.userId !== options.onlyUserId) {
+          return false;
+        }
+        return row.nextRunAt <= nowIso;
+      })
+      .sort((a, b) => a.nextRunAt.localeCompare(b.nextRunAt))
+      .slice(0, limit)
+      .map((r) => ({ ...r }));
   }
 
   async listExpiredPlanUserIds(nowIso: string, onlyUserId?: number): Promise<number[]> {
