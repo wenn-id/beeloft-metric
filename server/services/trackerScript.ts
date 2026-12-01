@@ -49,6 +49,61 @@ export function resolveCountryName(code?: string | null): { code: string; name: 
   return { code: clean, name: clean };
 }
 
+const SENSITIVE_TELEMETRY_PREFIXES = [
+  '/new-password',
+  '/activate-user',
+  '/activate-collaborator',
+  '/oauth',
+  '/api/v2/oauth',
+  '/api/v2/auth'
+];
+
+export function sanitizeTelemetryPath(raw: unknown): string {
+  if (typeof raw !== 'string') return '/';
+  const trimmed = raw.trim();
+  if (!trimmed) return '/';
+
+  let pathname = trimmed;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (SENSITIVE_TELEMETRY_PREFIXES.some((prefix) => parsed.pathname.toLowerCase().startsWith(prefix))) {
+        return '/auth/redacted';
+      }
+      return `${parsed.origin}${parsed.pathname}`.slice(0, 240);
+    } catch {
+      pathname = trimmed;
+    }
+  }
+
+  const stripped = (pathname.split('#')[0] || '/').split('?')[0] || '/';
+  const normalized = stripped.startsWith('/') ? stripped : `/${stripped}`;
+  const lower = normalized.toLowerCase();
+  if (SENSITIVE_TELEMETRY_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
+    return '/auth/redacted';
+  }
+  return normalized.slice(0, 240);
+}
+
+export function sanitizeTelemetryReferrer(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const proto = parsed.protocol.toLowerCase();
+    if (proto !== 'http:' && proto !== 'https:') return null;
+    if (SENSITIVE_TELEMETRY_PREFIXES.some((prefix) => parsed.pathname.toLowerCase().startsWith(prefix))) {
+      return parsed.origin.slice(0, 240);
+    }
+    return `${parsed.origin}${parsed.pathname}`.slice(0, 240);
+  } catch {
+    const cleaned = (trimmed.split('#')[0] || '').split('?')[0]?.trim() || '';
+    if (!cleaned || /(?:token|code|state|password)=/i.test(cleaned)) return null;
+    return cleaned.slice(0, 240);
+  }
+}
+
 export function buildEmbedTrackerScript(origin: string): string {
   const endpoint = `${origin.replace(/\/+$/, '')}/s/collect`;
   return `(function(){
@@ -76,16 +131,20 @@ export function buildEmbedTrackerScript(origin: string): string {
     }
     function send(eventType, eventName, extraPath) {
       var q = new URLSearchParams(location.search);
+      var ref = null;
+      if (document.referrer) {
+        try { var ru = new URL(document.referrer); ref = ru.origin + ru.pathname; } catch (_) {}
+      }
       var payload = JSON.stringify({
         trackingKey: key,
         visitorId: vid,
         sessionId: sid,
         eventType: eventType,
         eventName: eventName,
-        path: extraPath || (location.pathname + location.search),
+        path: extraPath || location.pathname,
         utmSource: q.get('utm_source'),
         utmMedium: q.get('utm_medium'),
-        referrer: document.referrer || null
+        referrer: ref
       });
       if (navigator.sendBeacon) {
         var blob = new Blob([payload], { type: 'application/json' });
@@ -139,11 +198,11 @@ export async function recordBrandWebHit(params: {
     visitorId: params.visitorId,
     sessionId: params.sessionId,
     eventType: params.eventType,
-    path: params.path || '/',
+    path: sanitizeTelemetryPath(params.path),
     eventName: params.eventName || 'page_view',
     utmSource: params.utmSource || null,
     utmMedium: params.utmMedium || null,
-    referrer: params.referrer || null,
+    referrer: sanitizeTelemetryReferrer(params.referrer),
     countryCode: country.code,
     countryName: country.name,
     createdAt: nowIso

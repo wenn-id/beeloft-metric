@@ -801,7 +801,7 @@ export interface PlatformRepository {
   insertWebEvent(ev: WebEventRow): Promise<void>;
   listWebEventsSince(blogId: number, sinceIso: string, limit?: number): Promise<WebEventRow[]>;
   countUniqueVisitorsSince(blogId: number, sinceIso: string): Promise<number>;
-  listVisitorEvents(visitorId: string, limit?: number): Promise<WebEventRow[]>;
+  listVisitorEvents(blogIds: number[], visitorId: string, limit?: number): Promise<WebEventRow[]>;
 
   saveOAuthState(row: OAuthStateRow): Promise<void>;
   consumeOAuthState(state: string): Promise<OAuthStateRow | null>;

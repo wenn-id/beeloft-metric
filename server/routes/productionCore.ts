@@ -34,7 +34,9 @@ import { buildMetricsCsv, buildReportPdfBytes } from '../services/reportExport.j
 import {
   buildEmbedTrackerScript,
   recordBrandWebHit,
-  resolveCountryName
+  resolveCountryName,
+  sanitizeTelemetryPath,
+  sanitizeTelemetryReferrer
 } from '../services/trackerScript.js';
 import {
   applyAdminEntitlements,
@@ -165,10 +167,10 @@ export function registerProductionCoreRoutes(
       sessionId,
       eventType,
       eventName: typeof body.eventName === 'string' ? body.eventName.slice(0, 80) : 'page_view',
-      path: typeof body.path === 'string' ? body.path.slice(0, 240) : '/',
+      path: sanitizeTelemetryPath(body.path),
       utmSource: typeof body.utmSource === 'string' ? body.utmSource.slice(0, 80) : null,
       utmMedium: typeof body.utmMedium === 'string' ? body.utmMedium.slice(0, 80) : null,
-      referrer: typeof body.referrer === 'string' ? body.referrer.slice(0, 240) : null,
+      referrer: sanitizeTelemetryReferrer(body.referrer),
       countryCode: req.countryCode || req.headers?.['cf-ipcountry'] || null
     });
 
@@ -187,6 +189,8 @@ export function registerProductionCoreRoutes(
     const bmCookie = `BM1$t${nowTs}$u${uidTag}$p1$v${visitorId}$l${nowTs}`;
     const country = resolveCountryName(req.countryCode || req.headers?.['cf-ipcountry']);
     const nowIso = new Date().toISOString();
+    const safePath = sanitizeTelemetryPath(body.path);
+    const safeReferrer = sanitizeTelemetryReferrer(body.referral ?? body.referrer);
 
     const activeBrand = authUser?.workspace.brands.find((b) => !b.deleted);
     if (authUser && activeBrand) {
@@ -198,10 +202,10 @@ export function registerProductionCoreRoutes(
         sessionId,
         eventType: 'session',
         eventName: 'session_init',
-        path: typeof body.path === 'string' ? body.path : '/',
-        utmSource: typeof body.utmSource === 'string' ? body.utmSource : 'direct',
-        utmMedium: typeof body.utmMedium === 'string' ? body.utmMedium : 'none',
-        referrer: typeof body.referral === 'string' ? body.referral : null,
+        path: safePath,
+        utmSource: typeof body.utmSource === 'string' ? body.utmSource.slice(0, 80) : 'direct',
+        utmMedium: typeof body.utmMedium === 'string' ? body.utmMedium.slice(0, 80) : 'none',
+        referrer: safeReferrer,
         countryCode: country.code
       });
       await repo.saveUser(authUser);
@@ -212,11 +216,11 @@ export function registerProductionCoreRoutes(
         visitorId,
         sessionId,
         eventType: 'session',
-        path: typeof body.path === 'string' ? body.path : '/',
+        path: safePath,
         eventName: 'session_init',
-        utmSource: typeof body.utmSource === 'string' ? body.utmSource : 'direct',
-        utmMedium: typeof body.utmMedium === 'string' ? body.utmMedium : 'none',
-        referrer: typeof body.referral === 'string' ? body.referral : null,
+        utmSource: typeof body.utmSource === 'string' ? body.utmSource.slice(0, 80) : 'direct',
+        utmMedium: typeof body.utmMedium === 'string' ? body.utmMedium.slice(0, 80) : 'none',
+        referrer: safeReferrer,
         countryCode: country.code,
         countryName: country.name,
         createdAt: nowIso
@@ -250,6 +254,8 @@ export function registerProductionCoreRoutes(
     const country = resolveCountryName(req.countryCode || req.headers?.['cf-ipcountry']);
     const authUser = await resolveAuthenticatedUser(req, repo);
     const activeBrand = authUser?.workspace.brands.find((b) => !b.deleted);
+    const safePath = sanitizeTelemetryPath(body.path);
+    const safeReferrer = sanitizeTelemetryReferrer(body.referral ?? body.referrer);
 
     if (authUser && activeBrand) {
       const ev = await recordBrandWebHit({
@@ -259,11 +265,11 @@ export function registerProductionCoreRoutes(
         visitorId,
         sessionId,
         eventType: 'event',
-        eventName: typeof body.eventName === 'string' ? body.eventName : 'route_view',
-        path: typeof body.path === 'string' ? body.path : '/',
-        utmSource: typeof body.utmSource === 'string' ? body.utmSource : null,
-        utmMedium: typeof body.utmMedium === 'string' ? body.utmMedium : null,
-        referrer: typeof body.referral === 'string' ? body.referral : null,
+        eventName: typeof body.eventName === 'string' ? body.eventName.slice(0, 80) : 'route_view',
+        path: safePath,
+        utmSource: typeof body.utmSource === 'string' ? body.utmSource.slice(0, 80) : null,
+        utmMedium: typeof body.utmMedium === 'string' ? body.utmMedium.slice(0, 80) : null,
+        referrer: safeReferrer,
         countryCode: country.code
       });
       await repo.saveUser(authUser);
@@ -277,11 +283,11 @@ export function registerProductionCoreRoutes(
       visitorId,
       sessionId,
       eventType: 'event',
-      path: typeof body.path === 'string' ? body.path : '/',
-      eventName: typeof body.eventName === 'string' ? body.eventName : 'route_view',
-      utmSource: typeof body.utmSource === 'string' ? body.utmSource : null,
-      utmMedium: typeof body.utmMedium === 'string' ? body.utmMedium : null,
-      referrer: typeof body.referral === 'string' ? body.referral : null,
+      path: safePath,
+      eventName: typeof body.eventName === 'string' ? body.eventName.slice(0, 80) : 'route_view',
+      utmSource: typeof body.utmSource === 'string' ? body.utmSource.slice(0, 80) : null,
+      utmMedium: typeof body.utmMedium === 'string' ? body.utmMedium.slice(0, 80) : null,
+      referrer: safeReferrer,
       countryCode: country.code,
       countryName: country.name,
       createdAt: new Date().toISOString()
@@ -301,8 +307,8 @@ export function registerProductionCoreRoutes(
       visitorId,
       sessionId,
       eventType: 'telemetry',
-      path: typeof body.path === 'string' ? body.path : '/',
-      eventName: typeof body.eventName === 'string' ? body.eventName : 'product_action',
+      path: sanitizeTelemetryPath(body.path),
+      eventName: typeof body.eventName === 'string' ? body.eventName.slice(0, 80) : 'product_action',
       utmSource: null,
       utmMedium: null,
       referrer: null,
@@ -313,9 +319,25 @@ export function registerProductionCoreRoutes(
     return { ok: true, id };
   });
 
-  app.get('/s/apvid/:vid', async (req) => {
+  app.get('/s/apvid/:vid', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+
     const { vid } = req.params as { vid: string };
-    const rows = await repo.listVisitorEvents(vid, 50);
+    const q = (req.query ?? {}) as { blogId?: string };
+    const ownedBlogIds = user.workspace.brands.filter((b) => !b.deleted).map((b) => b.blogId);
+    let targetBlogIds = ownedBlogIds;
+
+    if (q.blogId !== undefined && String(q.blogId).trim() !== '') {
+      const requestedId = Number(q.blogId);
+      if (!Number.isFinite(requestedId) || !ownedBlogIds.includes(requestedId)) {
+        reply.code(404);
+        return { error: 'Brand not found.' };
+      }
+      targetBlogIds = [requestedId];
+    }
+
+    const rows = await repo.listVisitorEvents(targetBlogIds, vid, 50);
     return {
       visitorId: vid,
       events: rows.map((r) => ({
@@ -333,31 +355,10 @@ export function registerProductionCoreRoutes(
     };
   });
 
-  app.get('/api/v2/attribution/recent', async (req) => {
-    const authUser = await resolveAuthenticatedUser(req, repo);
-    if (authUser) {
-      return { data: authUser.workspace.attributionEvents.slice(0, 15) };
-    }
-    const q = (req.query ?? {}) as { visitorId?: string };
-    const bmCookie = getCookieValue(req, '_bm') || '';
-    const cookieVidMatch = bmCookie.match(/\$v([^$]+)/);
-    const visitorId = q.visitorId || cookieVidMatch?.[1] || '';
-    if (!visitorId) return { data: [] };
-    const rows = await repo.listVisitorEvents(visitorId, 15);
-    return {
-      data: rows.map((r) => ({
-        id: r.id,
-        visitorId: r.visitorId,
-        sessionId: r.sessionId,
-        type: r.eventType === 'session' ? 'session' : r.eventType === 'telemetry' ? 'telemetry' : 'event',
-        path: r.path,
-        eventName: r.eventName,
-        utmSource: r.utmSource,
-        utmMedium: r.utmMedium,
-        referral: r.referrer,
-        timestamp: r.createdAt
-      }))
-    };
+  app.get('/api/v2/attribution/recent', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    return { data: user.workspace.attributionEvents.slice(0, 15) };
   });
 
   // ==========================================

@@ -1178,4 +1178,103 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
 
     await app.close();
   });
+
+  it('strips query tokens from telemetry, redacts sensitive auth routes, and isolates visitor history by tenant', async () => {
+    const repo = new NodeFilePlatformRepository(dbFile);
+    const app = await buildApp(repo);
+
+    const regA = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/register',
+      payload: { name: 'Tenant A', email: 'tenanta@beeloft.test', password: 'TenantAPassword123' }
+    });
+    const cookieA = extractCookieHeader(regA.headers['set-cookie']);
+    const blogA = regA.json().primaryBlogId as number;
+
+    const regB = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/register',
+      payload: { name: 'Tenant B', email: 'tenantb@beeloft.test', password: 'TenantBPassword123' }
+    });
+    const cookieB = extractCookieHeader(regB.headers['set-cookie']);
+
+    // Send sensitive password-reset & invite URLs + query string through /s
+    await app.inject({
+      method: 'POST',
+      url: '/s',
+      headers: { cookie: cookieA },
+      payload: {
+        visitorId: 'vis-shared-123',
+        sessionId: 'ses-1',
+        path: '/new-password?token=rst_super_secret_token_999',
+        referral: 'https://beeloftmetric.biz.id/activate-collaborator?token=inv_secret_777',
+        eventName: 'route_view'
+      }
+    });
+
+    await app.inject({
+      method: 'POST',
+      url: '/s',
+      headers: { cookie: cookieA },
+      payload: {
+        visitorId: 'vis-shared-123',
+        sessionId: 'ses-1',
+        path: '/pricing?utm_source=ig&token=should_strip_456',
+        referral: 'https://google.com/search?q=secret_query',
+        eventName: 'route_view'
+      }
+    });
+
+    // Unauthenticated readers must return 401
+    const unauthApvid = await app.inject({ method: 'GET', url: '/s/apvid/vis-shared-123' });
+    expect(unauthApvid.statusCode).toBe(401);
+
+    const unauthRecent = await app.inject({
+      method: 'GET',
+      url: '/api/v2/attribution/recent?visitorId=vis-shared-123'
+    });
+    expect(unauthRecent.statusCode).toBe(401);
+
+    // Tenant B must not see Tenant A's visitor events, and explicit foreign blogId returns 404
+    const crossTenant = await app.inject({
+      method: 'GET',
+      url: '/s/apvid/vis-shared-123',
+      headers: { cookie: cookieB }
+    });
+    expect(crossTenant.statusCode).toBe(200);
+    expect(crossTenant.json().events).toHaveLength(0);
+
+    const foreignBlog = await app.inject({
+      method: 'GET',
+      url: `/s/apvid/vis-shared-123?blogId=${blogA}`,
+      headers: { cookie: cookieB }
+    });
+    expect(foreignBlog.statusCode).toBe(404);
+
+    // Tenant A sees its own sanitized events with zero tokens or query strings
+    const ownEvents = await app.inject({
+      method: 'GET',
+      url: `/s/apvid/vis-shared-123?blogId=${blogA}`,
+      headers: { cookie: cookieA }
+    });
+    expect(ownEvents.statusCode).toBe(200);
+    const bodyStr = JSON.stringify(ownEvents.json());
+    expect(bodyStr).not.toContain('rst_super_secret_token_999');
+    expect(bodyStr).not.toContain('inv_secret_777');
+    expect(bodyStr).not.toContain('should_strip_456');
+    expect(bodyStr).not.toContain('secret_query');
+    expect(ownEvents.json().events.some((e: { path: string }) => e.path === '/auth/redacted')).toBe(true);
+    expect(ownEvents.json().events.some((e: { path: string }) => e.path === '/pricing')).toBe(true);
+
+    // Authenticated attribution/recent also returns only sanitized paths
+    const ownRecent = await app.inject({
+      method: 'GET',
+      url: '/api/v2/attribution/recent',
+      headers: { cookie: cookieA }
+    });
+    expect(ownRecent.statusCode).toBe(200);
+    expect(JSON.stringify(ownRecent.json())).not.toContain('rst_super_secret_token_999');
+
+    await app.close();
+  });
 });

@@ -665,11 +665,15 @@ export class D1PlatformRepository implements PlatformRepository {
     return Number(row?.cnt ?? 0);
   }
 
-  async listVisitorEvents(visitorId: string, limit = 50): Promise<WebEventRow[]> {
+  async listVisitorEvents(blogIds: number[], visitorId: string, limit = 50): Promise<WebEventRow[]> {
     await this.ensureReady();
+    if (blogIds.length === 0) return [];
+    const placeholders = blogIds.map(() => '?').join(', ');
     const res = await this.db
-      .prepare(`SELECT * FROM web_events WHERE visitor_id = ? ORDER BY created_at DESC LIMIT ?`)
-      .bind(visitorId, limit)
+      .prepare(
+        `SELECT * FROM web_events WHERE visitor_id = ? AND blog_id IN (${placeholders}) ORDER BY created_at DESC LIMIT ?`
+      )
+      .bind(visitorId, ...blogIds, limit)
       .all<Record<string, unknown>>();
     return res.results.map(mapWebEventRow);
   }

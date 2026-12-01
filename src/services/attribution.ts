@@ -20,6 +20,37 @@ function setStored(key: string, value: string): void {
   }
 }
 
+const SENSITIVE_ROUTE_PREFIXES = [
+  '/new-password',
+  '/activate-user',
+  '/activate-collaborator',
+  '/oauth'
+];
+
+function sanitizeClientPath(raw: string): string {
+  const withoutHash = raw.split('#')[0] || '/';
+  const pathname = withoutHash.split('?')[0] || '/';
+  const normalized = pathname.startsWith('/') ? pathname : `/${pathname}`;
+  if (SENSITIVE_ROUTE_PREFIXES.some((prefix) => normalized.startsWith(prefix))) {
+    return '/auth/redacted';
+  }
+  return normalized.slice(0, 240);
+}
+
+function sanitizeClientReferrer(raw: string): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (SENSITIVE_ROUTE_PREFIXES.some((prefix) => parsed.pathname.startsWith(prefix))) {
+      return parsed.origin;
+    }
+    return `${parsed.origin}${parsed.pathname}`.slice(0, 240);
+  } catch {
+    return null;
+  }
+}
+
 export async function initAttributionSession(path: string): Promise<{
   visitorId: string;
   sessionId: string;
@@ -35,10 +66,10 @@ export async function initAttributionSession(path: string): Promise<{
     method: 'POST',
     body: JSON.stringify({
       visitorId: existingVisitor,
-      path,
+      path: sanitizeClientPath(path),
       utmSource: params.get('utm_source'),
       utmMedium: params.get('utm_medium'),
-      referral: document.referrer || null
+      referral: sanitizeClientReferrer(document.referrer || '')
     })
   });
 
@@ -52,6 +83,8 @@ export async function trackAttributionEvent(
   eventName: string,
   path: string
 ): Promise<void> {
+  const safePath = sanitizeClientPath(path);
+  if (safePath === '/auth/redacted') return;
   const visitorId = getStored(VISITOR_STORAGE_KEY) || 'vis-anon';
   const sessionId = getStored(SESSION_STORAGE_KEY) || 'ses-anon';
   const params = new URLSearchParams(window.location.search);
@@ -61,20 +94,23 @@ export async function trackAttributionEvent(
     body: JSON.stringify({
       visitorId,
       sessionId,
-      path,
+      path: safePath,
       eventName,
       utmSource: params.get('utm_source'),
-      utmMedium: params.get('utm_medium')
+      utmMedium: params.get('utm_medium'),
+      referral: sanitizeClientReferrer(document.referrer || '')
     })
   }).catch(() => undefined);
 }
 
 export async function trackTelemetry(eventName: string, path: string): Promise<void> {
+  const safePath = sanitizeClientPath(path);
+  if (safePath === '/auth/redacted') return;
   const visitorId = getStored(VISITOR_STORAGE_KEY) || 'vis-anon';
   const sessionId = getStored(SESSION_STORAGE_KEY) || 'ses-anon';
   await apiRequest('/p', {
     method: 'POST',
-    body: JSON.stringify({ visitorId, sessionId, path, eventName })
+    body: JSON.stringify({ visitorId, sessionId, path: safePath, eventName })
   }).catch(() => undefined);
 }
 

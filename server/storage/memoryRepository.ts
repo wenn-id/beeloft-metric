@@ -342,9 +342,13 @@ export class MemoryPlatformRepository implements PlatformRepository {
     return visitors.size;
   }
 
-  async listVisitorEvents(visitorId: string, limit = 50): Promise<WebEventRow[]> {
+  async listVisitorEvents(blogIds: number[], visitorId: string, limit = 50): Promise<WebEventRow[]> {
     await this.ensureReady();
-    return this.data.webEvents.filter((e) => e.visitorId === visitorId).slice(0, limit);
+    if (blogIds.length === 0) return [];
+    const allowed = new Set(blogIds);
+    return this.data.webEvents
+      .filter((e) => allowed.has(e.blogId) && e.visitorId === visitorId)
+      .slice(0, limit);
   }
 
   async saveOAuthState(row: OAuthStateRow): Promise<void> {

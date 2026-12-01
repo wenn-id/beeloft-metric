@@ -651,9 +651,10 @@ async function runAiComposer(): Promise<void> {
 
 async function loadTelemetry(): Promise<void> {
   snapshot.value = getAttributionSnapshot();
-  const vidQuery = snapshot.value.visitorId ? `?visitorId=${encodeURIComponent(snapshot.value.visitorId)}` : '';
   const [attRes, readyRes] = await Promise.all([
-    apiRequest<{ data: AttributionEvent[] }>(`/api/v2/attribution/recent${vidQuery}`).catch(() => ({ data: [] })),
+    store.isAuthenticated
+      ? apiRequest<{ data: AttributionEvent[] }>('/api/v2/attribution/recent').catch(() => ({ data: [] }))
+      : Promise.resolve({ data: [] as AttributionEvent[] }),
     apiRequest<{ ok: boolean; storageDriver: string; d1Bound: boolean }>('/api/v2/system/readiness').catch(() => null)
   ]);
   recentEvents.value = attRes.data;

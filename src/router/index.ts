@@ -224,6 +224,13 @@ router.beforeEach(async (to) => {
   return true;
 });
 
+const SENSITIVE_TELEMETRY_PREFIXES = [
+  '/new-password',
+  '/activate-user',
+  '/activate-collaborator',
+  '/oauth'
+];
+
 router.afterEach((to, _from, failure) => {
   if (!failure) {
     useAppStore().applyPageTheme(to.meta.public ? 'light' : 'dark');
@@ -232,7 +239,9 @@ router.afterEach((to, _from, failure) => {
       document.title = nextTitle;
     }
   }
-  trackAttributionEvent('route_view', to.fullPath);
+  if (!SENSITIVE_TELEMETRY_PREFIXES.some((prefix) => to.path.startsWith(prefix))) {
+    trackAttributionEvent('route_view', to.path);
+  }
 });
 
 export default router;
