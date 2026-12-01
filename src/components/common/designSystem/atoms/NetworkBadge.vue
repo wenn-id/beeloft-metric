@@ -1,7 +1,200 @@
 <template>
-  <span class="bm-net-badge" :data-net="networkKey">
-    <span class="bm-net-badge__dot" aria-hidden="true"></span>
-    {{ code }}
+  <span
+    class="bm-net-badge"
+    :class="{ 'bm-net-badge--with-code': showCode }"
+    :data-net="networkKey"
+    :title="titleText"
+    role="img"
+    :aria-label="titleText"
+  >
+    <!-- Website & Blog -->
+    <svg v-if="networkKey === 'web'" class="bm-net-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect width="24" height="24" rx="6" fill="#0d9488" />
+      <circle cx="12" cy="12" r="6.5" stroke="#ffffff" stroke-width="1.6" />
+      <ellipse cx="12" cy="12" rx="3.1" ry="6.5" stroke="#ffffff" stroke-width="1.4" />
+      <path d="M5.7 12h12.6M6.8 8.7h10.4M6.8 15.3h10.4" stroke="#ffffff" stroke-width="1.3" stroke-linecap="round" />
+    </svg>
+
+    <!-- Real-Time Web -->
+    <svg v-else-if="networkKey === 'realtime'" class="bm-net-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect width="24" height="24" rx="6" :fill="`url(#${rtGradId})`" />
+      <defs>
+        <linearGradient :id="rtGradId" x1="2" y1="22" x2="22" y2="2" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#059669" />
+          <stop offset="100%" stop-color="#0284c7" />
+        </linearGradient>
+      </defs>
+      <circle cx="12" cy="12" r="2.2" fill="#ffffff" />
+      <path d="M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round" />
+      <path d="M6.2 6.2a8.2 8.2 0 0 0 0 11.6M17.8 6.2a8.2 8.2 0 0 1 0 11.6" stroke="#ffffff" stroke-opacity="0.72" stroke-width="1.5" stroke-linecap="round" />
+    </svg>
+
+    <!-- Instagram -->
+    <svg v-else-if="networkKey === 'instagram'" class="bm-net-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <defs>
+        <radialGradient :id="igGradId" cx="30%" cy="107%" r="150%">
+          <stop offset="0%" stop-color="#fdf497" />
+          <stop offset="8%" stop-color="#fd5949" />
+          <stop offset="48%" stop-color="#d6249f" />
+          <stop offset="92%" stop-color="#285aeb" />
+        </radialGradient>
+      </defs>
+      <rect width="24" height="24" rx="6" :fill="`url(#${igGradId})`" />
+      <rect x="5.5" y="5.5" width="13" height="13" rx="3.8" stroke="#ffffff" stroke-width="1.7" />
+      <circle cx="12" cy="12" r="3.1" stroke="#ffffff" stroke-width="1.7" />
+      <circle cx="15.8" cy="8.2" r="1" fill="#ffffff" />
+    </svg>
+
+    <!-- Facebook -->
+    <svg v-else-if="networkKey === 'facebook'" class="bm-net-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect width="24" height="24" rx="6" fill="#1877f2" />
+      <path
+        d="M15.3 13.1l.45-2.9h-2.8V8.3c0-.8.39-1.57 1.63-1.57H15.8V4.27S14.66 4.07 13.57 4.07c-2.28 0-3.77 1.38-3.77 3.88v2.25H7.25v2.9H9.8v6.9h3.15v-6.9h2.35z"
+        fill="#ffffff"
+      />
+    </svg>
+
+    <!-- TikTok -->
+    <svg v-else-if="networkKey === 'tiktok'" class="bm-net-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect width="24" height="24" rx="6" fill="#111216" />
+      <path
+        d="M15.6 7.4a3.6 3.6 0 0 0 2.5 1.1v2.2a5.7 5.7 0 0 1-2.5-.6v4.3a4.4 4.4 0 1 1-3.8-4.35v2.3a2.1 2.1 0 1 0 1.5 2.05V5.2h2.3v2.2z"
+        fill="#25f4ee"
+        transform="translate(-0.8 -0.6)"
+      />
+      <path
+        d="M15.6 7.4a3.6 3.6 0 0 0 2.5 1.1v2.2a5.7 5.7 0 0 1-2.5-.6v4.3a4.4 4.4 0 1 1-3.8-4.35v2.3a2.1 2.1 0 1 0 1.5 2.05V5.2h2.3v2.2z"
+        fill="#fe2c55"
+        transform="translate(0.7 0.6)"
+      />
+      <path
+        d="M15.6 7.4a3.6 3.6 0 0 0 2.5 1.1v2.2a5.7 5.7 0 0 1-2.5-.6v4.3a4.4 4.4 0 1 1-3.8-4.35v2.3a2.1 2.1 0 1 0 1.5 2.05V5.2h2.3v2.2z"
+        fill="#ffffff"
+      />
+    </svg>
+
+    <!-- YouTube -->
+    <svg v-else-if="networkKey === 'youtube'" class="bm-net-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect width="24" height="24" rx="6" fill="#ff0000" />
+      <path d="M9.8 8.3L16.3 12L9.8 15.7V8.3Z" fill="#ffffff" />
+    </svg>
+
+    <!-- LinkedIn -->
+    <svg v-else-if="networkKey === 'linkedin'" class="bm-net-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect width="24" height="24" rx="6" fill="#0a66c2" />
+      <circle cx="7.4" cy="7.4" r="1.45" fill="#ffffff" />
+      <rect x="6.15" y="10.1" width="2.5" height="7.7" rx="0.5" fill="#ffffff" />
+      <path
+        d="M10.8 10.1h2.4v1.1c.5-.75 1.35-1.3 2.55-1.3 2.1 0 3.05 1.35 3.05 3.45v4.45h-2.5v-3.95c0-1.05-.42-1.7-1.35-1.7-.95 0-1.65.65-1.65 1.75v3.9h-2.5v-7.7z"
+        fill="#ffffff"
+      />
+    </svg>
+
+    <!-- X (Twitter) -->
+    <svg v-else-if="networkKey === 'twitter'" class="bm-net-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect width="24" height="24" rx="6" fill="#0f1115" />
+      <path
+        d="M16.95 5.5h2.3l-5.02 5.74L20.1 18.5h-4.62l-3.62-4.74-4.14 4.74H5.4l5.37-6.14L5.1 5.5h4.74l3.27 4.33L16.95 5.5zm-.8 11.68h1.27L9.14 6.75H7.78l8.37 10.43z"
+        fill="#ffffff"
+      />
+    </svg>
+
+    <!-- Pinterest -->
+    <svg v-else-if="networkKey === 'pinterest'" class="bm-net-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect width="24" height="24" rx="6" fill="#e60023" />
+      <path
+        d="M12.2 5.3c-3.85 0-5.95 2.55-5.95 5.32 0 1.3.7 2.9 1.82 3.42.17.08.27.04.31-.12.03-.12.19-.76.26-1.06.02-.1.01-.18-.06-.27-.37-.45-.67-1.27-.67-2.04 0-1.97 1.5-3.87 4.04-3.87 2.2 0 3.74 1.5 3.74 3.63 0 2.42-1.22 4.1-2.81 4.1-.88 0-1.54-.73-1.33-1.62.25-1.07.74-2.22.74-3 0-.69-.37-1.27-1.14-1.27-.9 0-1.63.94-1.63 2.19 0 .8.27 1.34.27 1.34l-1.09 4.61c-.28 1.2-.04 2.82.02 2.97.03.09.13.11.19.04.08-.11 1.13-1.45 1.48-2.79l.56-2.15c.3.57 1.18 1.05 2.11 1.05 2.78 0 4.78-2.55 4.78-5.72 0-3.04-2.5-5.34-5.64-5.34z"
+        fill="#ffffff"
+      />
+    </svg>
+
+    <!-- Threads -->
+    <svg v-else-if="networkKey === 'threads'" class="bm-net-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect width="24" height="24" rx="6" fill="#121316" />
+      <path
+        d="M15.4 11.4c-.1-2.1-1.35-3.45-3.4-3.45-1.6 0-2.8.75-3.3 1.9l1.45.75c.35-.7 1-1.1 1.85-1.1 1.15 0 1.75.6 1.85 1.65-.65-.15-1.35-.2-2.05-.15-2.15.1-3.5 1.2-3.4 2.95.08 1.55 1.3 2.65 3.05 2.65 1.5 0 2.55-.6 3.1-1.6.45.25.85.55 1.15.95.5.65.7 1.55.55 2.4-.25 1.45-1.55 2.45-3.5 2.45-2.6 0-4.35-1.75-4.35-4.75 0-3.15 1.8-5.15 4.6-5.15 1.85 0 3.25.85 4.05 2.35l1.4-.8C17.4 6.55 15.5 5.3 13 5.3c-3.75 0-6.25 2.65-6.25 6.75 0 4 2.4 6.45 6 6.45 2.8 0 4.8-1.55 5.15-3.8.25-1.55-.35-2.95-1.6-3.7-.3-.18-.6-.32-.9-.45zm-3.25 3.6c-.95 0-1.6-.45-1.65-1.15-.05-.8.65-1.35 1.85-1.4.65-.03 1.25.05 1.75.2-.15 1.45-.85 2.35-1.95 2.35z"
+        fill="#ffffff"
+      />
+    </svg>
+
+    <!-- Bluesky -->
+    <svg v-else-if="networkKey === 'bluesky'" class="bm-net-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect width="24" height="24" rx="6" fill="#1185fe" />
+      <path
+        d="M7.15 6.85C8.95 8.2 10.9 10.95 12 13.05c1.1-2.1 3.05-4.85 4.85-6.2 1.25-.93 3.25-1.65 3.25.63 0 .45-.26 3.82-.41 4.38-.54 1.9-2.5 2.38-4.24 2.09 3.05.52 3.82 2.24 2.15 3.96-3.18 3.25-4.56-.82-4.92-1.86-.07-.2-.1-.29-.1-.21 0-.08-.03.01-.1.21-.36 1.04-1.74 5.11-4.92 1.86-1.67-1.72-.9-3.44 2.15-3.96-1.74.29-3.7-.19-4.24-2.09-.15-.56-.41-3.93-.41-4.38 0-2.28 2-1.56 3.25-.63z"
+        fill="#ffffff"
+      />
+    </svg>
+
+    <!-- Twitch -->
+    <svg v-else-if="networkKey === 'twitch'" class="bm-net-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect width="24" height="24" rx="6" fill="#9146ff" />
+      <path d="M6.4 5.2L5 8.1v9.2h3.3V19.5l2.2-2.2h2.7l4.3-4.3V5.2H6.4zm9.6 7.1l-2.2 2.2h-3.1l-1.9 1.9v-1.9H6.8V6.7h9.2v5.6z" fill="#ffffff" />
+      <rect x="13" y="8.4" width="1.4" height="3.6" rx="0.4" fill="#ffffff" />
+      <rect x="9.6" y="8.4" width="1.4" height="3.6" rx="0.4" fill="#ffffff" />
+    </svg>
+
+    <!-- Google Business Profile -->
+    <svg v-else-if="networkKey === 'gmb'" class="bm-net-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect width="24" height="24" rx="6" fill="#4285f4" />
+      <path d="M5.5 10.5L6.8 6.5h10.4l1.3 4H5.5z" fill="#ffffff" fill-opacity="0.92" />
+      <path d="M6.5 11.5h11v6.2a.8.8 0 0 1-.8.8H7.3a.8.8 0 0 1-.8-.8v-6.2z" stroke="#ffffff" stroke-width="1.5" />
+      <path d="M10.2 18.5v-3.8h3.6v3.8" stroke="#ffffff" stroke-width="1.4" />
+    </svg>
+
+    <!-- Meta Ads -->
+    <svg v-else-if="networkKey === 'metaAds'" class="bm-net-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <defs>
+        <linearGradient :id="metaGradId" x1="2" y1="22" x2="22" y2="2" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#0064e0" />
+          <stop offset="100%" stop-color="#0082fb" />
+        </linearGradient>
+      </defs>
+      <rect width="24" height="24" rx="6" :fill="`url(#${metaGradId})`" />
+      <path
+        d="M6.5 14.9c0-2.45 1.35-5.6 3.15-5.6 1.3 0 2.05 1.25 2.75 2.55.7-1.3 1.45-2.55 2.75-2.55 1.8 0 3.15 3.15 3.15 5.6 0 1.45-.75 2.2-1.75 2.2-1.15 0-2.1-.95-3.45-3.25l-.7-1.2-.7 1.2c-1.35 2.3-2.3 3.25-3.45 3.25-1 0-1.75-.75-1.75-2.2z"
+        stroke="#ffffff"
+        stroke-width="1.8"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      />
+    </svg>
+
+    <!-- Google Ads -->
+    <svg v-else-if="networkKey === 'googleAds'" class="bm-net-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect width="24" height="24" rx="6" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" />
+      <path d="M5.6 16.4l5-8.9a1.85 1.85 0 0 1 3.2 1.85l-5 8.9a1.85 1.85 0 0 1-3.2-1.85z" fill="#fbbc04" />
+      <path d="M18.4 16.4l-5-8.9a1.85 1.85 0 0 0-3.2 1.85l5 8.9a1.85 1.85 0 0 0 3.2-1.85z" fill="#4285f4" />
+      <circle cx="7.2" cy="17.3" r="1.9" fill="#34a853" />
+    </svg>
+
+    <!-- TikTok Ads -->
+    <svg v-else-if="networkKey === 'tiktokAds'" class="bm-net-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect width="24" height="24" rx="6" fill="#111216" />
+      <path
+        d="M14.8 8a3.2 3.2 0 0 0 2.2 1v2a5 5 0 0 1-2.2-.5v3.8a3.9 3.9 0 1 1-3.4-3.85v2a1.9 1.9 0 1 0 1.35 1.85V6h2.05v2z"
+        fill="#25f4ee"
+        transform="translate(-0.7 -0.5)"
+      />
+      <path
+        d="M14.8 8a3.2 3.2 0 0 0 2.2 1v2a5 5 0 0 1-2.2-.5v3.8a3.9 3.9 0 1 1-3.4-3.85v2a1.9 1.9 0 1 0 1.35 1.85V6h2.05v2z"
+        fill="#fe2c55"
+        transform="translate(0.6 0.5)"
+      />
+      <path
+        d="M14.8 8a3.2 3.2 0 0 0 2.2 1v2a5 5 0 0 1-2.2-.5v3.8a3.9 3.9 0 1 1-3.4-3.85v2a1.9 1.9 0 1 0 1.35 1.85V6h2.05v2z"
+        fill="#ffffff"
+      />
+      <circle cx="19" cy="5.2" r="2.3" fill="#fbbc04" />
+    </svg>
+
+    <!-- Fallback generic channel icon -->
+    <svg v-else class="bm-net-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect width="24" height="24" rx="6" fill="#475569" />
+      <circle cx="12" cy="12" r="5" stroke="#ffffff" stroke-width="1.6" />
+    </svg>
+
+    <span v-if="showCode" class="bm-net-badge__code">{{ code }}</span>
   </span>
 </template>
 
@@ -9,12 +202,45 @@
 import { computed } from 'vue';
 import type { NetworkKey } from '@/types/api';
 
-const props = defineProps<{
-  network: NetworkKey | string;
-}>();
+let uidSeed = 0;
+
+const props = withDefaults(
+  defineProps<{
+    network: NetworkKey | 'realtime' | string;
+    showCode?: boolean;
+  }>(),
+  {
+    showCode: false
+  }
+);
+
+const instanceId = ++uidSeed;
+const igGradId = `bm-ig-${instanceId}`;
+const rtGradId = `bm-rt-${instanceId}`;
+const metaGradId = `bm-meta-${instanceId}`;
+
+const LABELS: Record<string, string> = {
+  web: 'Website & Blog',
+  realtime: 'Real-Time Web',
+  instagram: 'Instagram',
+  facebook: 'Facebook Page',
+  tiktok: 'TikTok',
+  youtube: 'YouTube',
+  linkedin: 'LinkedIn',
+  twitter: 'X (Twitter)',
+  pinterest: 'Pinterest',
+  threads: 'Threads',
+  bluesky: 'Bluesky',
+  twitch: 'Twitch',
+  gmb: 'Google Business Profile',
+  metaAds: 'Meta Ads',
+  googleAds: 'Google Ads',
+  tiktokAds: 'TikTok Ads'
+};
 
 const CODES: Record<string, string> = {
-  web: 'WEB',
+  web: 'Web',
+  realtime: 'Live',
   instagram: 'IG',
   facebook: 'FB',
   tiktok: 'TT',
@@ -26,73 +252,45 @@ const CODES: Record<string, string> = {
   bluesky: 'BS',
   twitch: 'TW',
   gmb: 'GBP',
-  metaAds: 'META',
-  googleAds: 'GADS',
-  tiktokAds: 'TADS'
+  metaAds: 'Meta',
+  googleAds: 'Google Ads',
+  tiktokAds: 'TikTok Ads'
 };
 
 const networkKey = computed(() => String(props.network || 'web'));
+const titleText = computed(() => LABELS[networkKey.value] || networkKey.value);
 const code = computed(() => CODES[networkKey.value] || 'CH');
 </script>
 
 <style scoped>
 .bm-net-badge {
-  --net-dot: #6f6962;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  min-width: 34px;
-  height: 24px;
-  padding: 0 8px;
-  border-radius: var(--radius-buttons);
+  gap: 6px;
+  flex-shrink: 0;
+  line-height: 1;
+}
+
+.bm-net-svg {
+  width: 22px;
+  height: 22px;
+  display: block;
+  border-radius: 6px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.14);
+}
+
+.bm-net-badge--with-code {
+  padding: 2px 8px 2px 3px;
+  border-radius: 9999px;
   background: var(--bm-elevated);
-  color: var(--bm-text);
   border: 1px solid var(--bm-border-soft);
-  box-shadow: 0 1px 2px rgba(24, 22, 21, 0.05);
-  font-family: var(--font-sohne);
+}
+
+.bm-net-badge__code {
+  font-family: var(--font-display);
   font-size: 11px;
   font-weight: 600;
-  letter-spacing: 0.02em;
-}
-
-.bm-net-badge__dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--net-dot);
-  flex-shrink: 0;
-}
-
-.bm-net-badge[data-net='web'] {
-  --net-dot: #0d9488;
-}
-.bm-net-badge[data-net='instagram'] {
-  --net-dot: #db2777;
-}
-.bm-net-badge[data-net='facebook'],
-.bm-net-badge[data-net='metaAds'] {
-  --net-dot: #2563eb;
-}
-.bm-net-badge[data-net='tiktok'],
-.bm-net-badge[data-net='tiktokAds'] {
-  --net-dot: #0f766e;
-}
-.bm-net-badge[data-net='youtube'],
-.bm-net-badge[data-net='pinterest'] {
-  --net-dot: #dc2626;
-}
-.bm-net-badge[data-net='linkedin'] {
-  --net-dot: #0284c7;
-}
-.bm-net-badge[data-net='gmb'],
-.bm-net-badge[data-net='googleAds'] {
-  --net-dot: #d97706;
-}
-.bm-net-badge[data-net='twitch'] {
-  --net-dot: #7c3aed;
-}
-.bm-net-badge[data-net='bluesky'] {
-  --net-dot: #0369a1;
+  color: var(--bm-text);
 }
 </style>

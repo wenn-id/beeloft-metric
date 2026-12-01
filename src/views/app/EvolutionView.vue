@@ -69,7 +69,15 @@
             :aria-current="activeSection === 'brandSummary' ? 'page' : undefined"
             @click="selectSection('brandSummary')"
           >
-            Brand Summary
+            <span class="bm-side-ico" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="3" width="7" height="7" rx="1.5" />
+                <rect x="14" y="3" width="7" height="7" rx="1.5" />
+                <rect x="3" y="14" width="7" height="7" rx="1.5" />
+                <rect x="14" y="14" width="7" height="7" rx="1.5" />
+              </svg>
+            </span>
+            <span>Brand Summary</span>
           </button>
           <button
             type="button"
@@ -78,7 +86,9 @@
             :aria-current="activeSection === 'web' ? 'page' : undefined"
             @click="selectSection('web')"
           >
-            <NetworkBadge network="web" /> Website & Blog
+            <NetworkBadge network="web" />
+            <span>Website &amp; Blog</span>
+            <span v-if="isConnected('web')" class="bm-conn-tag">On</span>
           </button>
           <button
             type="button"
@@ -87,7 +97,8 @@
             :aria-current="activeSection === 'real-time' ? 'page' : undefined"
             @click="selectSection('real-time')"
           >
-            <NetworkBadge network="web" /> Real-Time Web
+            <NetworkBadge network="realtime" />
+            <span>Real-Time Web</span>
           </button>
         </div>
 
@@ -117,7 +128,9 @@
             :aria-current="activeSection === 'gmb' ? 'page' : undefined"
             @click="selectSection('gmb')"
           >
-            <NetworkBadge network="gmb" /> Google Business Profile
+            <NetworkBadge network="gmb" />
+            <span>Google Business Profile</span>
+            <span v-if="isConnected('gmb')" class="bm-conn-tag">On</span>
           </button>
           <button
             v-for="adNet in adChannels"
@@ -135,7 +148,7 @@
         </div>
 
         <div class="bm-sidebar-group">
-          <p class="bm-sidebar-heading">Tools & Settings</p>
+          <p class="bm-sidebar-heading">Tools &amp; Settings</p>
           <button
             type="button"
             class="bm-side-item"
@@ -143,7 +156,15 @@
             :aria-current="activeSection === 'competitors' ? 'page' : undefined"
             @click="selectSection('competitors')"
           >
-            Competitors
+            <span class="bm-side-ico" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+                <circle cx="9" cy="7" r="4" />
+                <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+                <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+              </svg>
+            </span>
+            <span>Competitors</span>
           </button>
           <button
             type="button"
@@ -152,13 +173,40 @@
             :aria-current="activeSection === 'hashtag-tracker' ? 'page' : undefined"
             @click="selectSection('hashtag-tracker')"
           >
-            Hashtag Tracker
+            <span class="bm-side-ico" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="4" y1="9" x2="20" y2="9" />
+                <line x1="4" y1="15" x2="20" y2="15" />
+                <line x1="10" y1="3" x2="8" y2="21" />
+                <line x1="16" y1="3" x2="14" y2="21" />
+              </svg>
+            </span>
+            <span>Hashtag Tracker</span>
           </button>
           <router-link :to="`/brands/configuration?blogId=${store.activeBlogId}`" class="bm-side-item">
-            Brand Settings
+            <span class="bm-side-ico" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="4" y1="21" x2="4" y2="14" />
+                <line x1="4" y1="10" x2="4" y2="3" />
+                <line x1="12" y1="21" x2="12" y2="12" />
+                <line x1="12" y1="8" x2="12" y2="3" />
+                <line x1="20" y1="21" x2="20" y2="16" />
+                <line x1="20" y1="12" x2="20" y2="3" />
+                <line x1="1" y1="14" x2="7" y2="14" />
+                <line x1="9" y1="8" x2="15" y2="8" />
+                <line x1="17" y1="16" x2="23" y2="16" />
+              </svg>
+            </span>
+            <span>Brand Settings</span>
           </router-link>
           <router-link :to="`/brands/connections?blogId=${store.activeBlogId}`" class="bm-side-item">
-            Brand Connections
+            <span class="bm-side-ico" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+              </svg>
+            </span>
+            <span>Brand Connections</span>
           </router-link>
         </div>
       </aside>
@@ -1405,5 +1453,22 @@ onUnmounted(() => {
 .bm-channel-status--warn {
   background: color-mix(in srgb, #f59e0b 16%, transparent);
   color: #b45309;
+}
+
+.bm-side-ico {
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  background: var(--bm-subtle);
+  color: var(--bm-text-muted);
+  flex-shrink: 0;
+}
+
+.bm-side-item--active .bm-side-ico {
+  background: color-mix(in srgb, var(--bm-accent) 16%, transparent);
+  color: var(--bm-accent);
 }
 </style>
