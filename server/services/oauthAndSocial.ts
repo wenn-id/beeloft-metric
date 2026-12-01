@@ -53,10 +53,13 @@ export function resolveProviderCredentials(
 ): { clientId: string; clientSecret: string; source: 'env' | 'admin' | 'none' } {
   const envMap: Record<OAuthAppProviderKey, [string | undefined, string | undefined]> = {
     meta: [env?.META_APP_ID, env?.META_APP_SECRET],
+    threads: [env?.THREADS_APP_ID, env?.THREADS_APP_SECRET],
     google: [env?.GOOGLE_CLIENT_ID, env?.GOOGLE_CLIENT_SECRET],
     tiktok: [env?.TIKTOK_CLIENT_KEY, env?.TIKTOK_CLIENT_SECRET],
     twitter: [env?.X_CLIENT_ID, env?.X_CLIENT_SECRET],
-    linkedin: [env?.LINKEDIN_CLIENT_ID, env?.LINKEDIN_CLIENT_SECRET]
+    linkedin: [env?.LINKEDIN_CLIENT_ID, env?.LINKEDIN_CLIENT_SECRET],
+    pinterest: [env?.PINTEREST_APP_ID, env?.PINTEREST_APP_SECRET],
+    twitch: [env?.TWITCH_CLIENT_ID, env?.TWITCH_CLIENT_SECRET]
   };
   const [envId, envSecret] = envMap[provider];
   if (envId?.trim() && envSecret?.trim()) {
@@ -70,6 +73,9 @@ export function resolveProviderCredentials(
       source: 'admin'
     };
   }
+  if (provider === 'threads') {
+    return resolveProviderCredentials('meta', env, globalMeta);
+  }
   return { clientId: '', clientSecret: '', source: 'none' };
 }
 
@@ -80,10 +86,13 @@ export function listOAuthProviderStatuses(
 ): OAuthProviderStatus[] {
   const cleanOrigin = origin.replace(/\/+$/, '');
   const meta = resolveProviderCredentials('meta', env, globalMeta);
+  const threads = resolveProviderCredentials('threads', env, globalMeta);
   const google = resolveProviderCredentials('google', env, globalMeta);
   const tiktok = resolveProviderCredentials('tiktok', env, globalMeta);
   const twitter = resolveProviderCredentials('twitter', env, globalMeta);
   const linkedin = resolveProviderCredentials('linkedin', env, globalMeta);
+  const pinterest = resolveProviderCredentials('pinterest', env, globalMeta);
+  const twitch = resolveProviderCredentials('twitch', env, globalMeta);
 
   const cb = (net: NetworkKey) => `${cleanOrigin}/api/v2/oauth/${net}/callback`;
 
@@ -138,15 +147,15 @@ export function listOAuthProviderStatuses(
     },
     {
       network: 'threads',
-      providerGroup: 'meta',
+      providerGroup: 'threads',
       oauthSupported: true,
-      configured: meta.source !== 'none',
-      source: meta.source,
-      envHint: 'META_APP_ID + META_APP_SECRET',
+      configured: threads.source !== 'none',
+      source: threads.source,
+      envHint: 'THREADS_APP_ID + THREADS_APP_SECRET',
       callbackUrl: cb('threads'),
-      directAuthLabel: 'Threads API Access Token',
-      directAuthPlaceholder: 'THQW... (Threads User Token)',
-      directAuthHelp: 'Verifies your Threads profile, views, likes, replies, and recent Threads posts.'
+      directAuthLabel: 'Threads OAuth2',
+      directAuthPlaceholder: '',
+      directAuthHelp: 'Sign in directly with your Threads account.'
     },
     {
       network: 'youtube',
@@ -247,27 +256,27 @@ export function listOAuthProviderStatuses(
     },
     {
       network: 'pinterest',
-      providerGroup: 'direct',
-      oauthSupported: false,
-      configured: false,
-      source: 'none',
-      envHint: 'Pinterest v5 Access Token',
+      providerGroup: 'pinterest',
+      oauthSupported: true,
+      configured: pinterest.source !== 'none',
+      source: pinterest.source,
+      envHint: 'PINTEREST_APP_ID + PINTEREST_APP_SECRET',
       callbackUrl: cb('pinterest'),
-      directAuthLabel: 'Pinterest v5 OAuth Access Token',
-      directAuthPlaceholder: 'pina_... (user_accounts:read pins:read)',
-      directAuthHelp: 'Verifies your real Pinterest account and pulls followers, impressions, and pins.'
+      directAuthLabel: 'Pinterest OAuth2',
+      directAuthPlaceholder: '',
+      directAuthHelp: 'Sign in directly with your Pinterest account.'
     },
     {
       network: 'twitch',
-      providerGroup: 'direct',
-      oauthSupported: false,
-      configured: false,
-      source: 'none',
-      envHint: 'Twitch Client-ID:Access-Token',
+      providerGroup: 'twitch',
+      oauthSupported: true,
+      configured: twitch.source !== 'none',
+      source: twitch.source,
+      envHint: 'TWITCH_CLIENT_ID + TWITCH_CLIENT_SECRET',
       callbackUrl: cb('twitch'),
-      directAuthLabel: 'Twitch Credentials (clientId:accessToken)',
-      directAuthPlaceholder: 'your_client_id:your_oauth_token',
-      directAuthHelp: 'Enter Client-ID and OAuth Token separated by a colon (:) to pull real Twitch followers and VOD views.'
+      directAuthLabel: 'Twitch OAuth2',
+      directAuthPlaceholder: '',
+      directAuthHelp: 'Sign in directly with your Twitch account.'
     }
   ];
 }
@@ -287,12 +296,12 @@ export async function buildOAuthAuthorizeUrl(params: {
   let codeVerifier: string | null = null;
   let authorizeUrl = '';
 
-  if (network === 'instagram' || network === 'facebook' || network === 'metaAds' || network === 'threads') {
+  if (network === 'instagram' || network === 'facebook' || network === 'metaAds') {
     const meta = resolveProviderCredentials('meta', env, globalMeta);
     if (!meta.clientId || !meta.clientSecret) {
       return {
         error:
-          'Meta OAuth2 app credentials are not configured yet. Add META_APP_ID + META_APP_SECRET in Backoffice OAuth Setup or Cloudflare secrets.'
+          'Meta OAuth2 is not activated yet. Add META_APP_ID + META_APP_SECRET in Backoffice OAuth2 Providers or Cloudflare secrets.'
       };
     }
     const scopes =
@@ -305,6 +314,21 @@ export async function buildOAuthAuthorizeUrl(params: {
     u.searchParams.set('state', state);
     u.searchParams.set('scope', scopes);
     u.searchParams.set('response_type', 'code');
+    authorizeUrl = u.toString();
+  } else if (network === 'threads') {
+    const th = resolveProviderCredentials('threads', env, globalMeta);
+    if (!th.clientId || !th.clientSecret) {
+      return {
+        error:
+          'Threads OAuth2 is not activated yet. Add THREADS_APP_ID + THREADS_APP_SECRET in Backoffice OAuth2 Providers or Cloudflare secrets.'
+      };
+    }
+    const u = new URL('https://threads.net/oauth/authorize');
+    u.searchParams.set('client_id', th.clientId);
+    u.searchParams.set('redirect_uri', callbackUri);
+    u.searchParams.set('scope', 'threads_basic,threads_content_publish,threads_manage_insights');
+    u.searchParams.set('response_type', 'code');
+    u.searchParams.set('state', state);
     authorizeUrl = u.toString();
   } else if (network === 'tiktok' || network === 'tiktokAds') {
     const tt = resolveProviderCredentials('tiktok', env, globalMeta);
@@ -368,7 +392,7 @@ export async function buildOAuthAuthorizeUrl(params: {
     if (!li.clientId || !li.clientSecret) {
       return {
         error:
-          'LinkedIn OAuth2 app credentials are not configured yet. Add LINKEDIN_CLIENT_ID + LINKEDIN_CLIENT_SECRET in Backoffice OAuth Setup or Cloudflare secrets.'
+          'LinkedIn OAuth2 is not activated yet. Add LINKEDIN_CLIENT_ID + LINKEDIN_CLIENT_SECRET in Backoffice OAuth2 Providers or Cloudflare secrets.'
       };
     }
     const u = new URL('https://www.linkedin.com/oauth/v2/authorization');
@@ -378,8 +402,38 @@ export async function buildOAuthAuthorizeUrl(params: {
     u.searchParams.set('state', state);
     u.searchParams.set('scope', 'openid profile email w_member_social');
     authorizeUrl = u.toString();
+  } else if (network === 'pinterest') {
+    const pi = resolveProviderCredentials('pinterest', env, globalMeta);
+    if (!pi.clientId || !pi.clientSecret) {
+      return {
+        error:
+          'Pinterest OAuth2 is not activated yet. Add PINTEREST_APP_ID + PINTEREST_APP_SECRET in Backoffice OAuth2 Providers or Cloudflare secrets.'
+      };
+    }
+    const u = new URL('https://www.pinterest.com/oauth/');
+    u.searchParams.set('client_id', pi.clientId);
+    u.searchParams.set('redirect_uri', callbackUri);
+    u.searchParams.set('response_type', 'code');
+    u.searchParams.set('scope', 'user_accounts:read,boards:read,pins:read,pins:write');
+    u.searchParams.set('state', state);
+    authorizeUrl = u.toString();
+  } else if (network === 'twitch') {
+    const tv = resolveProviderCredentials('twitch', env, globalMeta);
+    if (!tv.clientId || !tv.clientSecret) {
+      return {
+        error:
+          'Twitch OAuth2 is not activated yet. Add TWITCH_CLIENT_ID + TWITCH_CLIENT_SECRET in Backoffice OAuth2 Providers or Cloudflare secrets.'
+      };
+    }
+    const u = new URL('https://id.twitch.tv/oauth2/authorize');
+    u.searchParams.set('client_id', tv.clientId);
+    u.searchParams.set('redirect_uri', callbackUri);
+    u.searchParams.set('response_type', 'code');
+    u.searchParams.set('scope', 'user:read:email moderator:read:followers');
+    u.searchParams.set('state', state);
+    authorizeUrl = u.toString();
   } else {
-    return { error: `Direct OAuth2 redirect is not used for ${network}. Connect using real platform credentials.` };
+    return { error: `Direct OAuth2 redirect is not used for ${network}.` };
   }
 
   await repo.saveOAuthState({
@@ -478,8 +532,7 @@ export async function exchangeOAuthCallback(params: {
     if (
       params.network === 'instagram' ||
       params.network === 'facebook' ||
-      params.network === 'metaAds' ||
-      params.network === 'threads'
+      params.network === 'metaAds'
     ) {
       const meta = resolveProviderCredentials('meta', env, globalMeta);
       const tokenUrl = new URL('https://graph.facebook.com/v20.0/oauth/access_token');
@@ -667,6 +720,125 @@ export async function exchangeOAuthCallback(params: {
         const uJson = (await uRes.json()) as { sub?: string; name?: string };
         if (uJson.sub) accountId = uJson.sub;
         if (uJson.name) accountHandle = uJson.name;
+      }
+    } else if (params.network === 'threads') {
+      const th = resolveProviderCredentials('threads', env, globalMeta);
+      const tRes = await fetchWithTimeout('https://graph.threads.net/oauth/access_token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: th.clientId,
+          client_secret: th.clientSecret,
+          grant_type: 'authorization_code',
+          redirect_uri: callbackUri,
+          code: params.code
+        })
+      });
+      const tJson = (await tRes.json().catch(() => ({}))) as { access_token?: string; user_id?: string; error_message?: string };
+      if (!tRes.ok || !tJson.access_token) {
+        return { error: tJson.error_message || 'Threads OAuth token exchange failed.' };
+      }
+      accessToken = tJson.access_token;
+      expiresInSec = 3600;
+      if (tJson.user_id) accountId = String(tJson.user_id);
+
+      // Exchange short-lived Threads token for 60-day long-lived token
+      const llRes = await fetchWithTimeout(
+        `https://graph.threads.net/access_token?grant_type=th_exchange_token&client_secret=${encodeURIComponent(th.clientSecret)}&access_token=${encodeURIComponent(accessToken)}`
+      );
+      if (llRes.ok) {
+        const llJson = (await llRes.json().catch(() => ({}))) as { access_token?: string; expires_in?: number };
+        if (llJson.access_token) {
+          accessToken = llJson.access_token;
+          expiresInSec = llJson.expires_in || 5184000;
+        }
+      }
+
+      const meRes = await fetchWithTimeout(
+        `https://graph.threads.net/v1.0/me?fields=id,username&access_token=${encodeURIComponent(accessToken)}`
+      );
+      if (meRes.ok) {
+        const meJson = (await meRes.json()) as { id?: string; username?: string };
+        if (meJson.id) accountId = meJson.id;
+        if (meJson.username) accountHandle = `@${meJson.username}`;
+      }
+    } else if (params.network === 'pinterest') {
+      const pi = resolveProviderCredentials('pinterest', env, globalMeta);
+      const basic = btoa(`${pi.clientId}:${pi.clientSecret}`);
+      const tRes = await fetchWithTimeout('https://api.pinterest.com/v5/oauth/token', {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${basic}`,
+          'Content-Type': 'application/x-www-form-urlencoded'
+        },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code: params.code,
+          redirect_uri: callbackUri
+        })
+      });
+      const tJson = (await tRes.json().catch(() => ({}))) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+        message?: string;
+      };
+      if (!tRes.ok || !tJson.access_token) {
+        return { error: tJson.message || 'Pinterest OAuth token exchange failed.' };
+      }
+      accessToken = tJson.access_token;
+      refreshToken = tJson.refresh_token || null;
+      expiresInSec = tJson.expires_in || 2592000;
+
+      const uRes = await fetchWithTimeout('https://api.pinterest.com/v5/user_account', {
+        headers: { Authorization: `Bearer ${accessToken}` }
+      });
+      if (uRes.ok) {
+        const uj = (await uRes.json()) as { username?: string; follower_count?: number };
+        if (uj.username) {
+          accountId = uj.username;
+          accountHandle = `@${uj.username}`;
+        }
+        initialFollowers = Number(uj.follower_count || 0);
+      }
+    } else if (params.network === 'twitch') {
+      const tv = resolveProviderCredentials('twitch', env, globalMeta);
+      const tRes = await fetchWithTimeout('https://id.twitch.tv/oauth2/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: tv.clientId,
+          client_secret: tv.clientSecret,
+          code: params.code,
+          grant_type: 'authorization_code',
+          redirect_uri: callbackUri
+        })
+      });
+      const tJson = (await tRes.json().catch(() => ({}))) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+        message?: string;
+      };
+      if (!tRes.ok || !tJson.access_token) {
+        return { error: tJson.message || 'Twitch OAuth token exchange failed.' };
+      }
+      accessToken = tJson.access_token;
+      refreshToken = tJson.refresh_token || null;
+      expiresInSec = tJson.expires_in || 14400;
+
+      const uRes = await fetchWithTimeout('https://api.twitch.tv/helix/users', {
+        headers: {
+          'Client-Id': tv.clientId,
+          Authorization: `Bearer ${accessToken}`
+        }
+      });
+      if (uRes.ok) {
+        const uj = (await uRes.json()) as { data?: Array<{ id: string; login: string }> };
+        if (uj.data?.[0]) {
+          accountId = uj.data[0].id;
+          accountHandle = `@${uj.data[0].login}`;
+        }
       }
     }
   } catch (err) {
@@ -1212,6 +1384,52 @@ export async function ensureFreshOAuthCredential(params: {
             nextAccess = j.access_token;
             if (j.refresh_token) nextRefresh = j.refresh_token;
             expiresInSec = j.expires_in || 86400;
+          }
+        }
+      }
+    } else if (cred.network === 'pinterest') {
+      const pi = resolveProviderCredentials('pinterest', env, globalMeta);
+      if (pi.clientId && pi.clientSecret) {
+        const basic = btoa(`${pi.clientId}:${pi.clientSecret}`);
+        const res = await fetchWithTimeout('https://api.pinterest.com/v5/oauth/token', {
+          method: 'POST',
+          headers: {
+            Authorization: `Basic ${basic}`,
+            'Content-Type': 'application/x-www-form-urlencoded'
+          },
+          body: new URLSearchParams({
+            grant_type: 'refresh_token',
+            refresh_token: cred.refreshToken
+          })
+        });
+        if (res.ok) {
+          const j = (await res.json()) as { access_token?: string; refresh_token?: string; expires_in?: number };
+          if (j.access_token) {
+            nextAccess = j.access_token;
+            if (j.refresh_token) nextRefresh = j.refresh_token;
+            expiresInSec = j.expires_in || 2592000;
+          }
+        }
+      }
+    } else if (cred.network === 'twitch') {
+      const tv = resolveProviderCredentials('twitch', env, globalMeta);
+      if (tv.clientId && tv.clientSecret) {
+        const res = await fetchWithTimeout('https://id.twitch.tv/oauth2/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            client_id: tv.clientId,
+            client_secret: tv.clientSecret,
+            grant_type: 'refresh_token',
+            refresh_token: cred.refreshToken
+          })
+        });
+        if (res.ok) {
+          const j = (await res.json()) as { access_token?: string; refresh_token?: string; expires_in?: number };
+          if (j.access_token) {
+            nextAccess = j.access_token;
+            if (j.refresh_token) nextRefresh = j.refresh_token;
+            expiresInSec = j.expires_in || 14400;
           }
         }
       }
@@ -1837,9 +2055,19 @@ async function syncSingleChannel(params: {
       return `${followers.toLocaleString()} followers`;
     }
 
-    if (network === 'twitch' && cred.accessToken.includes(':') && cred.accountId) {
-      const [clientId, accessToken] = cred.accessToken.split(':', 2);
-      const headers = { 'Client-Id': clientId.trim(), Authorization: `Bearer ${accessToken.trim()}` };
+    if (network === 'twitch' && cred.accountId) {
+      let clientId = '';
+      let accessToken = cred.accessToken;
+      if (cred.accessToken.includes(':')) {
+        const parts = cred.accessToken.split(':', 2);
+        clientId = parts[0].trim();
+        accessToken = parts[1].trim();
+      } else {
+        const globalMeta = await params.repo.getGlobalMeta();
+        clientId = resolveProviderCredentials('twitch', params.env, globalMeta).clientId;
+      }
+      if (!clientId) return null;
+      const headers = { 'Client-Id': clientId, Authorization: `Bearer ${accessToken}` };
       const fRes = await fetchWithTimeout(
         `https://api.twitch.tv/helix/channels/followers?broadcaster_id=${encodeURIComponent(cred.accountId)}`,
         { headers }

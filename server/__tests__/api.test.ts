@@ -935,6 +935,42 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
     expect(ytAuth.json().data.authorizeUrl).toContain('https://accounts.google.com/o/oauth2/v2/auth');
     expect(ytAuth.json().data.authorizeUrl).toContain('google-client-id-live-test');
 
+    // Also verify Pinterest & Twitch OAuth2 authorize URLs and friendly callback error redirect
+    await app.inject({
+      method: 'PUT',
+      url: '/api/v2/backoffice/oauth-apps',
+      headers: { cookie: adminCookie },
+      payload: { provider: 'pinterest', clientId: 'pin-app-123', clientSecret: 'pin-sec-456' }
+    });
+    const pinAuth = await app.inject({
+      method: 'GET',
+      url: `/api/v2/oauth/pinterest/authorize?blogId=${blogId}`,
+      headers: { cookie: adminCookie }
+    });
+    expect(pinAuth.statusCode).toBe(200);
+    expect(pinAuth.json().data.authorizeUrl).toContain('https://www.pinterest.com/oauth/');
+
+    await app.inject({
+      method: 'PUT',
+      url: '/api/v2/backoffice/oauth-apps',
+      headers: { cookie: adminCookie },
+      payload: { provider: 'twitch', clientId: 'tw-app-123', clientSecret: 'tw-sec-456' }
+    });
+    const twAuth = await app.inject({
+      method: 'GET',
+      url: `/api/v2/oauth/twitch/authorize?blogId=${blogId}`,
+      headers: { cookie: adminCookie }
+    });
+    expect(twAuth.statusCode).toBe(200);
+    expect(twAuth.json().data.authorizeUrl).toContain('https://id.twitch.tv/oauth2/authorize');
+
+    const badCb = await app.inject({
+      method: 'GET',
+      url: '/api/v2/oauth/youtube/callback?code=fake&state=expired-state'
+    });
+    expect(badCb.statusCode).toBe(302);
+    expect(String(badCb.headers.location)).toContain('/brands/connections?oauth=error&network=youtube');
+
     // 5. Real tracker.js domain connection + live /s/collect hits reconcile into Website & Brand Summary
     const connWeb = await app.inject({
       method: 'POST',

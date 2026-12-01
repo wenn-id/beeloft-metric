@@ -187,7 +187,17 @@
             <div class="bm-bo-callbacks">
               <span class="bm-label">Authorized Redirect Callback URL(s):</span>
               <div class="bm-bo-cb-list">
-                <code v-for="cb in item.callbackUrls" :key="cb" class="bm-bo-cb-code">{{ cb }}</code>
+                <button
+                  v-for="cb in item.callbackUrls"
+                  :key="cb"
+                  type="button"
+                  class="bm-bo-cb-code"
+                  :title="`Copy ${cb}`"
+                  @click="copyCallback(cb)"
+                >
+                  <code>{{ cb }}</code>
+                  <span class="bm-bo-cb-copy">Copy</span>
+                </button>
               </div>
             </div>
 
@@ -373,7 +383,7 @@ function tabFromPath(p: string): string {
 }
 
 interface OAuthAppRow {
-  provider: 'meta' | 'google' | 'tiktok' | 'twitter' | 'linkedin';
+  provider: 'meta' | 'threads' | 'google' | 'tiktok' | 'twitter' | 'linkedin' | 'pinterest' | 'twitch';
   label: string;
   networks: string[];
   consoleUrl: string;
@@ -389,10 +399,13 @@ const overview = ref<BackofficeOverview | null>(null);
 const oauthApps = ref<OAuthAppRow[]>([]);
 const oauthDrafts = ref<Record<string, { clientId: string; clientSecret: string }>>({
   meta: { clientId: '', clientSecret: '' },
+  threads: { clientId: '', clientSecret: '' },
   google: { clientId: '', clientSecret: '' },
   tiktok: { clientId: '', clientSecret: '' },
   twitter: { clientId: '', clientSecret: '' },
-  linkedin: { clientId: '', clientSecret: '' }
+  linkedin: { clientId: '', clientSecret: '' },
+  pinterest: { clientId: '', clientSecret: '' },
+  twitch: { clientId: '', clientSecret: '' }
 });
 const savingOAuth = ref('');
 const oauthFeedback = ref('');
@@ -451,6 +464,15 @@ async function clearOAuthApp(provider: OAuthAppRow['provider']): Promise<void> {
     await loadBackoffice();
   } finally {
     savingOAuth.value = '';
+  }
+}
+
+async function copyCallback(url: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(url);
+    oauthFeedback.value = `Copied redirect URL: ${url}`;
+  } catch {
+    oauthFeedback.value = url;
   }
 }
 
@@ -616,11 +638,26 @@ onMounted(loadBackoffice);
 }
 
 .bm-bo-cb-code {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 44px;
   font-size: 0.78rem;
-  padding: 0.25rem 0.5rem;
-  border-radius: 6px;
+  padding: 0.25rem 0.65rem;
+  border-radius: 8px;
   background: var(--bm-subtle);
   border: 1px solid var(--bm-divider);
+  color: var(--bm-text);
+  cursor: pointer;
+}
+
+.bm-bo-cb-code:hover {
+  border-color: var(--bm-control-border);
+}
+
+.bm-bo-cb-copy {
+  font-weight: 600;
+  color: var(--bm-accent);
 }
 
 .bm-bo-oauth-form {

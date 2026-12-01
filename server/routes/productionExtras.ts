@@ -420,13 +420,14 @@ export function registerProductionExtraRoutes(
     return { data: { authorizeUrl: res.authorizeUrl } };
   });
 
-  app.get('/api/v2/oauth/:network/callback', async (req, reply) => {
+  app.get('/api/v2/oauth/:network/callback', async (req) => {
     const { network } = req.params as { network: NetworkKey };
-    const q = (req.query ?? {}) as { code?: string; state?: string; error?: string };
-    const origin = getRequestOrigin(req);
+    const q = (req.query ?? {}) as { code?: string; state?: string; error?: string; error_description?: string };
+    const origin = getRequestOrigin(req).replace(/\/+$/, '');
     if (q.error || !q.code || !q.state) {
+      const reason = q.error_description || q.error || 'cancelled';
       return {
-        __redirectUrl: `${origin}/brands/connections?oauth=error&reason=${encodeURIComponent(q.error || 'cancelled')}`
+        __redirectUrl: `${origin}/brands/connections?oauth=error&network=${encodeURIComponent(network)}&reason=${encodeURIComponent(reason)}`
       } satisfies RedirectHttpPayload;
     }
     const res = await exchangeOAuthCallback({
@@ -437,8 +438,9 @@ export function registerProductionExtraRoutes(
       state: q.state
     });
     if ('error' in res) {
-      reply.code(400);
-      return { error: res.error };
+      return {
+        __redirectUrl: `${origin}/brands/connections?oauth=error&network=${encodeURIComponent(network)}&reason=${encodeURIComponent(res.error)}`
+      } satisfies RedirectHttpPayload;
     }
     return { __redirectUrl: res.redirectUrl } satisfies RedirectHttpPayload;
   });
@@ -1567,7 +1569,7 @@ export function registerProductionExtraRoutes(
     const meta = await repo.getGlobalMeta();
     const origin = getRequestOrigin(req).replace(/\/+$/, '');
     const specs: Array<{
-      provider: 'meta' | 'google' | 'tiktok' | 'twitter' | 'linkedin';
+      provider: 'meta' | 'threads' | 'google' | 'tiktok' | 'twitter' | 'linkedin' | 'pinterest' | 'twitch';
       label: string;
       networks: NetworkKey[];
       consoleUrl: string;
@@ -1575,10 +1577,17 @@ export function registerProductionExtraRoutes(
     }> = [
       {
         provider: 'meta',
-        label: 'Meta (Instagram, Facebook Page, Threads, Meta Ads)',
-        networks: ['instagram', 'facebook', 'threads', 'metaAds'],
+        label: 'Meta (Instagram, Facebook Page, Meta Ads)',
+        networks: ['instagram', 'facebook', 'metaAds'],
         consoleUrl: 'https://developers.facebook.com/apps/',
         envHint: 'META_APP_ID / META_APP_SECRET'
+      },
+      {
+        provider: 'threads',
+        label: 'Threads (Meta Threads OAuth)',
+        networks: ['threads'],
+        consoleUrl: 'https://developers.facebook.com/apps/',
+        envHint: 'THREADS_APP_ID / THREADS_APP_SECRET'
       },
       {
         provider: 'google',
@@ -1607,6 +1616,20 @@ export function registerProductionExtraRoutes(
         networks: ['linkedin'],
         consoleUrl: 'https://www.linkedin.com/developers/apps',
         envHint: 'LINKEDIN_CLIENT_ID / LINKEDIN_CLIENT_SECRET'
+      },
+      {
+        provider: 'pinterest',
+        label: 'Pinterest',
+        networks: ['pinterest'],
+        consoleUrl: 'https://developers.pinterest.com/apps/',
+        envHint: 'PINTEREST_APP_ID / PINTEREST_APP_SECRET'
+      },
+      {
+        provider: 'twitch',
+        label: 'Twitch',
+        networks: ['twitch'],
+        consoleUrl: 'https://dev.twitch.tv/console/apps',
+        envHint: 'TWITCH_CLIENT_ID / TWITCH_CLIENT_SECRET'
       }
     ];
 
@@ -1632,12 +1655,12 @@ export function registerProductionExtraRoutes(
       return { error: 'Administrator privileges required.' };
     }
     const body = (req.body ?? {}) as {
-      provider?: 'meta' | 'google' | 'tiktok' | 'twitter' | 'linkedin';
+      provider?: 'meta' | 'threads' | 'google' | 'tiktok' | 'twitter' | 'linkedin' | 'pinterest' | 'twitch';
       clientId?: string;
       clientSecret?: string;
       clear?: boolean;
     };
-    const allowed = ['meta', 'google', 'tiktok', 'twitter', 'linkedin'];
+    const allowed = ['meta', 'threads', 'google', 'tiktok', 'twitter', 'linkedin', 'pinterest', 'twitch'];
     if (!body.provider || !allowed.includes(body.provider)) {
       reply.code(400);
       return { error: 'Invalid OAuth provider.' };

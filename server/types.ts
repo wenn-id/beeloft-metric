@@ -15,7 +15,15 @@ export type NetworkKey =
   | 'googleAds'
   | 'tiktokAds';
 
-export type OAuthAppProviderKey = 'meta' | 'google' | 'tiktok' | 'twitter' | 'linkedin';
+export type OAuthAppProviderKey =
+  | 'meta'
+  | 'threads'
+  | 'google'
+  | 'tiktok'
+  | 'twitter'
+  | 'linkedin'
+  | 'pinterest'
+  | 'twitch';
 
 export interface OAuthAppSecretPair {
   clientId: string;
@@ -591,6 +599,12 @@ export interface EdgeEnv {
   X_CLIENT_SECRET?: string;
   LINKEDIN_CLIENT_ID?: string;
   LINKEDIN_CLIENT_SECRET?: string;
+  THREADS_APP_ID?: string;
+  THREADS_APP_SECRET?: string;
+  PINTEREST_APP_ID?: string;
+  PINTEREST_APP_SECRET?: string;
+  TWITCH_CLIENT_ID?: string;
+  TWITCH_CLIENT_SECRET?: string;
   YOUTUBE_API_KEY?: string;
   GEMINI_API_KEY?: string;
   OPENAI_API_KEY?: string;

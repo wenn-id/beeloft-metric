@@ -99,10 +99,10 @@
                 >
                   {{
                     !conn.connected
-                      ? 'Disconnected'
+                      ? 'Not connected'
                       : conn.verified === false
-                        ? 'Needs real auth'
-                        : 'Live verified'
+                        ? 'Sign in required'
+                        : 'Connected'
                   }}
                 </BmBadge>
               </div>
@@ -111,34 +111,89 @@
                 Account: <strong>{{ conn.accountHandle }}</strong>
                 <br />
                 <small v-if="conn.verified === false">
-                  No real API/OAuth token stored yet. Reconnect with real account to pull live metrics.
+                  Sign in with your real {{ conn.label }} account to sync live stats and posts.
                 </small>
                 <small v-else>
-                  Mode: {{ conn.authMode || 'verified' }} · Synced: {{ conn.lastSync?.slice(0, 16).replace('T', ' ') }}
+                  Last synced: {{ conn.lastSync?.slice(0, 16).replace('T', ' ') }}
                 </small>
               </p>
               <p v-else class="bm-conn-handle">
-                No real account linked on {{ store.activeBrand?.name }}.
+                <template v-if="conn.network === 'web'">
+                  Link your real website domain to track live visitors and traffic sources.
+                </template>
+                <template v-else-if="conn.network === 'bluesky'">
+                  Sign in with your Bluesky handle to sync followers, posts, and schedule updates.
+                </template>
+                <template v-else-if="providerFor(conn.network)?.configured">
+                  1-click official {{ conn.label }} login to sync metrics, posts, and publishing.
+                </template>
+                <template v-else>
+                  {{
+                    store.user?.role === 'ADMIN'
+                      ? `Enable ${conn.label} OAuth2 once in Backoffice to unlock 1-click user sign-in.`
+                      : `1-click ${conn.label} sign-in is being activated by the workspace admin.`
+                  }}
+                </template>
               </p>
 
               <div class="bm-conn-card__actions">
-                <BmButton
-                  v-if="!conn.connected"
-                  variant="primary"
-                  size="sm"
-                  @click="openConnectModal(conn.network, conn.label)"
-                >
-                  Connect real account
-                </BmButton>
-                <template v-else>
+                <template v-if="!conn.connected || conn.verified === false">
+                  <!-- Website connection -->
                   <BmButton
-                    v-if="conn.verified === false"
+                    v-if="conn.network === 'web'"
                     variant="primary"
                     size="sm"
-                    @click="openConnectModal(conn.network, conn.label)"
+                    @click="openConnectModal('web', conn.label)"
                   >
-                    Verify real account
+                    Connect website
                   </BmButton>
+
+                  <!-- Bluesky friendly login -->
+                  <BmButton
+                    v-else-if="conn.network === 'bluesky'"
+                    variant="primary"
+                    size="sm"
+                    @click="openConnectModal('bluesky', conn.label)"
+                  >
+                    Sign in with Bluesky
+                  </BmButton>
+
+                  <!-- 1-click OAuth2 redirect for all 13 social & ad platforms -->
+                  <BmButton
+                    v-else-if="providerFor(conn.network)?.configured"
+                    variant="primary"
+                    size="sm"
+                    :loading="redirectingNetwork === conn.network"
+                    @click="connectWithOAuth(conn.network)"
+                  >
+                    Continue with {{ conn.label }}
+                  </BmButton>
+
+                  <!-- Admin shortcut if OAuth app isn't activated yet -->
+                  <router-link
+                    v-else-if="store.user?.role === 'ADMIN'"
+                    to="/backoffice/oauth-apps"
+                    class="bm-oauth-setup-btn"
+                  >
+                    Enable {{ conn.label }} OAuth
+                  </router-link>
+
+                  <!-- Clean non-technical pending state for regular users -->
+                  <BmButton v-else variant="secondary" size="sm" disabled>
+                    Activation pending
+                  </BmButton>
+
+                  <BmButton
+                    v-if="conn.connected"
+                    variant="secondary"
+                    size="sm"
+                    @click="disconnect(conn.network)"
+                  >
+                    Disconnect
+                  </BmButton>
+                </template>
+
+                <template v-else>
                   <BmButton
                     variant="secondary"
                     size="sm"
@@ -287,101 +342,59 @@
         </article>
       </section>
 
-      <!-- Connect Real Account Modal -->
-      <BmModal :open="connectOpen" :title="`Connect real ${targetLabel} account`" @close="connectOpen = false">
+      <!-- Clean Modal (used only for Website Domain & Bluesky Sign-In) -->
+      <BmModal
+        :open="connectOpen"
+        :title="targetNetwork === 'web' ? 'Connect your website' : 'Sign in with Bluesky'"
+        @close="connectOpen = false"
+      >
         <div class="bm-form-stack">
-          <div v-if="selectedProviderStatus?.oauthSupported" class="bm-oauth-box">
-            <p class="bm-page-sub">
-              <template v-if="selectedProviderStatus.configured">
-                Official OAuth2 sign-in is active ({{ selectedProviderStatus.source === 'env' ? 'Cloudflare secret' : 'Admin OAuth config' }}). Sign in directly with your real {{ targetLabel }} account:
-              </template>
-              <template v-else>
-                To enable 1-click {{ targetLabel }} OAuth2 login, register callback URL
-                <code>{{ selectedProviderStatus.callbackUrl }}</code>
-                with <code>{{ selectedProviderStatus.envHint }}</code>.
-              </template>
-            </p>
-            <div class="bm-conn-card__actions">
-              <BmButton
-                v-if="selectedProviderStatus.configured"
-                variant="primary"
-                size="sm"
-                @click="startOAuthRedirect"
-              >
-                Continue with {{ targetLabel }} OAuth2
-              </BmButton>
-              <template v-else>
-                <BmButton variant="secondary" size="sm" @click="copyCallbackUrl">
-                  Copy callback URL
-                </BmButton>
-                <router-link
-                  v-if="store.user?.role === 'ADMIN'"
-                  to="/backoffice/oauth-apps"
-                  class="bm-back-link"
-                >
-                  Configure OAuth2 in Backoffice
-                </router-link>
-              </template>
-            </div>
-          </div>
-
           <p v-if="modalError" class="bm-error-banner" role="alert">{{ modalError }}</p>
 
           <form class="bm-form-stack" @submit.prevent="confirmConnect">
-            <p v-if="selectedProviderStatus?.directAuthHelp" class="bm-page-sub">
-              {{ selectedProviderStatus.directAuthHelp }}
-            </p>
-
-            <div>
-              <label for="conn-handle" class="bm-label">
-                {{
-                  targetNetwork === 'web'
-                    ? 'Real website domain (e.g. yoursite.com)'
-                    : targetNetwork === 'bluesky'
-                      ? 'Real Bluesky handle (e.g. yourname.bsky.social)'
-                      : 'Real account @handle or channel name'
-                }}
-              </label>
-              <input
-                id="conn-handle"
-                v-model="handleInput"
-                type="text"
-                class="bm-input"
-                :placeholder="
-                  targetNetwork === 'web'
-                    ? 'yoursite.com'
-                    : targetNetwork === 'bluesky'
-                      ? 'yourname.bsky.social'
-                      : '@yourrealhandle'
-                "
-                required
-              />
-            </div>
-
-            <template v-if="targetNetwork !== 'web'">
+            <template v-if="targetNetwork === 'web'">
+              <p class="bm-page-sub">
+                Enter your real website domain (for example <code>yoursite.com</code>). We will link your first-party tracker snippet automatically.
+              </p>
               <div>
-                <label for="conn-token" class="bm-label">
-                  {{ selectedProviderStatus?.directAuthLabel || 'Platform API Access Token' }}
-                </label>
+                <label for="conn-handle" class="bm-label">Website domain</label>
+                <input
+                  id="conn-handle"
+                  v-model="handleInput"
+                  type="text"
+                  class="bm-input"
+                  placeholder="yoursite.com"
+                  required
+                />
+              </div>
+            </template>
+
+            <template v-else>
+              <p class="bm-page-sub">
+                Enter your Bluesky handle to sync followers and posts right away. Add an App Password if you also want to publish from BeeloftMetric.
+                <a href="https://bsky.app/settings/app-passwords" target="_blank" rel="noopener noreferrer">
+                  Create App Password on Bluesky ↗
+                </a>
+              </p>
+              <div>
+                <label for="conn-handle" class="bm-label">Bluesky handle</label>
+                <input
+                  id="conn-handle"
+                  v-model="handleInput"
+                  type="text"
+                  class="bm-input"
+                  placeholder="yourname.bsky.social"
+                  required
+                />
+              </div>
+              <div>
+                <label for="conn-token" class="bm-label">App Password (optional for analytics only)</label>
                 <input
                   id="conn-token"
                   v-model="tokenInput"
                   type="password"
                   class="bm-input"
-                  :placeholder="selectedProviderStatus?.directAuthPlaceholder || 'Paste real verified API token'"
-                  :required="!selectedProviderStatus?.allowPublicHandle"
-                />
-              </div>
-              <div v-if="targetNetwork === 'instagram' || targetNetwork === 'facebook' || targetNetwork === 'metaAds' || targetNetwork === 'youtube' || targetNetwork === 'linkedin'">
-                <label for="conn-acc-id" class="bm-label">
-                  {{ targetNetwork === 'youtube' ? 'YouTube Channel ID (optional if @handle entered)' : 'Platform Account / Page / Ad Account ID (optional, auto-discovered)' }}
-                </label>
-                <input
-                  id="conn-acc-id"
-                  v-model="accountIdInput"
-                  type="text"
-                  class="bm-input"
-                  :placeholder="targetNetwork === 'youtube' ? 'UCxxxxxxxxxxxx' : 'Auto-discovered from token if blank'"
+                  placeholder="xxxx-xxxx-xxxx-xxxx"
                 />
               </div>
             </template>
@@ -389,7 +402,7 @@
             <div class="bm-modal-actions">
               <BmButton variant="secondary" @click="connectOpen = false">Cancel</BmButton>
               <BmButton type="submit" variant="primary" :loading="saving">
-                {{ targetNetwork === 'web' ? 'Save website' : 'Verify & connect live' }}
+                {{ targetNetwork === 'web' ? 'Connect website' : 'Sign in with Bluesky' }}
               </BmButton>
             </div>
           </form>
@@ -432,11 +445,11 @@ function tabFromPath(path: string): string {
 
 const activeTab = ref(tabFromPath(route.path));
 const connectOpen = ref(false);
-const targetNetwork = ref<NetworkKey>('instagram');
-const targetLabel = ref('Instagram');
+const targetNetwork = ref<NetworkKey>('bluesky');
+const targetLabel = ref('Bluesky');
+const redirectingNetwork = ref<NetworkKey | ''>('');
 const handleInput = ref('');
 const tokenInput = ref('');
-const accountIdInput = ref('');
 const websiteUrlInput = ref('');
 const verifyingSite = ref(false);
 const modalError = ref('');
@@ -479,9 +492,9 @@ const details = ref<BrandDetails | null>(null);
 const timezones = ref<string[]>(['Asia/Jakarta', 'UTC']);
 const newTag = ref('');
 
-const selectedProviderStatus = computed(() =>
-  oauthProviders.value.find((p) => p.network === targetNetwork.value) ?? null
-);
+function providerFor(net: NetworkKey): OAuthProviderInfo | null {
+  return oauthProviders.value.find((p) => p.network === net) ?? null;
+}
 
 const trackerSnippet = computed(() => {
   const origin = typeof window !== 'undefined' ? window.location.origin : 'https://beeloftmetric.biz.id';
@@ -533,12 +546,24 @@ async function loadDetails(): Promise<void> {
     websiteUrlInput.value = `https://${detRes.data.websiteDomain}`;
   }
   if (route.query.oauth === 'connected' && route.query.network) {
-    savedBanner.value = `OAuth2 connection verified for ${route.query.network}. Live stats synced.`;
+    const netLabel = store.connections.find((c) => c.network === route.query.network)?.label || String(route.query.network);
+    savedBanner.value = `${netLabel} account connected and live stats synced.`;
+    router.replace({ path: route.path, query: { blogId: String(store.activeBlogId) } }).catch(() => undefined);
+  } else if (route.query.oauth === 'error') {
+    const netLabel = store.connections.find((c) => c.network === route.query.network)?.label || String(route.query.network || 'Social');
+    const reason = typeof route.query.reason === 'string' ? route.query.reason : 'Authorization was cancelled.';
+    errBanner.value = `${netLabel} sign-in could not be completed: ${reason}`;
+    router.replace({ path: route.path, query: { blogId: String(store.activeBlogId) } }).catch(() => undefined);
   }
   if (typeof route.query.connect === 'string') {
-    const match = store.connections.find((c) => c.network === route.query.connect);
+    const net = route.query.connect as NetworkKey;
+    const match = store.connections.find((c) => c.network === net);
     if (match) {
-      openConnectModal(match.network, match.label);
+      if (net === 'web' || net === 'bluesky') {
+        openConnectModal(net, match.label);
+      } else if (providerFor(net)?.configured) {
+        connectWithOAuth(net);
+      }
     }
   }
 }
@@ -594,27 +619,15 @@ function openConnectModal(net: NetworkKey, label: string): void {
   const existing = store.connections.find((c) => c.network === net);
   handleInput.value =
     existing?.accountHandle ||
-    (net === 'web'
-      ? details.value?.websiteDomain || ''
-      : '');
+    (net === 'web' ? details.value?.websiteDomain || '' : '');
   tokenInput.value = '';
-  accountIdInput.value = existing?.verified ? existing.accountId || '' : '';
   modalError.value = '';
   connectOpen.value = true;
 }
 
-function startOAuthRedirect(): void {
-  window.location.href = `/api/v2/oauth/${targetNetwork.value}/authorize?blogId=${store.activeBlogId}&redirect=1`;
-}
-
-async function copyCallbackUrl(): Promise<void> {
-  if (!selectedProviderStatus.value?.callbackUrl) return;
-  try {
-    await navigator.clipboard.writeText(selectedProviderStatus.value.callbackUrl);
-    savedBanner.value = `Copied OAuth2 callback URL: ${selectedProviderStatus.value.callbackUrl}`;
-  } catch {
-    savedBanner.value = selectedProviderStatus.value.callbackUrl;
-  }
+function connectWithOAuth(net: NetworkKey): void {
+  redirectingNetwork.value = net;
+  window.location.href = `/api/v2/oauth/${net}/authorize?blogId=${store.activeBlogId}&redirect=1`;
 }
 
 async function verifyLiveWebsite(): Promise<void> {
@@ -716,15 +729,14 @@ async function confirmConnect(): Promise<void> {
       targetNetwork.value,
       handleInput.value,
       true,
-      tokenInput.value || undefined,
-      accountIdInput.value || undefined
+      tokenInput.value || undefined
     );
     connectOpen.value = false;
     savedBanner.value = result.detail
-      ? `${targetLabel.value} verified and connected (${result.detail}).`
-      : `${targetLabel.value} verified and connected.`;
+      ? `${targetLabel.value} connected (${result.detail}).`
+      : `${targetLabel.value} connected.`;
   } catch (err) {
-    modalError.value = err instanceof Error ? err.message : 'Live verification failed.';
+    modalError.value = err instanceof Error ? err.message : 'Sign-in failed.';
   } finally {
     saving.value = false;
   }
@@ -755,7 +767,8 @@ onMounted(loadDetails);
   color: var(--bm-text-muted);
 }
 
-.bm-back-link {
+.bm-back-link,
+.bm-oauth-setup-btn {
   display: inline-flex;
   align-items: center;
   min-height: 44px;
@@ -763,7 +776,13 @@ onMounted(loadDetails);
   border: 1px solid var(--bm-control-border);
   border-radius: var(--radius-buttons);
   text-decoration: none;
-  font-size: 14px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--bm-text);
+}
+
+.bm-oauth-setup-btn:hover {
+  background: var(--bm-subtle);
 }
 
 .bm-saved-banner {

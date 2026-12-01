@@ -393,16 +393,16 @@
             </div>
             <div v-if="unverifiedChannels.length > 0 && activeSection === 'brandSummary'" class="bm-auth-notice" role="status">
               <div>
-                <strong>{{ unverifiedChannels.length }} channel(s) need real account authentication</strong>
+                <strong>{{ unverifiedChannels.length }} channel(s) need OAuth sign-in</strong>
                 <p>
-                  {{ unverifiedChannels.map((c) => c.label).join(', ') }} currently have no OAuth2 or live API credentials stored, so upstream impressions and posts read 0.
+                  Sign in with your real {{ unverifiedChannels.map((c) => c.label).join(', ') }} account(s) in Brand Connections to sync live impressions, reach, and top posts.
                 </p>
               </div>
               <router-link
                 :to="{ path: '/brands/connections', query: { blogId: store.activeBlogId } }"
                 class="bm-auth-notice__cta"
               >
-                Authenticate real accounts
+                Sign in with OAuth
               </router-link>
             </div>
             <div v-if="errorMsg" class="bm-date-error">
