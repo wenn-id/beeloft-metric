@@ -1,5 +1,6 @@
 import { fetchWithTimeout, sanitizePublicHttpsUrl } from '../security/authGuard.js';
 import { hmacSha256Hex, randomToken, sha256Base64Url, timingSafeEqualStr } from '../security/crypto.js';
+import { runAtomicUserMutation } from '../storage/concurrency.js';
 import type {
   BeeloftDatabase,
   Brand,
@@ -75,10 +76,22 @@ export function resolveProviderCredentials(
       source: 'admin'
     };
   }
-  if (provider === 'threads' || provider === 'instagram') {
-    return resolveProviderCredentials('meta', env, globalMeta);
-  }
   return { clientId: '', clientSecret: '', source: 'none' };
+}
+
+function resolveInstagramGraphContext(cred: OAuthCredentialRow): {
+  isDirectIg: boolean;
+  rawToken: string;
+  graphBase: string;
+  targetNode: string;
+} {
+  const isDirectIg = cred.accessToken.startsWith('igdirect:');
+  const rawToken = isDirectIg ? cred.accessToken.slice('igdirect:'.length) : cred.accessToken;
+  const graphBase = isDirectIg
+    ? 'https://graph.instagram.com/v21.0'
+    : 'https://graph.facebook.com/v20.0';
+  const targetNode = isDirectIg ? 'me' : encodeURIComponent(cred.accountId || '');
+  return { isDirectIg, rawToken, graphBase, targetNode };
 }
 
 export function listOAuthProviderStatuses(
@@ -1003,28 +1016,28 @@ export async function exchangeOAuthCallback(params: {
   };
   await params.repo.saveOAuthCredential(savedCred);
 
-  const user = await params.repo.getUserById(stateRow.userId);
-  if (user) {
+  await runAtomicUserMutation(params.repo, stateRow.userId, async (user) => {
     const brand = user.workspace.brands.find((b) => b.blogId === stateRow.blogId);
-    if (brand && brand.connections[params.network]) {
-      brand.connections[params.network].connected = true;
-      brand.connections[params.network].verified = true;
-      brand.connections[params.network].authMode = 'oauth';
-      brand.connections[params.network].accountId = accountId;
-      brand.connections[params.network].accountHandle = accountHandle;
-      brand.connections[params.network].lastSync = nowIso;
-      recordInitialMetricSnapshot(user.workspace, brand, params.network, initialFollowers);
-      await syncSingleChannel({
-        repo: params.repo,
-        env,
-        workspace: user.workspace,
-        brand,
-        network: params.network,
-        cred: savedCred
-      });
-      await params.repo.saveUser(user);
+    if (!brand || !brand.connections[params.network]) {
+      return { save: false, value: null };
     }
-  }
+    brand.connections[params.network].connected = true;
+    brand.connections[params.network].verified = true;
+    brand.connections[params.network].authMode = 'oauth';
+    brand.connections[params.network].accountId = accountId;
+    brand.connections[params.network].accountHandle = accountHandle;
+    brand.connections[params.network].lastSync = nowIso;
+    recordInitialMetricSnapshot(user.workspace, brand, params.network, initialFollowers);
+    await syncSingleChannel({
+      repo: params.repo,
+      env,
+      workspace: user.workspace,
+      brand,
+      network: params.network,
+      cred: savedCred
+    });
+    return { save: true, value: true };
+  });
 
   return {
     redirectUrl: `${stateRow.redirectOrigin}/brands/connections?blogId=${stateRow.blogId}&oauth=connected&network=${params.network}`,
@@ -1629,11 +1642,8 @@ async function syncSingleChannel(params: {
   const nowIso = new Date().toISOString();
 
   try {
-    if (network === 'instagram' && cred.accountId) {
-      const isDirectIg = cred.accessToken.startsWith('igdirect:');
-      const rawToken = isDirectIg ? cred.accessToken.slice('igdirect:'.length) : cred.accessToken;
-      const graphBase = isDirectIg ? 'https://graph.instagram.com/v21.0' : 'https://graph.facebook.com/v20.0';
-      const targetNode = isDirectIg ? 'me' : encodeURIComponent(cred.accountId);
+    if (network === 'instagram' && (cred.accessToken.startsWith('igdirect:') || cred.accountId)) {
+      const { rawToken, graphBase, targetNode } = resolveInstagramGraphContext(cred);
 
       const profRes = await fetchWithTimeout(
         `${graphBase}/${targetNode}?fields=followers_count,username&access_token=${encodeURIComponent(rawToken)}`
@@ -2494,40 +2504,35 @@ export async function publishPostToConnectedNetworks(params: {
         } else {
           results.push('facebook: posted live');
         }
-      } else if (net === 'instagram' && cred.accountId) {
+      } else if (net === 'instagram' && (cred.accessToken.startsWith('igdirect:') || cred.accountId)) {
         const mediaUrl = params.post.media[0]?.url;
         if (!mediaUrl) {
           anyFailure = true;
           results.push('instagram: media attachment required by Instagram Graph API');
         } else {
-          const containerRes = await fetchWithTimeout(
-            `https://graph.facebook.com/v20.0/${encodeURIComponent(cred.accountId)}/media`,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                image_url: mediaUrl,
-                caption: params.post.text,
-                access_token: cred.accessToken
-              })
-            }
-          );
+          const { rawToken, graphBase, targetNode } = resolveInstagramGraphContext(cred);
+          const containerRes = await fetchWithTimeout(`${graphBase}/${targetNode}/media`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              image_url: mediaUrl,
+              caption: params.post.text,
+              access_token: rawToken
+            })
+          });
           const containerJson = (await containerRes.json()) as { id?: string };
           if (!containerRes.ok || !containerJson.id) {
             anyFailure = true;
             results.push(`instagram: container error HTTP ${containerRes.status}`);
           } else {
-            const pubRes = await fetchWithTimeout(
-              `https://graph.facebook.com/v20.0/${encodeURIComponent(cred.accountId)}/media_publish`,
-              {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  creation_id: containerJson.id,
-                  access_token: cred.accessToken
-                })
-              }
-            );
+            const pubRes = await fetchWithTimeout(`${graphBase}/${targetNode}/media_publish`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                creation_id: containerJson.id,
+                access_token: rawToken
+              })
+            });
             if (!pubRes.ok) {
               anyFailure = true;
               results.push(`instagram: publish HTTP ${pubRes.status}`);

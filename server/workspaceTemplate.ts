@@ -309,37 +309,63 @@ export function createCleanUserWorkspace(params: {
 
 export function evaluateUserTrialStatus(user: UserAccountRow, nowMs = Date.now()): boolean {
   const u = user.workspace.user;
-  if (!u.trialActive || !u.trialEndsAt) {
+  if (user.role === 'ADMIN') {
     u.trialDaysRemaining = 0;
     return false;
   }
 
-  const endMs = Date.parse(u.trialEndsAt);
-  if (!Number.isFinite(endMs)) {
-    u.trialActive = false;
-    u.trialDaysRemaining = 0;
-    return true;
+  if (u.trialActive && u.trialEndsAt) {
+    const endMs = Date.parse(u.trialEndsAt);
+    if (!Number.isFinite(endMs)) {
+      u.trialActive = false;
+      u.trialDaysRemaining = 0;
+      return true;
+    }
+
+    if (nowMs >= endMs) {
+      user.plan = 'FREE';
+      u.plan = 'FREE';
+      u.trialActive = false;
+      u.trialDaysRemaining = 0;
+      u.brandLimit = PLAN_QUOTAS.FREE.brandLimit;
+      user.workspace.notifications.unshift({
+        id: `ntf-trial-ended-${user.userId}-${nowMs}`,
+        title: '7-day free trial ended',
+        body: 'Your 7-day Starter free trial has ended and your workspace is now on the Free plan. Upgrade anytime in Subscription & Plan.',
+        category: 'unread',
+        createdAt: new Date(nowMs).toISOString(),
+        read: false
+      });
+      user.workspace.notifications = user.workspace.notifications.slice(0, 50);
+      return true;
+    }
+
+    u.trialDaysRemaining = Math.max(1, Math.ceil((endMs - nowMs) / 86400000));
+    return false;
   }
 
-  if (nowMs >= endMs) {
-    user.plan = 'FREE';
-    u.plan = 'FREE';
-    u.trialActive = false;
-    u.trialDaysRemaining = 0;
-    u.brandLimit = PLAN_QUOTAS.FREE.brandLimit;
-    user.workspace.notifications.unshift({
-      id: `ntf-trial-ended-${user.userId}-${nowMs}`,
-      title: '7-day free trial ended',
-      body: 'Your 7-day Starter free trial has ended and your workspace is now on the Free plan. Upgrade anytime in Subscription & Plan.',
-      category: 'unread',
-      createdAt: new Date(nowMs).toISOString(),
-      read: false
-    });
-    user.workspace.notifications = user.workspace.notifications.slice(0, 50);
-    return true;
+  u.trialDaysRemaining = 0;
+
+  if (user.plan !== 'FREE') {
+    const validMs = Date.parse(u.validUntil || '');
+    if (Number.isFinite(validMs) && nowMs >= validMs) {
+      const previousPlan = PLAN_QUOTAS[user.plan]?.label || user.plan;
+      user.plan = 'FREE';
+      u.plan = 'FREE';
+      u.brandLimit = PLAN_QUOTAS.FREE.brandLimit;
+      user.workspace.notifications.unshift({
+        id: `ntf-plan-expired-${user.userId}-${nowMs}`,
+        title: `${previousPlan} plan expired`,
+        body: `Your ${previousPlan} subscription term ended and your workspace has moved to the Free plan. Renew anytime in Subscription & Plan.`,
+        category: 'unread',
+        createdAt: new Date(nowMs).toISOString(),
+        read: false
+      });
+      user.workspace.notifications = user.workspace.notifications.slice(0, 50);
+      return true;
+    }
   }
 
-  u.trialDaysRemaining = Math.max(1, Math.ceil((endMs - nowMs) / 86400000));
   return false;
 }
 

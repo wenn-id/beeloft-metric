@@ -25,6 +25,7 @@
     "server/seed.ts",
     "server/workspaceTemplate.ts",
     "server/security/**/*.ts",
+    "server/storage/concurrency.ts",
     "server/storage/d1Repository.ts",
     "server/storage/memoryRepository.ts",
     "server/services/**/*.ts",

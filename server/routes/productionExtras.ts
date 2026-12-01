@@ -34,6 +34,7 @@ import {
   verifyWebhookSignature
 } from '../services/oauthAndSocial.js';
 import { computeRealtimeAnalytics } from '../services/trackerScript.js';
+import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { applyAdminEntitlements, createBrandRecord, PLAN_QUOTAS, UNLIMITED_BRAND_LIMIT } from '../workspaceTemplate.js';
 import type {
   AdGroup,
@@ -141,14 +142,26 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const body = (req.body ?? {}) as { blogId?: number; label?: string };
-    const brand = user.workspace.brands.find((b) => b.blogId === Number(body.blogId) && !b.deleted);
-    if (!brand || !body.label?.trim()) {
+    if (!body.label?.trim()) {
       reply.code(400);
       return { error: 'Valid blogId and label required.' };
     }
-    brand.name = body.label.trim();
-    await repo.saveUser(user);
-    return { ok: true, blogId: brand.blogId, name: brand.name };
+    const updated = await runAtomicUserMutation(
+      repo,
+      user.userId,
+      (fresh) => {
+        const brand = fresh.workspace.brands.find((b) => b.blogId === Number(body.blogId) && !b.deleted);
+        if (!brand) return { save: false, value: null };
+        brand.name = body.label!.trim();
+        return { save: true, value: { blogId: brand.blogId, name: brand.name } };
+      },
+      { initialUser: user }
+    );
+    if (!updated?.value) {
+      reply.code(400);
+      return { error: 'Valid blogId and label required.' };
+    }
+    return { ok: true, blogId: updated.value.blogId, name: updated.value.name };
   });
 
   app.get('/api/admin/max-profiles', async (req, reply) => {
@@ -203,15 +216,27 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const body = (req.body ?? {}) as { blogId?: number; timezone?: string };
-    const blogId = resolveBlogId(user.workspace, body.blogId);
-    const brand = user.workspace.brands.find((b) => b.blogId === blogId);
-    if (!brand || !body.timezone) {
+    if (!body.timezone) {
       reply.code(400);
       return { error: 'Invalid brand or timezone.' };
     }
-    brand.timezone = body.timezone;
-    await repo.saveUser(user);
-    return { timezone: brand.timezone };
+    const updated = await runAtomicUserMutation(
+      repo,
+      user.userId,
+      (fresh) => {
+        const blogId = resolveBlogId(fresh.workspace, body.blogId);
+        const brand = fresh.workspace.brands.find((b) => b.blogId === blogId);
+        if (!brand) return { save: false, value: null };
+        brand.timezone = body.timezone!;
+        return { save: true, value: brand.timezone };
+      },
+      { initialUser: user }
+    );
+    if (!updated?.value) {
+      reply.code(400);
+      return { error: 'Invalid brand or timezone.' };
+    }
+    return { timezone: updated.value };
   });
 
   app.get('/api/user/settings', async (req, reply) => {
@@ -237,7 +262,8 @@ export function registerProductionExtraRoutes(
     const q = (req.query ?? {}) as { blogId?: string };
     const blogId = resolveBlogId(user.workspace, q.blogId);
     const brand = user.workspace.brands.find((b) => b.blogId === blogId);
-    const webConnected = Boolean(brand?.connections.web?.connected);
+    const webConnected =
+      Boolean(brand?.connections.web?.connected) || (blogId > 0 && (await repo.hasBrandWebEvents(blogId)));
     const overview = await computeRealtimeAnalytics(repo, blogId, webConnected);
     return {
       data: {
@@ -254,7 +280,8 @@ export function registerProductionExtraRoutes(
     const q = (req.query ?? {}) as { blogId?: string };
     const blogId = resolveBlogId(user.workspace, q.blogId);
     const brand = user.workspace.brands.find((b) => b.blogId === blogId);
-    const webConnected = Boolean(brand?.connections.web?.connected);
+    const webConnected =
+      Boolean(brand?.connections.web?.connected) || (blogId > 0 && (await repo.hasBrandWebEvents(blogId)));
     const snapshot = await computeRealtimeAnalytics(repo, blogId, webConnected);
 
     reply.header('Content-Type', 'text/event-stream; charset=utf-8');
@@ -1220,28 +1247,42 @@ export function registerProductionExtraRoutes(
     if (!user) return { error: 'Authentication required.' };
     const { blogId } = req.params as { blogId: string };
     const body = (req.body ?? {}) as Partial<Brand>;
-    const brand = user.workspace.brands.find((b) => b.blogId === Number(blogId) && !b.deleted);
-    if (!brand) {
+    const updated = await runAtomicUserMutation(
+      repo,
+      user.userId,
+      (fresh) => {
+        const brand = fresh.workspace.brands.find((b) => b.blogId === Number(blogId) && !b.deleted);
+        if (!brand) return { save: false, value: { status: 404 as const, error: 'Brand not found.' } };
+        if (fresh.role !== 'ADMIN' && body.whiteLabel?.enabled && !PLAN_QUOTAS[fresh.plan].allowWhiteLabel) {
+          return {
+            save: false,
+            value: { status: 403 as const, error: 'White Label report branding requires Enterprise Custom plan.' }
+          };
+        }
+        if (typeof body.name === 'string' && body.name.trim()) brand.name = body.name.trim();
+        if (typeof body.timezone === 'string') brand.timezone = body.timezone;
+        if (typeof body.currency === 'string') brand.currency = body.currency;
+        if (typeof body.websiteDomain === 'string') brand.websiteDomain = body.websiteDomain.trim();
+        if (body.engagementRatioMode === 'REACH' || body.engagementRatioMode === 'FOLLOWERS') {
+          brand.engagementRatioMode = body.engagementRatioMode;
+        }
+        if (Array.isArray(body.tags)) brand.tags = body.tags;
+        if (body.whiteLabel) brand.whiteLabel = { ...brand.whiteLabel, ...body.whiteLabel };
+        if (body.aiConfig) brand.aiConfig = { ...brand.aiConfig, ...body.aiConfig };
+        if (body.integrations) brand.integrations = { ...brand.integrations, ...body.integrations };
+        return { save: true, value: { status: 200 as const, brand } };
+      },
+      { initialUser: user }
+    );
+    if (!updated || updated.value.status === 404) {
       reply.code(404);
       return { error: 'Brand not found.' };
     }
-    if (user.role !== 'ADMIN' && body.whiteLabel?.enabled && !PLAN_QUOTAS[user.plan].allowWhiteLabel) {
+    if (updated.value.status === 403) {
       reply.code(403);
-      return { error: 'White Label report branding requires Enterprise Custom plan.' };
+      return { error: updated.value.error };
     }
-    if (typeof body.name === 'string' && body.name.trim()) brand.name = body.name.trim();
-    if (typeof body.timezone === 'string') brand.timezone = body.timezone;
-    if (typeof body.currency === 'string') brand.currency = body.currency;
-    if (typeof body.websiteDomain === 'string') brand.websiteDomain = body.websiteDomain.trim();
-    if (body.engagementRatioMode === 'REACH' || body.engagementRatioMode === 'FOLLOWERS') {
-      brand.engagementRatioMode = body.engagementRatioMode;
-    }
-    if (Array.isArray(body.tags)) brand.tags = body.tags;
-    if (body.whiteLabel) brand.whiteLabel = { ...brand.whiteLabel, ...body.whiteLabel };
-    if (body.aiConfig) brand.aiConfig = { ...brand.aiConfig, ...body.aiConfig };
-    if (body.integrations) brand.integrations = { ...brand.integrations, ...body.integrations };
-    await repo.saveUser(user);
-    return { data: brand };
+    return { data: updated.value.brand };
   });
 
   // ==========================================
@@ -1275,13 +1316,42 @@ export function registerProductionExtraRoutes(
   app.post('/api/v2/settings/users/totp/setup', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
-    const secret = user.totpSecret || generateTotpSecret();
-    user.totpSecret = secret;
-    await repo.saveUser(user);
+    const updated = await runAtomicUserMutation(
+      repo,
+      user.userId,
+      (fresh) => {
+        if (fresh.totpEnabled) {
+          return {
+            save: false,
+            value: {
+              conflict: true as const
+            }
+          };
+        }
+        const secret = fresh.totpSecret || generateTotpSecret();
+        fresh.totpSecret = secret;
+        return {
+          save: true,
+          value: {
+            conflict: false as const,
+            secret,
+            otpauthUri: buildTotpUri(fresh.email, secret)
+          }
+        };
+      },
+      { initialUser: user }
+    );
+    if (!updated || updated.value.conflict) {
+      reply.code(409);
+      return {
+        error:
+          'Two-factor authentication is already enabled. Disable 2FA first before generating a new authenticator secret.'
+      };
+    }
     return {
       data: {
-        secret,
-        otpauthUri: buildTotpUri(user.email, secret)
+        secret: updated.value.secret,
+        otpauthUri: updated.value.otpauthUri
       }
     };
   });

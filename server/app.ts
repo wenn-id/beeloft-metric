@@ -5,13 +5,14 @@ import { isBinaryHttpPayload } from './services/media.js';
 import { isRedirectHttpPayload, registerProductionExtraRoutes } from './routes/productionExtras.js';
 import { registerProductionCoreRoutes } from './routes/productionCore.js';
 import { NodeFilePlatformRepository } from './storage/nodeFileRepository.js';
-import type {
-  CookieOptions,
-  EdgeEnv,
-  PlatformRepository,
-  RouteHandler,
-  RouteRegistry,
-  RouteReply
+import {
+  WorkspaceConflictError,
+  type CookieOptions,
+  type EdgeEnv,
+  type PlatformRepository,
+  type RouteHandler,
+  type RouteRegistry,
+  type RouteReply
 } from './types.js';
 
 function envFromNodeProcess(overrides?: EdgeEnv): EdgeEnv {
@@ -66,6 +67,16 @@ export async function buildApp(
 
   await app.register(cors, { origin: true, credentials: true });
   await app.register(cookie);
+
+  app.setErrorHandler((err, _req, reply) => {
+    if (err instanceof WorkspaceConflictError) {
+      return reply.code(409).send({ error: err.message });
+    }
+    const status = (err as { statusCode?: number }).statusCode || 500;
+    return reply.code(status).send({
+      error: status >= 500 ? 'Internal server error.' : (err as Error).message
+    });
+  });
 
   app.addHook('onSend', async (_req, reply, payload) => {
     if (!reply.getHeader('x-content-type-options')) {

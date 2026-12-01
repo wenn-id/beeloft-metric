@@ -17,23 +17,44 @@
       <!-- 2. Collaborator Invite Acceptance (/activate-collaborator?token=...) -->
       <div v-else-if="mode === 'invite'" class="bm-auth-card">
         <h1>Accept Workspace Invitation</h1>
-        <p class="bm-auth-sub">Set a password to activate your collaborator access on BeeloftMetric.</p>
+        <p class="bm-auth-sub">
+          {{
+            inviteNeedsTwoFactor
+              ? 'Enter the 6-digit authenticator code from your existing account to finish joining.'
+              : 'Set a password (or enter your existing account password) to activate your collaborator access on BeeloftMetric.'
+          }}
+        </p>
         <form class="bm-auth-form" @submit.prevent="submitAcceptInvite">
-          <div>
-            <label for="inv-pwd" class="bm-label">Create password</label>
+          <div v-if="!inviteNeedsTwoFactor">
+            <label for="inv-pwd" class="bm-label">Account password</label>
             <input
               id="inv-pwd"
               v-model="newPassword"
               type="password"
               class="bm-input"
               placeholder="Minimum 6 characters"
-              autocomplete="new-password"
+              autocomplete="current-password"
+              required
+            />
+          </div>
+          <div v-else>
+            <label for="inv-totp" class="bm-label">Authenticator 2FA code (6 digits)</label>
+            <input
+              id="inv-totp"
+              ref="inviteTotpInput"
+              v-model="inviteTotpCode"
+              type="text"
+              inputmode="numeric"
+              maxlength="6"
+              class="bm-input"
+              placeholder="123456"
+              autocomplete="one-time-code"
               required
             />
           </div>
           <p v-if="errorMsg" class="bm-auth-error" role="alert">{{ errorMsg }}</p>
           <BmButton type="submit" variant="primary" :loading="submitting">
-            Activate & join workspace
+            {{ inviteNeedsTwoFactor ? 'Verify 2FA & join workspace' : 'Activate & join workspace' }}
           </BmButton>
         </form>
       </div>
@@ -191,6 +212,9 @@ const password = ref('');
 const totpCode = ref('');
 const newPassword = ref('');
 const needsTwoFactor = ref(false);
+const inviteNeedsTwoFactor = ref(false);
+const inviteTotpCode = ref('');
+const inviteTotpInput = ref<HTMLInputElement | null>(null);
 const forgotOpen = ref(false);
 const forgotEmail = ref<HTMLInputElement | null>(null);
 const loginEmail = ref<HTMLInputElement | null>(null);
@@ -294,12 +318,26 @@ async function submitAcceptInvite(): Promise<void> {
   errorMsg.value = '';
   try {
     const token = String(route.query.token || '');
-    const res = await apiRequest<{ ok: boolean; primaryBlogId: number }>('/api/v2/auth/accept-invite', {
+    const res = await apiRequest<{
+      ok: boolean;
+      requiresTwoFactor?: boolean;
+      primaryBlogId?: number;
+    }>('/api/v2/auth/accept-invite', {
       method: 'POST',
-      body: JSON.stringify({ token, password: newPassword.value })
+      body: JSON.stringify({
+        token,
+        password: newPassword.value,
+        totpCode: inviteNeedsTwoFactor.value ? inviteTotpCode.value : undefined
+      })
     });
+    if (res.requiresTwoFactor) {
+      inviteNeedsTwoFactor.value = true;
+      await nextTick();
+      inviteTotpInput.value?.focus();
+      return;
+    }
     await store.bootstrap();
-    await router.push(`/evolution/brandSummary?blogId=${res.primaryBlogId}`);
+    await router.push(`/evolution/brandSummary?blogId=${res.primaryBlogId || store.activeBlogId}`);
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : 'Unable to accept invitation.';
   } finally {

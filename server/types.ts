@@ -622,6 +622,17 @@ export interface EdgeEnv {
   STRIPE_WEBHOOK_SECRET?: string;
 }
 
+export class WorkspaceConflictError extends Error {
+  readonly statusCode = 409;
+  readonly userId: number;
+
+  constructor(userId: number, message = 'Workspace was updated concurrently. Please retry.') {
+    super(message);
+    this.name = 'WorkspaceConflictError';
+    this.userId = userId;
+  }
+}
+
 export interface UserAccountRow {
   userId: number;
   email: string;
@@ -637,6 +648,7 @@ export interface UserAccountRow {
   verificationToken: string | null;
   role: 'ADMIN' | 'USER';
   workspace: BeeloftDatabase;
+  version?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -799,7 +811,9 @@ export interface PlatformRepository {
   getPublicStudioReportOwner(reportId: string): Promise<{ userId: number; blogId: number } | null>;
 
   insertWebEvent(ev: WebEventRow): Promise<void>;
+  hasBrandWebEvents(blogId: number): Promise<boolean>;
   listWebEventsSince(blogId: number, sinceIso: string, limit?: number): Promise<WebEventRow[]>;
+  listRecentBrandEvents(blogIds: number[], limit?: number): Promise<WebEventRow[]>;
   countUniqueVisitorsSince(blogId: number, sinceIso: string): Promise<number>;
   listVisitorEvents(blogIds: number[], visitorId: string, limit?: number): Promise<WebEventRow[]>;
 
@@ -816,6 +830,20 @@ export interface PlatformRepository {
   savePaymentOrder(row: PaymentOrderRow): Promise<void>;
   getPaymentOrder(orderId: string): Promise<PaymentOrderRow | null>;
   listUserPaymentOrders(userId: number): Promise<PaymentOrderRow[]>;
+  claimPaymentOrderFulfillment(
+    orderId: string,
+    staleSeconds?: number
+  ): Promise<'claimed' | 'already_paid' | 'in_progress' | 'not_found'>;
+  completePaymentOrderFulfillment(orderId: string, paidAt: string): Promise<void>;
+  releasePaymentOrderFulfillment(orderId: string): Promise<void>;
+  reserveCouponRedemption(params: {
+    code: string;
+    orderId: string;
+    userId: number;
+    maxRedemptions: number;
+  }): Promise<{ reserved: boolean; count: number }>;
+  releaseCouponRedemption(orderId: string): Promise<void>;
+  countCouponRedemptions(code: string): Promise<number>;
 
   getGlobalMeta(): Promise<PlatformGlobalMeta>;
   saveGlobalMeta(meta: PlatformGlobalMeta): Promise<void>;

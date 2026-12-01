@@ -65,7 +65,7 @@
                 class="bm-post-slot bm-card"
               >
                 <div class="bm-post-slot__top">
-                  <time class="tabular-nums">{{ post.scheduledAt.slice(11, 16) }}</time>
+                  <time class="tabular-nums">{{ formatPostTime(post.scheduledAt) }}</time>
                   <BmBadge :tone="postTone(post.status)">{{ post.status }}</BmBadge>
                 </div>
                 <div class="bm-post-slot__nets">
@@ -116,7 +116,7 @@
             </thead>
             <tbody>
               <tr v-for="post in filteredPosts" :key="post.id">
-                <td class="tabular-nums">{{ post.scheduledAt.replace('T', ' ') }}</td>
+                <td class="tabular-nums">{{ formatPostDateTime(post.scheduledAt) }}</td>
                 <td>
                   <div class="bm-net-list">
                     <NetworkBadge v-for="n in post.networks" :key="n" :network="n" />
@@ -423,7 +423,7 @@
           </div>
 
           <div>
-            <label for="post-dt" class="bm-label">Publish date and time</label>
+            <label for="post-dt" class="bm-label">Publish date and time ({{ brandTimeZone }})</label>
             <input id="post-dt" v-model="postForm.scheduledAt" type="datetime-local" class="bm-input" required />
           </div>
 
@@ -513,7 +513,7 @@
                 </p>
 
                 <div class="bm-post-preview__time tabular-nums">
-                  Scheduled: {{ postForm.scheduledAt ? postForm.scheduledAt.replace('T', ' ') : 'Select time' }}
+                  Scheduled: {{ postForm.scheduledAt ? `${postForm.scheduledAt.replace('T', ' ')} (${brandTimeZone})` : 'Select time' }}
                 </div>
               </div>
             </DeviceStage3D>
@@ -569,6 +569,12 @@ import NetworkBadge from '@/components/common/designSystem/atoms/NetworkBadge.vu
 import DeviceStage3D from '@/components/three/DeviceStage3D.vue';
 import { useAppStore } from '@/stores/appStore';
 import { apiRequest } from '@/services/api';
+import {
+  formatDateTimeInTimeZone,
+  todayDateInTimeZone,
+  utcIsoToZonedLocal,
+  zonedLocalToUtcIso
+} from '@/utils/timezone';
 import type {
   AutoList,
   AutomationFlow,
@@ -625,11 +631,18 @@ const bestTimesNetwork = ref('instagram');
 const bestTimesDays = ref<string[]>([]);
 const bestTimesMatrix = ref<number[][]>([]);
 
-const defaultScheduleIso = new Date(Date.now() + 2 * 3600 * 1000).toISOString().slice(0, 16);
+const brandTimeZone = computed(() => store.activeBrand?.timezone || 'Asia/Jakarta');
+
+function computeDefaultLocalSchedule(): string {
+  return utcIsoToZonedLocal(
+    new Date(Date.now() + 2 * 3600 * 1000).toISOString(),
+    brandTimeZone.value
+  );
+}
 
 const composerNetworks: NetworkKey[] = ['instagram', 'tiktok', 'youtube', 'linkedin', 'twitter', 'facebook'];
 const postForm = ref({
-  scheduledAt: defaultScheduleIso,
+  scheduledAt: computeDefaultLocalSchedule(),
   text: '',
   firstComment: '',
   media: [] as Array<{ url: string; type: 'IMAGE' | 'VIDEO' }>,
@@ -654,9 +667,9 @@ const flowForm = ref({
 const dayNamesShort = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
 const calendarDays = computed(() => {
-  const base = new Date();
-  base.setUTCHours(0, 0, 0, 0);
-  const today = base.toISOString().slice(0, 10);
+  const today = todayDateInTimeZone(brandTimeZone.value);
+  const [y, m, d] = today.split('-').map(Number);
+  const base = new Date(Date.UTC(y, m - 1, d));
   const startOffset = weekOffset.value * 7 - 1;
   return Array.from({ length: 7 }, (_, i) => {
     const dt = new Date(base.getTime() + (startOffset + i) * 86400000);
@@ -671,7 +684,7 @@ const calendarDays = computed(() => {
 
 const calendarRangeLabel = computed(() => {
   const list = calendarDays.value;
-  return `${list[0].iso} to ${list[list.length - 1].iso}`;
+  return `${list[0].iso} to ${list[list.length - 1].iso} (${brandTimeZone.value})`;
 });
 
 const filteredPosts = computed(() => {
@@ -681,8 +694,18 @@ const filteredPosts = computed(() => {
   return posts.value;
 });
 
+function formatPostTime(scheduledAt: string): string {
+  return utcIsoToZonedLocal(scheduledAt, brandTimeZone.value).slice(11, 16);
+}
+
+function formatPostDateTime(scheduledAt: string): string {
+  return `${formatDateTimeInTimeZone(scheduledAt, brandTimeZone.value)} (${brandTimeZone.value})`;
+}
+
 function postsForDay(dayIso: string): PlannerPost[] {
-  return posts.value.filter((p) => p.scheduledAt.startsWith(dayIso));
+  return posts.value.filter(
+    (p) => utcIsoToZonedLocal(p.scheduledAt, brandTimeZone.value).slice(0, 10) === dayIso
+  );
 }
 
 function postTone(st: PlannerPost['status']): 'accent' | 'success' | 'neutral' | 'danger' {
@@ -725,6 +748,7 @@ async function loadBestTimes(): Promise<void> {
 
 function openComposer(): void {
   formError.value = '';
+  postForm.value.scheduledAt = computeDefaultLocalSchedule();
   composerOpen.value = true;
 }
 
@@ -748,7 +772,7 @@ async function generateAiCopy(): Promise<void> {
       })
     });
     postForm.value.text = `${res.data.generatedCopy} ${res.data.suggestedHashtags.join(' ')}`;
-    postForm.value.scheduledAt = res.data.suggestedTime;
+    postForm.value.scheduledAt = utcIsoToZonedLocal(res.data.suggestedTime, brandTimeZone.value);
   } finally {
     aiGenerating.value = false;
   }
@@ -759,6 +783,11 @@ async function submitPost(): Promise<void> {
     formError.value = 'Select at least one destination network.';
     return;
   }
+  const scheduledUtc = zonedLocalToUtcIso(postForm.value.scheduledAt, brandTimeZone.value);
+  if (!scheduledUtc) {
+    formError.value = 'Enter a valid schedule date and time.';
+    return;
+  }
   saving.value = true;
   formError.value = '';
   try {
@@ -766,7 +795,7 @@ async function submitPost(): Promise<void> {
       method: 'POST',
       body: JSON.stringify({
         blogId: store.activeBlogId,
-        scheduledAt: postForm.value.scheduledAt,
+        scheduledAt: scheduledUtc,
         text: postForm.value.text,
         firstComment: postForm.value.firstComment,
         media: postForm.value.media,

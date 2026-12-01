@@ -1,6 +1,7 @@
 import { PLAN_QUOTAS, UNLIMITED_BRAND_LIMIT } from '../workspaceTemplate.js';
 import { fetchWithTimeout } from '../security/authGuard.js';
 import { hmacSha256Hex, randomToken, sha512Hex, timingSafeEqualStr } from '../security/crypto.js';
+import { runAtomicUserMutation } from '../storage/concurrency.js';
 import type {
   EdgeEnv,
   PaymentOrderRow,
@@ -12,6 +13,22 @@ import type {
 export interface CreateCheckoutResult {
   order: PaymentOrderRow;
   activatedImmediately: boolean;
+}
+
+async function syncCouponRedemptionCount(
+  repo: PlatformRepository,
+  couponCode: string | null,
+  knownCount?: number
+): Promise<void> {
+  if (!couponCode) return;
+  const count =
+    typeof knownCount === 'number' ? knownCount : await repo.countCouponRedemptions(couponCode);
+  const meta = await repo.getGlobalMeta();
+  const cpn = meta.coupons.find((c) => c.code === couponCode);
+  if (cpn && cpn.redemptions !== count) {
+    cpn.redemptions = count;
+    await repo.saveGlobalMeta(meta);
+  }
 }
 
 export async function createSubscriptionCheckout(params: {
@@ -28,6 +45,7 @@ export async function createSubscriptionCheckout(params: {
 
   let discountPct = 0;
   let appliedCoupon: string | null = null;
+  let couponMaxRedemptions = 0;
   const meta = await params.repo.getGlobalMeta();
 
   if (params.couponCode?.trim()) {
@@ -36,18 +54,56 @@ export async function createSubscriptionCheckout(params: {
     if (!coupon) {
       return { error: `Coupon code ${code} is invalid or inactive.` };
     }
-    if (coupon.redemptions >= coupon.maxRedemptions) {
+    const existingCount = await params.repo.countCouponRedemptions(coupon.code);
+    if (Math.max(coupon.redemptions, existingCount) >= coupon.maxRedemptions) {
       return { error: `Coupon code ${code} has reached its redemption limit.` };
     }
     discountPct = coupon.discountPct;
     appliedCoupon = coupon.code;
+    couponMaxRedemptions = coupon.maxRedemptions;
   }
 
   const factor = Math.max(0, (100 - discountPct) / 100);
   const amountIdr = Math.round(spec.priceIdr * factor);
   const amountUsd = Number((spec.priceUsd * factor).toFixed(2));
   const nowIso = new Date().toISOString();
-  const orderId = `BM-${params.user.userId}-${Date.now()}`;
+  const orderId = `BM-${params.user.userId}-${Date.now()}-${randomToken('', 4)}`;
+
+  // Validate payment provider credentials before reserving limited coupons
+  if (amountIdr > 0 && params.targetPlan !== 'FREE') {
+    if (params.provider === 'midtrans' && !params.env?.MIDTRANS_SERVER_KEY) {
+      return {
+        error:
+          'MIDTRANS_SERVER_KEY is not configured in Cloudflare environment variables yet. Add your Midtrans Server Key to process IDR payments.'
+      };
+    }
+    if (params.provider === 'stripe' && !params.env?.STRIPE_SECRET_KEY) {
+      return {
+        error:
+          'STRIPE_SECRET_KEY is not configured in Cloudflare environment variables yet. Add your Stripe Secret Key or use Midtrans.'
+      };
+    }
+  }
+
+  if (appliedCoupon) {
+    const reservation = await params.repo.reserveCouponRedemption({
+      code: appliedCoupon,
+      orderId,
+      userId: params.user.userId,
+      maxRedemptions: couponMaxRedemptions
+    });
+    if (!reservation.reserved) {
+      return { error: `Coupon code ${appliedCoupon} has reached its redemption limit.` };
+    }
+    await syncCouponRedemptionCount(params.repo, appliedCoupon, reservation.count);
+  }
+
+  const releaseOnFailure = async () => {
+    if (appliedCoupon) {
+      await params.repo.releaseCouponRedemption(orderId);
+      await syncCouponRedemptionCount(params.repo, appliedCoupon);
+    }
+  };
 
   if (amountIdr === 0 || params.targetPlan === 'FREE') {
     const freeOrder: PaymentOrderRow = {
@@ -59,60 +115,71 @@ export async function createSubscriptionCheckout(params: {
       provider: 'coupon_100',
       providerRef: 'instant',
       checkoutUrl: null,
-      status: 'PAID',
+      status: 'PENDING',
       couponCode: appliedCoupon,
       createdAt: nowIso,
-      paidAt: nowIso
+      paidAt: null
     };
     await params.repo.savePaymentOrder(freeOrder);
-    await activatePaidPlan(params.repo, params.user.userId, params.targetPlan, 0, appliedCoupon);
-    return { order: freeOrder, activatedImmediately: true };
+    const fulfilled = await fulfillPaidOrder(params.repo, freeOrder);
+    if (!fulfilled.ok) {
+      await releaseOnFailure();
+      return { error: fulfilled.error || 'Unable to activate subscription.' };
+    }
+    const updatedOrder = (await params.repo.getPaymentOrder(orderId)) ?? {
+      ...freeOrder,
+      status: 'PAID' as const,
+      paidAt: nowIso
+    };
+    return { order: updatedOrder, activatedImmediately: true };
   }
 
   const baseOrigin = params.origin.replace(/\/+$/, '');
 
   if (params.provider === 'midtrans') {
-    if (!params.env?.MIDTRANS_SERVER_KEY) {
-      return {
-        error:
-          'MIDTRANS_SERVER_KEY is not configured in Cloudflare environment variables yet. Add your Midtrans Server Key to process IDR payments.'
-      };
-    }
-    const isProd = params.env.MIDTRANS_IS_PRODUCTION === 'true';
+    const isProd = params.env?.MIDTRANS_IS_PRODUCTION === 'true';
     const snapEndpoint = isProd
       ? 'https://app.midtrans.com/snap/v1/transactions'
       : 'https://app.sandbox.midtrans.com/snap/v1/transactions';
-    const authHeader = btoa(`${params.env.MIDTRANS_SERVER_KEY}:`);
+    const authHeader = btoa(`${params.env!.MIDTRANS_SERVER_KEY}:`);
 
-    const res = await fetchWithTimeout(snapEndpoint, {
-      method: 'POST',
-      headers: {
-        Authorization: `Basic ${authHeader}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/json'
-      },
-      body: JSON.stringify({
-        transaction_details: {
-          order_id: orderId,
-          gross_amount: amountIdr
+    let res: Response;
+    try {
+      res = await fetchWithTimeout(snapEndpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${authHeader}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json'
         },
-        item_details: [
-          {
-            id: params.targetPlan,
-            price: amountIdr,
-            quantity: 1,
-            name: `BeeloftMetric ${spec.label} Monthly`
+        body: JSON.stringify({
+          transaction_details: {
+            order_id: orderId,
+            gross_amount: amountIdr
+          },
+          item_details: [
+            {
+              id: params.targetPlan,
+              price: amountIdr,
+              quantity: 1,
+              name: `BeeloftMetric ${spec.label} Monthly`
+            }
+          ],
+          customer_details: {
+            first_name: params.user.name,
+            email: params.user.email
+          },
+          callbacks: {
+            finish: `${baseOrigin}/user-settings/plan?payment=finish&order_id=${orderId}`
           }
-        ],
-        customer_details: {
-          first_name: params.user.name,
-          email: params.user.email
-        },
-        callbacks: {
-          finish: `${baseOrigin}/user-settings/plan?payment=finish&order_id=${orderId}`
-        }
-      })
-    });
+        })
+      });
+    } catch (err) {
+      await releaseOnFailure();
+      return {
+        error: err instanceof Error ? err.message : 'Unable to reach Midtrans checkout API.'
+      };
+    }
 
     const data = (await res.json()) as {
       token?: string;
@@ -120,6 +187,7 @@ export async function createSubscriptionCheckout(params: {
       error_messages?: string[];
     };
     if (!res.ok || !data.redirect_url) {
+      await releaseOnFailure();
       return {
         error: data.error_messages?.join(', ') || `Midtrans returned HTTP ${res.status}`
       };
@@ -144,13 +212,6 @@ export async function createSubscriptionCheckout(params: {
   }
 
   // Stripe Checkout
-  if (!params.env?.STRIPE_SECRET_KEY) {
-    return {
-      error:
-        'STRIPE_SECRET_KEY is not configured in Cloudflare environment variables yet. Add your Stripe Secret Key or use Midtrans.'
-    };
-  }
-
   const form = new URLSearchParams();
   form.set('mode', 'payment');
   form.set('client_reference_id', orderId);
@@ -163,16 +224,26 @@ export async function createSubscriptionCheckout(params: {
   form.set('line_items[0][quantity]', '1');
   form.set('metadata[order_id]', orderId);
 
-  const res = await fetchWithTimeout('https://api.stripe.com/v1/checkout/sessions', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${params.env.STRIPE_SECRET_KEY}`,
-      'Content-Type': 'application/x-www-form-urlencoded'
-    },
-    body: form
-  });
+  let res: Response;
+  try {
+    res = await fetchWithTimeout('https://api.stripe.com/v1/checkout/sessions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${params.env!.STRIPE_SECRET_KEY}`,
+        'Content-Type': 'application/x-www-form-urlencoded'
+      },
+      body: form
+    });
+  } catch (err) {
+    await releaseOnFailure();
+    return {
+      error: err instanceof Error ? err.message : 'Unable to reach Stripe checkout API.'
+    };
+  }
+
   const data = (await res.json()) as { id?: string; url?: string; error?: { message?: string } };
   if (!res.ok || !data.url) {
+    await releaseOnFailure();
     return { error: data.error?.message || `Stripe returned HTTP ${res.status}` };
   }
 
@@ -199,39 +270,90 @@ export async function activatePaidPlan(
   userId: number,
   plan: UserProfile['plan'],
   amountUsd: number,
-  couponCode: string | null
+  couponCode: string | null,
+  orderId?: string
 ): Promise<void> {
-  const user = await repo.getUserById(userId);
-  if (!user) return;
-
   const spec = PLAN_QUOTAS[plan];
-  const isAdmin = user.role === 'ADMIN';
-  user.plan = isAdmin ? 'ENTERPRISE_CUSTOM' : plan;
-  user.workspace.user.plan = user.plan;
-  user.workspace.user.trialActive = false;
-  user.workspace.user.trialEndsAt = null;
-  user.workspace.user.trialDaysRemaining = 0;
-  user.workspace.user.brandLimit = isAdmin ? UNLIMITED_BRAND_LIMIT : spec.brandLimit;
-  user.workspace.user.validUntil = isAdmin
-    ? '2099-12-31T23:59:59.000Z'
-    : new Date(Date.now() + 31 * 86400000).toISOString();
-  await repo.saveUser(user);
+  const paidAtIso = new Date().toISOString();
+  const validUntilIso = new Date(Date.now() + 31 * 86400000).toISOString();
 
+  const updated = await runAtomicUserMutation(repo, userId, (user) => {
+    const isAdmin = user.role === 'ADMIN';
+    user.plan = isAdmin ? 'ENTERPRISE_CUSTOM' : plan;
+    user.workspace.user.plan = user.plan;
+    user.workspace.user.trialActive = false;
+    user.workspace.user.trialEndsAt = null;
+    user.workspace.user.trialDaysRemaining = 0;
+    user.workspace.user.brandLimit = isAdmin ? UNLIMITED_BRAND_LIMIT : spec.brandLimit;
+    user.workspace.user.validUntil = isAdmin ? '2099-12-31T23:59:59.000Z' : validUntilIso;
+    return { save: true, value: user.email };
+  });
+
+  if (!updated) return;
+
+  const invoiceId = orderId ? `INV-${orderId}` : randomToken('inv', 4).toUpperCase();
   const meta = await repo.getGlobalMeta();
+  let metaDirty = false;
+
   if (couponCode) {
+    const liveCount = await repo.countCouponRedemptions(couponCode);
     const cpn = meta.coupons.find((c) => c.code === couponCode);
-    if (cpn) cpn.redemptions += 1;
+    if (cpn) {
+      const targetCount = Math.max(cpn.redemptions, liveCount);
+      if (cpn.redemptions !== targetCount) {
+        cpn.redemptions = targetCount;
+        metaDirty = true;
+      }
+    }
   }
-  const inv = {
-    id: randomToken('inv', 4).toUpperCase(),
-    date: new Date().toISOString().slice(0, 10),
-    customerEmail: user.email,
-    plan,
-    amountUsd,
-    status: 'PAID' as const
-  };
-  meta.invoices.unshift(inv);
-  await repo.saveGlobalMeta(meta);
+
+  if (!meta.invoices.some((i) => i.id === invoiceId)) {
+    meta.invoices.unshift({
+      id: invoiceId,
+      date: paidAtIso.slice(0, 10),
+      customerEmail: updated.value,
+      plan,
+      amountUsd,
+      status: 'PAID' as const
+    });
+    metaDirty = true;
+  }
+
+  if (metaDirty) {
+    await repo.saveGlobalMeta(meta);
+  }
+}
+
+export async function fulfillPaidOrder(
+  repo: PlatformRepository,
+  order: PaymentOrderRow
+): Promise<{ ok: boolean; alreadyPaid?: boolean; error?: string }> {
+  const claim = await repo.claimPaymentOrderFulfillment(order.orderId, 60);
+  if (claim === 'not_found') {
+    return { ok: false, error: 'Order not found.' };
+  }
+  if (claim === 'already_paid') {
+    return { ok: true, alreadyPaid: true };
+  }
+  if (claim === 'in_progress') {
+    return { ok: false, error: 'Order fulfillment is already in progress. Retry shortly.' };
+  }
+
+  try {
+    await activatePaidPlan(
+      repo,
+      order.userId,
+      order.plan,
+      order.amountUsd,
+      order.couponCode,
+      order.orderId
+    );
+    await repo.completePaymentOrderFulfillment(order.orderId, new Date().toISOString());
+    return { ok: true };
+  } catch (err) {
+    await repo.releasePaymentOrderFulfillment(order.orderId);
+    throw err;
+  }
 }
 
 export async function handleMidtransWebhook(params: {
@@ -264,18 +386,35 @@ export async function handleMidtransWebhook(params: {
   const fraudStatus = String(params.payload.fraud_status || 'accept');
 
   if ((txStatus === 'capture' && fraudStatus === 'accept') || txStatus === 'settlement') {
-    if (order.status !== 'PAID') {
-      order.status = 'PAID';
-      order.paidAt = new Date().toISOString();
-      await params.repo.savePaymentOrder(order);
-      await activatePaidPlan(params.repo, order.userId, order.plan, order.amountUsd, order.couponCode);
-    }
+    const res = await fulfillPaidOrder(params.repo, order);
+    if (!res.ok) return { ok: false, error: res.error };
   } else if (txStatus === 'cancel' || txStatus === 'deny' || txStatus === 'expire') {
-    order.status = txStatus === 'expire' ? 'EXPIRED' : 'FAILED';
-    await params.repo.savePaymentOrder(order);
+    if (order.status !== 'PAID') {
+      order.status = txStatus === 'expire' ? 'EXPIRED' : 'FAILED';
+      await params.repo.savePaymentOrder(order);
+      if (order.couponCode) {
+        await params.repo.releaseCouponRedemption(order.orderId);
+        await syncCouponRedemptionCount(params.repo, order.couponCode);
+      }
+    }
   }
 
   return { ok: true };
+}
+
+function parseStripeSignatureHeader(header: string): { timestamp: string; v1Signatures: string[] } {
+  let timestamp = '';
+  const v1Signatures: string[] = [];
+  for (const segment of header.split(',')) {
+    const eq = segment.indexOf('=');
+    if (eq === -1) continue;
+    const key = segment.slice(0, eq).trim();
+    const val = segment.slice(eq + 1).trim();
+    if (!val) continue;
+    if (key === 't' && !timestamp) timestamp = val;
+    else if (key === 'v1') v1Signatures.push(val);
+  }
+  return { timestamp, v1Signatures };
 }
 
 export async function handleStripeWebhook(params: {
@@ -289,15 +428,10 @@ export async function handleStripeWebhook(params: {
     return { ok: false, error: 'Missing Stripe webhook secret or signature.' };
   }
 
-  const parts = Object.fromEntries(
-    params.signatureHeader.split(',').map((kv) => {
-      const [k, v] = kv.split('=');
-      return [k?.trim(), v?.trim()];
-    })
-  );
-  const timestamp = parts.t;
-  const v1 = parts.v1;
-  if (!timestamp || !v1) return { ok: false, error: 'Malformed Stripe-Signature header.' };
+  const { timestamp, v1Signatures } = parseStripeSignatureHeader(params.signatureHeader);
+  if (!timestamp || v1Signatures.length === 0) {
+    return { ok: false, error: 'Malformed Stripe-Signature header.' };
+  }
 
   const tsNum = Number(timestamp);
   const nowSec = Math.floor(Date.now() / 1000);
@@ -305,25 +439,77 @@ export async function handleStripeWebhook(params: {
     return { ok: false, error: 'Stripe webhook timestamp is outside the 5-minute replay tolerance.' };
   }
 
-  const expected = await hmacSha256Hex(secret, `${timestamp}.${params.rawBody}`);
-  if (!timingSafeEqualStr(v1.toLowerCase(), expected.toLowerCase())) {
+  const expected = (await hmacSha256Hex(secret, `${timestamp}.${params.rawBody}`)).toLowerCase();
+  const signatureValid = v1Signatures.some((sig) =>
+    timingSafeEqualStr(sig.toLowerCase(), expected)
+  );
+  if (!signatureValid) {
     return { ok: false, error: 'Invalid Stripe webhook signature.' };
   }
 
-  const event = JSON.parse(params.rawBody) as {
+  let event: {
     type?: string;
-    data?: { object?: { client_reference_id?: string; metadata?: { order_id?: string } } };
+    data?: {
+      object?: {
+        client_reference_id?: string;
+        metadata?: { order_id?: string };
+        payment_status?: string;
+        amount_total?: number;
+        currency?: string;
+      };
+    };
+  };
+  try {
+    event = JSON.parse(params.rawBody);
+  } catch {
+    return { ok: false, error: 'Invalid Stripe webhook JSON payload.' };
+  }
+
+  const obj = event.data?.object;
+  const orderId = obj?.metadata?.order_id || obj?.client_reference_id || '';
+
+  const verifyOrderTotals = (order: PaymentOrderRow): string | null => {
+    if (typeof obj?.currency === 'string' && obj.currency.toLowerCase() !== 'usd') {
+      return 'Stripe payment currency does not match expected USD order.';
+    }
+    if (
+      typeof obj?.amount_total === 'number' &&
+      Math.round(obj.amount_total) !== Math.round(order.amountUsd * 100)
+    ) {
+      return 'Stripe amount_total does not match expected order total.';
+    }
+    return null;
   };
 
   if (event.type === 'checkout.session.completed') {
-    const orderId =
-      event.data?.object?.metadata?.order_id || event.data?.object?.client_reference_id || '';
+    if (obj?.payment_status !== 'paid') {
+      return { ok: true };
+    }
+    const order = await params.repo.getPaymentOrder(orderId);
+    if (!order) return { ok: true };
+    const mismatch = verifyOrderTotals(order);
+    if (mismatch) return { ok: false, error: mismatch };
+    const res = await fulfillPaidOrder(params.repo, order);
+    if (!res.ok) return { ok: false, error: res.error };
+  } else if (event.type === 'checkout.session.async_payment_succeeded') {
+    const order = await params.repo.getPaymentOrder(orderId);
+    if (!order) return { ok: true };
+    const mismatch = verifyOrderTotals(order);
+    if (mismatch) return { ok: false, error: mismatch };
+    const res = await fulfillPaidOrder(params.repo, order);
+    if (!res.ok) return { ok: false, error: res.error };
+  } else if (
+    event.type === 'checkout.session.async_payment_failed' ||
+    event.type === 'checkout.session.expired'
+  ) {
     const order = await params.repo.getPaymentOrder(orderId);
     if (order && order.status !== 'PAID') {
-      order.status = 'PAID';
-      order.paidAt = new Date().toISOString();
+      order.status = event.type === 'checkout.session.expired' ? 'EXPIRED' : 'FAILED';
       await params.repo.savePaymentOrder(order);
-      await activatePaidPlan(params.repo, order.userId, order.plan, order.amountUsd, order.couponCode);
+      if (order.couponCode) {
+        await params.repo.releaseCouponRedemption(order.orderId);
+        await syncCouponRedemptionCount(params.repo, order.couponCode);
+      }
     }
   }
 

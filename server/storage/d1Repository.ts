@@ -1,21 +1,22 @@
 import { randomToken } from '../security/crypto.js';
-import type {
-  BrandIndexRow,
-  D1DatabaseLike,
-  InvitationRow,
-  MediaAssetRow,
-  NetworkKey,
-  OAuthCredentialRow,
-  OAuthStateRow,
-  PasswordResetRow,
-  PaymentOrderRow,
-  PlatformGlobalMeta,
-  PlatformRepository,
-  PruneSummary,
-  RateLimitResult,
-  SessionRow,
-  UserAccountRow,
-  WebEventRow
+import {
+  WorkspaceConflictError,
+  type BrandIndexRow,
+  type D1DatabaseLike,
+  type InvitationRow,
+  type MediaAssetRow,
+  type NetworkKey,
+  type OAuthCredentialRow,
+  type OAuthStateRow,
+  type PasswordResetRow,
+  type PaymentOrderRow,
+  type PlatformGlobalMeta,
+  type PlatformRepository,
+  type PruneSummary,
+  type RateLimitResult,
+  type SessionRow,
+  type UserAccountRow,
+  type WebEventRow
 } from '../types.js';
 
 const READY_DBS = new WeakSet<D1DatabaseLike>();
@@ -165,7 +166,29 @@ const SCHEMA_STATEMENTS = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_web_events_visitor ON web_events(visitor_id, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)`,
-  `CREATE INDEX IF NOT EXISTS idx_rate_limits_reset ON rate_limits(reset_at)`
+  `CREATE INDEX IF NOT EXISTS idx_rate_limits_reset ON rate_limits(reset_at)`,
+  `CREATE TABLE IF NOT EXISTS user_revisions (
+    user_id INTEGER PRIMARY KEY,
+    version INTEGER NOT NULL DEFAULT 1,
+    write_token TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS daily_api_counters (
+    day TEXT PRIMARY KEY,
+    count INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE TABLE IF NOT EXISTS coupon_redemptions (
+    order_id TEXT PRIMARY KEY,
+    coupon_code TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_coupon_redemptions_code ON coupon_redemptions(coupon_code)`,
+  `CREATE TABLE IF NOT EXISTS billing_fulfillment_locks (
+    order_id TEXT PRIMARY KEY,
+    claim_token TEXT NOT NULL,
+    claimed_at TEXT NOT NULL
+  )`
 ];
 
 function defaultGlobalMeta(): PlatformGlobalMeta {
@@ -211,6 +234,7 @@ function mapUserRow(raw: Record<string, unknown>): UserAccountRow {
     verificationToken: raw.verification_token ? String(raw.verification_token) : null,
     role: String(raw.role) === 'ADMIN' ? 'ADMIN' : 'USER',
     workspace,
+    version: Number(raw.row_version ?? raw.version ?? 0),
     createdAt: String(raw.created_at),
     updatedAt: String(raw.updated_at)
   };
@@ -252,7 +276,12 @@ export class D1PlatformRepository implements PlatformRepository {
   async getUserById(userId: number): Promise<UserAccountRow | null> {
     await this.ensureReady();
     const row = await this.db
-      .prepare('SELECT * FROM users WHERE user_id = ?')
+      .prepare(
+        `SELECT u.*, COALESCE(r.version, 0) AS row_version
+         FROM users u
+         LEFT JOIN user_revisions r ON r.user_id = u.user_id
+         WHERE u.user_id = ?`
+      )
       .bind(userId)
       .first<Record<string, unknown>>();
     return row ? mapUserRow(row) : null;
@@ -261,7 +290,12 @@ export class D1PlatformRepository implements PlatformRepository {
   async getUserByEmail(email: string): Promise<UserAccountRow | null> {
     await this.ensureReady();
     const row = await this.db
-      .prepare('SELECT * FROM users WHERE email = ?')
+      .prepare(
+        `SELECT u.*, COALESCE(r.version, 0) AS row_version
+         FROM users u
+         LEFT JOIN user_revisions r ON r.user_id = u.user_id
+         WHERE u.email = ?`
+      )
       .bind(email.trim().toLowerCase())
       .first<Record<string, unknown>>();
     return row ? mapUserRow(row) : null;
@@ -270,7 +304,12 @@ export class D1PlatformRepository implements PlatformRepository {
   async getUserByApiToken(apiToken: string): Promise<UserAccountRow | null> {
     await this.ensureReady();
     const row = await this.db
-      .prepare('SELECT * FROM users WHERE api_token = ?')
+      .prepare(
+        `SELECT u.*, COALESCE(r.version, 0) AS row_version
+         FROM users u
+         LEFT JOIN user_revisions r ON r.user_id = u.user_id
+         WHERE u.api_token = ?`
+      )
       .bind(apiToken.trim())
       .first<Record<string, unknown>>();
     return row ? mapUserRow(row) : null;
@@ -279,7 +318,12 @@ export class D1PlatformRepository implements PlatformRepository {
   async getUserByVerificationToken(token: string): Promise<UserAccountRow | null> {
     await this.ensureReady();
     const row = await this.db
-      .prepare('SELECT * FROM users WHERE verification_token = ?')
+      .prepare(
+        `SELECT u.*, COALESCE(r.version, 0) AS row_version
+         FROM users u
+         LEFT JOIN user_revisions r ON r.user_id = u.user_id
+         WHERE u.verification_token = ?`
+      )
       .bind(token.trim())
       .first<Record<string, unknown>>();
     return row ? mapUserRow(row) : null;
@@ -330,6 +374,11 @@ export class D1PlatformRepository implements PlatformRepository {
   async saveUser(user: UserAccountRow): Promise<void> {
     await this.ensureReady();
     const now = new Date().toISOString();
+    const expectedVersion =
+      typeof user.version === 'number' && Number.isFinite(user.version) ? user.version : 0;
+    const nextVersion = expectedVersion + 1;
+    const writeToken = randomToken('rev', 12);
+
     user.updatedAt = now;
     user.workspace.user.email = user.email;
     user.workspace.user.name = user.name;
@@ -340,32 +389,44 @@ export class D1PlatformRepository implements PlatformRepository {
     user.workspace.user.emailVerified = user.emailVerified;
     user.workspace.user.role = user.role;
 
+    for (const brand of user.workspace.brands) {
+      if (!brand.trackingKey) {
+        brand.trackingKey = randomToken('bm_trk', 12);
+      }
+    }
+
+    const emailLower = user.email.trim().toLowerCase();
+    const workspaceJson = JSON.stringify(user.workspace);
+    const revStmt =
+      expectedVersion === 0
+        ? this.db
+            .prepare(
+              `INSERT OR IGNORE INTO user_revisions (user_id, version, write_token, updated_at)
+               VALUES (?, 1, ?, ?)`
+            )
+            .bind(user.userId, writeToken, now)
+        : this.db
+            .prepare(
+              `UPDATE user_revisions
+               SET version = ?, write_token = ?, updated_at = ?
+               WHERE user_id = ? AND version = ?`
+            )
+            .bind(nextVersion, writeToken, now, user.userId, expectedVersion);
+
     const stmts = [
+      revStmt,
       this.db
         .prepare(
-          `INSERT INTO users (
+          `INSERT OR IGNORE INTO users (
             user_id, email, name, password_hash, password_salt, api_token, totp_secret, totp_enabled,
             plan, status, email_verified, verification_token, role, workspace_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(user_id) DO UPDATE SET
-            email = excluded.email,
-            name = excluded.name,
-            password_hash = excluded.password_hash,
-            password_salt = excluded.password_salt,
-            api_token = excluded.api_token,
-            totp_secret = excluded.totp_secret,
-            totp_enabled = excluded.totp_enabled,
-            plan = excluded.plan,
-            status = excluded.status,
-            email_verified = excluded.email_verified,
-            verification_token = excluded.verification_token,
-            role = excluded.role,
-            workspace_json = excluded.workspace_json,
-            updated_at = excluded.updated_at`
+          )
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+          WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
         )
         .bind(
           user.userId,
-          user.email.toLowerCase(),
+          emailLower,
           user.name,
           user.passwordHash,
           user.passwordSalt,
@@ -377,29 +438,100 @@ export class D1PlatformRepository implements PlatformRepository {
           user.emailVerified ? 1 : 0,
           user.verificationToken,
           user.role,
-          JSON.stringify(user.workspace),
+          workspaceJson,
           user.createdAt,
-          now
+          now,
+          user.userId,
+          writeToken
         ),
-      this.db.prepare('DELETE FROM public_smartlinks WHERE user_id = ?').bind(user.userId),
-      this.db.prepare('DELETE FROM public_studio_reports WHERE user_id = ?').bind(user.userId)
+      this.db
+        .prepare(
+          `UPDATE users SET
+            email = ?,
+            name = ?,
+            password_hash = ?,
+            password_salt = ?,
+            api_token = ?,
+            totp_secret = ?,
+            totp_enabled = ?,
+            plan = ?,
+            status = ?,
+            email_verified = ?,
+            verification_token = ?,
+            role = ?,
+            workspace_json = ?,
+            updated_at = ?
+          WHERE user_id = ?
+            AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+        )
+        .bind(
+          emailLower,
+          user.name,
+          user.passwordHash,
+          user.passwordSalt,
+          user.apiToken,
+          user.totpSecret,
+          user.totpEnabled ? 1 : 0,
+          user.plan,
+          user.status,
+          user.emailVerified ? 1 : 0,
+          user.verificationToken,
+          user.role,
+          workspaceJson,
+          now,
+          user.userId,
+          user.userId,
+          writeToken
+        ),
+      this.db
+        .prepare(
+          `DELETE FROM public_smartlinks
+           WHERE user_id = ?
+             AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+        )
+        .bind(user.userId, user.userId, writeToken),
+      this.db
+        .prepare(
+          `DELETE FROM public_studio_reports
+           WHERE user_id = ?
+             AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+        )
+        .bind(user.userId, user.userId, writeToken)
     ];
 
     for (const brand of user.workspace.brands) {
-      if (!brand.trackingKey) {
-        brand.trackingKey = randomToken('bm_trk', 12);
-      }
       stmts.push(
         this.db
           .prepare(
-            `INSERT INTO brands_index (blog_id, user_id, tracking_key, domain, updated_at)
-             VALUES (?, ?, ?, ?, ?)
-             ON CONFLICT(blog_id) DO UPDATE SET
-               tracking_key = excluded.tracking_key,
-               domain = excluded.domain,
-               updated_at = excluded.updated_at`
+            `INSERT OR IGNORE INTO brands_index (blog_id, user_id, tracking_key, domain, updated_at)
+             SELECT ?, ?, ?, ?, ?
+             WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
           )
-          .bind(brand.blogId, user.userId, brand.trackingKey, brand.websiteDomain || null, now)
+          .bind(
+            brand.blogId,
+            user.userId,
+            brand.trackingKey,
+            brand.websiteDomain || null,
+            now,
+            user.userId,
+            writeToken
+          ),
+        this.db
+          .prepare(
+            `UPDATE brands_index
+             SET tracking_key = ?, domain = ?, updated_at = ?
+             WHERE blog_id = ? AND user_id = ?
+               AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+          )
+          .bind(
+            brand.trackingKey,
+            brand.websiteDomain || null,
+            now,
+            brand.blogId,
+            user.userId,
+            user.userId,
+            writeToken
+          )
       );
     }
 
@@ -408,9 +540,10 @@ export class D1PlatformRepository implements PlatformRepository {
         this.db
           .prepare(
             `INSERT OR REPLACE INTO public_smartlinks (slug, user_id, blog_id, link_id, updated_at)
-             VALUES (?, ?, ?, ?, ?)`
+             SELECT ?, ?, ?, ?, ?
+             WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
           )
-          .bind(link.slug, user.userId, link.blogId, link.id, now)
+          .bind(link.slug, user.userId, link.blogId, link.id, now, user.userId, writeToken)
       );
     }
 
@@ -420,14 +553,30 @@ export class D1PlatformRepository implements PlatformRepository {
           this.db
             .prepare(
               `INSERT OR REPLACE INTO public_studio_reports (report_id, user_id, blog_id, updated_at)
-               VALUES (?, ?, ?, ?)`
+               SELECT ?, ?, ?, ?
+               WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
             )
-            .bind(rep.id, user.userId, rep.blogId, now)
+            .bind(rep.id, user.userId, rep.blogId, now, user.userId, writeToken)
         );
       }
     }
 
-    await this.db.batch(stmts);
+    stmts.push(
+      this.db
+        .prepare('SELECT version, write_token FROM user_revisions WHERE user_id = ?')
+        .bind(user.userId)
+    );
+
+    const batchResults = await this.db.batch(stmts);
+    const verifyRes = batchResults[batchResults.length - 1] as
+      | { results?: Array<{ version?: number; write_token?: string }> }
+      | undefined;
+    const committed = verifyRes?.results?.[0];
+    if (!committed || String(committed.write_token) !== writeToken) {
+      throw new WorkspaceConflictError(user.userId);
+    }
+
+    user.version = Number(committed.version ?? nextVersion);
   }
 
   async createSession(session: SessionRow): Promise<void> {
@@ -643,6 +792,15 @@ export class D1PlatformRepository implements PlatformRepository {
       .run();
   }
 
+  async hasBrandWebEvents(blogId: number): Promise<boolean> {
+    await this.ensureReady();
+    const row = await this.db
+      .prepare('SELECT 1 AS hit FROM web_events WHERE blog_id = ? LIMIT 1')
+      .bind(blogId)
+      .first<{ hit: number }>();
+    return Boolean(row?.hit);
+  }
+
   async listWebEventsSince(blogId: number, sinceIso: string, limit = 500): Promise<WebEventRow[]> {
     await this.ensureReady();
     const res = await this.db
@@ -650,6 +808,19 @@ export class D1PlatformRepository implements PlatformRepository {
         `SELECT * FROM web_events WHERE blog_id = ? AND created_at >= ? ORDER BY created_at DESC LIMIT ?`
       )
       .bind(blogId, sinceIso, limit)
+      .all<Record<string, unknown>>();
+    return res.results.map(mapWebEventRow);
+  }
+
+  async listRecentBrandEvents(blogIds: number[], limit = 15): Promise<WebEventRow[]> {
+    await this.ensureReady();
+    if (blogIds.length === 0) return [];
+    const placeholders = blogIds.map(() => '?').join(', ');
+    const res = await this.db
+      .prepare(
+        `SELECT * FROM web_events WHERE blog_id IN (${placeholders}) ORDER BY created_at DESC LIMIT ?`
+      )
+      .bind(...blogIds, limit)
       .all<Record<string, unknown>>();
     return res.results.map(mapWebEventRow);
   }
@@ -871,17 +1042,132 @@ export class D1PlatformRepository implements PlatformRepository {
     return res.results.map(mapPaymentRow);
   }
 
-  async getGlobalMeta(): Promise<PlatformGlobalMeta> {
+  async claimPaymentOrderFulfillment(
+    orderId: string,
+    staleSeconds = 60
+  ): Promise<'claimed' | 'already_paid' | 'in_progress' | 'not_found'> {
+    await this.ensureReady();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const staleIso = new Date(nowMs - staleSeconds * 1000).toISOString();
+    const claimToken = randomToken('clm', 10);
+
+    const results = await this.db.batch([
+      this.db
+        .prepare('DELETE FROM billing_fulfillment_locks WHERE order_id = ? AND claimed_at <= ?')
+        .bind(orderId, staleIso),
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO billing_fulfillment_locks (order_id, claim_token, claimed_at)
+           SELECT order_id, ?, ?
+           FROM payment_orders
+           WHERE order_id = ? AND status != 'PAID'`
+        )
+        .bind(claimToken, nowIso, orderId),
+      this.db.prepare('SELECT status FROM payment_orders WHERE order_id = ?').bind(orderId),
+      this.db
+        .prepare('SELECT claim_token FROM billing_fulfillment_locks WHERE order_id = ?')
+        .bind(orderId)
+    ]);
+
+    const orderRes = results[2] as { results?: Array<{ status?: string }> } | undefined;
+    const lockRes = results[3] as { results?: Array<{ claim_token?: string }> } | undefined;
+    const orderRow = orderRes?.results?.[0];
+    if (!orderRow) return 'not_found';
+    if (String(orderRow.status) === 'PAID') return 'already_paid';
+    if (String(lockRes?.results?.[0]?.claim_token || '') === claimToken) return 'claimed';
+    return 'in_progress';
+  }
+
+  async completePaymentOrderFulfillment(orderId: string, paidAt: string): Promise<void> {
+    await this.ensureReady();
+    await this.db.batch([
+      this.db
+        .prepare("UPDATE payment_orders SET status = 'PAID', paid_at = ? WHERE order_id = ?")
+        .bind(paidAt, orderId),
+      this.db.prepare('DELETE FROM billing_fulfillment_locks WHERE order_id = ?').bind(orderId)
+    ]);
+  }
+
+  async releasePaymentOrderFulfillment(orderId: string): Promise<void> {
+    await this.ensureReady();
+    await this.db.prepare('DELETE FROM billing_fulfillment_locks WHERE order_id = ?').bind(orderId).run();
+  }
+
+  async reserveCouponRedemption(params: {
+    code: string;
+    orderId: string;
+    userId: number;
+    maxRedemptions: number;
+  }): Promise<{ reserved: boolean; count: number }> {
+    await this.ensureReady();
+    const normalized = params.code.trim().toUpperCase();
+    const nowIso = new Date().toISOString();
+    const results = await this.db.batch([
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO coupon_redemptions (order_id, coupon_code, user_id, created_at)
+           SELECT ?, ?, ?, ?
+           WHERE (SELECT COUNT(*) FROM coupon_redemptions WHERE coupon_code = ?) < ?`
+        )
+        .bind(params.orderId, normalized, params.userId, nowIso, normalized, params.maxRedemptions),
+      this.db
+        .prepare('SELECT order_id FROM coupon_redemptions WHERE order_id = ?')
+        .bind(params.orderId),
+      this.db
+        .prepare('SELECT COUNT(*) AS cnt FROM coupon_redemptions WHERE coupon_code = ?')
+        .bind(normalized)
+    ]);
+    const ownRes = results[1] as { results?: Array<{ order_id?: string }> } | undefined;
+    const cntRes = results[2] as { results?: Array<{ cnt?: number }> } | undefined;
+    return {
+      reserved: Boolean(ownRes?.results?.[0]?.order_id),
+      count: Number(cntRes?.results?.[0]?.cnt ?? 0)
+    };
+  }
+
+  async releaseCouponRedemption(orderId: string): Promise<void> {
+    await this.ensureReady();
+    await this.db.prepare('DELETE FROM coupon_redemptions WHERE order_id = ?').bind(orderId).run();
+  }
+
+  async countCouponRedemptions(code: string): Promise<number> {
     await this.ensureReady();
     const row = await this.db
-      .prepare("SELECT value_json FROM platform_meta WHERE key = 'global'")
-      .first<{ value_json: string }>();
+      .prepare('SELECT COUNT(*) AS cnt FROM coupon_redemptions WHERE coupon_code = ?')
+      .bind(code.trim().toUpperCase())
+      .first<{ cnt: number }>();
+    return Number(row?.cnt ?? 0);
+  }
+
+  async getGlobalMeta(): Promise<PlatformGlobalMeta> {
+    await this.ensureReady();
+    const today = new Date().toISOString().slice(0, 10);
+    const [row, counterRow] = await Promise.all([
+      this.db
+        .prepare("SELECT value_json FROM platform_meta WHERE key = 'global'")
+        .first<{ value_json: string }>(),
+      this.db
+        .prepare('SELECT count FROM daily_api_counters WHERE day = ?')
+        .bind(today)
+        .first<{ count: number }>()
+    ]);
+    let meta: PlatformGlobalMeta;
     if (!row?.value_json) {
-      const defaults = defaultGlobalMeta();
-      await this.saveGlobalMeta(defaults);
-      return defaults;
+      meta = defaultGlobalMeta();
+      await this.saveGlobalMeta(meta);
+    } else {
+      meta = { ...defaultGlobalMeta(), ...JSON.parse(row.value_json) };
     }
-    return { ...defaultGlobalMeta(), ...JSON.parse(row.value_json) };
+    const prevDate = meta.apiCallsDate;
+    meta.apiCallsDate = today;
+    meta.apiCallsToday =
+      counterRow !== null && counterRow !== undefined
+        ? Number(counterRow.count)
+        : prevDate === today
+          ? Number(meta.apiCallsToday || 0)
+          : 0;
+    return meta;
   }
 
   async saveGlobalMeta(meta: PlatformGlobalMeta): Promise<void> {
@@ -893,16 +1179,18 @@ export class D1PlatformRepository implements PlatformRepository {
   }
 
   async incrementApiCallCounter(): Promise<number> {
-    const meta = await this.getGlobalMeta();
+    await this.ensureReady();
     const today = new Date().toISOString().slice(0, 10);
-    if (meta.apiCallsDate !== today) {
-      meta.apiCallsDate = today;
-      meta.apiCallsToday = 1;
-    } else {
-      meta.apiCallsToday += 1;
-    }
-    await this.saveGlobalMeta(meta);
-    return meta.apiCallsToday;
+    const row = await this.db
+      .prepare(
+        `INSERT INTO daily_api_counters (day, count)
+         VALUES (?, 1)
+         ON CONFLICT(day) DO UPDATE SET count = daily_api_counters.count + 1
+         RETURNING count`
+      )
+      .bind(today)
+      .first<{ count: number }>();
+    return Number(row?.count ?? 1);
   }
 
   async checkRateLimit(

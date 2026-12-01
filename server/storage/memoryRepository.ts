@@ -1,20 +1,21 @@
 import { randomToken } from '../security/crypto.js';
-import type {
-  BrandIndexRow,
-  InvitationRow,
-  MediaAssetRow,
-  NetworkKey,
-  OAuthCredentialRow,
-  OAuthStateRow,
-  PasswordResetRow,
-  PaymentOrderRow,
-  PlatformGlobalMeta,
-  PlatformRepository,
-  PruneSummary,
-  RateLimitResult,
-  SessionRow,
-  UserAccountRow,
-  WebEventRow
+import {
+  WorkspaceConflictError,
+  type BrandIndexRow,
+  type InvitationRow,
+  type MediaAssetRow,
+  type NetworkKey,
+  type OAuthCredentialRow,
+  type OAuthStateRow,
+  type PasswordResetRow,
+  type PaymentOrderRow,
+  type PlatformGlobalMeta,
+  type PlatformRepository,
+  type PruneSummary,
+  type RateLimitResult,
+  type SessionRow,
+  type UserAccountRow,
+  type WebEventRow
 } from '../types.js';
 
 export interface PlatformSnapshot {
@@ -30,6 +31,9 @@ export interface PlatformSnapshot {
   oauthCredentials: OAuthCredentialRow[];
   mediaAssets: MediaAssetRow[];
   paymentOrders: PaymentOrderRow[];
+  couponRedemptions?: Array<{ orderId: string; couponCode: string; userId: number; createdAt: string }>;
+  billingFulfillmentLocks?: Array<{ orderId: string; claimToken: string; claimedAt: string }>;
+  dailyApiCounters?: Record<string, number>;
   globalMeta: PlatformGlobalMeta;
 }
 
@@ -47,6 +51,9 @@ export function createEmptySnapshot(): PlatformSnapshot {
     oauthCredentials: [],
     mediaAssets: [],
     paymentOrders: [],
+    couponRedemptions: [],
+    billingFulfillmentLocks: [],
+    dailyApiCounters: {},
     globalMeta: {
       coupons: [
         {
@@ -112,31 +119,37 @@ export class MemoryPlatformRepository implements PlatformRepository {
     }));
   }
 
+  private cloneUser(hit: UserAccountRow): UserAccountRow {
+    const copy = JSON.parse(JSON.stringify(hit)) as UserAccountRow;
+    copy.version = typeof copy.version === 'number' && Number.isFinite(copy.version) ? copy.version : 0;
+    return copy;
+  }
+
   async getUserById(userId: number): Promise<UserAccountRow | null> {
     await this.ensureReady();
     const hit = this.data.users.find((u) => u.userId === userId);
-    return hit ? JSON.parse(JSON.stringify(hit)) : null;
+    return hit ? this.cloneUser(hit) : null;
   }
 
   async getUserByEmail(email: string): Promise<UserAccountRow | null> {
     await this.ensureReady();
     const target = email.trim().toLowerCase();
     const hit = this.data.users.find((u) => u.email.toLowerCase() === target);
-    return hit ? JSON.parse(JSON.stringify(hit)) : null;
+    return hit ? this.cloneUser(hit) : null;
   }
 
   async getUserByApiToken(apiToken: string): Promise<UserAccountRow | null> {
     await this.ensureReady();
     const target = apiToken.trim();
     const hit = this.data.users.find((u) => u.apiToken === target);
-    return hit ? JSON.parse(JSON.stringify(hit)) : null;
+    return hit ? this.cloneUser(hit) : null;
   }
 
   async getUserByVerificationToken(token: string): Promise<UserAccountRow | null> {
     await this.ensureReady();
     const target = token.trim();
     const hit = this.data.users.find((u) => u.verificationToken === target);
-    return hit ? JSON.parse(JSON.stringify(hit)) : null;
+    return hit ? this.cloneUser(hit) : null;
   }
 
   async allocateIds(): Promise<{ userId: number; blogId: number }> {
@@ -157,10 +170,27 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async saveUser(user: UserAccountRow): Promise<void> {
     await this.ensureReady();
+    const pos = this.data.users.findIndex((u) => u.userId === user.userId);
+    const expectedVersion =
+      typeof user.version === 'number' && Number.isFinite(user.version) ? user.version : 0;
+    if (pos >= 0) {
+      const currentVersion =
+        typeof this.data.users[pos].version === 'number' && Number.isFinite(this.data.users[pos].version)
+          ? this.data.users[pos].version!
+          : 0;
+      if (expectedVersion !== currentVersion) {
+        throw new WorkspaceConflictError(user.userId);
+      }
+    } else if (expectedVersion !== 0) {
+      throw new WorkspaceConflictError(user.userId);
+    }
+
+    const nextVersion = expectedVersion + 1;
     const now = new Date().toISOString();
     const copy: UserAccountRow = JSON.parse(JSON.stringify(user));
     copy.email = copy.email.trim().toLowerCase();
     copy.updatedAt = now;
+    copy.version = nextVersion;
     copy.workspace.user.email = copy.email;
     copy.workspace.user.name = copy.name;
     copy.workspace.user.plan = copy.plan;
@@ -209,10 +239,11 @@ export class MemoryPlatformRepository implements PlatformRepository {
       }
     }
 
-    const pos = this.data.users.findIndex((u) => u.userId === copy.userId);
     if (pos >= 0) this.data.users[pos] = copy;
     else this.data.users.push(copy);
 
+    user.version = nextVersion;
+    user.updatedAt = now;
     await this.flush();
   }
 
@@ -324,11 +355,23 @@ export class MemoryPlatformRepository implements PlatformRepository {
     await this.flush();
   }
 
+  async hasBrandWebEvents(blogId: number): Promise<boolean> {
+    await this.ensureReady();
+    return this.data.webEvents.some((e) => e.blogId === blogId);
+  }
+
   async listWebEventsSince(blogId: number, sinceIso: string, limit = 500): Promise<WebEventRow[]> {
     await this.ensureReady();
     return this.data.webEvents
       .filter((e) => e.blogId === blogId && e.createdAt >= sinceIso)
       .slice(0, limit);
+  }
+
+  async listRecentBrandEvents(blogIds: number[], limit = 15): Promise<WebEventRow[]> {
+    await this.ensureReady();
+    if (blogIds.length === 0) return [];
+    const allowed = new Set(blogIds);
+    return this.data.webEvents.filter((e) => allowed.has(e.blogId)).slice(0, limit);
   }
 
   async countUniqueVisitorsSince(blogId: number, sinceIso: string): Promise<number> {
@@ -430,9 +473,114 @@ export class MemoryPlatformRepository implements PlatformRepository {
     return this.data.paymentOrders.filter((p) => p.userId === userId).slice(0, 50);
   }
 
+  async claimPaymentOrderFulfillment(
+    orderId: string,
+    staleSeconds = 60
+  ): Promise<'claimed' | 'already_paid' | 'in_progress' | 'not_found'> {
+    await this.ensureReady();
+    const order = this.data.paymentOrders.find((p) => p.orderId === orderId);
+    if (!order) return 'not_found';
+    if (order.status === 'PAID') return 'already_paid';
+
+    if (!this.data.billingFulfillmentLocks) this.data.billingFulfillmentLocks = [];
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const staleIso = new Date(nowMs - staleSeconds * 1000).toISOString();
+    this.data.billingFulfillmentLocks = this.data.billingFulfillmentLocks.filter(
+      (l) => !(l.orderId === orderId && l.claimedAt <= staleIso)
+    );
+
+    if (this.data.billingFulfillmentLocks.some((l) => l.orderId === orderId)) {
+      return 'in_progress';
+    }
+    this.data.billingFulfillmentLocks.push({
+      orderId,
+      claimToken: randomToken('clm', 10),
+      claimedAt: nowIso
+    });
+    await this.flush();
+    return 'claimed';
+  }
+
+  async completePaymentOrderFulfillment(orderId: string, paidAt: string): Promise<void> {
+    await this.ensureReady();
+    const order = this.data.paymentOrders.find((p) => p.orderId === orderId);
+    if (order) {
+      order.status = 'PAID';
+      order.paidAt = paidAt;
+    }
+    if (this.data.billingFulfillmentLocks) {
+      this.data.billingFulfillmentLocks = this.data.billingFulfillmentLocks.filter(
+        (l) => l.orderId !== orderId
+      );
+    }
+    await this.flush();
+  }
+
+  async releasePaymentOrderFulfillment(orderId: string): Promise<void> {
+    await this.ensureReady();
+    if (this.data.billingFulfillmentLocks) {
+      this.data.billingFulfillmentLocks = this.data.billingFulfillmentLocks.filter(
+        (l) => l.orderId !== orderId
+      );
+      await this.flush();
+    }
+  }
+
+  async reserveCouponRedemption(params: {
+    code: string;
+    orderId: string;
+    userId: number;
+    maxRedemptions: number;
+  }): Promise<{ reserved: boolean; count: number }> {
+    await this.ensureReady();
+    if (!this.data.couponRedemptions) this.data.couponRedemptions = [];
+    const normalized = params.code.trim().toUpperCase();
+    const existingForOrder = this.data.couponRedemptions.find((r) => r.orderId === params.orderId);
+    const currentCount = this.data.couponRedemptions.filter((r) => r.couponCode === normalized).length;
+    if (existingForOrder) {
+      return { reserved: true, count: currentCount };
+    }
+    if (currentCount >= params.maxRedemptions) {
+      return { reserved: false, count: currentCount };
+    }
+    this.data.couponRedemptions.push({
+      orderId: params.orderId,
+      couponCode: normalized,
+      userId: params.userId,
+      createdAt: new Date().toISOString()
+    });
+    await this.flush();
+    return { reserved: true, count: currentCount + 1 };
+  }
+
+  async releaseCouponRedemption(orderId: string): Promise<void> {
+    await this.ensureReady();
+    if (this.data.couponRedemptions) {
+      this.data.couponRedemptions = this.data.couponRedemptions.filter((r) => r.orderId !== orderId);
+      await this.flush();
+    }
+  }
+
+  async countCouponRedemptions(code: string): Promise<number> {
+    await this.ensureReady();
+    const normalized = code.trim().toUpperCase();
+    return (this.data.couponRedemptions ?? []).filter((r) => r.couponCode === normalized).length;
+  }
+
   async getGlobalMeta(): Promise<PlatformGlobalMeta> {
     await this.ensureReady();
-    return JSON.parse(JSON.stringify(this.data.globalMeta));
+    const copy = JSON.parse(JSON.stringify(this.data.globalMeta)) as PlatformGlobalMeta;
+    const today = new Date().toISOString().slice(0, 10);
+    const counter = this.data.dailyApiCounters?.[today];
+    if (typeof counter === 'number') {
+      copy.apiCallsDate = today;
+      copy.apiCallsToday = counter;
+    } else if (copy.apiCallsDate !== today) {
+      copy.apiCallsDate = today;
+      copy.apiCallsToday = 0;
+    }
+    return copy;
   }
 
   async saveGlobalMeta(meta: PlatformGlobalMeta): Promise<void> {
@@ -444,14 +592,11 @@ export class MemoryPlatformRepository implements PlatformRepository {
   async incrementApiCallCounter(): Promise<number> {
     await this.ensureReady();
     const today = new Date().toISOString().slice(0, 10);
-    if (this.data.globalMeta.apiCallsDate !== today) {
-      this.data.globalMeta.apiCallsDate = today;
-      this.data.globalMeta.apiCallsToday = 1;
-    } else {
-      this.data.globalMeta.apiCallsToday += 1;
-    }
+    if (!this.data.dailyApiCounters) this.data.dailyApiCounters = {};
+    const next = (this.data.dailyApiCounters[today] ?? 0) + 1;
+    this.data.dailyApiCounters[today] = next;
     await this.flush();
-    return this.data.globalMeta.apiCallsToday;
+    return next;
   }
 
   async checkRateLimit(

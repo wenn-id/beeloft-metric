@@ -31,13 +31,15 @@ import {
   verifyLiveWebsiteTracker
 } from '../services/oauthAndSocial.js';
 import { buildMetricsCsv, buildReportPdfBytes } from '../services/reportExport.js';
+import { zonedLocalToUtcIso } from '../services/timezone.js';
 import {
   buildEmbedTrackerScript,
-  recordBrandWebHit,
+  recordBrandWebEvent,
   resolveCountryName,
   sanitizeTelemetryPath,
   sanitizeTelemetryReferrer
 } from '../services/trackerScript.js';
+import { runAtomicUserMutation } from '../storage/concurrency.js';
 import {
   applyAdminEntitlements,
   createBrandRecord,
@@ -153,16 +155,9 @@ export function registerProductionCoreRoutes(
     const eventType =
       rawType === 'session' || rawType === 'event' || rawType === 'telemetry' ? rawType : 'pageview';
 
-    if (!brand.connections.web.connected) {
-      brand.connections.web.connected = true;
-      brand.connections.web.accountId = trackingKey;
-      brand.connections.web.accountHandle = brand.websiteDomain || 'Live tracker connected';
-    }
-
-    const recorded = await recordBrandWebHit({
+    const recorded = await recordBrandWebEvent({
       repo,
-      workspace: owner.workspace,
-      brand,
+      blogId: brand.blogId,
       visitorId,
       sessionId,
       eventType,
@@ -174,7 +169,6 @@ export function registerProductionCoreRoutes(
       countryCode: req.countryCode || req.headers?.['cf-ipcountry'] || null
     });
 
-    await repo.saveUser(owner);
     return { ok: true, eventId: recorded.id };
   });
 
@@ -188,44 +182,23 @@ export function registerProductionCoreRoutes(
     const uidTag = authUser?.userId ?? 0;
     const bmCookie = `BM1$t${nowTs}$u${uidTag}$p1$v${visitorId}$l${nowTs}`;
     const country = resolveCountryName(req.countryCode || req.headers?.['cf-ipcountry']);
-    const nowIso = new Date().toISOString();
     const safePath = sanitizeTelemetryPath(body.path);
     const safeReferrer = sanitizeTelemetryReferrer(body.referral ?? body.referrer);
 
     const activeBrand = authUser?.workspace.brands.find((b) => !b.deleted);
-    if (authUser && activeBrand) {
-      await recordBrandWebHit({
-        repo,
-        workspace: authUser.workspace,
-        brand: activeBrand,
-        visitorId,
-        sessionId,
-        eventType: 'session',
-        eventName: 'session_init',
-        path: safePath,
-        utmSource: typeof body.utmSource === 'string' ? body.utmSource.slice(0, 80) : 'direct',
-        utmMedium: typeof body.utmMedium === 'string' ? body.utmMedium.slice(0, 80) : 'none',
-        referrer: safeReferrer,
-        countryCode: country.code
-      });
-      await repo.saveUser(authUser);
-    } else {
-      await repo.insertWebEvent({
-        id: randomToken('wev', 8),
-        blogId: 0,
-        visitorId,
-        sessionId,
-        eventType: 'session',
-        path: safePath,
-        eventName: 'session_init',
-        utmSource: typeof body.utmSource === 'string' ? body.utmSource.slice(0, 80) : 'direct',
-        utmMedium: typeof body.utmMedium === 'string' ? body.utmMedium.slice(0, 80) : 'none',
-        referrer: safeReferrer,
-        countryCode: country.code,
-        countryName: country.name,
-        createdAt: nowIso
-      });
-    }
+    await recordBrandWebEvent({
+      repo,
+      blogId: activeBrand?.blogId ?? 0,
+      visitorId,
+      sessionId,
+      eventType: 'session',
+      eventName: 'session_init',
+      path: safePath,
+      utmSource: typeof body.utmSource === 'string' ? body.utmSource.slice(0, 80) : 'direct',
+      utmMedium: typeof body.utmMedium === 'string' ? body.utmMedium.slice(0, 80) : 'none',
+      referrer: safeReferrer,
+      countryCode: country.code
+    });
 
     reply.setCookie('_bm', bmCookie, {
       path: '/',
@@ -257,42 +230,20 @@ export function registerProductionCoreRoutes(
     const safePath = sanitizeTelemetryPath(body.path);
     const safeReferrer = sanitizeTelemetryReferrer(body.referral ?? body.referrer);
 
-    if (authUser && activeBrand) {
-      const ev = await recordBrandWebHit({
-        repo,
-        workspace: authUser.workspace,
-        brand: activeBrand,
-        visitorId,
-        sessionId,
-        eventType: 'event',
-        eventName: typeof body.eventName === 'string' ? body.eventName.slice(0, 80) : 'route_view',
-        path: safePath,
-        utmSource: typeof body.utmSource === 'string' ? body.utmSource.slice(0, 80) : null,
-        utmMedium: typeof body.utmMedium === 'string' ? body.utmMedium.slice(0, 80) : null,
-        referrer: safeReferrer,
-        countryCode: country.code
-      });
-      await repo.saveUser(authUser);
-      return { ok: true, id: ev.id };
-    }
-
-    const id = randomToken('wev', 8);
-    await repo.insertWebEvent({
-      id,
-      blogId: 0,
+    const ev = await recordBrandWebEvent({
+      repo,
+      blogId: activeBrand?.blogId ?? 0,
       visitorId,
       sessionId,
       eventType: 'event',
-      path: safePath,
       eventName: typeof body.eventName === 'string' ? body.eventName.slice(0, 80) : 'route_view',
+      path: safePath,
       utmSource: typeof body.utmSource === 'string' ? body.utmSource.slice(0, 80) : null,
       utmMedium: typeof body.utmMedium === 'string' ? body.utmMedium.slice(0, 80) : null,
       referrer: safeReferrer,
-      countryCode: country.code,
-      countryName: country.name,
-      createdAt: new Date().toISOString()
+      countryCode: country.code
     });
-    return { ok: true, id };
+    return { ok: true, id: ev.id };
   });
 
   app.post('/p', async (req) => {
@@ -358,7 +309,37 @@ export function registerProductionCoreRoutes(
   app.get('/api/v2/attribution/recent', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
-    return { data: user.workspace.attributionEvents.slice(0, 15) };
+    const ownedBlogIds = user.workspace.brands.filter((b) => !b.deleted).map((b) => b.blogId);
+    const liveRows = await repo.listRecentBrandEvents(ownedBlogIds, 15);
+    const seen = new Set<string>();
+    const combined = liveRows.map((r) => {
+      seen.add(r.id);
+      return {
+        id: r.id,
+        visitorId: r.visitorId,
+        sessionId: r.sessionId,
+        type:
+          r.eventType === 'session'
+            ? ('session' as const)
+            : r.eventType === 'telemetry'
+              ? ('telemetry' as const)
+              : ('event' as const),
+        path: r.path,
+        eventName: r.eventName,
+        utmSource: r.utmSource,
+        utmMedium: r.utmMedium,
+        referral: r.referrer,
+        timestamp: r.createdAt
+      };
+    });
+    if (combined.length < 15) {
+      for (const legacy of user.workspace.attributionEvents) {
+        if (seen.has(legacy.id)) continue;
+        combined.push(legacy);
+        if (combined.length >= 15) break;
+      }
+    }
+    return { data: combined.slice(0, 15) };
   });
 
   // ==========================================
@@ -765,7 +746,7 @@ export function registerProductionCoreRoutes(
   });
 
   app.post('/api/v2/auth/accept-invite', async (req, reply) => {
-    const body = (req.body ?? {}) as { token?: string; password?: string };
+    const body = (req.body ?? {}) as { token?: string; password?: string; totpCode?: string };
     if (!body.token?.trim() || !body.password || body.password.length < 6) {
       reply.code(400);
       return { error: 'Invitation token and password (min 6 characters) are required.' };
@@ -795,16 +776,30 @@ export function registerProductionCoreRoutes(
             'An account already exists for this email. Enter your existing account password to accept this invitation.'
         };
       }
+      if (collaborator.totpEnabled && collaborator.totpSecret) {
+        if (!body.totpCode?.trim()) {
+          return {
+            ok: false,
+            requiresTwoFactor: true,
+            message: 'Two-factor authentication code required for your existing account.'
+          };
+        }
+        const totpOk = await verifyTotpCode(collaborator.totpSecret, body.totpCode.trim());
+        if (!totpOk) {
+          reply.code(401);
+          return { error: 'Invalid 6-digit TOTP verification code.' };
+        }
+      }
     }
 
-    const owner = await repo.getUserById(inv.ownerUserId);
-    if (owner) {
+    await runAtomicUserMutation(repo, inv.ownerUserId, (owner) => {
       const member = owner.workspace.teamMembers.find(
         (m) => m.email.toLowerCase() === inv.email.toLowerCase()
       );
-      if (member) member.status = 'ACTIVE';
-      await repo.saveUser(owner);
-    }
+      if (!member) return { save: false, value: null };
+      member.status = 'ACTIVE';
+      return { save: true, value: true };
+    });
     await repo.markInvitationAccepted(inv.token);
 
     if (!collaborator) {
@@ -1022,18 +1017,27 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { blogId } = req.params as { blogId: string };
-    const brand = findBrand(user.workspace, blogId);
-    if (!brand) {
+    const body = (req.body ?? {}) as { name?: string; timezone?: string; currency?: string; websiteDomain?: string };
+
+    const updated = await runAtomicUserMutation(
+      repo,
+      user.userId,
+      (fresh) => {
+        const brand = findBrand(fresh.workspace, blogId);
+        if (!brand) return { save: false, value: null };
+        if (typeof body.name === 'string' && body.name.trim()) brand.name = body.name.trim();
+        if (typeof body.timezone === 'string' && body.timezone.trim()) brand.timezone = body.timezone.trim();
+        if (typeof body.currency === 'string' && body.currency.trim()) brand.currency = body.currency.trim();
+        if (typeof body.websiteDomain === 'string') brand.websiteDomain = body.websiteDomain.trim();
+        return { save: true, value: brand };
+      },
+      { initialUser: user }
+    );
+    if (!updated?.value) {
       reply.code(404);
       return { error: 'Brand not found.' };
     }
-    const body = (req.body ?? {}) as { name?: string; timezone?: string; currency?: string; websiteDomain?: string };
-    if (typeof body.name === 'string' && body.name.trim()) brand.name = body.name.trim();
-    if (typeof body.timezone === 'string' && body.timezone.trim()) brand.timezone = body.timezone.trim();
-    if (typeof body.currency === 'string' && body.currency.trim()) brand.currency = body.currency.trim();
-    if (typeof body.websiteDomain === 'string') brand.websiteDomain = body.websiteDomain.trim();
-    await repo.saveUser(user);
-    return { data: brand };
+    return { data: updated.value };
   });
 
   app.post('/api/v2/brands/:blogId/sync', async (req, reply) => {
@@ -1104,13 +1108,23 @@ export function registerProductionCoreRoutes(
       reply.code(404);
       return { error: 'Brand not found.' };
     }
+    const hasLiveWebEvents = !brand.connections.web?.connected
+      ? await repo.hasBrandWebEvents(brand.blogId)
+      : false;
     const enriched = await Promise.all(
       Object.values(brand.connections).map(async (conn) => {
+        if (conn.network === 'web' && (conn.connected || hasLiveWebEvents)) {
+          return {
+            ...conn,
+            connected: true,
+            verified: true,
+            authMode: 'tracker' as const,
+            accountId: conn.accountId || brand.trackingKey || `web-${brand.blogId}`,
+            accountHandle: conn.accountHandle || brand.websiteDomain || 'Live tracker connected'
+          };
+        }
         if (!conn.connected) {
           return { ...conn, verified: false, authMode: undefined };
-        }
-        if (conn.network === 'web') {
-          return { ...conn, verified: true, authMode: 'tracker' as const };
         }
         const cred = await repo.getOAuthCredential(brand.blogId, conn.network);
         const hasCred = Boolean(cred?.accessToken);
@@ -1237,7 +1251,11 @@ export function registerProductionCoreRoutes(
 
     const days = Math.min(30, Math.max(7, Number(q.days) || 30));
     const network = q.network || 'brandSummary';
-    const connectedNetworks = Object.values(brand.connections).filter((c) => c.connected);
+    const hasLiveWeb =
+      Boolean(brand.connections.web?.connected) || (await repo.hasBrandWebEvents(brand.blogId));
+    const connectedNetworks = Object.values(brand.connections).filter(
+      (c) => c.connected || (c.network === 'web' && hasLiveWeb)
+    );
 
     // Reconcile live Website & Blog daily telemetry directly from real web_events in D1
     const buildLiveWebSeries = async (): Promise<DailyMetricPoint[]> => {
@@ -1308,7 +1326,7 @@ export function registerProductionCoreRoutes(
       }
 
       const brandSeriesMap = user.workspace.metricsSeries[String(brand.blogId)] ?? {};
-      const liveWebSeries = brand.connections.web?.connected ? await buildLiveWebSeries() : [];
+      const liveWebSeries = hasLiveWeb ? await buildLiveWebSeries() : [];
       const allDates = new Map<string, DailyMetricPoint>();
 
       // Ensure continuous date window for clean chart rendering with real 0s where no events arrived
@@ -1398,7 +1416,8 @@ export function registerProductionCoreRoutes(
     }
 
     const targetConn = brand.connections[network as NetworkKey];
-    if (!targetConn || !targetConn.connected) {
+    const targetConnected = Boolean(targetConn?.connected || (network === 'web' && hasLiveWeb));
+    if (!targetConn || !targetConnected) {
       return {
         data: {
           connected: false,
@@ -1776,7 +1795,12 @@ export function registerProductionCoreRoutes(
     const blogId = resolveTargetBlogId(user.workspace, q.blogId);
     const posts = user.workspace.plannerPosts
       .filter((p) => p.blogId === blogId)
-      .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt));
+      .sort((a, b) => {
+        const msA = Date.parse(a.scheduledAt);
+        const msB = Date.parse(b.scheduledAt);
+        if (Number.isFinite(msA) && Number.isFinite(msB)) return msA - msB;
+        return a.scheduledAt.localeCompare(b.scheduledAt);
+      });
     return { data: posts };
   });
 
@@ -1789,35 +1813,61 @@ export function registerProductionCoreRoutes(
       return { error: 'Post copy, schedule date/time, and at least one network are required.' };
     }
 
-    const quota = PLAN_QUOTAS[user.plan];
-    if (user.role !== 'ADMIN' && quota.monthlyScheduledPostLimit !== null) {
-      const currentMonth = new Date().toISOString().slice(0, 7);
-      const monthlyCount = user.workspace.plannerPosts.filter((p) =>
-        p.scheduledAt.startsWith(currentMonth)
-      ).length;
-      if (monthlyCount >= quota.monthlyScheduledPostLimit) {
-        reply.code(403);
-        return {
-          error: `Monthly post limit (${quota.monthlyScheduledPostLimit}) reached on ${quota.label} plan. Upgrade to schedule more posts.`
-        };
-      }
+    const brand = findBrand(user.workspace, body.blogId);
+    const normalizedScheduledAt = zonedLocalToUtcIso(body.scheduledAt, brand?.timezone || 'UTC');
+    if (!normalizedScheduledAt) {
+      reply.code(400);
+      return { error: 'Invalid schedule date/time format.' };
     }
 
-    const blogId = resolveTargetBlogId(user.workspace, body.blogId);
-    const post: PlannerPost = {
-      id: randomToken('pln', 4),
-      blogId,
-      scheduledAt: body.scheduledAt,
-      text: body.text.trim(),
-      firstComment: body.firstComment?.trim() || '',
-      media: Array.isArray(body.media) ? body.media : [],
-      networks: body.networks,
-      status: body.status || 'SCHEDULED',
-      notes: body.notes?.trim() || ''
-    };
-    user.workspace.plannerPosts.push(post);
-    await repo.saveUser(user);
-    return { data: post };
+    const result = await runAtomicUserMutation(
+      repo,
+      user.userId,
+      (fresh) => {
+        const quota = PLAN_QUOTAS[fresh.plan];
+        if (fresh.role !== 'ADMIN' && quota.monthlyScheduledPostLimit !== null) {
+          const currentMonth = new Date().toISOString().slice(0, 7);
+          const monthlyCount = fresh.workspace.plannerPosts.filter((p) =>
+            p.scheduledAt.startsWith(currentMonth)
+          ).length;
+          if (monthlyCount >= quota.monthlyScheduledPostLimit) {
+            return {
+              save: false,
+              value: {
+                status: 403 as const,
+                error: `Monthly post limit (${quota.monthlyScheduledPostLimit}) reached on ${quota.label} plan. Upgrade to schedule more posts.`
+              }
+            };
+          }
+        }
+
+        const blogId = resolveTargetBlogId(fresh.workspace, body.blogId);
+        const post: PlannerPost = {
+          id: randomToken('pln', 4),
+          blogId,
+          scheduledAt: normalizedScheduledAt,
+          text: body.text!.trim(),
+          firstComment: body.firstComment?.trim() || '',
+          media: Array.isArray(body.media) ? body.media : [],
+          networks: body.networks!,
+          status: body.status || 'SCHEDULED',
+          notes: body.notes?.trim() || ''
+        };
+        fresh.workspace.plannerPosts.push(post);
+        return { save: true, value: { status: 200 as const, post } };
+      },
+      { initialUser: user }
+    );
+
+    if (!result) {
+      reply.code(404);
+      return { error: 'Account not found.' };
+    }
+    if (result.value.status === 403) {
+      reply.code(403);
+      return { error: result.value.error };
+    }
+    return { data: result.value.post };
   });
 
   app.patch('/api/v2/planner/posts/:id', async (req, reply) => {
@@ -1825,44 +1875,94 @@ export function registerProductionCoreRoutes(
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as Partial<PlannerPost>;
-    const post = user.workspace.plannerPosts.find((p) => p.id === id);
-    if (!post) {
+    const existingPost = user.workspace.plannerPosts.find((p) => p.id === id);
+    if (!existingPost) {
       reply.code(404);
       return { error: 'Scheduled post not found.' };
     }
-    if (typeof body.text === 'string') post.text = body.text.trim();
-    if (typeof body.scheduledAt === 'string') post.scheduledAt = body.scheduledAt;
-    if (typeof body.firstComment === 'string') post.firstComment = body.firstComment;
-    if (Array.isArray(body.networks) && body.networks.length) post.networks = body.networks;
-    if (Array.isArray(body.media)) post.media = body.media;
 
-    if (body.status === 'PUBLISHED' && post.status !== 'PUBLISHED') {
+    let normalizedScheduledAt: string | undefined;
+    if (typeof body.scheduledAt === 'string') {
+      const targetBrand = user.workspace.brands.find((b) => b.blogId === existingPost.blogId);
+      const parsed = zonedLocalToUtcIso(body.scheduledAt, targetBrand?.timezone || 'UTC');
+      if (!parsed) {
+        reply.code(400);
+        return { error: 'Invalid schedule date/time format.' };
+      }
+      normalizedScheduledAt = parsed;
+    }
+
+    let publishedNow = false;
+    let publishStatus: PlannerPost['status'] | undefined;
+    let publishNotes: string | undefined;
+    if (body.status === 'PUBLISHED' && existingPost.status !== 'PUBLISHED') {
+      const draftPost: PlannerPost = {
+        ...existingPost,
+        text: typeof body.text === 'string' ? body.text.trim() : existingPost.text,
+        scheduledAt: normalizedScheduledAt ?? existingPost.scheduledAt,
+        firstComment: typeof body.firstComment === 'string' ? body.firstComment : existingPost.firstComment,
+        networks: Array.isArray(body.networks) && body.networks.length ? body.networks : existingPost.networks,
+        media: Array.isArray(body.media) ? body.media : existingPost.media
+      };
       await publishPostToConnectedNetworks({
         repo,
         env: req.env,
         workspace: user.workspace,
-        post
+        post: draftPost
       });
-    } else if (typeof body.status === 'string') {
-      post.status = body.status;
+      publishedNow = true;
+      publishStatus = draftPost.status;
+      publishNotes = draftPost.notes;
     }
 
-    await repo.saveUser(user);
-    return { data: post };
+    const updated = await runAtomicUserMutation(
+      repo,
+      user.userId,
+      (fresh) => {
+        const post = fresh.workspace.plannerPosts.find((p) => p.id === id);
+        if (!post) return { save: false, value: null };
+        if (typeof body.text === 'string') post.text = body.text.trim();
+        if (normalizedScheduledAt !== undefined) post.scheduledAt = normalizedScheduledAt;
+        if (typeof body.firstComment === 'string') post.firstComment = body.firstComment;
+        if (Array.isArray(body.networks) && body.networks.length) post.networks = body.networks;
+        if (Array.isArray(body.media)) post.media = body.media;
+        if (publishedNow && publishStatus) {
+          post.status = publishStatus;
+          post.notes = publishNotes || post.notes;
+        } else if (typeof body.status === 'string') {
+          post.status = body.status;
+        }
+        return { save: true, value: post };
+      },
+      { initialUser: user }
+    );
+    if (!updated?.value) {
+      reply.code(404);
+      return { error: 'Scheduled post not found.' };
+    }
+    return { data: updated.value };
   });
 
   app.delete('/api/v2/planner/posts/:id', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
-    const idx = user.workspace.plannerPosts.findIndex((p) => p.id === id);
-    if (idx === -1) {
+    const updated = await runAtomicUserMutation(
+      repo,
+      user.userId,
+      (fresh) => {
+        const idx = fresh.workspace.plannerPosts.findIndex((p) => p.id === id);
+        if (idx === -1) return { save: false, value: false };
+        const [removed] = fresh.workspace.plannerPosts.splice(idx, 1);
+        fresh.workspace.deletedPosts.unshift({ ...removed, deletedAt: new Date().toISOString() });
+        return { save: true, value: true };
+      },
+      { initialUser: user }
+    );
+    if (!updated?.value) {
       reply.code(404);
       return { error: 'Scheduled post not found.' };
     }
-    const [removed] = user.workspace.plannerPosts.splice(idx, 1);
-    user.workspace.deletedPosts.unshift({ ...removed, deletedAt: new Date().toISOString() });
-    await repo.saveUser(user);
     return { ok: true };
   });
 
@@ -2057,31 +2157,31 @@ export function registerProductionCoreRoutes(
       return { error: 'Public SmartLink profile not found.' };
     }
 
-    const owner = await repo.getUserById(ownerRef.userId);
-    const link = owner?.workspace.smartLinks.find((s) => s.id === ownerRef.linkId);
-    const brand = owner?.workspace.brands.find((b) => b.blogId === ownerRef.blogId);
-    if (!owner || !link) {
+    const updated = await runAtomicUserMutation(repo, ownerRef.userId, (owner) => {
+      const link = owner.workspace.smartLinks.find((s) => s.id === ownerRef.linkId);
+      if (!link) return { save: false, value: null };
+      link.views += 1;
+      return { save: true, value: { ...link, buttons: [...link.buttons] } };
+    });
+    if (!updated?.value) {
       reply.code(404);
       return { error: 'Public SmartLink profile not found.' };
     }
 
-    link.views += 1;
-    if (brand) {
-      await recordBrandWebHit({
+    if (ownerRef.blogId) {
+      await recordBrandWebEvent({
         repo,
-        workspace: owner.workspace,
-        brand,
+        blogId: ownerRef.blogId,
         visitorId: getCookieValue(req, '_bm') || randomToken('vis', 6),
         sessionId: randomToken('ses', 6),
         eventType: 'pageview',
         eventName: 'smartlink_view',
-        path: `/bio/${link.slug}`,
+        path: `/bio/${updated.value.slug}`,
         referrer: req.headers?.referer || null,
         countryCode: req.countryCode || req.headers?.['cf-ipcountry'] || null
       });
     }
-    await repo.saveUser(owner);
-    return { data: link };
+    return { data: updated.value };
   });
 
   app.post('/api/v2/public/smart-links/:slug/click', async (req, reply) => {
@@ -2093,34 +2193,45 @@ export function registerProductionCoreRoutes(
       return { error: 'SmartLink not found.' };
     }
 
-    const owner = await repo.getUserById(ownerRef.userId);
-    const link = owner?.workspace.smartLinks.find((s) => s.id === ownerRef.linkId);
-    const brand = owner?.workspace.brands.find((b) => b.blogId === ownerRef.blogId);
-    if (!owner || !link) {
+    const updated = await runAtomicUserMutation(repo, ownerRef.userId, (owner) => {
+      const link = owner.workspace.smartLinks.find((s) => s.id === ownerRef.linkId);
+      if (!link) return { save: false, value: { found: false as const } };
+      const btn = link.buttons.find((b) => b.id === body.buttonId);
+      if (!btn) {
+        return { save: false, value: { found: true as const, clicks: 0, url: '', label: '', slug: link.slug } };
+      }
+      btn.clicks += 1;
+      return {
+        save: true,
+        value: {
+          found: true as const,
+          clicks: btn.clicks,
+          url: btn.url,
+          label: btn.label,
+          slug: link.slug
+        }
+      };
+    });
+
+    if (!updated || !updated.value.found) {
       reply.code(404);
       return { error: 'SmartLink not found.' };
     }
 
-    const btn = link.buttons.find((b) => b.id === body.buttonId);
-    if (btn) {
-      btn.clicks += 1;
-      if (brand) {
-        await recordBrandWebHit({
-          repo,
-          workspace: owner.workspace,
-          brand,
-          visitorId: getCookieValue(req, '_bm') || randomToken('vis', 6),
-          sessionId: randomToken('ses', 6),
-          eventType: 'smartlink_click',
-          eventName: `click:${btn.label.slice(0, 40)}`,
-          path: `/bio/${link.slug}`,
-          referrer: req.headers?.referer || null,
-          countryCode: req.countryCode || req.headers?.['cf-ipcountry'] || null
-        });
-      }
-      await repo.saveUser(owner);
+    if (updated.value.label && ownerRef.blogId) {
+      await recordBrandWebEvent({
+        repo,
+        blogId: ownerRef.blogId,
+        visitorId: getCookieValue(req, '_bm') || randomToken('vis', 6),
+        sessionId: randomToken('ses', 6),
+        eventType: 'smartlink_click',
+        eventName: `click:${updated.value.label.slice(0, 40)}`,
+        path: `/bio/${updated.value.slug}`,
+        referrer: req.headers?.referer || null,
+        countryCode: req.countryCode || req.headers?.['cf-ipcountry'] || null
+      });
     }
-    return { ok: true, clicks: btn?.clicks ?? 0, url: btn?.url ?? '' };
+    return { ok: true, clicks: updated.value.clicks, url: updated.value.url };
   });
 
   // ==========================================

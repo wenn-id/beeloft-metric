@@ -5,14 +5,15 @@ import { isRedirectHttpPayload, registerProductionExtraRoutes } from '../routes/
 import { registerProductionCoreRoutes } from '../routes/productionCore.js';
 import { D1PlatformRepository } from '../storage/d1Repository.js';
 import { MemoryPlatformRepository } from '../storage/memoryRepository.js';
-import type {
-  CookieOptions,
-  D1DatabaseLike,
-  EdgeEnv,
-  PlatformRepository,
-  RouteHandler,
-  RouteRegistry,
-  RouteReply
+import {
+  WorkspaceConflictError,
+  type CookieOptions,
+  type D1DatabaseLike,
+  type EdgeEnv,
+  type PlatformRepository,
+  type RouteHandler,
+  type RouteRegistry,
+  type RouteReply
 } from '../types.js';
 
 interface EdgeRouteEntry {
@@ -314,6 +315,14 @@ export async function handleEdgeApiRequest(
     }
     return new Response(JSON.stringify(result), { status: statusCode, headers: responseHeaders });
   } catch (err) {
+    if (err instanceof WorkspaceConflictError) {
+      const conflictHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
+      applySecurityHeaders(conflictHeaders, isHttps);
+      return new Response(JSON.stringify({ error: err.message }), {
+        status: 409,
+        headers: conflictHeaders
+      });
+    }
     console.error('[beeloft-edge] Unhandled route error:', url.pathname, err);
     const errHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
     applySecurityHeaders(errHeaders, isHttps);

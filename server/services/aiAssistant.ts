@@ -22,7 +22,7 @@ export interface AiDraftResult {
 function nextOptimalScheduleSlot(): string {
   const d = new Date(Date.now() + 24 * 3600 * 1000);
   d.setUTCHours(11, 0, 0, 0); // 18:00 WIB (Asia/Jakarta)
-  return d.toISOString().slice(0, 16);
+  return d.toISOString();
 }
 
 function sanitizeBannedWords(text: string, bannedCsv: string): string {

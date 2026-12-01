@@ -1,12 +1,5 @@
 import { randomToken } from '../security/crypto.js';
-import type {
-  BeeloftDatabase,
-  Brand,
-  DailyMetricPoint,
-  PlatformRepository,
-  RealtimeOverview,
-  WebEventRow
-} from '../types.js';
+import type { PlatformRepository, RealtimeOverview, WebEventRow } from '../types.js';
 
 const FALLBACK_COUNTRIES: Record<string, string> = {
   ID: 'Indonesia',
@@ -173,10 +166,9 @@ export function buildEmbedTrackerScript(origin: string): string {
 })();`;
 }
 
-export async function recordBrandWebHit(params: {
+export async function recordBrandWebEvent(params: {
   repo: PlatformRepository;
-  workspace: BeeloftDatabase;
-  brand: Brand;
+  blogId: number;
   visitorId: string;
   sessionId: string;
   eventType: WebEventRow['eventType'];
@@ -187,14 +179,12 @@ export async function recordBrandWebHit(params: {
   referrer?: string | null;
   countryCode?: string | null;
 }): Promise<WebEventRow> {
-  const now = new Date();
-  const nowIso = now.toISOString();
-  const today = nowIso.slice(0, 10);
+  const nowIso = new Date().toISOString();
   const country = resolveCountryName(params.countryCode);
 
   const row: WebEventRow = {
     id: randomToken('wev', 8),
-    blogId: params.brand.blogId,
+    blogId: params.blogId,
     visitorId: params.visitorId,
     sessionId: params.sessionId,
     eventType: params.eventType,
@@ -209,72 +199,6 @@ export async function recordBrandWebHit(params: {
   };
 
   await params.repo.insertWebEvent(row);
-
-  params.workspace.attributionEvents.unshift({
-    id: row.id,
-    visitorId: row.visitorId,
-    sessionId: row.sessionId,
-    type:
-      row.eventType === 'session'
-        ? 'session'
-        : row.eventType === 'telemetry'
-          ? 'telemetry'
-          : 'event',
-    path: row.path,
-    eventName: row.eventName,
-    utmSource: row.utmSource,
-    utmMedium: row.utmMedium,
-    referral: row.referrer,
-    timestamp: nowIso
-  });
-  params.workspace.attributionEvents = params.workspace.attributionEvents.slice(0, 150);
-
-  const blogKey = String(params.brand.blogId);
-  if (!params.workspace.metricsSeries[blogKey]) {
-    params.workspace.metricsSeries[blogKey] = {};
-  }
-  if (!params.workspace.metricsSeries[blogKey].web) {
-    params.workspace.metricsSeries[blogKey].web = [];
-  }
-
-  const webSeries = params.workspace.metricsSeries[blogKey].web;
-  let todayPoint: DailyMetricPoint | undefined = webSeries.find((p) => p.date === today);
-
-  const todayStartIso = `${today}T00:00:00.000Z`;
-  const uniqueVisitorsToday = await params.repo.countUniqueVisitorsSince(
-    params.brand.blogId,
-    todayStartIso
-  );
-
-  if (!todayPoint) {
-    todayPoint = {
-      date: today,
-      impressions: 0,
-      reach: 0,
-      followers: uniqueVisitorsToday,
-      interactions: 0,
-      clicks: 0
-    };
-    webSeries.push(todayPoint);
-    webSeries.sort((a, b) => a.date.localeCompare(b.date));
-  }
-
-  if (params.eventType === 'pageview' || params.eventType === 'session') {
-    todayPoint.impressions += 1;
-  }
-  if (params.eventType === 'smartlink_click' || params.eventName.includes('click')) {
-    todayPoint.clicks += 1;
-    todayPoint.interactions += 1;
-  } else if (params.eventType === 'event') {
-    todayPoint.interactions += 1;
-  }
-  todayPoint.reach = Math.max(todayPoint.reach, uniqueVisitorsToday);
-  todayPoint.followers = Math.max(todayPoint.followers, uniqueVisitorsToday);
-
-  if (params.brand.connections.web?.connected) {
-    params.brand.connections.web.lastSync = nowIso;
-  }
-
   return row;
 }
 

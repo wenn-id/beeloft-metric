@@ -1,10 +1,12 @@
 import { randomToken, sha256Hex } from './crypto.js';
+import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { evaluateUserTrialStatus } from '../workspaceTemplate.js';
-import type {
-  PlatformRepository,
-  RouteReply,
-  RouteRequest,
-  UserAccountRow
+import {
+  WorkspaceConflictError,
+  type PlatformRepository,
+  type RouteReply,
+  type RouteRequest,
+  type UserAccountRow
 } from '../types.js';
 
 export const SESSION_COOKIE_NAME = '_bm_session';
@@ -202,6 +204,26 @@ export async function destroyUserSession(params: {
   });
 }
 
+async function enforceUserEntitlements(
+  repo: PlatformRepository,
+  user: UserAccountRow
+): Promise<UserAccountRow> {
+  if (!evaluateUserTrialStatus(user)) {
+    return user;
+  }
+  try {
+    await repo.saveUser(user);
+    return user;
+  } catch (err) {
+    if (!(err instanceof WorkspaceConflictError)) throw err;
+    const updated = await runAtomicUserMutation(repo, user.userId, (fresh) => ({
+      save: evaluateUserTrialStatus(fresh),
+      value: true
+    }));
+    return updated?.user ?? user;
+  }
+}
+
 export async function resolveAuthenticatedUser(
   req: RouteRequest,
   repo: PlatformRepository
@@ -214,10 +236,7 @@ export async function resolveAuthenticatedUser(
     if (session) {
       const user = await repo.getUserById(session.userId);
       if (user && user.status === 'ACTIVE') {
-        if (evaluateUserTrialStatus(user)) {
-          await repo.saveUser(user);
-        }
-        return user;
+        return enforceUserEntitlements(repo, user);
       }
     }
   }
@@ -230,10 +249,7 @@ export async function resolveAuthenticatedUser(
   if (apiToken) {
     const user = await repo.getUserByApiToken(apiToken);
     if (user && user.status === 'ACTIVE') {
-      if (evaluateUserTrialStatus(user)) {
-        await repo.saveUser(user);
-      }
-      return user;
+      return enforceUserEntitlements(repo, user);
     }
   }
 
