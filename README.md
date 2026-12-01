@@ -5,7 +5,7 @@ Production multi-tenant social analytics, publishing calendar, 3D real-time web 
 ## Production Stack
 
 - **Frontend (`src/`)**: Vue 3 + Vite (lazy-loaded route chunks) + Pinia + Vue Router + Three.js (`Warm Tactile Studio + 3D Precision Objects` visual system with Light Alabaster & Dark Obsidian themes, `OrbitalHeroScene`, `RealtimeGlobe3D`, `DeviceStage3D`, magnetic SVG charts, and `Ctrl+K` Command Palette).
-- **Cloudflare Edge Runtime (`worker/index.ts`, `functions/`)**:
+- **Cloudflare Edge Runtime (`worker/index.ts`)**:
   - **Cloudflare Workers + Static Assets** (`wrangler.toml`) sharing a cached universal route matcher (`server/cloudflare/edgeRouter.ts`) with HTTP security headers (`HSTS`, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, `X-Frame-Options`) and allowlisted CORS.
   - **Cloudflare D1 (`DB`)**: Relational SQLite schema (`migrations/0001_production_schema.sql`, `migrations/0002_hardening_sequences_and_ratelimits.sql`) with atomic ID sequences, edge rate-limit buckets, multi-user workspace isolation, global `/bio/:slug` SmartLink index, and real-time `web_events` SQL aggregation.
   - **Cloudflare R2 (`MEDIA_BUCKET`)**: Binary image and video uploads (`POST /api/v2/media/upload`, `GET /api/v2/media/:id`) with D1 fallback for assets up to 1.5 MB.

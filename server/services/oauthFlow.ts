@@ -1,0 +1,1121 @@
+import { fetchWithTimeout } from '../security/authGuard.js';
+import { randomToken, sha256Base64Url } from '../security/crypto.js';
+import { runAtomicUserMutation } from '../storage/concurrency.js';
+import { syncSingleChannel } from './socialSync.js';
+import {
+  recordInitialMetricSnapshot,
+  resolveProviderCredentials
+} from './socialTransport.js';
+import type {
+  BeeloftDatabase,
+  Brand,
+  EdgeEnv,
+  NetworkKey,
+  OAuthCredentialRow,
+  PlatformRepository
+} from '../types.js';
+
+export function buildOAuthPopupBridgeHtml(params: {
+  origin: string;
+  ok: boolean;
+  network: string;
+  accountHandle?: string | null;
+  error?: string;
+  fallbackRedirectUrl: string;
+}): string {
+  const payload = JSON.stringify({
+    type: 'bm-oauth-result',
+    ok: params.ok,
+    network: params.network,
+    accountHandle: params.accountHandle || null,
+    error: params.error || null
+  }).replace(/</g, '\\u003c');
+  const targetOrigin = JSON.stringify(params.origin.replace(/\/+$/, '')).replace(/</g, '\\u003c');
+  const fallback = JSON.stringify(params.fallbackRedirectUrl).replace(/</g, '\\u003c');
+  const statusText = params.ok
+    ? `Connected ${params.network}${params.accountHandle ? ` (${params.accountHandle})` : ''}. Closing window...`
+    : `Authorization did not complete. Returning to BeeloftMetric...`;
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BeeloftMetric Authorization</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0b0c10; color: #f5f7fa; font-family: system-ui, -apple-system, sans-serif; }
+    .box { max-width: 360px; text-align: center; padding: 24px; border-radius: 16px; background: #141720; border: 1px solid #262b3a; }
+    p { margin: 0; font-size: 14px; line-height: 1.5; color: #cbd2df; }
+  </style>
+</head>
+<body>
+  <div class="box"><p>${statusText.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p></div>
+  <script>
+    (function () {
+      var msg = ${payload};
+      var origin = ${targetOrigin};
+      try {
+        if (window.opener && !window.opener.closed) {
+          window.opener.postMessage(msg, origin);
+          window.close();
+          setTimeout(function () { window.close(); }, 180);
+          return;
+        }
+      } catch (_) {}
+      window.location.replace(${fallback});
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+export async function buildOAuthAuthorizeUrl(params: {
+  repo: PlatformRepository;
+  env?: EdgeEnv;
+  userId: number;
+  blogId: number;
+  network: NetworkKey;
+  origin: string;
+  mode?: 'popup' | 'redirect';
+  authMethod?: 'instagram' | 'facebook';
+}): Promise<{ authorizeUrl: string } | { error: string }> {
+  const { env, network, origin, userId, blogId, repo } = params;
+  const globalMeta = await repo.getGlobalMeta();
+  const callbackUri = `${origin.replace(/\/+$/, '')}/api/v2/oauth/${network}/callback`;
+  const isPopup = params.mode === 'popup';
+  const isIgDirect = network === 'instagram' && params.authMethod === 'instagram';
+  const statePrefix = isPopup ? (isIgDirect ? 'oaspig' : 'oasp') : (isIgDirect ? 'oasig' : 'oas');
+  const state = randomToken(statePrefix, 16);
+  let codeVerifier: string | null = null;
+  let authorizeUrl = '';
+
+  if (isIgDirect) {
+    const ig = resolveProviderCredentials('instagram', env, globalMeta);
+    if (!ig.clientId || !ig.clientSecret) {
+      return {
+        error:
+          'Instagram Business Login OAuth is not activated yet. Save INSTAGRAM_APP_ID + INSTAGRAM_APP_SECRET in Backoffice OAuth2 Providers.'
+      };
+    }
+    const u = new URL('https://www.instagram.com/oauth/authorize');
+    u.searchParams.set('enable_fb_login', '0');
+    u.searchParams.set('force_authentication', '1');
+    u.searchParams.set('client_id', ig.clientId);
+    u.searchParams.set('redirect_uri', callbackUri);
+    u.searchParams.set('response_type', 'code');
+    u.searchParams.set(
+      'scope',
+      'instagram_business_basic,instagram_business_manage_messages,instagram_business_manage_comments,instagram_business_content_publish,instagram_business_manage_insights'
+    );
+    u.searchParams.set('state', state);
+    authorizeUrl = u.toString();
+  } else if (network === 'instagram' || network === 'facebook' || network === 'metaAds') {
+    const meta = resolveProviderCredentials('meta', env, globalMeta);
+    if (!meta.clientId || !meta.clientSecret) {
+      return {
+        error:
+          'Meta / Facebook OAuth2 is not activated yet. Add META_APP_ID + META_APP_SECRET in Backoffice OAuth2 Providers or Cloudflare secrets.'
+      };
+    }
+    const scopes =
+      network === 'metaAds'
+        ? 'ads_read,ads_management,pages_show_list'
+        : 'pages_show_list,pages_read_engagement,pages_manage_posts,instagram_basic,instagram_content_publish,instagram_manage_insights,instagram_manage_messages';
+    const u = new URL('https://www.facebook.com/v24.0/dialog/oauth');
+    u.searchParams.set('client_id', meta.clientId);
+    u.searchParams.set('redirect_uri', callbackUri);
+    u.searchParams.set('state', state);
+    u.searchParams.set('scope', scopes);
+    u.searchParams.set('response_type', 'code');
+    u.searchParams.set('auth_type', 'rerequest');
+    authorizeUrl = u.toString();
+  } else if (network === 'threads') {
+    const th = resolveProviderCredentials('threads', env, globalMeta);
+    if (!th.clientId || !th.clientSecret) {
+      return {
+        error:
+          'Threads OAuth2 is not activated yet. Add THREADS_APP_ID + THREADS_APP_SECRET in Backoffice OAuth2 Providers or Cloudflare secrets.'
+      };
+    }
+    const u = new URL('https://threads.net/oauth/authorize');
+    u.searchParams.set('client_id', th.clientId);
+    u.searchParams.set('redirect_uri', callbackUri);
+    u.searchParams.set('scope', 'threads_basic,threads_content_publish,threads_manage_insights');
+    u.searchParams.set('response_type', 'code');
+    u.searchParams.set('state', state);
+    authorizeUrl = u.toString();
+  } else if (network === 'tiktok' || network === 'tiktokAds') {
+    const tt = resolveProviderCredentials('tiktok', env, globalMeta);
+    if (!tt.clientId || !tt.clientSecret) {
+      return {
+        error:
+          'TikTok OAuth2 app credentials are not configured yet. Add TIKTOK_CLIENT_KEY + TIKTOK_CLIENT_SECRET in Backoffice OAuth Setup or Cloudflare secrets.'
+      };
+    }
+    const u = new URL('https://www.tiktok.com/v2/auth/authorize/');
+    u.searchParams.set('client_key', tt.clientId);
+    u.searchParams.set('redirect_uri', callbackUri);
+    u.searchParams.set('state', state);
+    u.searchParams.set('scope', 'user.info.basic,user.info.stats,video.list');
+    u.searchParams.set('response_type', 'code');
+    u.searchParams.set('disable_auto_auth', '1');
+    authorizeUrl = u.toString();
+  } else if (network === 'youtube' || network === 'gmb' || network === 'googleAds') {
+    const gg = resolveProviderCredentials('google', env, globalMeta);
+    if (!gg.clientId || !gg.clientSecret) {
+      return {
+        error:
+          'Google OAuth2 app credentials are not configured yet. Add GOOGLE_CLIENT_ID + GOOGLE_CLIENT_SECRET in Backoffice OAuth Setup or Cloudflare secrets.'
+      };
+    }
+    const scope =
+      network === 'youtube'
+        ? 'https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/youtube.upload'
+        : network === 'gmb'
+          ? 'https://www.googleapis.com/auth/business.manage https://www.googleapis.com/auth/userinfo.email'
+          : 'https://www.googleapis.com/auth/adwords https://www.googleapis.com/auth/userinfo.email';
+    const u = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+    u.searchParams.set('client_id', gg.clientId);
+    u.searchParams.set('redirect_uri', callbackUri);
+    u.searchParams.set('response_type', 'code');
+    u.searchParams.set('access_type', 'offline');
+    u.searchParams.set('prompt', 'consent');
+    u.searchParams.set('scope', scope);
+    u.searchParams.set('state', state);
+    authorizeUrl = u.toString();
+  } else if (network === 'twitter') {
+    const tw = resolveProviderCredentials('twitter', env, globalMeta);
+    if (!tw.clientId || !tw.clientSecret) {
+      return {
+        error:
+          'X (Twitter) OAuth2 app credentials are not configured yet. Add X_CLIENT_ID + X_CLIENT_SECRET in Backoffice OAuth Setup or Cloudflare secrets.'
+      };
+    }
+    codeVerifier = randomToken('pkce', 24);
+    const challenge = await sha256Base64Url(codeVerifier);
+    const u = new URL('https://twitter.com/i/oauth2/authorize');
+    u.searchParams.set('response_type', 'code');
+    u.searchParams.set('client_id', tw.clientId);
+    u.searchParams.set('redirect_uri', callbackUri);
+    u.searchParams.set('scope', 'tweet.read tweet.write users.read offline.access');
+    u.searchParams.set('state', state);
+    u.searchParams.set('code_challenge', challenge);
+    u.searchParams.set('code_challenge_method', 'S256');
+    authorizeUrl = u.toString();
+  } else if (network === 'linkedin') {
+    const li = resolveProviderCredentials('linkedin', env, globalMeta);
+    if (!li.clientId || !li.clientSecret) {
+      return {
+        error:
+          'LinkedIn OAuth2 is not activated yet. Add LINKEDIN_CLIENT_ID + LINKEDIN_CLIENT_SECRET in Backoffice OAuth2 Providers or Cloudflare secrets.'
+      };
+    }
+    const u = new URL('https://www.linkedin.com/oauth/v2/authorization');
+    u.searchParams.set('response_type', 'code');
+    u.searchParams.set('client_id', li.clientId);
+    u.searchParams.set('redirect_uri', callbackUri);
+    u.searchParams.set('state', state);
+    u.searchParams.set('scope', 'openid profile email w_member_social');
+    authorizeUrl = u.toString();
+  } else if (network === 'pinterest') {
+    const pi = resolveProviderCredentials('pinterest', env, globalMeta);
+    if (!pi.clientId || !pi.clientSecret) {
+      return {
+        error:
+          'Pinterest OAuth2 is not activated yet. Add PINTEREST_APP_ID + PINTEREST_APP_SECRET in Backoffice OAuth2 Providers or Cloudflare secrets.'
+      };
+    }
+    const u = new URL('https://www.pinterest.com/oauth/');
+    u.searchParams.set('client_id', pi.clientId);
+    u.searchParams.set('redirect_uri', callbackUri);
+    u.searchParams.set('response_type', 'code');
+    u.searchParams.set('scope', 'user_accounts:read,boards:read,pins:read,pins:write');
+    u.searchParams.set('state', state);
+    authorizeUrl = u.toString();
+  } else if (network === 'twitch') {
+    const tv = resolveProviderCredentials('twitch', env, globalMeta);
+    if (!tv.clientId || !tv.clientSecret) {
+      return {
+        error:
+          'Twitch OAuth2 is not activated yet. Add TWITCH_CLIENT_ID + TWITCH_CLIENT_SECRET in Backoffice OAuth2 Providers or Cloudflare secrets.'
+      };
+    }
+    const u = new URL('https://id.twitch.tv/oauth2/authorize');
+    u.searchParams.set('client_id', tv.clientId);
+    u.searchParams.set('redirect_uri', callbackUri);
+    u.searchParams.set('response_type', 'code');
+    u.searchParams.set('scope', 'user:read:email moderator:read:followers');
+    u.searchParams.set('state', state);
+    authorizeUrl = u.toString();
+  } else {
+    return { error: `Direct OAuth2 redirect is not used for ${network}.` };
+  }
+
+  await repo.saveOAuthState({
+    state,
+    userId,
+    blogId,
+    network,
+    codeVerifier,
+    redirectOrigin: origin.replace(/\/+$/, ''),
+    createdAt: new Date().toISOString()
+  });
+
+  return { authorizeUrl };
+}
+
+export async function exchangeOAuthCallback(params: {
+  repo: PlatformRepository;
+  env?: EdgeEnv;
+  network: NetworkKey;
+  code: string;
+  state: string;
+}): Promise<{ redirectUrl: string; popup: boolean; accountHandle: string; blogId: number } | { error: string; popup: boolean }> {
+  const isPopup = params.state.startsWith('oasp');
+  const isIgDirect = params.state.startsWith('oaspig_') || params.state.startsWith('oasig_');
+  const stateRow = await params.repo.consumeOAuthState(params.state);
+  if (!stateRow || stateRow.network !== params.network) {
+    return { error: 'Invalid or expired OAuth state.', popup: isPopup };
+  }
+
+  const globalMeta = await params.repo.getGlobalMeta();
+  const callbackUri = `${stateRow.redirectOrigin}/api/v2/oauth/${params.network}/callback`;
+  const env = params.env;
+  let accessToken = '';
+  let refreshToken: string | null = null;
+  let expiresInSec = 3600;
+  let accountId = `${params.network}-${Date.now()}`;
+  let accountHandle = `@${params.network}_connected`;
+  let initialFollowers = 0;
+
+  try {
+    if (params.network === 'instagram' && isIgDirect) {
+      const ig = resolveProviderCredentials('instagram', env, globalMeta);
+      const tRes = await fetchWithTimeout('https://api.instagram.com/oauth/access_token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: ig.clientId,
+          client_secret: ig.clientSecret,
+          grant_type: 'authorization_code',
+          redirect_uri: callbackUri,
+          code: params.code
+        })
+      });
+      const tJson = (await tRes.json().catch(() => ({}))) as {
+        access_token?: string;
+        user_id?: string | number;
+        error_message?: string;
+      };
+      if (!tRes.ok || !tJson.access_token) {
+        return { error: tJson.error_message || 'Instagram OAuth token exchange failed.', popup: isPopup };
+      }
+      let rawIgToken = tJson.access_token;
+      expiresInSec = 3600;
+      if (tJson.user_id) accountId = String(tJson.user_id);
+
+      // Exchange short-lived Instagram Business Login token for 60-day long-lived token
+      const llRes = await fetchWithTimeout(
+        `https://graph.instagram.com/access_token?grant_type=ig_exchange_token&client_secret=${encodeURIComponent(ig.clientSecret)}&access_token=${encodeURIComponent(rawIgToken)}`
+      );
+      if (llRes.ok) {
+        const llJson = (await llRes.json().catch(() => ({}))) as { access_token?: string; expires_in?: number };
+        if (llJson.access_token) {
+          rawIgToken = llJson.access_token;
+          expiresInSec = llJson.expires_in || 5184000;
+        }
+      }
+
+      const meRes = await fetchWithTimeout(
+        `https://graph.instagram.com/v21.0/me?fields=id,user_id,username,followers_count&access_token=${encodeURIComponent(rawIgToken)}`
+      );
+      if (meRes.ok) {
+        const mj = (await meRes.json()) as {
+          id?: string;
+          user_id?: string;
+          username?: string;
+          followers_count?: number;
+        };
+        if (mj.user_id || mj.id) accountId = String(mj.user_id || mj.id);
+        if (mj.username) accountHandle = `@${mj.username}`;
+        initialFollowers = Number(mj.followers_count || 0);
+      }
+      accessToken = `igdirect:${rawIgToken}`;
+    } else if (
+      params.network === 'instagram' ||
+      params.network === 'facebook' ||
+      params.network === 'metaAds'
+    ) {
+      const meta = resolveProviderCredentials('meta', env, globalMeta);
+      const tokenUrl = new URL('https://graph.facebook.com/v20.0/oauth/access_token');
+      tokenUrl.searchParams.set('client_id', meta.clientId);
+      tokenUrl.searchParams.set('client_secret', meta.clientSecret);
+      tokenUrl.searchParams.set('redirect_uri', callbackUri);
+      tokenUrl.searchParams.set('code', params.code);
+      const tRes = await fetchWithTimeout(tokenUrl.toString());
+      const tJson = (await tRes.json()) as { access_token?: string; expires_in?: number; error?: { message?: string } };
+      if (!tRes.ok || !tJson.access_token) {
+        return { error: tJson.error?.message || 'Meta OAuth token exchange failed.', popup: isPopup };
+      }
+      accessToken = tJson.access_token;
+      expiresInSec = tJson.expires_in || 5184000;
+
+      if (params.network === 'metaAds') {
+        const adRes = await fetchWithTimeout(
+          `https://graph.facebook.com/v20.0/me/adaccounts?fields=id,name,account_id&access_token=${encodeURIComponent(accessToken)}`
+        );
+        if (adRes.ok) {
+          const adJson = (await adRes.json()) as { data?: Array<{ id: string; name?: string; account_id?: string }> };
+          const firstAd = adJson.data?.[0];
+          if (firstAd) {
+            accountId = firstAd.id;
+            accountHandle = firstAd.name || firstAd.id;
+          }
+        }
+      } else {
+        const meRes = await fetchWithTimeout(
+          `https://graph.facebook.com/v20.0/me/accounts?fields=id,name,fan_count,access_token,instagram_business_account{id,username,followers_count}&access_token=${encodeURIComponent(accessToken)}`
+        );
+        if (meRes.ok) {
+          const meJson = (await meRes.json()) as {
+            data?: Array<{
+              id: string;
+              name: string;
+              fan_count?: number;
+              access_token?: string;
+              instagram_business_account?: { id: string; username?: string; followers_count?: number };
+            }>;
+          };
+          const firstPage = meJson.data?.[0];
+          if (params.network === 'instagram' && firstPage?.instagram_business_account) {
+            accountId = firstPage.instagram_business_account.id;
+            accountHandle = `@${firstPage.instagram_business_account.username || firstPage.name}`;
+            initialFollowers = Number(firstPage.instagram_business_account.followers_count || 0);
+            if (firstPage.access_token) accessToken = firstPage.access_token;
+          } else if (firstPage) {
+            accountId = firstPage.id;
+            accountHandle = firstPage.name;
+            initialFollowers = Number(firstPage.fan_count || 0);
+            if (firstPage.access_token) accessToken = firstPage.access_token;
+          }
+        }
+      }
+    } else if (params.network === 'tiktok' || params.network === 'tiktokAds') {
+      const tt = resolveProviderCredentials('tiktok', env, globalMeta);
+      const tRes = await fetchWithTimeout('https://open.tiktokapis.com/v2/oauth/token/', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_key: tt.clientId,
+          client_secret: tt.clientSecret,
+          code: params.code,
+          grant_type: 'authorization_code',
+          redirect_uri: callbackUri
+        })
+      });
+      const tJson = (await tRes.json()) as { access_token?: string; refresh_token?: string; open_id?: string; expires_in?: number };
+      if (!tRes.ok || !tJson.access_token) return { error: 'TikTok token exchange failed.', popup: isPopup };
+      accessToken = tJson.access_token;
+      refreshToken = tJson.refresh_token || null;
+      expiresInSec = tJson.expires_in || 86400;
+      accountId = tJson.open_id || accountId;
+
+      const uRes = await fetchWithTimeout('https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,follower_count', {
+        headers: { Authorization: `Bearer ${accessToken}` }
+      });
+      if (uRes.ok) {
+        const uJson = (await uRes.json()) as { data?: { user?: { display_name?: string; follower_count?: number } } };
+        if (uJson.data?.user?.display_name) accountHandle = `@${uJson.data.user.display_name}`;
+        initialFollowers = Number(uJson.data?.user?.follower_count || 0);
+      }
+    } else if (params.network === 'youtube' || params.network === 'gmb' || params.network === 'googleAds') {
+      const gg = resolveProviderCredentials('google', env, globalMeta);
+      const tRes = await fetchWithTimeout('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          code: params.code,
+          client_id: gg.clientId,
+          client_secret: gg.clientSecret,
+          redirect_uri: callbackUri,
+          grant_type: 'authorization_code'
+        })
+      });
+      const tJson = (await tRes.json()) as { access_token?: string; refresh_token?: string; expires_in?: number };
+      if (!tRes.ok || !tJson.access_token) return { error: 'Google OAuth token exchange failed.', popup: isPopup };
+      accessToken = tJson.access_token;
+      refreshToken = tJson.refresh_token || null;
+      expiresInSec = tJson.expires_in || 3600;
+
+      if (params.network === 'youtube') {
+        const chRes = await fetchWithTimeout('https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics&mine=true', {
+          headers: { Authorization: `Bearer ${accessToken}` }
+        });
+        if (chRes.ok) {
+          const chJson = (await chRes.json()) as {
+            items?: Array<{ id: string; snippet?: { title?: string; customUrl?: string }; statistics?: { subscriberCount?: string } }>;
+          };
+          const ch = chJson.items?.[0];
+          if (ch) {
+            accountId = ch.id;
+            accountHandle = ch.snippet?.customUrl || ch.snippet?.title || accountHandle;
+            initialFollowers = Number(ch.statistics?.subscriberCount || 0);
+          }
+        }
+      } else {
+        const uiRes = await fetchWithTimeout('https://www.googleapis.com/oauth2/v3/userinfo', {
+          headers: { Authorization: `Bearer ${accessToken}` }
+        });
+        if (uiRes.ok) {
+          const ui = (await uiRes.json()) as { sub?: string; email?: string; name?: string };
+          if (ui.sub) accountId = ui.sub;
+          if (ui.email || ui.name) accountHandle = ui.email || ui.name || accountHandle;
+        }
+      }
+    } else if (params.network === 'twitter') {
+      const tw = resolveProviderCredentials('twitter', env, globalMeta);
+      const basic = btoa(`${tw.clientId}:${tw.clientSecret}`);
+      const tRes = await fetchWithTimeout('https://api.twitter.com/2/oauth2/token', {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${basic}`,
+          'Content-Type': 'application/x-www-form-urlencoded'
+        },
+        body: new URLSearchParams({
+          code: params.code,
+          grant_type: 'authorization_code',
+          redirect_uri: callbackUri,
+          code_verifier: stateRow.codeVerifier || ''
+        })
+      });
+      const tJson = (await tRes.json()) as { access_token?: string; refresh_token?: string; expires_in?: number };
+      if (!tRes.ok || !tJson.access_token) return { error: 'X OAuth2 token exchange failed.', popup: isPopup };
+      accessToken = tJson.access_token;
+      refreshToken = tJson.refresh_token || null;
+      expiresInSec = tJson.expires_in || 7200;
+
+      const meRes = await fetchWithTimeout('https://api.twitter.com/2/users/me?user.fields=public_metrics', {
+        headers: { Authorization: `Bearer ${accessToken}` }
+      });
+      if (meRes.ok) {
+        const meJson = (await meRes.json()) as {
+          data?: { id: string; username: string; public_metrics?: { followers_count?: number } };
+        };
+        if (meJson.data) {
+          accountId = meJson.data.id;
+          accountHandle = `@${meJson.data.username}`;
+          initialFollowers = Number(meJson.data.public_metrics?.followers_count || 0);
+        }
+      }
+    } else if (params.network === 'linkedin') {
+      const li = resolveProviderCredentials('linkedin', env, globalMeta);
+      const tRes = await fetchWithTimeout('https://www.linkedin.com/oauth/v2/accessToken', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code: params.code,
+          redirect_uri: callbackUri,
+          client_id: li.clientId,
+          client_secret: li.clientSecret
+        })
+      });
+      const tJson = (await tRes.json()) as { access_token?: string; expires_in?: number };
+      if (!tRes.ok || !tJson.access_token) return { error: 'LinkedIn OAuth token exchange failed.', popup: isPopup };
+      accessToken = tJson.access_token;
+      expiresInSec = tJson.expires_in || 5184000;
+
+      const uRes = await fetchWithTimeout('https://api.linkedin.com/v2/userinfo', {
+        headers: { Authorization: `Bearer ${accessToken}` }
+      });
+      if (uRes.ok) {
+        const uJson = (await uRes.json()) as { sub?: string; name?: string };
+        if (uJson.sub) accountId = uJson.sub;
+        if (uJson.name) accountHandle = uJson.name;
+      }
+    } else if (params.network === 'threads') {
+      const th = resolveProviderCredentials('threads', env, globalMeta);
+      const tRes = await fetchWithTimeout('https://graph.threads.net/oauth/access_token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: th.clientId,
+          client_secret: th.clientSecret,
+          grant_type: 'authorization_code',
+          redirect_uri: callbackUri,
+          code: params.code
+        })
+      });
+      const tJson = (await tRes.json().catch(() => ({}))) as { access_token?: string; user_id?: string; error_message?: string };
+      if (!tRes.ok || !tJson.access_token) {
+        return { error: tJson.error_message || 'Threads OAuth token exchange failed.', popup: isPopup };
+      }
+      accessToken = tJson.access_token;
+      expiresInSec = 3600;
+      if (tJson.user_id) accountId = String(tJson.user_id);
+
+      // Exchange short-lived Threads token for 60-day long-lived token
+      const llRes = await fetchWithTimeout(
+        `https://graph.threads.net/access_token?grant_type=th_exchange_token&client_secret=${encodeURIComponent(th.clientSecret)}&access_token=${encodeURIComponent(accessToken)}`
+      );
+      if (llRes.ok) {
+        const llJson = (await llRes.json().catch(() => ({}))) as { access_token?: string; expires_in?: number };
+        if (llJson.access_token) {
+          accessToken = llJson.access_token;
+          expiresInSec = llJson.expires_in || 5184000;
+        }
+      }
+
+      const meRes = await fetchWithTimeout(
+        `https://graph.threads.net/v1.0/me?fields=id,username&access_token=${encodeURIComponent(accessToken)}`
+      );
+      if (meRes.ok) {
+        const meJson = (await meRes.json()) as { id?: string; username?: string };
+        if (meJson.id) accountId = meJson.id;
+        if (meJson.username) accountHandle = `@${meJson.username}`;
+      }
+    } else if (params.network === 'pinterest') {
+      const pi = resolveProviderCredentials('pinterest', env, globalMeta);
+      const basic = btoa(`${pi.clientId}:${pi.clientSecret}`);
+      const tRes = await fetchWithTimeout('https://api.pinterest.com/v5/oauth/token', {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${basic}`,
+          'Content-Type': 'application/x-www-form-urlencoded'
+        },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code: params.code,
+          redirect_uri: callbackUri
+        })
+      });
+      const tJson = (await tRes.json().catch(() => ({}))) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+        message?: string;
+      };
+      if (!tRes.ok || !tJson.access_token) {
+        return { error: tJson.message || 'Pinterest OAuth token exchange failed.', popup: isPopup };
+      }
+      accessToken = tJson.access_token;
+      refreshToken = tJson.refresh_token || null;
+      expiresInSec = tJson.expires_in || 2592000;
+
+      const uRes = await fetchWithTimeout('https://api.pinterest.com/v5/user_account', {
+        headers: { Authorization: `Bearer ${accessToken}` }
+      });
+      if (uRes.ok) {
+        const uj = (await uRes.json()) as { username?: string; follower_count?: number };
+        if (uj.username) {
+          accountId = uj.username;
+          accountHandle = `@${uj.username}`;
+        }
+        initialFollowers = Number(uj.follower_count || 0);
+      }
+    } else if (params.network === 'twitch') {
+      const tv = resolveProviderCredentials('twitch', env, globalMeta);
+      const tRes = await fetchWithTimeout('https://id.twitch.tv/oauth2/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: tv.clientId,
+          client_secret: tv.clientSecret,
+          code: params.code,
+          grant_type: 'authorization_code',
+          redirect_uri: callbackUri
+        })
+      });
+      const tJson = (await tRes.json().catch(() => ({}))) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+        message?: string;
+      };
+      if (!tRes.ok || !tJson.access_token) {
+        return { error: tJson.message || 'Twitch OAuth token exchange failed.', popup: isPopup };
+      }
+      accessToken = tJson.access_token;
+      refreshToken = tJson.refresh_token || null;
+      expiresInSec = tJson.expires_in || 14400;
+
+      const uRes = await fetchWithTimeout('https://api.twitch.tv/helix/users', {
+        headers: {
+          'Client-Id': tv.clientId,
+          Authorization: `Bearer ${accessToken}`
+        }
+      });
+      if (uRes.ok) {
+        const uj = (await uRes.json()) as { data?: Array<{ id: string; login: string }> };
+        if (uj.data?.[0]) {
+          accountId = uj.data[0].id;
+          accountHandle = `@${uj.data[0].login}`;
+        }
+      }
+    }
+  } catch (err) {
+    return {
+      error: err instanceof Error ? err.message : 'OAuth provider communication failed.',
+      popup: isPopup
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const expiresAt = new Date(Date.now() + expiresInSec * 1000).toISOString();
+
+  const savedCred: OAuthCredentialRow = {
+    blogId: stateRow.blogId,
+    userId: stateRow.userId,
+    network: params.network,
+    accessToken,
+    refreshToken,
+    expiresAt,
+    accountId,
+    accountHandle,
+    updatedAt: nowIso
+  };
+  await params.repo.saveOAuthCredential(savedCred);
+
+  await runAtomicUserMutation(params.repo, stateRow.userId, async (user) => {
+    const brand = user.workspace.brands.find((b) => b.blogId === stateRow.blogId);
+    if (!brand || !brand.connections[params.network]) {
+      return { save: false, value: null };
+    }
+    brand.connections[params.network].connected = true;
+    brand.connections[params.network].verified = true;
+    brand.connections[params.network].authMode = 'oauth';
+    brand.connections[params.network].accountId = accountId;
+    brand.connections[params.network].accountHandle = accountHandle;
+    brand.connections[params.network].lastSync = nowIso;
+    recordInitialMetricSnapshot(user.workspace, brand, params.network, initialFollowers);
+    await syncSingleChannel({
+      repo: params.repo,
+      env,
+      workspace: user.workspace,
+      brand,
+      network: params.network,
+      cred: savedCred
+    });
+    return { save: true, value: true };
+  });
+
+  return {
+    redirectUrl: `${stateRow.redirectOrigin}/brands/connections?blogId=${stateRow.blogId}&oauth=connected&network=${params.network}`,
+    popup: isPopup,
+    accountHandle,
+    blogId: stateRow.blogId
+  };
+}
+
+export async function verifyAndConnectRealChannel(params: {
+  repo: PlatformRepository;
+  env?: EdgeEnv;
+  userId: number;
+  workspace: BeeloftDatabase;
+  brand: Brand;
+  network: NetworkKey;
+  handle?: string;
+  accessToken?: string;
+  accountId?: string;
+}): Promise<{ ok: true; accountId: string; accountHandle: string; detail: string } | { ok: false; error: string }> {
+  const { network, brand, workspace, repo, env, userId } = params;
+  const rawToken = (params.accessToken || '').trim();
+  const rawHandle = (params.handle || '').trim();
+  const rawAccountId = (params.accountId || '').trim();
+  const nowIso = new Date().toISOString();
+
+  let verifiedAccountId = rawAccountId;
+  let verifiedHandle = rawHandle;
+  let storedToken = rawToken;
+  let storedRefresh: string | null = null;
+  let authMode: Brand['connections'][NetworkKey]['authMode'] = 'token';
+  let initialFollowers = 0;
+
+  try {
+    if (network === 'bluesky') {
+      const actor = rawHandle.replace(/^@/, '').trim();
+      if (!actor) {
+        return { ok: false, error: 'Enter your real Bluesky handle (for example: yourname.bsky.social).' };
+      }
+      if (rawToken) {
+        // Real AT Protocol session authentication using Bluesky App Password
+        const sessRes = await fetchWithTimeout('https://bsky.social/xrpc/com.atproto.server.createSession', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ identifier: actor, password: rawToken })
+        });
+        const sessJson = (await sessRes.json().catch(() => ({}))) as {
+          did?: string;
+          handle?: string;
+          accessJwt?: string;
+          refreshJwt?: string;
+          message?: string;
+        };
+        if (!sessRes.ok || !sessJson.accessJwt || !sessJson.did) {
+          return {
+            ok: false,
+            error: sessJson.message || `Bluesky authentication rejected (HTTP ${sessRes.status}). Check your handle and App Password.`
+          };
+        }
+        verifiedAccountId = sessJson.did;
+        verifiedHandle = `@${sessJson.handle || actor}`;
+        storedToken = sessJson.accessJwt;
+        storedRefresh = sessJson.refreshJwt || null;
+        authMode = 'app_password';
+      } else {
+        // Real public Bluesky profile verification (read-only live analytics)
+        const profRes = await fetchWithTimeout(
+          `https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor=${encodeURIComponent(actor)}`
+        );
+        const profJson = (await profRes.json().catch(() => ({}))) as {
+          did?: string;
+          handle?: string;
+          followersCount?: number;
+          message?: string;
+        };
+        if (!profRes.ok || !profJson.did) {
+          return {
+            ok: false,
+            error: profJson.message || `Bluesky account "${actor}" was not found on public.api.bsky.app.`
+          };
+        }
+        verifiedAccountId = profJson.did;
+        verifiedHandle = `@${profJson.handle || actor}`;
+        storedToken = `public:${profJson.did}`;
+        authMode = 'public_handle';
+        initialFollowers = Number(profJson.followersCount || 0);
+      }
+    } else if (network === 'youtube') {
+      const apiKey = rawToken.startsWith('AIza') ? rawToken : (!rawToken && env?.YOUTUBE_API_KEY ? env.YOUTUBE_API_KEY : '');
+      if (apiKey) {
+        const cleanHandle = rawHandle.replace(/^@/, '').trim();
+        const isChannelId = /^UC[\w-]{20,}$/.test(rawAccountId || cleanHandle);
+        const query = isChannelId
+          ? `id=${encodeURIComponent(rawAccountId || cleanHandle)}`
+          : cleanHandle
+            ? `forHandle=${encodeURIComponent(cleanHandle)}`
+            : '';
+        if (!query) {
+          return { ok: false, error: 'Enter your real YouTube @handle or Channel ID (UC...) alongside your YouTube Data API v3 Key.' };
+        }
+        const chRes = await fetchWithTimeout(
+          `https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics,contentDetails&${query}&key=${encodeURIComponent(apiKey)}`
+        );
+        const chJson = (await chRes.json().catch(() => ({}))) as {
+          items?: Array<{ id: string; snippet?: { title?: string; customUrl?: string }; statistics?: { subscriberCount?: string } }>;
+          error?: { message?: string };
+        };
+        if (!chRes.ok) {
+          return { ok: false, error: chJson.error?.message || `YouTube Data API rejected the key (HTTP ${chRes.status}).` };
+        }
+        const ch = chJson.items?.[0];
+        if (!ch) {
+          return { ok: false, error: `YouTube channel "${rawHandle || rawAccountId}" was not found.` };
+        }
+        verifiedAccountId = ch.id;
+        verifiedHandle = ch.snippet?.customUrl || ch.snippet?.title || rawHandle;
+        storedToken = `apikey:${apiKey}`;
+        authMode = 'api_key';
+        initialFollowers = Number(ch.statistics?.subscriberCount || 0);
+      } else if (rawToken) {
+        const chRes = await fetchWithTimeout('https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics,contentDetails&mine=true', {
+          headers: { Authorization: `Bearer ${rawToken}` }
+        });
+        const chJson = (await chRes.json().catch(() => ({}))) as {
+          items?: Array<{ id: string; snippet?: { title?: string; customUrl?: string }; statistics?: { subscriberCount?: string } }>;
+          error?: { message?: string };
+        };
+        if (!chRes.ok || !chJson.items?.[0]) {
+          return {
+            ok: false,
+            error: chJson.error?.message || `Google OAuth token verification failed for YouTube (HTTP ${chRes.status}).`
+          };
+        }
+        const ch = chJson.items[0];
+        verifiedAccountId = ch.id;
+        verifiedHandle = ch.snippet?.customUrl || ch.snippet?.title || rawHandle;
+        storedToken = rawToken;
+        authMode = 'token';
+        initialFollowers = Number(ch.statistics?.subscriberCount || 0);
+      } else {
+        return {
+          ok: false,
+          error: 'Real YouTube connection requires Google OAuth2 sign-in OR a YouTube Data API v3 Key (AIza...) with your real @channel handle.'
+        };
+      }
+    } else if (network === 'instagram') {
+      if (!rawToken) {
+        return {
+          ok: false,
+          error: 'Real Instagram connection requires Meta OAuth2 sign-in or a valid Meta Graph API Access Token.'
+        };
+      }
+      if (rawAccountId) {
+        const r = await fetchWithTimeout(
+          `https://graph.facebook.com/v20.0/${encodeURIComponent(rawAccountId)}?fields=id,username,followers_count&access_token=${encodeURIComponent(rawToken)}`
+        );
+        const j = (await r.json().catch(() => ({}))) as { id?: string; username?: string; followers_count?: number; error?: { message?: string } };
+        if (!r.ok || !j.id) {
+          return { ok: false, error: j.error?.message || `Instagram Graph API rejected token/ID (HTTP ${r.status}).` };
+        }
+        verifiedAccountId = j.id;
+        verifiedHandle = j.username ? `@${j.username}` : rawHandle || j.id;
+        initialFollowers = Number(j.followers_count || 0);
+      } else {
+        const r = await fetchWithTimeout(
+          `https://graph.facebook.com/v20.0/me/accounts?fields=id,name,access_token,instagram_business_account{id,username,followers_count}&access_token=${encodeURIComponent(rawToken)}`
+        );
+        const j = (await r.json().catch(() => ({}))) as {
+          data?: Array<{
+            id: string;
+            name: string;
+            access_token?: string;
+            instagram_business_account?: { id: string; username?: string; followers_count?: number };
+          }>;
+          error?: { message?: string };
+        };
+        if (!r.ok) {
+          return { ok: false, error: j.error?.message || `Meta Graph API rejected the access token (HTTP ${r.status}).` };
+        }
+        const match = j.data?.find((p) => p.instagram_business_account);
+        if (!match?.instagram_business_account) {
+          return {
+            ok: false,
+            error: 'Token is valid, but no Instagram Business/Creator account is linked to your Facebook Pages. Link it in Meta Business Suite or enter the IG User ID.'
+          };
+        }
+        verifiedAccountId = match.instagram_business_account.id;
+        verifiedHandle = `@${match.instagram_business_account.username || match.name}`;
+        initialFollowers = Number(match.instagram_business_account.followers_count || 0);
+        if (match.access_token) storedToken = match.access_token;
+      }
+    } else if (network === 'facebook') {
+      if (!rawToken) {
+        return { ok: false, error: 'Real Facebook Page connection requires Meta OAuth2 or a valid Page/User Access Token.' };
+      }
+      if (rawAccountId) {
+        const r = await fetchWithTimeout(
+          `https://graph.facebook.com/v20.0/${encodeURIComponent(rawAccountId)}?fields=id,name,fan_count&access_token=${encodeURIComponent(rawToken)}`
+        );
+        const j = (await r.json().catch(() => ({}))) as { id?: string; name?: string; fan_count?: number; error?: { message?: string } };
+        if (!r.ok || !j.id) {
+          return { ok: false, error: j.error?.message || `Facebook Graph API rejected token/Page ID (HTTP ${r.status}).` };
+        }
+        verifiedAccountId = j.id;
+        verifiedHandle = j.name || rawHandle || j.id;
+        initialFollowers = Number(j.fan_count || 0);
+      } else {
+        const r = await fetchWithTimeout(
+          `https://graph.facebook.com/v20.0/me/accounts?fields=id,name,fan_count,access_token&access_token=${encodeURIComponent(rawToken)}`
+        );
+        const j = (await r.json().catch(() => ({}))) as {
+          data?: Array<{ id: string; name: string; fan_count?: number; access_token?: string }>;
+          error?: { message?: string };
+        };
+        if (!r.ok) {
+          return { ok: false, error: j.error?.message || `Facebook Graph API rejected the access token (HTTP ${r.status}).` };
+        }
+        const firstPage = j.data?.[0];
+        if (!firstPage) {
+          return { ok: false, error: 'No Facebook Pages found on this token. Grant pages_show_list or pass your Page ID.' };
+        }
+        verifiedAccountId = firstPage.id;
+        verifiedHandle = firstPage.name;
+        initialFollowers = Number(firstPage.fan_count || 0);
+        if (firstPage.access_token) storedToken = firstPage.access_token;
+      }
+    } else if (network === 'metaAds') {
+      if (!rawToken) {
+        return { ok: false, error: 'Real Meta Ads connection requires Meta OAuth2 or a Meta Marketing API Access Token (ads_read).' };
+      }
+      const url = rawAccountId
+        ? `https://graph.facebook.com/v20.0/${encodeURIComponent(rawAccountId.startsWith('act_') ? rawAccountId : `act_${rawAccountId}`)}?fields=id,name,account_id&access_token=${encodeURIComponent(rawToken)}`
+        : `https://graph.facebook.com/v20.0/me/adaccounts?fields=id,name,account_id&access_token=${encodeURIComponent(rawToken)}`;
+      const r = await fetchWithTimeout(url);
+      const j = (await r.json().catch(() => ({}))) as {
+        id?: string;
+        name?: string;
+        data?: Array<{ id: string; name?: string }>;
+        error?: { message?: string };
+      };
+      if (!r.ok) {
+        return { ok: false, error: j.error?.message || `Meta Marketing API rejected the access token (HTTP ${r.status}).` };
+      }
+      const adAcc = j.id ? { id: j.id, name: j.name } : j.data?.[0];
+      if (!adAcc?.id) {
+        return { ok: false, error: 'No Meta Ad Accounts found on this token.' };
+      }
+      verifiedAccountId = adAcc.id;
+      verifiedHandle = adAcc.name || adAcc.id;
+    } else if (network === 'threads') {
+      if (!rawToken) {
+        return { ok: false, error: 'Real Threads connection requires Meta OAuth2 or a Threads API Access Token.' };
+      }
+      const r = await fetchWithTimeout(
+        `https://graph.threads.net/v1.0/me?fields=id,username&access_token=${encodeURIComponent(rawToken)}`
+      );
+      const j = (await r.json().catch(() => ({}))) as { id?: string; username?: string; error?: { message?: string } };
+      if (!r.ok || !j.id) {
+        return { ok: false, error: j.error?.message || `Threads API rejected the token (HTTP ${r.status}).` };
+      }
+      verifiedAccountId = j.id;
+      verifiedHandle = j.username ? `@${j.username}` : rawHandle || j.id;
+    } else if (network === 'tiktok' || network === 'tiktokAds') {
+      if (!rawToken) {
+        return { ok: false, error: 'Real TikTok connection requires TikTok OAuth2 or a valid TikTok API Access Token.' };
+      }
+      const r = await fetchWithTimeout('https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,follower_count', {
+        headers: { Authorization: `Bearer ${rawToken}` }
+      });
+      const j = (await r.json().catch(() => ({}))) as {
+        data?: { user?: { open_id?: string; display_name?: string; follower_count?: number } };
+        error?: { message?: string };
+      };
+      if (!r.ok || !j.data?.user?.open_id) {
+        return { ok: false, error: j.error?.message || `TikTok API rejected the access token (HTTP ${r.status}).` };
+      }
+      verifiedAccountId = j.data.user.open_id;
+      verifiedHandle = j.data.user.display_name ? `@${j.data.user.display_name}` : rawHandle || verifiedAccountId;
+      initialFollowers = Number(j.data.user.follower_count || 0);
+    } else if (network === 'twitter') {
+      if (!rawToken) {
+        return { ok: false, error: 'Real X (Twitter) connection requires X OAuth2 or a valid X API v2 Bearer/User Token.' };
+      }
+      const meRes = await fetchWithTimeout('https://api.twitter.com/2/users/me?user.fields=public_metrics', {
+        headers: { Authorization: `Bearer ${rawToken}` }
+      });
+      if (meRes.ok) {
+        const j = (await meRes.json()) as {
+          data?: { id: string; username: string; public_metrics?: { followers_count?: number } };
+        };
+        if (j.data) {
+          verifiedAccountId = j.data.id;
+          verifiedHandle = `@${j.data.username}`;
+          initialFollowers = Number(j.data.public_metrics?.followers_count || 0);
+        }
+      } else {
+        const cleanUser = rawHandle.replace(/^@/, '').trim();
+        if (!cleanUser) {
+          return { ok: false, error: `X API rejected token (HTTP ${meRes.status}). Provide your @username when using an App Bearer Token.` };
+        }
+        const byRes = await fetchWithTimeout(
+          `https://api.twitter.com/2/users/by/username/${encodeURIComponent(cleanUser)}?user.fields=public_metrics`,
+          { headers: { Authorization: `Bearer ${rawToken}` } }
+        );
+        const bj = (await byRes.json().catch(() => ({}))) as {
+          data?: { id: string; username: string; public_metrics?: { followers_count?: number } };
+          detail?: string;
+        };
+        if (!byRes.ok || !bj.data) {
+          return { ok: false, error: bj.detail || `X API could not verify @${cleanUser} (HTTP ${byRes.status}).` };
+        }
+        verifiedAccountId = bj.data.id;
+        verifiedHandle = `@${bj.data.username}`;
+        initialFollowers = Number(bj.data.public_metrics?.followers_count || 0);
+      }
+    } else if (network === 'linkedin') {
+      if (!rawToken) {
+        return { ok: false, error: 'Real LinkedIn connection requires LinkedIn OAuth2 or a valid LinkedIn Access Token.' };
+      }
+      const r = await fetchWithTimeout('https://api.linkedin.com/v2/userinfo', {
+        headers: { Authorization: `Bearer ${rawToken}` }
+      });
+      const j = (await r.json().catch(() => ({}))) as { sub?: string; name?: string; message?: string };
+      if (!r.ok || !j.sub) {
+        return { ok: false, error: j.message || `LinkedIn API rejected the access token (HTTP ${r.status}).` };
+      }
+      verifiedAccountId = rawAccountId || j.sub;
+      verifiedHandle = j.name || rawHandle || j.sub;
+    } else if (network === 'pinterest') {
+      if (!rawToken) {
+        return { ok: false, error: 'Real Pinterest connection requires a Pinterest v5 Access Token.' };
+      }
+      const r = await fetchWithTimeout('https://api.pinterest.com/v5/user_account', {
+        headers: { Authorization: `Bearer ${rawToken}` }
+      });
+      const j = (await r.json().catch(() => ({}))) as { username?: string; follower_count?: number; message?: string };
+      if (!r.ok || !j.username) {
+        return { ok: false, error: j.message || `Pinterest API rejected the access token (HTTP ${r.status}).` };
+      }
+      verifiedAccountId = j.username;
+      verifiedHandle = `@${j.username}`;
+      initialFollowers = Number(j.follower_count || 0);
+    } else if (network === 'twitch') {
+      if (!rawToken || !rawToken.includes(':')) {
+        return { ok: false, error: 'Real Twitch connection requires credentials formatted as clientId:accessToken.' };
+      }
+      const [clientId, accessToken] = rawToken.split(':', 2);
+      const r = await fetchWithTimeout('https://api.twitch.tv/helix/users', {
+        headers: {
+          'Client-Id': clientId.trim(),
+          Authorization: `Bearer ${accessToken.trim()}`
+        }
+      });
+      const j = (await r.json().catch(() => ({}))) as {
+        data?: Array<{ id: string; login: string; display_name: string }>;
+        message?: string;
+      };
+      if (!r.ok || !j.data?.[0]) {
+        return { ok: false, error: j.message || `Twitch Helix API rejected credentials (HTTP ${r.status}).` };
+      }
+      verifiedAccountId = j.data[0].id;
+      verifiedHandle = `@${j.data[0].login}`;
+    } else if (network === 'gmb' || network === 'googleAds') {
+      if (!rawToken) {
+        return { ok: false, error: `Real ${network} connection requires Google OAuth2 or a valid Google Access Token.` };
+      }
+      const r = await fetchWithTimeout('https://www.googleapis.com/oauth2/v3/userinfo', {
+        headers: { Authorization: `Bearer ${rawToken}` }
+      });
+      const j = (await r.json().catch(() => ({}))) as { sub?: string; email?: string; name?: string };
+      if (!r.ok || !j.sub) {
+        return { ok: false, error: `Google rejected the access token for ${network} (HTTP ${r.status}).` };
+      }
+      verifiedAccountId = rawAccountId || j.sub;
+      verifiedHandle = j.email || j.name || rawHandle || j.sub;
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : `Unable to verify ${network} account against upstream API.`
+    };
+  }
+
+  const cred: OAuthCredentialRow = {
+    blogId: brand.blogId,
+    userId,
+    network,
+    accessToken: storedToken,
+    refreshToken: storedRefresh,
+    expiresAt: null,
+    accountId: verifiedAccountId,
+    accountHandle: verifiedHandle,
+    updatedAt: nowIso
+  };
+  await repo.saveOAuthCredential(cred);
+
+  const conn = brand.connections[network];
+  conn.connected = true;
+  conn.verified = true;
+  conn.authMode = authMode;
+  conn.accountId = verifiedAccountId;
+  conn.accountHandle = verifiedHandle;
+  conn.lastSync = nowIso;
+
+  recordInitialMetricSnapshot(workspace, brand, network, initialFollowers);
+  const syncDetail = await syncSingleChannel({
+    repo,
+    env,
+    workspace,
+    brand,
+    network,
+    cred
+  });
+
+  return {
+    ok: true,
+    accountId: verifiedAccountId,
+    accountHandle: verifiedHandle,
+    detail: syncDetail || `Verified ${verifiedHandle}`
+  };
+}

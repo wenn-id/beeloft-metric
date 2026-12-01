@@ -1273,6 +1273,33 @@ export class D1PlatformRepository implements PlatformRepository {
     };
   }
 
+  async listOAuthCredentialsByBlog(blogId: number): Promise<OAuthCredentialRow[]> {
+    await this.ensureReady();
+    const res = await this.db
+      .prepare('SELECT * FROM oauth_credentials WHERE blog_id = ?')
+      .bind(blogId)
+      .all<Record<string, unknown>>();
+    return Promise.all(
+      res.results.map(async (row) => {
+        const accessToken = await decryptAtRest(String(row.access_token), this.encryptionKey);
+        const refreshToken = row.refresh_token
+          ? await decryptAtRest(String(row.refresh_token), this.encryptionKey)
+          : null;
+        return {
+          blogId: Number(row.blog_id),
+          userId: Number(row.user_id),
+          network: String(row.network) as NetworkKey,
+          accessToken,
+          refreshToken,
+          expiresAt: row.expires_at ? String(row.expires_at) : null,
+          accountId: row.account_id ? String(row.account_id) : null,
+          accountHandle: row.account_handle ? String(row.account_handle) : null,
+          updatedAt: String(row.updated_at)
+        };
+      })
+    );
+  }
+
   async deleteOAuthCredential(blogId: number, network: NetworkKey): Promise<void> {
     await this.ensureReady();
     await this.db

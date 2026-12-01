@@ -1,0 +1,517 @@
+import { fetchWithTimeout } from '../security/authGuard.js';
+import type {
+  BeeloftDatabase,
+  Brand,
+  DailyMetricPoint,
+  EdgeEnv,
+  EvolutionPostRow,
+  NetworkKey,
+  OAuthAppProviderKey,
+  OAuthCredentialRow,
+  PlatformGlobalMeta,
+  PlatformRepository
+} from '../types.js';
+
+export interface OAuthProviderStatus {
+  network: NetworkKey;
+  providerGroup: OAuthAppProviderKey | 'direct';
+  oauthSupported: boolean;
+  configured: boolean;
+  directInstagramConfigured?: boolean;
+  source: 'env' | 'admin' | 'none';
+  envHint: string;
+  callbackUrl: string;
+  directAuthLabel: string;
+  directAuthPlaceholder: string;
+  directAuthHelp: string;
+  allowPublicHandle?: boolean;
+}
+
+export interface WebsiteVerificationResult {
+  url: string;
+  domain: string;
+  reachable: boolean;
+  statusCode: number;
+  pageTitle: string | null;
+  trackerDetected: boolean;
+  keyMatched: boolean;
+  trackingKey: string;
+  error?: string;
+}
+
+export interface ChannelSyncSummary {
+  syncedNetworks: string[];
+  skippedNetworks: string[];
+  details: Record<string, string>;
+}
+
+export function resolveProviderCredentials(
+  provider: OAuthAppProviderKey,
+  env?: EdgeEnv,
+  globalMeta?: PlatformGlobalMeta | null
+): { clientId: string; clientSecret: string; source: 'env' | 'admin' | 'none' } {
+  const envMap: Record<OAuthAppProviderKey, [string | undefined, string | undefined]> = {
+    meta: [env?.META_APP_ID, env?.META_APP_SECRET],
+    instagram: [env?.INSTAGRAM_APP_ID, env?.INSTAGRAM_APP_SECRET],
+    threads: [env?.THREADS_APP_ID, env?.THREADS_APP_SECRET],
+    google: [env?.GOOGLE_CLIENT_ID, env?.GOOGLE_CLIENT_SECRET],
+    tiktok: [env?.TIKTOK_CLIENT_KEY, env?.TIKTOK_CLIENT_SECRET],
+    twitter: [env?.X_CLIENT_ID, env?.X_CLIENT_SECRET],
+    linkedin: [env?.LINKEDIN_CLIENT_ID, env?.LINKEDIN_CLIENT_SECRET],
+    pinterest: [env?.PINTEREST_APP_ID, env?.PINTEREST_APP_SECRET],
+    twitch: [env?.TWITCH_CLIENT_ID, env?.TWITCH_CLIENT_SECRET]
+  };
+  const [envId, envSecret] = envMap[provider];
+  if (envId?.trim() && envSecret?.trim()) {
+    return { clientId: envId.trim(), clientSecret: envSecret.trim(), source: 'env' };
+  }
+  const adminPair = globalMeta?.oauthAppConfig?.[provider];
+  if (adminPair?.clientId?.trim() && adminPair?.clientSecret?.trim()) {
+    return {
+      clientId: adminPair.clientId.trim(),
+      clientSecret: adminPair.clientSecret.trim(),
+      source: 'admin'
+    };
+  }
+  return { clientId: '', clientSecret: '', source: 'none' };
+}
+
+export function resolveInstagramGraphContext(cred: OAuthCredentialRow): {
+  isDirectIg: boolean;
+  rawToken: string;
+  graphBase: string;
+  targetNode: string;
+} {
+  const isDirectIg = cred.accessToken.startsWith('igdirect:');
+  const rawToken = isDirectIg ? cred.accessToken.slice('igdirect:'.length) : cred.accessToken;
+  const graphBase = isDirectIg
+    ? 'https://graph.instagram.com/v21.0'
+    : 'https://graph.facebook.com/v20.0';
+  const targetNode = isDirectIg ? 'me' : encodeURIComponent(cred.accountId || '');
+  return { isDirectIg, rawToken, graphBase, targetNode };
+}
+
+export function listOAuthProviderStatuses(
+  env?: EdgeEnv,
+  globalMeta?: PlatformGlobalMeta | null,
+  origin = 'https://beeloftmetric.biz.id'
+): OAuthProviderStatus[] {
+  const cleanOrigin = origin.replace(/\/+$/, '');
+  const meta = resolveProviderCredentials('meta', env, globalMeta);
+  const igDirect = resolveProviderCredentials('instagram', env, globalMeta);
+  const threads = resolveProviderCredentials('threads', env, globalMeta);
+  const google = resolveProviderCredentials('google', env, globalMeta);
+  const tiktok = resolveProviderCredentials('tiktok', env, globalMeta);
+  const twitter = resolveProviderCredentials('twitter', env, globalMeta);
+  const linkedin = resolveProviderCredentials('linkedin', env, globalMeta);
+  const pinterest = resolveProviderCredentials('pinterest', env, globalMeta);
+  const twitch = resolveProviderCredentials('twitch', env, globalMeta);
+
+  const cb = (net: NetworkKey) => `${cleanOrigin}/api/v2/oauth/${net}/callback`;
+
+  return [
+    {
+      network: 'web',
+      providerGroup: 'direct',
+      oauthSupported: false,
+      configured: true,
+      source: 'env',
+      envHint: 'First-party tracker.js',
+      callbackUrl: `${cleanOrigin}/s/collect`,
+      directAuthLabel: 'Website domain',
+      directAuthPlaceholder: 'https://your-site.com',
+      directAuthHelp: 'Install tracker.js in your site <head> and verify live.'
+    },
+    {
+      network: 'instagram',
+      providerGroup: 'meta',
+      oauthSupported: true,
+      configured: meta.source !== 'none' || igDirect.source !== 'none',
+      directInstagramConfigured: igDirect.source !== 'none',
+      source: meta.source !== 'none' ? meta.source : igDirect.source,
+      envHint: 'META_APP_ID / INSTAGRAM_APP_ID',
+      callbackUrl: cb('instagram'),
+      directAuthLabel: 'Meta Graph API Access Token',
+      directAuthPlaceholder: 'EAAG... (Long-Lived User or Page Token)',
+      directAuthHelp: 'Connect via Instagram Business Login or via Facebook Page.'
+    },
+    {
+      network: 'facebook',
+      providerGroup: 'meta',
+      oauthSupported: true,
+      configured: meta.source !== 'none',
+      source: meta.source,
+      envHint: 'META_APP_ID + META_APP_SECRET',
+      callbackUrl: cb('facebook'),
+      directAuthLabel: 'Meta Page / User Access Token',
+      directAuthPlaceholder: 'EAAG... (Page Access Token)',
+      directAuthHelp: 'Verifies your Facebook Page, fan count, daily impressions, and published posts.'
+    },
+    {
+      network: 'metaAds',
+      providerGroup: 'meta',
+      oauthSupported: true,
+      configured: meta.source !== 'none',
+      source: meta.source,
+      envHint: 'META_APP_ID + META_APP_SECRET',
+      callbackUrl: cb('metaAds'),
+      directAuthLabel: 'Meta Marketing API Access Token',
+      directAuthPlaceholder: 'EAAG... (with ads_read scope)',
+      directAuthHelp: 'Auto-discovers your Meta Ad Account, 30d daily spend/impressions/clicks, and active campaigns.'
+    },
+    {
+      network: 'threads',
+      providerGroup: 'threads',
+      oauthSupported: true,
+      configured: threads.source !== 'none',
+      source: threads.source,
+      envHint: 'THREADS_APP_ID + THREADS_APP_SECRET',
+      callbackUrl: cb('threads'),
+      directAuthLabel: 'Threads OAuth2',
+      directAuthPlaceholder: '',
+      directAuthHelp: 'Sign in directly with your Threads account.'
+    },
+    {
+      network: 'youtube',
+      providerGroup: 'google',
+      oauthSupported: true,
+      configured: google.source !== 'none',
+      source: google.source,
+      envHint: 'GOOGLE_CLIENT_ID + GOOGLE_CLIENT_SECRET',
+      callbackUrl: cb('youtube'),
+      directAuthLabel: 'YouTube Data API v3 Key (AIza...) or Google OAuth Token',
+      directAuthPlaceholder: 'AIzaSy... (or Google ya29... OAuth token)',
+      directAuthHelp: 'Enter your real @channel handle + YouTube Data API v3 Key (or Google OAuth2) to pull real subscribers, views, and videos.'
+    },
+    {
+      network: 'gmb',
+      providerGroup: 'google',
+      oauthSupported: true,
+      configured: google.source !== 'none',
+      source: google.source,
+      envHint: 'GOOGLE_CLIENT_ID + GOOGLE_CLIENT_SECRET',
+      callbackUrl: cb('gmb'),
+      directAuthLabel: 'Google OAuth2 Access Token',
+      directAuthPlaceholder: 'ya29... (business.manage scope)',
+      directAuthHelp: 'Verifies your Google Business Profile account via Google OAuth2.'
+    },
+    {
+      network: 'googleAds',
+      providerGroup: 'google',
+      oauthSupported: true,
+      configured: google.source !== 'none',
+      source: google.source,
+      envHint: 'GOOGLE_CLIENT_ID + GOOGLE_CLIENT_SECRET',
+      callbackUrl: cb('googleAds'),
+      directAuthLabel: 'Google OAuth2 Access Token',
+      directAuthPlaceholder: 'ya29... (adwords scope)',
+      directAuthHelp: 'Verifies your Google Ads account via Google OAuth2.'
+    },
+    {
+      network: 'tiktok',
+      providerGroup: 'tiktok',
+      oauthSupported: true,
+      configured: tiktok.source !== 'none',
+      source: tiktok.source,
+      envHint: 'TIKTOK_CLIENT_KEY + TIKTOK_CLIENT_SECRET',
+      callbackUrl: cb('tiktok'),
+      directAuthLabel: 'TikTok Open API Access Token',
+      directAuthPlaceholder: 'act.... (user.info.stats + video.list)',
+      directAuthHelp: 'Pulls real followers, total likes, and recent TikTok video views & engagement.'
+    },
+    {
+      network: 'tiktokAds',
+      providerGroup: 'tiktok',
+      oauthSupported: true,
+      configured: tiktok.source !== 'none',
+      source: tiktok.source,
+      envHint: 'TIKTOK_CLIENT_KEY + TIKTOK_CLIENT_SECRET',
+      callbackUrl: cb('tiktokAds'),
+      directAuthLabel: 'TikTok Ads Access Token',
+      directAuthPlaceholder: 'Paste TikTok Business Access Token',
+      directAuthHelp: 'Verifies your TikTok Business account credentials.'
+    },
+    {
+      network: 'twitter',
+      providerGroup: 'twitter',
+      oauthSupported: true,
+      configured: twitter.source !== 'none',
+      source: twitter.source,
+      envHint: 'X_CLIENT_ID + X_CLIENT_SECRET',
+      callbackUrl: cb('twitter'),
+      directAuthLabel: 'X (Twitter) OAuth2 Bearer or User Token',
+      directAuthPlaceholder: 'AAAA... (Bearer Token) or OAuth2 User Token',
+      directAuthHelp: 'Pulls real followers, recent tweets, impressions, likes, and retweets via X API v2.'
+    },
+    {
+      network: 'linkedin',
+      providerGroup: 'linkedin',
+      oauthSupported: true,
+      configured: linkedin.source !== 'none',
+      source: linkedin.source,
+      envHint: 'LINKEDIN_CLIENT_ID + LINKEDIN_CLIENT_SECRET',
+      callbackUrl: cb('linkedin'),
+      directAuthLabel: 'LinkedIn OAuth2 Access Token',
+      directAuthPlaceholder: 'AQV... (openid profile w_member_social)',
+      directAuthHelp: 'Verifies your LinkedIn profile via LinkedIn OAuth2 and enables live publishing.'
+    },
+    {
+      network: 'bluesky',
+      providerGroup: 'direct',
+      oauthSupported: false,
+      configured: true,
+      source: 'env',
+      envHint: 'AT Protocol (Live Public + App Password)',
+      callbackUrl: 'https://bsky.social/xrpc/com.atproto.server.createSession',
+      directAuthLabel: 'Bluesky App Password (optional for read-only analytics)',
+      directAuthPlaceholder: 'xxxx-xxxx-xxxx-xxxx (leave empty for public read-only sync)',
+      directAuthHelp: 'Works live right away: enter your real handle (e.g. name.bsky.social). Add an App Password to also publish live posts.',
+      allowPublicHandle: true
+    },
+    {
+      network: 'pinterest',
+      providerGroup: 'pinterest',
+      oauthSupported: true,
+      configured: pinterest.source !== 'none',
+      source: pinterest.source,
+      envHint: 'PINTEREST_APP_ID + PINTEREST_APP_SECRET',
+      callbackUrl: cb('pinterest'),
+      directAuthLabel: 'Pinterest OAuth2',
+      directAuthPlaceholder: '',
+      directAuthHelp: 'Sign in directly with your Pinterest account.'
+    },
+    {
+      network: 'twitch',
+      providerGroup: 'twitch',
+      oauthSupported: true,
+      configured: twitch.source !== 'none',
+      source: twitch.source,
+      envHint: 'TWITCH_CLIENT_ID + TWITCH_CLIENT_SECRET',
+      callbackUrl: cb('twitch'),
+      directAuthLabel: 'Twitch OAuth2',
+      directAuthPlaceholder: '',
+      directAuthHelp: 'Sign in directly with your Twitch account.'
+    }
+  ];
+}
+
+export function upsertDailyPoint(
+  workspace: BeeloftDatabase,
+  blogId: number,
+  network: NetworkKey,
+  date: string,
+  patch: Partial<Omit<DailyMetricPoint, 'date'>>
+): void {
+  const blogKey = String(blogId);
+  if (!workspace.metricsSeries[blogKey]) {
+    workspace.metricsSeries[blogKey] = {};
+  }
+  if (!workspace.metricsSeries[blogKey][network]) {
+    workspace.metricsSeries[blogKey][network] = [];
+  }
+  const list = workspace.metricsSeries[blogKey][network];
+  let pt = list.find((item) => item.date === date);
+  if (!pt) {
+    pt = { date, impressions: 0, reach: 0, followers: 0, interactions: 0, clicks: 0 };
+    list.push(pt);
+  }
+  if (typeof patch.impressions === 'number') pt.impressions = Math.max(0, Math.round(patch.impressions));
+  if (typeof patch.reach === 'number') pt.reach = Math.max(0, Math.round(patch.reach));
+  if (typeof patch.followers === 'number') pt.followers = Math.max(0, Math.round(patch.followers));
+  if (typeof patch.interactions === 'number') pt.interactions = Math.max(0, Math.round(patch.interactions));
+  if (typeof patch.clicks === 'number') pt.clicks = Math.max(0, Math.round(patch.clicks));
+  list.sort((a, b) => a.date.localeCompare(b.date));
+}
+
+export function upsertTopPosts(workspace: BeeloftDatabase, incoming: EvolutionPostRow[]): void {
+  if (incoming.length === 0) return;
+  const byId = new Map<string, EvolutionPostRow>();
+  for (const row of workspace.topPosts) {
+    byId.set(row.id, row);
+  }
+  for (const row of incoming) {
+    byId.set(row.id, row);
+  }
+  workspace.topPosts = Array.from(byId.values())
+    .sort((a, b) => b.impressions - a.impressions || b.publishedAt.localeCompare(a.publishedAt))
+    .slice(0, 120);
+}
+
+export function recordInitialMetricSnapshot(
+  workspace: BeeloftDatabase,
+  brand: Brand,
+  network: NetworkKey,
+  followersCount = 0
+): void {
+  const today = new Date().toISOString().slice(0, 10);
+  const blogKey = String(brand.blogId);
+  if (!workspace.metricsSeries[blogKey]?.[network]?.length) {
+    upsertDailyPoint(workspace, brand.blogId, network, today, { followers: followersCount });
+  } else if (followersCount > 0) {
+    upsertDailyPoint(workspace, brand.blogId, network, today, { followers: followersCount });
+  }
+}
+
+export async function ensureFreshOAuthCredential(params: {
+  repo: PlatformRepository;
+  env?: EdgeEnv;
+  cred: OAuthCredentialRow;
+}): Promise<OAuthCredentialRow> {
+  const { cred, env, repo } = params;
+  if (!cred.refreshToken || !cred.expiresAt) return cred;
+  const expiresMs = Date.parse(cred.expiresAt);
+  if (Number.isFinite(expiresMs) && expiresMs - Date.now() > 5 * 60 * 1000) {
+    return cred;
+  }
+
+  try {
+    const globalMeta = await repo.getGlobalMeta();
+    let nextAccess = '';
+    let nextRefresh = cred.refreshToken;
+    let expiresInSec = 3600;
+
+    if (cred.network === 'youtube' || cred.network === 'gmb' || cred.network === 'googleAds') {
+      const gg = resolveProviderCredentials('google', env, globalMeta);
+      if (gg.clientId && gg.clientSecret) {
+        const res = await fetchWithTimeout('https://oauth2.googleapis.com/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            client_id: gg.clientId,
+            client_secret: gg.clientSecret,
+            refresh_token: cred.refreshToken,
+            grant_type: 'refresh_token'
+          })
+        });
+        if (res.ok) {
+          const j = (await res.json()) as { access_token?: string; expires_in?: number };
+          if (j.access_token) {
+            nextAccess = j.access_token;
+            expiresInSec = j.expires_in || 3600;
+          }
+        }
+      }
+    } else if (cred.network === 'twitter') {
+      const tw = resolveProviderCredentials('twitter', env, globalMeta);
+      if (tw.clientId && tw.clientSecret) {
+        const basic = btoa(`${tw.clientId}:${tw.clientSecret}`);
+        const res = await fetchWithTimeout('https://api.twitter.com/2/oauth2/token', {
+          method: 'POST',
+          headers: {
+            Authorization: `Basic ${basic}`,
+            'Content-Type': 'application/x-www-form-urlencoded'
+          },
+          body: new URLSearchParams({
+            refresh_token: cred.refreshToken,
+            grant_type: 'refresh_token'
+          })
+        });
+        if (res.ok) {
+          const j = (await res.json()) as { access_token?: string; refresh_token?: string; expires_in?: number };
+          if (j.access_token) {
+            nextAccess = j.access_token;
+            if (j.refresh_token) nextRefresh = j.refresh_token;
+            expiresInSec = j.expires_in || 7200;
+          }
+        }
+      }
+    } else if (cred.network === 'tiktok' || cred.network === 'tiktokAds') {
+      const tt = resolveProviderCredentials('tiktok', env, globalMeta);
+      if (tt.clientId && tt.clientSecret) {
+        const res = await fetchWithTimeout('https://open.tiktokapis.com/v2/oauth/token/', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            client_key: tt.clientId,
+            client_secret: tt.clientSecret,
+            refresh_token: cred.refreshToken,
+            grant_type: 'refresh_token'
+          })
+        });
+        if (res.ok) {
+          const j = (await res.json()) as { access_token?: string; refresh_token?: string; expires_in?: number };
+          if (j.access_token) {
+            nextAccess = j.access_token;
+            if (j.refresh_token) nextRefresh = j.refresh_token;
+            expiresInSec = j.expires_in || 86400;
+          }
+        }
+      }
+    } else if (cred.network === 'pinterest') {
+      const pi = resolveProviderCredentials('pinterest', env, globalMeta);
+      if (pi.clientId && pi.clientSecret) {
+        const basic = btoa(`${pi.clientId}:${pi.clientSecret}`);
+        const res = await fetchWithTimeout('https://api.pinterest.com/v5/oauth/token', {
+          method: 'POST',
+          headers: {
+            Authorization: `Basic ${basic}`,
+            'Content-Type': 'application/x-www-form-urlencoded'
+          },
+          body: new URLSearchParams({
+            grant_type: 'refresh_token',
+            refresh_token: cred.refreshToken
+          })
+        });
+        if (res.ok) {
+          const j = (await res.json()) as { access_token?: string; refresh_token?: string; expires_in?: number };
+          if (j.access_token) {
+            nextAccess = j.access_token;
+            if (j.refresh_token) nextRefresh = j.refresh_token;
+            expiresInSec = j.expires_in || 2592000;
+          }
+        }
+      }
+    } else if (cred.network === 'twitch') {
+      const tv = resolveProviderCredentials('twitch', env, globalMeta);
+      if (tv.clientId && tv.clientSecret) {
+        const res = await fetchWithTimeout('https://id.twitch.tv/oauth2/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            client_id: tv.clientId,
+            client_secret: tv.clientSecret,
+            grant_type: 'refresh_token',
+            refresh_token: cred.refreshToken
+          })
+        });
+        if (res.ok) {
+          const j = (await res.json()) as { access_token?: string; refresh_token?: string; expires_in?: number };
+          if (j.access_token) {
+            nextAccess = j.access_token;
+            if (j.refresh_token) nextRefresh = j.refresh_token;
+            expiresInSec = j.expires_in || 14400;
+          }
+        }
+      }
+    } else if (cred.network === 'bluesky' && cred.refreshToken) {
+      const res = await fetchWithTimeout('https://bsky.social/xrpc/com.atproto.server.refreshSession', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${cred.refreshToken}` }
+      });
+      if (res.ok) {
+        const j = (await res.json()) as { accessJwt?: string; refreshJwt?: string };
+        if (j.accessJwt) {
+          nextAccess = j.accessJwt;
+          if (j.refreshJwt) nextRefresh = j.refreshJwt;
+          expiresInSec = 7200;
+        }
+      }
+    }
+
+    if (nextAccess) {
+      const updated: OAuthCredentialRow = {
+        ...cred,
+        accessToken: nextAccess,
+        refreshToken: nextRefresh,
+        expiresAt: new Date(Date.now() + expiresInSec * 1000).toISOString(),
+        updatedAt: new Date().toISOString()
+      };
+      await repo.saveOAuthCredential(updated);
+      return updated;
+    }
+  } catch {
+    // Retain existing credential on transient upstream error
+  }
+
+  return cred;
+}

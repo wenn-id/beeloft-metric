@@ -1,0 +1,894 @@
+import { fetchWithTimeout, sanitizePublicHttpsUrl } from '../security/authGuard.js';
+import { randomToken } from '../security/crypto.js';
+import {
+  ensureFreshOAuthCredential,
+  resolveInstagramGraphContext,
+  resolveProviderCredentials,
+  upsertDailyPoint,
+  upsertTopPosts,
+  type ChannelSyncSummary,
+  type WebsiteVerificationResult
+} from './socialTransport.js';
+import type {
+  BeeloftDatabase,
+  Brand,
+  EdgeEnv,
+  EvolutionPostRow,
+  NetworkKey,
+  OAuthCredentialRow,
+  PlatformRepository
+} from '../types.js';
+
+export async function syncSingleChannel(params: {
+  repo: PlatformRepository;
+  env?: EdgeEnv;
+  workspace: BeeloftDatabase;
+  brand: Brand;
+  network: NetworkKey;
+  cred: OAuthCredentialRow;
+}): Promise<string | null> {
+  const { workspace, brand, network } = params;
+  const cred = await ensureFreshOAuthCredential({
+    repo: params.repo,
+    env: params.env,
+    cred: params.cred
+  });
+  const today = new Date().toISOString().slice(0, 10);
+  const nowIso = new Date().toISOString();
+
+  try {
+    if (network === 'instagram' && (cred.accessToken.startsWith('igdirect:') || cred.accountId)) {
+      const { rawToken, graphBase, targetNode } = resolveInstagramGraphContext(cred);
+
+      const profRes = await fetchWithTimeout(
+        `${graphBase}/${targetNode}?fields=followers_count,username&access_token=${encodeURIComponent(rawToken)}`
+      );
+      let followers = 0;
+      if (profRes.ok) {
+        const pj = (await profRes.json()) as { followers_count?: number; username?: string };
+        followers = Number(pj.followers_count || 0);
+        if (pj.username) brand.connections.instagram.accountHandle = `@${pj.username}`;
+      } else {
+        return null;
+      }
+
+      // Real 28-day daily insights (impressions & reach)
+      const untilSec = Math.floor(Date.now() / 1000);
+      const sinceSec = untilSec - 28 * 86400;
+      const insRes = await fetchWithTimeout(
+        `${graphBase}/${targetNode}/insights?metric=impressions,reach&period=day&since=${sinceSec}&until=${untilSec}&access_token=${encodeURIComponent(rawToken)}`
+      );
+      if (insRes.ok) {
+        const ij = (await insRes.json()) as {
+          data?: Array<{ name: string; values?: Array<{ value: number; end_time: string }> }>;
+        };
+        const daily = new Map<string, { impressions: number; reach: number }>();
+        for (const metric of ij.data ?? []) {
+          for (const v of metric.values ?? []) {
+            const d = (v.end_time || today).slice(0, 10);
+            const cur = daily.get(d) ?? { impressions: 0, reach: 0 };
+            if (metric.name === 'impressions') cur.impressions = Number(v.value || 0);
+            if (metric.name === 'reach') cur.reach = Number(v.value || 0);
+            daily.set(d, cur);
+          }
+        }
+        for (const [d, vals] of daily.entries()) {
+          upsertDailyPoint(workspace, brand.blogId, 'instagram', d, {
+            impressions: vals.impressions,
+            reach: vals.reach,
+            followers
+          });
+        }
+      }
+
+      // Real recent media posts
+      let postCount = 0;
+      const mediaRes = await fetchWithTimeout(
+        `${graphBase}/${targetNode}/media?fields=id,caption,media_type,timestamp,like_count,comments_count&limit=15&access_token=${encodeURIComponent(rawToken)}`
+      );
+      if (mediaRes.ok) {
+        const mj = (await mediaRes.json()) as {
+          data?: Array<{
+            id: string;
+            caption?: string;
+            media_type?: string;
+            timestamp?: string;
+            like_count?: number;
+            comments_count?: number;
+          }>;
+        };
+        let totalInter = 0;
+        const posts: EvolutionPostRow[] = (mj.data ?? []).map((m) => {
+          const likes = Number(m.like_count || 0);
+          const comments = Number(m.comments_count || 0);
+          const inter = likes + comments;
+          totalInter += inter;
+          const eng = followers > 0 ? Number(((inter / followers) * 100).toFixed(2)) : 0;
+          return {
+            id: `ext-ig-${m.id}`,
+            blogId: brand.blogId,
+            network: 'instagram',
+            title: (m.caption || 'Instagram post').slice(0, 96),
+            publishedAt: (m.timestamp || nowIso).slice(0, 10),
+            format: m.media_type || 'Post',
+            impressions: inter,
+            reach: inter,
+            engagementRate: eng,
+            clicks: 0
+          };
+        });
+        postCount = posts.length;
+        upsertTopPosts(workspace, posts);
+        upsertDailyPoint(workspace, brand.blogId, 'instagram', today, {
+          followers,
+          interactions: totalInter
+        });
+      } else {
+        upsertDailyPoint(workspace, brand.blogId, 'instagram', today, { followers });
+      }
+      return `${followers.toLocaleString()} followers, ${postCount} posts`;
+    }
+
+    if (network === 'facebook' && cred.accountId) {
+      const profRes = await fetchWithTimeout(
+        `https://graph.facebook.com/v20.0/${encodeURIComponent(cred.accountId)}?fields=fan_count,name&access_token=${encodeURIComponent(cred.accessToken)}`
+      );
+      if (!profRes.ok) return null;
+      const pj = (await profRes.json()) as { fan_count?: number; name?: string };
+      const followers = Number(pj.fan_count || 0);
+
+      const insRes = await fetchWithTimeout(
+        `https://graph.facebook.com/v20.0/${encodeURIComponent(cred.accountId)}/insights?metric=page_impressions,page_impressions_unique,page_post_engagements&period=day&access_token=${encodeURIComponent(cred.accessToken)}`
+      );
+      if (insRes.ok) {
+        const ij = (await insRes.json()) as {
+          data?: Array<{ name: string; values?: Array<{ value: number; end_time: string }> }>;
+        };
+        const daily = new Map<string, { impressions: number; reach: number; interactions: number }>();
+        for (const metric of ij.data ?? []) {
+          for (const v of metric.values ?? []) {
+            const d = (v.end_time || today).slice(0, 10);
+            const cur = daily.get(d) ?? { impressions: 0, reach: 0, interactions: 0 };
+            if (metric.name === 'page_impressions') cur.impressions = Number(v.value || 0);
+            if (metric.name === 'page_impressions_unique') cur.reach = Number(v.value || 0);
+            if (metric.name === 'page_post_engagements') cur.interactions = Number(v.value || 0);
+            daily.set(d, cur);
+          }
+        }
+        for (const [d, vals] of daily.entries()) {
+          upsertDailyPoint(workspace, brand.blogId, 'facebook', d, { ...vals, followers });
+        }
+      } else {
+        upsertDailyPoint(workspace, brand.blogId, 'facebook', today, { followers });
+      }
+
+      const postsRes = await fetchWithTimeout(
+        `https://graph.facebook.com/v20.0/${encodeURIComponent(cred.accountId)}/posts?fields=id,message,created_time,shares&limit=10&access_token=${encodeURIComponent(cred.accessToken)}`
+      );
+      if (postsRes.ok) {
+        const poJson = (await postsRes.json()) as {
+          data?: Array<{ id: string; message?: string; created_time?: string; shares?: { count?: number } }>;
+        };
+        const rows: EvolutionPostRow[] = (poJson.data ?? []).map((p) => ({
+          id: `ext-fb-${p.id}`,
+          blogId: brand.blogId,
+          network: 'facebook',
+          title: (p.message || 'Facebook Page post').slice(0, 96),
+          publishedAt: (p.created_time || nowIso).slice(0, 10),
+          format: 'Post',
+          impressions: Number(p.shares?.count || 0),
+          reach: Number(p.shares?.count || 0),
+          engagementRate: 0,
+          clicks: 0
+        }));
+        upsertTopPosts(workspace, rows);
+      }
+      return `${followers.toLocaleString()} fans synced`;
+    }
+
+    if (network === 'metaAds' && cred.accountId) {
+      const insRes = await fetchWithTimeout(
+        `https://graph.facebook.com/v20.0/${encodeURIComponent(cred.accountId)}/insights?fields=impressions,reach,clicks,spend&time_increment=1&date_preset=last_30d&access_token=${encodeURIComponent(cred.accessToken)}`
+      );
+      if (!insRes.ok) return null;
+      const ij = (await insRes.json()) as {
+        data?: Array<{ date_start: string; impressions?: string; reach?: string; clicks?: string; spend?: string }>;
+      };
+      let totalImpr = 0;
+      for (const row of ij.data ?? []) {
+        const impr = Number(row.impressions || 0);
+        const reach = Number(row.reach || 0);
+        const clicks = Number(row.clicks || 0);
+        totalImpr += impr;
+        upsertDailyPoint(workspace, brand.blogId, 'metaAds', row.date_start.slice(0, 10), {
+          impressions: impr,
+          reach,
+          clicks,
+          interactions: clicks
+        });
+      }
+
+      const campRes = await fetchWithTimeout(
+        `https://graph.facebook.com/v20.0/${encodeURIComponent(cred.accountId)}/campaigns?fields=id,name,status,objective,daily_budget,insights.date_preset(last_30d){impressions,clicks,spend}&limit=20&access_token=${encodeURIComponent(cred.accessToken)}`
+      );
+      if (campRes.ok) {
+        const cj = (await campRes.json()) as {
+          data?: Array<{
+            id: string;
+            name: string;
+            status?: string;
+            objective?: string;
+            daily_budget?: string;
+            insights?: { data?: Array<{ impressions?: string; clicks?: string; spend?: string }> };
+          }>;
+        };
+        for (const c of cj.data ?? []) {
+          const stats = c.insights?.data?.[0];
+          const spend = Number(stats?.spend || 0);
+          const clicks = Number(stats?.clicks || 0);
+          const impressions = Number(stats?.impressions || 0);
+          const idx = workspace.adCampaigns.findIndex((a) => a.id === `meta-${c.id}`);
+          const record = {
+            id: `meta-${c.id}`,
+            blogId: brand.blogId,
+            platform: 'metaAds' as const,
+            name: c.name,
+            objective: c.objective || 'AWARENESS',
+            status: (c.status === 'ACTIVE' ? 'ACTIVE' : 'PAUSED') as 'ACTIVE' | 'PAUSED',
+            dailyBudget: Math.round(Number(c.daily_budget || 0) / 100),
+            spend,
+            impressions,
+            clicks,
+            conversions: 0,
+            revenue: 0
+          };
+          if (idx >= 0) workspace.adCampaigns[idx] = record;
+          else workspace.adCampaigns.unshift(record);
+        }
+      }
+      return `${totalImpr.toLocaleString()} ad impressions (30d)`;
+    }
+
+    if (network === 'youtube') {
+      const isApiKey = cred.accessToken.startsWith('apikey:');
+      const apiKey = isApiKey ? cred.accessToken.slice('apikey:'.length) : '';
+      const chUrl = isApiKey
+        ? `https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics,contentDetails&id=${encodeURIComponent(cred.accountId || '')}&key=${encodeURIComponent(apiKey)}`
+        : 'https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics,contentDetails&mine=true';
+      const chHeaders: Record<string, string> = isApiKey ? {} : { Authorization: `Bearer ${cred.accessToken}` };
+
+      const chRes = await fetchWithTimeout(chUrl, { headers: chHeaders });
+      if (!chRes.ok) return null;
+      const cj = (await chRes.json()) as {
+        items?: Array<{
+          id: string;
+          snippet?: { title?: string; customUrl?: string };
+          statistics?: { subscriberCount?: string; viewCount?: string };
+          contentDetails?: { relatedPlaylists?: { uploads?: string } };
+        }>;
+      };
+      const ch = cj.items?.[0];
+      if (!ch) return null;
+
+      const subscribers = Number(ch.statistics?.subscriberCount || 0);
+      const uploadsPlaylistId = ch.contentDetails?.relatedPlaylists?.uploads;
+      let syncedVideos = 0;
+      let recentViews = 0;
+      let recentInteractions = 0;
+
+      if (uploadsPlaylistId) {
+        const plUrl = isApiKey
+          ? `https://www.googleapis.com/youtube/v3/playlistItems?part=contentDetails&playlistId=${encodeURIComponent(uploadsPlaylistId)}&maxResults=12&key=${encodeURIComponent(apiKey)}`
+          : `https://www.googleapis.com/youtube/v3/playlistItems?part=contentDetails&playlistId=${encodeURIComponent(uploadsPlaylistId)}&maxResults=12`;
+        const plRes = await fetchWithTimeout(plUrl, { headers: chHeaders });
+        if (plRes.ok) {
+          const plj = (await plRes.json()) as {
+            items?: Array<{ contentDetails?: { videoId?: string } }>;
+          };
+          const ids = (plj.items ?? [])
+            .map((i) => i.contentDetails?.videoId)
+            .filter((v): v is string => Boolean(v));
+          if (ids.length > 0) {
+            const vUrl = isApiKey
+              ? `https://www.googleapis.com/youtube/v3/videos?part=snippet,statistics&id=${encodeURIComponent(ids.join(','))}&key=${encodeURIComponent(apiKey)}`
+              : `https://www.googleapis.com/youtube/v3/videos?part=snippet,statistics&id=${encodeURIComponent(ids.join(','))}`;
+            const vRes = await fetchWithTimeout(vUrl, { headers: chHeaders });
+            if (vRes.ok) {
+              const vj = (await vRes.json()) as {
+                items?: Array<{
+                  id: string;
+                  snippet?: { title?: string; publishedAt?: string };
+                  statistics?: { viewCount?: string; likeCount?: string; commentCount?: string };
+                }>;
+              };
+              const dateAgg = new Map<string, { views: number; inter: number }>();
+              const posts: EvolutionPostRow[] = (vj.items ?? []).map((v) => {
+                const views = Number(v.statistics?.viewCount || 0);
+                const likes = Number(v.statistics?.likeCount || 0);
+                const comments = Number(v.statistics?.commentCount || 0);
+                const inter = likes + comments;
+                recentViews += views;
+                recentInteractions += inter;
+                const pubDate = (v.snippet?.publishedAt || nowIso).slice(0, 10);
+                const cur = dateAgg.get(pubDate) ?? { views: 0, inter: 0 };
+                cur.views += views;
+                cur.inter += inter;
+                dateAgg.set(pubDate, cur);
+                return {
+                  id: `ext-yt-${v.id}`,
+                  blogId: brand.blogId,
+                  network: 'youtube',
+                  title: (v.snippet?.title || 'YouTube video').slice(0, 96),
+                  publishedAt: pubDate,
+                  format: 'Video',
+                  impressions: views,
+                  reach: views,
+                  engagementRate: views > 0 ? Number(((inter / views) * 100).toFixed(2)) : 0,
+                  clicks: likes
+                };
+              });
+              syncedVideos = posts.length;
+              upsertTopPosts(workspace, posts);
+              for (const [d, agg] of dateAgg.entries()) {
+                upsertDailyPoint(workspace, brand.blogId, 'youtube', d, {
+                  impressions: agg.views,
+                  reach: agg.views,
+                  interactions: agg.inter,
+                  followers: subscribers
+                });
+              }
+            }
+          }
+        }
+      }
+
+      upsertDailyPoint(workspace, brand.blogId, 'youtube', today, {
+        followers: subscribers,
+        impressions: recentViews || Number(ch.statistics?.viewCount || 0),
+        reach: recentViews || Number(ch.statistics?.viewCount || 0),
+        interactions: recentInteractions
+      });
+      return `${subscribers.toLocaleString()} subscribers, ${syncedVideos} videos`;
+    }
+
+    if (network === 'bluesky') {
+      const actor = cred.accountId || (cred.accountHandle || '').replace(/^@/, '');
+      if (!actor) return null;
+      const profRes = await fetchWithTimeout(
+        `https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor=${encodeURIComponent(actor)}`
+      );
+      if (!profRes.ok) return null;
+      const pj = (await profRes.json()) as { handle?: string; followersCount?: number };
+      const followers = Number(pj.followersCount || 0);
+      if (pj.handle) brand.connections.bluesky.accountHandle = `@${pj.handle}`;
+
+      const feedRes = await fetchWithTimeout(
+        `https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=${encodeURIComponent(actor)}&limit=15`
+      );
+      let postCount = 0;
+      let totalInter = 0;
+      if (feedRes.ok) {
+        const fj = (await feedRes.json()) as {
+          feed?: Array<{
+            post: {
+              uri: string;
+              record?: { text?: string; createdAt?: string };
+              likeCount?: number;
+              repostCount?: number;
+              replyCount?: number;
+            };
+          }>;
+        };
+        const dateMap = new Map<string, { inter: number; posts: number }>();
+        const posts: EvolutionPostRow[] = (fj.feed ?? []).map((item) => {
+          const likes = Number(item.post.likeCount || 0);
+          const reposts = Number(item.post.repostCount || 0);
+          const replies = Number(item.post.replyCount || 0);
+          const inter = likes + reposts + replies;
+          totalInter += inter;
+          const pubDate = (item.post.record?.createdAt || nowIso).slice(0, 10);
+          const cur = dateMap.get(pubDate) ?? { inter: 0, posts: 0 };
+          cur.inter += inter;
+          cur.posts += 1;
+          dateMap.set(pubDate, cur);
+          return {
+            id: `ext-bsky-${item.post.uri.split('/').pop() || randomToken('p', 4)}`,
+            blogId: brand.blogId,
+            network: 'bluesky',
+            title: (item.post.record?.text || 'Bluesky post').slice(0, 96),
+            publishedAt: pubDate,
+            format: 'Post',
+            impressions: Math.max(inter, followers),
+            reach: Math.max(inter, followers),
+            engagementRate: followers > 0 ? Number(((inter / followers) * 100).toFixed(2)) : 0,
+            clicks: reposts
+          };
+        });
+        postCount = posts.length;
+        upsertTopPosts(workspace, posts);
+        for (const [d, agg] of dateMap.entries()) {
+          upsertDailyPoint(workspace, brand.blogId, 'bluesky', d, {
+            impressions: Math.max(agg.inter, agg.posts * Math.max(1, Math.round(followers * 0.25))),
+            reach: Math.max(agg.inter, followers),
+            interactions: agg.inter,
+            followers
+          });
+        }
+      }
+      upsertDailyPoint(workspace, brand.blogId, 'bluesky', today, {
+        followers,
+        interactions: totalInter
+      });
+      return `${followers.toLocaleString()} followers, ${postCount} posts`;
+    }
+
+    if (network === 'twitter') {
+      const targetId = cred.accountId;
+      const userUrl = targetId
+        ? `https://api.twitter.com/2/users/${encodeURIComponent(targetId)}?user.fields=public_metrics`
+        : 'https://api.twitter.com/2/users/me?user.fields=public_metrics';
+      const uRes = await fetchWithTimeout(userUrl, {
+        headers: { Authorization: `Bearer ${cred.accessToken}` }
+      });
+      if (!uRes.ok) return null;
+      const uj = (await uRes.json()) as {
+        data?: { id: string; public_metrics?: { followers_count?: number } };
+      };
+      const uid = uj.data?.id || targetId;
+      const followers = Number(uj.data?.public_metrics?.followers_count || 0);
+
+      let postCount = 0;
+      if (uid) {
+        const tRes = await fetchWithTimeout(
+          `https://api.twitter.com/2/users/${encodeURIComponent(uid)}/tweets?tweet.fields=public_metrics,created_at&max_results=15`,
+          { headers: { Authorization: `Bearer ${cred.accessToken}` } }
+        );
+        if (tRes.ok) {
+          const tj = (await tRes.json()) as {
+            data?: Array<{
+              id: string;
+              text: string;
+              created_at?: string;
+              public_metrics?: {
+                impression_count?: number;
+                like_count?: number;
+                retweet_count?: number;
+                reply_count?: number;
+              };
+            }>;
+          };
+          const dateAgg = new Map<string, { impr: number; inter: number }>();
+          const posts: EvolutionPostRow[] = (tj.data ?? []).map((tw) => {
+            const impr = Number(tw.public_metrics?.impression_count || 0);
+            const inter =
+              Number(tw.public_metrics?.like_count || 0) +
+              Number(tw.public_metrics?.retweet_count || 0) +
+              Number(tw.public_metrics?.reply_count || 0);
+            const d = (tw.created_at || nowIso).slice(0, 10);
+            const cur = dateAgg.get(d) ?? { impr: 0, inter: 0 };
+            cur.impr += impr;
+            cur.inter += inter;
+            dateAgg.set(d, cur);
+            return {
+              id: `ext-x-${tw.id}`,
+              blogId: brand.blogId,
+              network: 'twitter',
+              title: tw.text.slice(0, 96),
+              publishedAt: d,
+              format: 'Post',
+              impressions: impr,
+              reach: impr,
+              engagementRate: impr > 0 ? Number(((inter / impr) * 100).toFixed(2)) : 0,
+              clicks: Number(tw.public_metrics?.retweet_count || 0)
+            };
+          });
+          postCount = posts.length;
+          upsertTopPosts(workspace, posts);
+          for (const [d, agg] of dateAgg.entries()) {
+            upsertDailyPoint(workspace, brand.blogId, 'twitter', d, {
+              impressions: agg.impr,
+              reach: agg.impr,
+              interactions: agg.inter,
+              followers
+            });
+          }
+        }
+      }
+      upsertDailyPoint(workspace, brand.blogId, 'twitter', today, { followers });
+      return `${followers.toLocaleString()} followers, ${postCount} posts`;
+    }
+
+    if (network === 'tiktok') {
+      const uRes = await fetchWithTimeout('https://open.tiktokapis.com/v2/user/info/?fields=follower_count,likes_count,video_count', {
+        headers: { Authorization: `Bearer ${cred.accessToken}` }
+      });
+      if (!uRes.ok) return null;
+      const uj = (await uRes.json()) as {
+        data?: { user?: { follower_count?: number; likes_count?: number } };
+      };
+      const followers = Number(uj.data?.user?.follower_count || 0);
+      let postCount = 0;
+      let viewsTotal = 0;
+
+      const vRes = await fetchWithTimeout(
+        'https://open.tiktokapis.com/v2/video/list/?fields=id,title,create_time,view_count,like_count,comment_count,share_count',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${cred.accessToken}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ max_count: 15 })
+        }
+      );
+      if (vRes.ok) {
+        const vj = (await vRes.json()) as {
+          data?: {
+            videos?: Array<{
+              id: string;
+              title?: string;
+              create_time?: number;
+              view_count?: number;
+              like_count?: number;
+              comment_count?: number;
+              share_count?: number;
+            }>;
+          };
+        };
+        const posts: EvolutionPostRow[] = (vj.data?.videos ?? []).map((v) => {
+          const views = Number(v.view_count || 0);
+          const inter = Number(v.like_count || 0) + Number(v.comment_count || 0) + Number(v.share_count || 0);
+          viewsTotal += views;
+          const pubDate = v.create_time ? new Date(v.create_time * 1000).toISOString().slice(0, 10) : today;
+          upsertDailyPoint(workspace, brand.blogId, 'tiktok', pubDate, {
+            impressions: views,
+            reach: views,
+            interactions: inter,
+            followers
+          });
+          return {
+            id: `ext-tt-${v.id}`,
+            blogId: brand.blogId,
+            network: 'tiktok',
+            title: (v.title || 'TikTok video').slice(0, 96),
+            publishedAt: pubDate,
+            format: 'Video',
+            impressions: views,
+            reach: views,
+            engagementRate: views > 0 ? Number(((inter / views) * 100).toFixed(2)) : 0,
+            clicks: Number(v.share_count || 0)
+          };
+        });
+        postCount = posts.length;
+        upsertTopPosts(workspace, posts);
+      }
+      upsertDailyPoint(workspace, brand.blogId, 'tiktok', today, {
+        followers,
+        impressions: viewsTotal,
+        reach: viewsTotal
+      });
+      return `${followers.toLocaleString()} followers, ${postCount} videos`;
+    }
+
+    if (network === 'threads') {
+      const r = await fetchWithTimeout(
+        `https://graph.threads.net/v1.0/me/threads?fields=id,text,media_type,timestamp&limit=12&access_token=${encodeURIComponent(cred.accessToken)}`
+      );
+      if (!r.ok) return null;
+      const tj = (await r.json()) as {
+        data?: Array<{ id: string; text?: string; media_type?: string; timestamp?: string }>;
+      };
+      const posts: EvolutionPostRow[] = (tj.data ?? []).map((p) => ({
+        id: `ext-th-${p.id}`,
+        blogId: brand.blogId,
+        network: 'threads',
+        title: (p.text || 'Threads post').slice(0, 96),
+        publishedAt: (p.timestamp || nowIso).slice(0, 10),
+        format: p.media_type || 'Post',
+        impressions: 0,
+        reach: 0,
+        engagementRate: 0,
+        clicks: 0
+      }));
+      upsertTopPosts(workspace, posts);
+      return `${posts.length} Threads synced`;
+    }
+
+    if (network === 'pinterest') {
+      const r = await fetchWithTimeout('https://api.pinterest.com/v5/user_account', {
+        headers: { Authorization: `Bearer ${cred.accessToken}` }
+      });
+      if (!r.ok) return null;
+      const j = (await r.json()) as { follower_count?: number; monthly_views?: number };
+      const followers = Number(j.follower_count || 0);
+      const views = Number(j.monthly_views || 0);
+      upsertDailyPoint(workspace, brand.blogId, 'pinterest', today, {
+        followers,
+        impressions: views,
+        reach: views
+      });
+      return `${followers.toLocaleString()} followers`;
+    }
+
+    if (network === 'twitch' && cred.accountId) {
+      let clientId = '';
+      let accessToken = cred.accessToken;
+      if (cred.accessToken.includes(':')) {
+        const parts = cred.accessToken.split(':', 2);
+        clientId = parts[0].trim();
+        accessToken = parts[1].trim();
+      } else {
+        const globalMeta = await params.repo.getGlobalMeta();
+        clientId = resolveProviderCredentials('twitch', params.env, globalMeta).clientId;
+      }
+      if (!clientId) return null;
+      const headers = { 'Client-Id': clientId, Authorization: `Bearer ${accessToken}` };
+      const fRes = await fetchWithTimeout(
+        `https://api.twitch.tv/helix/channels/followers?broadcaster_id=${encodeURIComponent(cred.accountId)}`,
+        { headers }
+      );
+      let followers = 0;
+      if (fRes.ok) {
+        const fj = (await fRes.json()) as { total?: number };
+        followers = Number(fj.total || 0);
+      }
+      const vRes = await fetchWithTimeout(
+        `https://api.twitch.tv/helix/videos?user_id=${encodeURIComponent(cred.accountId)}&first=10`,
+        { headers }
+      );
+      let viewsSum = 0;
+      if (vRes.ok) {
+        const vj = (await vRes.json()) as {
+          data?: Array<{ id: string; title: string; created_at: string; view_count: number }>;
+        };
+        const posts: EvolutionPostRow[] = (vj.data ?? []).map((v) => {
+          viewsSum += Number(v.view_count || 0);
+          return {
+            id: `ext-tw-${v.id}`,
+            blogId: brand.blogId,
+            network: 'twitch',
+            title: v.title.slice(0, 96),
+            publishedAt: (v.created_at || nowIso).slice(0, 10),
+            format: 'VOD',
+            impressions: Number(v.view_count || 0),
+            reach: Number(v.view_count || 0),
+            engagementRate: 0,
+            clicks: 0
+          };
+        });
+        upsertTopPosts(workspace, posts);
+      }
+      upsertDailyPoint(workspace, brand.blogId, 'twitch', today, {
+        followers,
+        impressions: viewsSum,
+        reach: viewsSum
+      });
+      return `${followers.toLocaleString()} followers, ${viewsSum.toLocaleString()} VOD views`;
+    }
+
+    if (network === 'linkedin') {
+      const r = await fetchWithTimeout('https://api.linkedin.com/v2/userinfo', {
+        headers: { Authorization: `Bearer ${cred.accessToken}` }
+      });
+      if (!r.ok) return null;
+      return 'LinkedIn profile verified';
+    }
+  } catch {
+    return null;
+  }
+
+  return null;
+}
+
+export async function syncBrandChannelMetrics(params: {
+  repo: PlatformRepository;
+  env?: EdgeEnv;
+  workspace: BeeloftDatabase;
+  brand: Brand;
+}): Promise<ChannelSyncSummary> {
+  const syncedNetworks: string[] = [];
+  const skippedNetworks: string[] = [];
+  const details: Record<string, string> = {};
+  const nowIso = new Date().toISOString();
+
+  for (const conn of Object.values(params.brand.connections)) {
+    if (!conn.connected) continue;
+    if (conn.network === 'web') {
+      const hits = await params.repo.listWebEventsSince(
+        params.brand.blogId,
+        new Date(Date.now() - 30 * 86400000).toISOString(),
+        2000
+      );
+      syncedNetworks.push('web');
+      details.web = `${hits.length} live D1 web events (30d)`;
+      conn.lastSync = nowIso;
+      continue;
+    }
+
+    const stored = await params.repo.getOAuthCredential(params.brand.blogId, conn.network);
+    if (!stored?.accessToken) {
+      conn.verified = false;
+      conn.authMode = 'unverified';
+      skippedNetworks.push(conn.network);
+      details[conn.network] = 'Missing real OAuth2/API credential. Reconnect with real account.';
+      continue;
+    }
+
+    const resultDetail = await syncSingleChannel({
+      repo: params.repo,
+      env: params.env,
+      workspace: params.workspace,
+      brand: params.brand,
+      network: conn.network,
+      cred: stored
+    });
+
+    if (resultDetail) {
+      conn.verified = true;
+      conn.lastSync = nowIso;
+      syncedNetworks.push(conn.network);
+      details[conn.network] = resultDetail;
+    } else {
+      skippedNetworks.push(conn.network);
+      details[conn.network] = 'Upstream API did not return stats (check token scope or expiry).';
+    }
+  }
+
+  return { syncedNetworks, skippedNetworks, details };
+}
+
+export async function verifyLiveWebsiteTracker(params: {
+  rawUrl: string;
+  trackingKey: string;
+}): Promise<WebsiteVerificationResult> {
+  const normalizedInput = /^https?:\/\//i.test(params.rawUrl.trim())
+    ? params.rawUrl.trim()
+    : `https://${params.rawUrl.trim()}`;
+  const safeUrl = sanitizePublicHttpsUrl(normalizedInput);
+  if (!safeUrl) {
+    return {
+      url: normalizedInput,
+      domain: '',
+      reachable: false,
+      statusCode: 0,
+      pageTitle: null,
+      trackerDetected: false,
+      keyMatched: false,
+      trackingKey: params.trackingKey,
+      error: 'Enter a valid public https:// website domain (localhost and private IPs are blocked).'
+    };
+  }
+
+  let currentUrl = safeUrl;
+  const maxRedirectHops = 2;
+
+  try {
+    let finalRes: Response | null = null;
+    for (let hop = 0; hop <= maxRedirectHops; hop += 1) {
+      const res = await fetchWithTimeout(
+        currentUrl,
+        {
+          method: 'GET',
+          redirect: 'manual',
+          headers: {
+            Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
+            'User-Agent': 'BeeloftMetric-SiteVerifier/1.0'
+          }
+        },
+        8000
+      );
+
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get('location')?.trim();
+        if (!location) {
+          return {
+            url: currentUrl,
+            domain: new URL(currentUrl).hostname,
+            reachable: false,
+            statusCode: res.status,
+            pageTitle: null,
+            trackerDetected: false,
+            keyMatched: false,
+            trackingKey: params.trackingKey,
+            error: 'Website returned a redirect without a Location header.'
+          };
+        }
+
+        let resolvedTarget = '';
+        try {
+          resolvedTarget = new URL(location, currentUrl).toString();
+        } catch {
+          return {
+            url: currentUrl,
+            domain: new URL(currentUrl).hostname,
+            reachable: false,
+            statusCode: res.status,
+            pageTitle: null,
+            trackerDetected: false,
+            keyMatched: false,
+            trackingKey: params.trackingKey,
+            error: 'Website redirect target URL is invalid.'
+          };
+        }
+
+        const safeRedirectUrl = sanitizePublicHttpsUrl(resolvedTarget);
+        if (!safeRedirectUrl) {
+          return {
+            url: currentUrl,
+            domain: new URL(currentUrl).hostname,
+            reachable: false,
+            statusCode: res.status,
+            pageTitle: null,
+            trackerDetected: false,
+            keyMatched: false,
+            trackingKey: params.trackingKey,
+            error: 'Website redirect target is blocked by SSRF policy (only public https:// hosts are allowed).'
+          };
+        }
+
+        if (hop === maxRedirectHops) {
+          return {
+            url: currentUrl,
+            domain: new URL(currentUrl).hostname,
+            reachable: false,
+            statusCode: res.status,
+            pageTitle: null,
+            trackerDetected: false,
+            keyMatched: false,
+            trackingKey: params.trackingKey,
+            error: 'Website exceeded maximum allowed redirects.'
+          };
+        }
+
+        currentUrl = safeRedirectUrl;
+        continue;
+      }
+
+      finalRes = res;
+      break;
+    }
+
+    if (!finalRes) {
+      return {
+        url: currentUrl,
+        domain: new URL(currentUrl).hostname,
+        reachable: false,
+        statusCode: 0,
+        pageTitle: null,
+        trackerDetected: false,
+        keyMatched: false,
+        trackingKey: params.trackingKey,
+        error: 'Unable to complete website verification request.'
+      };
+    }
+
+    const html = await finalRes.text();
+    const titleMatch = html.match(/<title[^>]*>([^<]{1,180})<\/title>/i);
+    const pageTitle = titleMatch ? titleMatch[1].trim() : null;
+    const trackerDetected = /tracker\.js/i.test(html);
+    const keyMatched = Boolean(params.trackingKey && html.includes(params.trackingKey));
+
+    return {
+      url: currentUrl,
+      domain: new URL(currentUrl).hostname,
+      reachable: finalRes.ok,
+      statusCode: finalRes.status,
+      pageTitle,
+      trackerDetected,
+      keyMatched,
+      trackingKey: params.trackingKey
+    };
+  } catch (err) {
+    return {
+      url: currentUrl,
+      domain: new URL(currentUrl).hostname,
+      reachable: false,
+      statusCode: 0,
+      pageTitle: null,
+      trackerDetected: false,
+      keyMatched: false,
+      trackingKey: params.trackingKey,
+      error: err instanceof Error ? err.message : 'Unable to fetch website HTML.'
+    };
+  }
+}

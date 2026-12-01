@@ -623,6 +623,13 @@ export class MemoryPlatformRepository implements PlatformRepository {
     return hit ? { ...hit } : null;
   }
 
+  async listOAuthCredentialsByBlog(blogId: number): Promise<OAuthCredentialRow[]> {
+    await this.ensureReady();
+    return this.data.oauthCredentials
+      .filter((c) => c.blogId === blogId)
+      .map((c) => ({ ...c }));
+  }
+
   async deleteOAuthCredential(blogId: number, network: NetworkKey): Promise<void> {
     await this.ensureReady();
     this.data.oauthCredentials = this.data.oauthCredentials.filter(

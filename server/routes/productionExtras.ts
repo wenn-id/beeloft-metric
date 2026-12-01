@@ -28,12 +28,10 @@ import { readMediaObject, uploadMediaObject } from '../services/media.js';
 import {
   buildOAuthAuthorizeUrl,
   buildOAuthPopupBridgeHtml,
-  dispatchOutboundSocialReply,
-  exchangeOAuthCallback,
-  listOAuthProviderStatuses,
-  resolveProviderCredentials,
-  verifyWebhookSignature
-} from '../services/oauthAndSocial.js';
+  exchangeOAuthCallback
+} from '../services/oauthFlow.js';
+import { dispatchOutboundSocialReply, verifyWebhookSignature } from '../services/socialPublish.js';
+import { listOAuthProviderStatuses, resolveProviderCredentials } from '../services/socialTransport.js';
 import { listAccessibleBrands, resolveBrandAccess } from '../security/brandAccess.js';
 import { computeRealtimeAnalytics } from '../services/trackerScript.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';

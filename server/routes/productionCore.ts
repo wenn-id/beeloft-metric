@@ -29,14 +29,13 @@ import {
 } from '../security/brandAccess.js';
 import { sendTransactionalEmail } from '../services/mailer.js';
 import type { BinaryHttpPayload } from '../services/media.js';
+import { verifyAndConnectRealChannel } from '../services/oauthFlow.js';
 import {
   dispatchOutboundSocialReply,
-  publishPostToConnectedNetworks,
-  recordInitialMetricSnapshot,
-  syncBrandChannelMetrics,
-  verifyAndConnectRealChannel,
-  verifyLiveWebsiteTracker
-} from '../services/oauthAndSocial.js';
+  publishPostToConnectedNetworks
+} from '../services/socialPublish.js';
+import { syncBrandChannelMetrics, verifyLiveWebsiteTracker } from '../services/socialSync.js';
+import { recordInitialMetricSnapshot } from '../services/socialTransport.js';
 import {
   computeCanonicalBrandMetrics,
   computeRollingDateWindow,
@@ -1213,33 +1212,37 @@ export function registerProductionCoreRoutes(
       return { error: access.error };
     }
     const brand = access.brand;
-    const hasLiveWebEvents = !brand.connections.web?.connected
-      ? await repo.hasBrandWebEvents(brand.blogId)
-      : false;
-    const enriched = await Promise.all(
-      Object.values(brand.connections).map(async (conn) => {
-        if (conn.network === 'web' && (conn.connected || hasLiveWebEvents)) {
-          return {
-            ...conn,
-            connected: true,
-            verified: true,
-            authMode: 'tracker' as const,
-            accountId: conn.accountId || brand.trackingKey || `web-${brand.blogId}`,
-            accountHandle: conn.accountHandle || brand.websiteDomain || 'Live tracker connected'
-          };
-        }
-        if (!conn.connected) {
-          return { ...conn, verified: false, authMode: undefined };
-        }
-        const cred = await repo.getOAuthCredential(brand.blogId, conn.network);
-        const hasCred = Boolean(cred?.accessToken);
+    const [hasLiveWebEvents, storedCredentials] = await Promise.all([
+      !brand.connections.web?.connected ? repo.hasBrandWebEvents(brand.blogId) : Promise.resolve(false),
+      repo.listOAuthCredentialsByBlog(brand.blogId)
+    ]);
+    const credByNetwork = new Map(storedCredentials.map((c) => [c.network, c]));
+    const enriched = Object.values(brand.connections).map((conn) => {
+      if (conn.network === 'web' && (conn.connected || hasLiveWebEvents)) {
         return {
           ...conn,
-          verified: hasCred,
-          authMode: hasCred ? (conn.authMode && conn.authMode !== 'unverified' ? conn.authMode : ('token' as const)) : ('unverified' as const)
+          connected: true,
+          verified: true,
+          authMode: 'tracker' as const,
+          accountId: conn.accountId || brand.trackingKey || `web-${brand.blogId}`,
+          accountHandle: conn.accountHandle || brand.websiteDomain || 'Live tracker connected'
         };
-      })
-    );
+      }
+      if (!conn.connected) {
+        return { ...conn, verified: false, authMode: undefined };
+      }
+      const cred = credByNetwork.get(conn.network);
+      const hasCred = Boolean(cred?.accessToken);
+      return {
+        ...conn,
+        verified: hasCred,
+        authMode: hasCred
+          ? conn.authMode && conn.authMode !== 'unverified'
+            ? conn.authMode
+            : ('token' as const)
+          : ('unverified' as const)
+      };
+    });
     return {
       data: enriched,
       trackingKey: brand.trackingKey,

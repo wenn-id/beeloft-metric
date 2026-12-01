@@ -22,7 +22,10 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run production tests
+      - name: Audit dependencies (moderate+)
+        run: npm audit --audit-level=moderate
+
+      - name: Run production tests (D1 SQLite, OAuth, billing, scheduler, edge worker)
         run: npm test
 
       - name: Build production SPA bundle

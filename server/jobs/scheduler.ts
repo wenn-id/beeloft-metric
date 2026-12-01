@@ -1,6 +1,6 @@
 import { randomToken } from '../security/crypto.js';
 import { computeNextAutoListRunIso } from '../services/autolistSchedule.js';
-import { publishPostToConnectedNetworks } from '../services/oauthAndSocial.js';
+import { publishPostToConnectedNetworks } from '../services/socialPublish.js';
 import { zonedLocalToUtcIso } from '../services/timezone.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { evaluateUserTrialStatus } from '../workspaceTemplate.js';
