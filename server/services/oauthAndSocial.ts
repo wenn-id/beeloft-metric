@@ -19,6 +19,7 @@ export interface OAuthProviderStatus {
   providerGroup: OAuthAppProviderKey | 'direct';
   oauthSupported: boolean;
   configured: boolean;
+  directInstagramConfigured?: boolean;
   source: 'env' | 'admin' | 'none';
   envHint: string;
   callbackUrl: string;
@@ -53,6 +54,7 @@ export function resolveProviderCredentials(
 ): { clientId: string; clientSecret: string; source: 'env' | 'admin' | 'none' } {
   const envMap: Record<OAuthAppProviderKey, [string | undefined, string | undefined]> = {
     meta: [env?.META_APP_ID, env?.META_APP_SECRET],
+    instagram: [env?.INSTAGRAM_APP_ID, env?.INSTAGRAM_APP_SECRET],
     threads: [env?.THREADS_APP_ID, env?.THREADS_APP_SECRET],
     google: [env?.GOOGLE_CLIENT_ID, env?.GOOGLE_CLIENT_SECRET],
     tiktok: [env?.TIKTOK_CLIENT_KEY, env?.TIKTOK_CLIENT_SECRET],
@@ -73,7 +75,7 @@ export function resolveProviderCredentials(
       source: 'admin'
     };
   }
-  if (provider === 'threads') {
+  if (provider === 'threads' || provider === 'instagram') {
     return resolveProviderCredentials('meta', env, globalMeta);
   }
   return { clientId: '', clientSecret: '', source: 'none' };
@@ -86,6 +88,7 @@ export function listOAuthProviderStatuses(
 ): OAuthProviderStatus[] {
   const cleanOrigin = origin.replace(/\/+$/, '');
   const meta = resolveProviderCredentials('meta', env, globalMeta);
+  const igDirect = resolveProviderCredentials('instagram', env, globalMeta);
   const threads = resolveProviderCredentials('threads', env, globalMeta);
   const google = resolveProviderCredentials('google', env, globalMeta);
   const tiktok = resolveProviderCredentials('tiktok', env, globalMeta);
@@ -113,13 +116,14 @@ export function listOAuthProviderStatuses(
       network: 'instagram',
       providerGroup: 'meta',
       oauthSupported: true,
-      configured: meta.source !== 'none',
-      source: meta.source,
-      envHint: 'META_APP_ID + META_APP_SECRET',
+      configured: meta.source !== 'none' || igDirect.source !== 'none',
+      directInstagramConfigured: igDirect.source !== 'none',
+      source: meta.source !== 'none' ? meta.source : igDirect.source,
+      envHint: 'META_APP_ID / INSTAGRAM_APP_ID',
       callbackUrl: cb('instagram'),
       directAuthLabel: 'Meta Graph API Access Token',
       directAuthPlaceholder: 'EAAG... (Long-Lived User or Page Token)',
-      directAuthHelp: 'Auto-discovers your Instagram Business/Creator account, 30d impressions/reach, and recent media.'
+      directAuthHelp: 'Connect via Instagram Business Login or via Facebook Page.'
     },
     {
       network: 'facebook',
@@ -281,6 +285,60 @@ export function listOAuthProviderStatuses(
   ];
 }
 
+export function buildOAuthPopupBridgeHtml(params: {
+  origin: string;
+  ok: boolean;
+  network: string;
+  accountHandle?: string | null;
+  error?: string;
+  fallbackRedirectUrl: string;
+}): string {
+  const payload = JSON.stringify({
+    type: 'bm-oauth-result',
+    ok: params.ok,
+    network: params.network,
+    accountHandle: params.accountHandle || null,
+    error: params.error || null
+  }).replace(/</g, '\\u003c');
+  const targetOrigin = JSON.stringify(params.origin.replace(/\/+$/, '')).replace(/</g, '\\u003c');
+  const fallback = JSON.stringify(params.fallbackRedirectUrl).replace(/</g, '\\u003c');
+  const statusText = params.ok
+    ? `Connected ${params.network}${params.accountHandle ? ` (${params.accountHandle})` : ''}. Closing window...`
+    : `Authorization did not complete. Returning to BeeloftMetric...`;
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BeeloftMetric Authorization</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0b0c10; color: #f5f7fa; font-family: system-ui, -apple-system, sans-serif; }
+    .box { max-width: 360px; text-align: center; padding: 24px; border-radius: 16px; background: #141720; border: 1px solid #262b3a; }
+    p { margin: 0; font-size: 14px; line-height: 1.5; color: #cbd2df; }
+  </style>
+</head>
+<body>
+  <div class="box"><p>${statusText.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p></div>
+  <script>
+    (function () {
+      var msg = ${payload};
+      var origin = ${targetOrigin};
+      try {
+        if (window.opener && !window.opener.closed) {
+          window.opener.postMessage(msg, origin);
+          window.close();
+          setTimeout(function () { window.close(); }, 180);
+          return;
+        }
+      } catch (_) {}
+      window.location.replace(${fallback});
+    })();
+  </script>
+</body>
+</html>`;
+}
+
 export async function buildOAuthAuthorizeUrl(params: {
   repo: PlatformRepository;
   env?: EdgeEnv;
@@ -288,32 +346,58 @@ export async function buildOAuthAuthorizeUrl(params: {
   blogId: number;
   network: NetworkKey;
   origin: string;
+  mode?: 'popup' | 'redirect';
+  authMethod?: 'instagram' | 'facebook';
 }): Promise<{ authorizeUrl: string } | { error: string }> {
   const { env, network, origin, userId, blogId, repo } = params;
   const globalMeta = await repo.getGlobalMeta();
   const callbackUri = `${origin.replace(/\/+$/, '')}/api/v2/oauth/${network}/callback`;
-  const state = randomToken('oas', 16);
+  const isPopup = params.mode === 'popup';
+  const isIgDirect = network === 'instagram' && params.authMethod === 'instagram';
+  const statePrefix = isPopup ? (isIgDirect ? 'oaspig' : 'oasp') : (isIgDirect ? 'oasig' : 'oas');
+  const state = randomToken(statePrefix, 16);
   let codeVerifier: string | null = null;
   let authorizeUrl = '';
 
-  if (network === 'instagram' || network === 'facebook' || network === 'metaAds') {
+  if (isIgDirect) {
+    const ig = resolveProviderCredentials('instagram', env, globalMeta);
+    if (!ig.clientId || !ig.clientSecret) {
+      return {
+        error:
+          'Instagram Business Login OAuth is not activated yet. Save INSTAGRAM_APP_ID + INSTAGRAM_APP_SECRET in Backoffice OAuth2 Providers.'
+      };
+    }
+    const u = new URL('https://www.instagram.com/oauth/authorize');
+    u.searchParams.set('enable_fb_login', '0');
+    u.searchParams.set('force_authentication', '1');
+    u.searchParams.set('client_id', ig.clientId);
+    u.searchParams.set('redirect_uri', callbackUri);
+    u.searchParams.set('response_type', 'code');
+    u.searchParams.set(
+      'scope',
+      'instagram_business_basic,instagram_business_manage_messages,instagram_business_manage_comments,instagram_business_content_publish,instagram_business_manage_insights'
+    );
+    u.searchParams.set('state', state);
+    authorizeUrl = u.toString();
+  } else if (network === 'instagram' || network === 'facebook' || network === 'metaAds') {
     const meta = resolveProviderCredentials('meta', env, globalMeta);
     if (!meta.clientId || !meta.clientSecret) {
       return {
         error:
-          'Meta OAuth2 is not activated yet. Add META_APP_ID + META_APP_SECRET in Backoffice OAuth2 Providers or Cloudflare secrets.'
+          'Meta / Facebook OAuth2 is not activated yet. Add META_APP_ID + META_APP_SECRET in Backoffice OAuth2 Providers or Cloudflare secrets.'
       };
     }
     const scopes =
       network === 'metaAds'
         ? 'ads_read,ads_management,pages_show_list'
         : 'pages_show_list,pages_read_engagement,pages_manage_posts,instagram_basic,instagram_content_publish,instagram_manage_insights,instagram_manage_messages';
-    const u = new URL('https://www.facebook.com/v20.0/dialog/oauth');
+    const u = new URL('https://www.facebook.com/v24.0/dialog/oauth');
     u.searchParams.set('client_id', meta.clientId);
     u.searchParams.set('redirect_uri', callbackUri);
     u.searchParams.set('state', state);
     u.searchParams.set('scope', scopes);
     u.searchParams.set('response_type', 'code');
+    u.searchParams.set('auth_type', 'rerequest');
     authorizeUrl = u.toString();
   } else if (network === 'threads') {
     const th = resolveProviderCredentials('threads', env, globalMeta);
@@ -512,10 +596,12 @@ export async function exchangeOAuthCallback(params: {
   network: NetworkKey;
   code: string;
   state: string;
-}): Promise<{ redirectUrl: string } | { error: string }> {
+}): Promise<{ redirectUrl: string; popup: boolean; accountHandle: string; blogId: number } | { error: string; popup: boolean }> {
+  const isPopup = params.state.startsWith('oasp');
+  const isIgDirect = params.state.startsWith('oaspig_') || params.state.startsWith('oasig_');
   const stateRow = await params.repo.consumeOAuthState(params.state);
   if (!stateRow || stateRow.network !== params.network) {
-    return { error: 'Invalid or expired OAuth state.' };
+    return { error: 'Invalid or expired OAuth state.', popup: isPopup };
   }
 
   const globalMeta = await params.repo.getGlobalMeta();
@@ -529,7 +615,59 @@ export async function exchangeOAuthCallback(params: {
   let initialFollowers = 0;
 
   try {
-    if (
+    if (params.network === 'instagram' && isIgDirect) {
+      const ig = resolveProviderCredentials('instagram', env, globalMeta);
+      const tRes = await fetchWithTimeout('https://api.instagram.com/oauth/access_token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: ig.clientId,
+          client_secret: ig.clientSecret,
+          grant_type: 'authorization_code',
+          redirect_uri: callbackUri,
+          code: params.code
+        })
+      });
+      const tJson = (await tRes.json().catch(() => ({}))) as {
+        access_token?: string;
+        user_id?: string | number;
+        error_message?: string;
+      };
+      if (!tRes.ok || !tJson.access_token) {
+        return { error: tJson.error_message || 'Instagram OAuth token exchange failed.', popup: isPopup };
+      }
+      let rawIgToken = tJson.access_token;
+      expiresInSec = 3600;
+      if (tJson.user_id) accountId = String(tJson.user_id);
+
+      // Exchange short-lived Instagram Business Login token for 60-day long-lived token
+      const llRes = await fetchWithTimeout(
+        `https://graph.instagram.com/access_token?grant_type=ig_exchange_token&client_secret=${encodeURIComponent(ig.clientSecret)}&access_token=${encodeURIComponent(rawIgToken)}`
+      );
+      if (llRes.ok) {
+        const llJson = (await llRes.json().catch(() => ({}))) as { access_token?: string; expires_in?: number };
+        if (llJson.access_token) {
+          rawIgToken = llJson.access_token;
+          expiresInSec = llJson.expires_in || 5184000;
+        }
+      }
+
+      const meRes = await fetchWithTimeout(
+        `https://graph.instagram.com/v21.0/me?fields=id,user_id,username,followers_count&access_token=${encodeURIComponent(rawIgToken)}`
+      );
+      if (meRes.ok) {
+        const mj = (await meRes.json()) as {
+          id?: string;
+          user_id?: string;
+          username?: string;
+          followers_count?: number;
+        };
+        if (mj.user_id || mj.id) accountId = String(mj.user_id || mj.id);
+        if (mj.username) accountHandle = `@${mj.username}`;
+        initialFollowers = Number(mj.followers_count || 0);
+      }
+      accessToken = `igdirect:${rawIgToken}`;
+    } else if (
       params.network === 'instagram' ||
       params.network === 'facebook' ||
       params.network === 'metaAds'
@@ -543,7 +681,7 @@ export async function exchangeOAuthCallback(params: {
       const tRes = await fetchWithTimeout(tokenUrl.toString());
       const tJson = (await tRes.json()) as { access_token?: string; expires_in?: number; error?: { message?: string } };
       if (!tRes.ok || !tJson.access_token) {
-        return { error: tJson.error?.message || 'Meta OAuth token exchange failed.' };
+        return { error: tJson.error?.message || 'Meta OAuth token exchange failed.', popup: isPopup };
       }
       accessToken = tJson.access_token;
       expiresInSec = tJson.expires_in || 5184000;
@@ -602,7 +740,7 @@ export async function exchangeOAuthCallback(params: {
         })
       });
       const tJson = (await tRes.json()) as { access_token?: string; refresh_token?: string; open_id?: string; expires_in?: number };
-      if (!tRes.ok || !tJson.access_token) return { error: 'TikTok token exchange failed.' };
+      if (!tRes.ok || !tJson.access_token) return { error: 'TikTok token exchange failed.', popup: isPopup };
       accessToken = tJson.access_token;
       refreshToken = tJson.refresh_token || null;
       expiresInSec = tJson.expires_in || 86400;
@@ -630,7 +768,7 @@ export async function exchangeOAuthCallback(params: {
         })
       });
       const tJson = (await tRes.json()) as { access_token?: string; refresh_token?: string; expires_in?: number };
-      if (!tRes.ok || !tJson.access_token) return { error: 'Google OAuth token exchange failed.' };
+      if (!tRes.ok || !tJson.access_token) return { error: 'Google OAuth token exchange failed.', popup: isPopup };
       accessToken = tJson.access_token;
       refreshToken = tJson.refresh_token || null;
       expiresInSec = tJson.expires_in || 3600;
@@ -677,7 +815,7 @@ export async function exchangeOAuthCallback(params: {
         })
       });
       const tJson = (await tRes.json()) as { access_token?: string; refresh_token?: string; expires_in?: number };
-      if (!tRes.ok || !tJson.access_token) return { error: 'X OAuth2 token exchange failed.' };
+      if (!tRes.ok || !tJson.access_token) return { error: 'X OAuth2 token exchange failed.', popup: isPopup };
       accessToken = tJson.access_token;
       refreshToken = tJson.refresh_token || null;
       expiresInSec = tJson.expires_in || 7200;
@@ -709,7 +847,7 @@ export async function exchangeOAuthCallback(params: {
         })
       });
       const tJson = (await tRes.json()) as { access_token?: string; expires_in?: number };
-      if (!tRes.ok || !tJson.access_token) return { error: 'LinkedIn OAuth token exchange failed.' };
+      if (!tRes.ok || !tJson.access_token) return { error: 'LinkedIn OAuth token exchange failed.', popup: isPopup };
       accessToken = tJson.access_token;
       expiresInSec = tJson.expires_in || 5184000;
 
@@ -736,7 +874,7 @@ export async function exchangeOAuthCallback(params: {
       });
       const tJson = (await tRes.json().catch(() => ({}))) as { access_token?: string; user_id?: string; error_message?: string };
       if (!tRes.ok || !tJson.access_token) {
-        return { error: tJson.error_message || 'Threads OAuth token exchange failed.' };
+        return { error: tJson.error_message || 'Threads OAuth token exchange failed.', popup: isPopup };
       }
       accessToken = tJson.access_token;
       expiresInSec = 3600;
@@ -784,7 +922,7 @@ export async function exchangeOAuthCallback(params: {
         message?: string;
       };
       if (!tRes.ok || !tJson.access_token) {
-        return { error: tJson.message || 'Pinterest OAuth token exchange failed.' };
+        return { error: tJson.message || 'Pinterest OAuth token exchange failed.', popup: isPopup };
       }
       accessToken = tJson.access_token;
       refreshToken = tJson.refresh_token || null;
@@ -821,7 +959,7 @@ export async function exchangeOAuthCallback(params: {
         message?: string;
       };
       if (!tRes.ok || !tJson.access_token) {
-        return { error: tJson.message || 'Twitch OAuth token exchange failed.' };
+        return { error: tJson.message || 'Twitch OAuth token exchange failed.', popup: isPopup };
       }
       accessToken = tJson.access_token;
       refreshToken = tJson.refresh_token || null;
@@ -842,7 +980,10 @@ export async function exchangeOAuthCallback(params: {
       }
     }
   } catch (err) {
-    return { error: err instanceof Error ? err.message : 'OAuth provider communication failed.' };
+    return {
+      error: err instanceof Error ? err.message : 'OAuth provider communication failed.',
+      popup: isPopup
+    };
   }
 
   const nowIso = new Date().toISOString();
@@ -885,7 +1026,10 @@ export async function exchangeOAuthCallback(params: {
   }
 
   return {
-    redirectUrl: `${stateRow.redirectOrigin}/brands/connections?blogId=${stateRow.blogId}&oauth=connected&network=${params.network}`
+    redirectUrl: `${stateRow.redirectOrigin}/brands/connections?blogId=${stateRow.blogId}&oauth=connected&network=${params.network}`,
+    popup: isPopup,
+    accountHandle,
+    blogId: stateRow.blogId
   };
 }
 
@@ -1485,8 +1629,13 @@ async function syncSingleChannel(params: {
 
   try {
     if (network === 'instagram' && cred.accountId) {
+      const isDirectIg = cred.accessToken.startsWith('igdirect:');
+      const rawToken = isDirectIg ? cred.accessToken.slice('igdirect:'.length) : cred.accessToken;
+      const graphBase = isDirectIg ? 'https://graph.instagram.com/v21.0' : 'https://graph.facebook.com/v20.0';
+      const targetNode = isDirectIg ? 'me' : encodeURIComponent(cred.accountId);
+
       const profRes = await fetchWithTimeout(
-        `https://graph.facebook.com/v20.0/${encodeURIComponent(cred.accountId)}?fields=followers_count,username&access_token=${encodeURIComponent(cred.accessToken)}`
+        `${graphBase}/${targetNode}?fields=followers_count,username&access_token=${encodeURIComponent(rawToken)}`
       );
       let followers = 0;
       if (profRes.ok) {
@@ -1501,7 +1650,7 @@ async function syncSingleChannel(params: {
       const untilSec = Math.floor(Date.now() / 1000);
       const sinceSec = untilSec - 28 * 86400;
       const insRes = await fetchWithTimeout(
-        `https://graph.facebook.com/v20.0/${encodeURIComponent(cred.accountId)}/insights?metric=impressions,reach&period=day&since=${sinceSec}&until=${untilSec}&access_token=${encodeURIComponent(cred.accessToken)}`
+        `${graphBase}/${targetNode}/insights?metric=impressions,reach&period=day&since=${sinceSec}&until=${untilSec}&access_token=${encodeURIComponent(rawToken)}`
       );
       if (insRes.ok) {
         const ij = (await insRes.json()) as {
@@ -1529,7 +1678,7 @@ async function syncSingleChannel(params: {
       // Real recent media posts
       let postCount = 0;
       const mediaRes = await fetchWithTimeout(
-        `https://graph.facebook.com/v20.0/${encodeURIComponent(cred.accountId)}/media?fields=id,caption,media_type,timestamp,like_count,comments_count&limit=15&access_token=${encodeURIComponent(cred.accessToken)}`
+        `${graphBase}/${targetNode}/media?fields=id,caption,media_type,timestamp,like_count,comments_count&limit=15&access_token=${encodeURIComponent(rawToken)}`
       );
       if (mediaRes.ok) {
         const mj = (await mediaRes.json()) as {

@@ -138,49 +138,18 @@
 
               <div class="bm-conn-card__actions">
                 <template v-if="!conn.connected || conn.verified === false">
-                  <!-- Website connection -->
                   <BmButton
-                    v-if="conn.network === 'web'"
                     variant="primary"
                     size="sm"
-                    @click="openConnectModal('web', conn.label)"
+                    @click="openChannelOAuth(conn.network, conn.label)"
                   >
-                    Connect website
-                  </BmButton>
-
-                  <!-- Bluesky friendly login -->
-                  <BmButton
-                    v-else-if="conn.network === 'bluesky'"
-                    variant="primary"
-                    size="sm"
-                    @click="openConnectModal('bluesky', conn.label)"
-                  >
-                    Sign in with Bluesky
-                  </BmButton>
-
-                  <!-- 1-click OAuth2 redirect for all 13 social & ad platforms -->
-                  <BmButton
-                    v-else-if="providerFor(conn.network)?.configured"
-                    variant="primary"
-                    size="sm"
-                    :loading="redirectingNetwork === conn.network"
-                    @click="connectWithOAuth(conn.network)"
-                  >
-                    Continue with {{ conn.label }}
-                  </BmButton>
-
-                  <!-- Admin shortcut if OAuth app isn't activated yet -->
-                  <router-link
-                    v-else-if="store.user?.role === 'ADMIN'"
-                    to="/backoffice/oauth-apps"
-                    class="bm-oauth-setup-btn"
-                  >
-                    Enable {{ conn.label }} OAuth
-                  </router-link>
-
-                  <!-- Clean non-technical pending state for regular users -->
-                  <BmButton v-else variant="secondary" size="sm" disabled>
-                    Activation pending
+                    {{
+                      conn.network === 'web'
+                        ? 'Connect website'
+                        : conn.network === 'bluesky'
+                          ? 'Sign in with Bluesky'
+                          : `Connect ${conn.label}`
+                    }}
                   </BmButton>
 
                   <BmButton
@@ -342,72 +311,11 @@
         </article>
       </section>
 
-      <!-- Clean Modal (used only for Website Domain & Bluesky Sign-In) -->
-      <BmModal
-        :open="connectOpen"
-        :title="targetNetwork === 'web' ? 'Connect your website' : 'Sign in with Bluesky'"
-        @close="connectOpen = false"
-      >
-        <div class="bm-form-stack">
-          <p v-if="modalError" class="bm-error-banner" role="alert">{{ modalError }}</p>
-
-          <form class="bm-form-stack" @submit.prevent="confirmConnect">
-            <template v-if="targetNetwork === 'web'">
-              <p class="bm-page-sub">
-                Enter your real website domain (for example <code>yoursite.com</code>). We will link your first-party tracker snippet automatically.
-              </p>
-              <div>
-                <label for="conn-handle" class="bm-label">Website domain</label>
-                <input
-                  id="conn-handle"
-                  v-model="handleInput"
-                  type="text"
-                  class="bm-input"
-                  placeholder="yoursite.com"
-                  required
-                />
-              </div>
-            </template>
-
-            <template v-else>
-              <p class="bm-page-sub">
-                Enter your Bluesky handle to sync followers and posts right away. Add an App Password if you also want to publish from BeeloftMetric.
-                <a href="https://bsky.app/settings/app-passwords" target="_blank" rel="noopener noreferrer">
-                  Create App Password on Bluesky ↗
-                </a>
-              </p>
-              <div>
-                <label for="conn-handle" class="bm-label">Bluesky handle</label>
-                <input
-                  id="conn-handle"
-                  v-model="handleInput"
-                  type="text"
-                  class="bm-input"
-                  placeholder="yourname.bsky.social"
-                  required
-                />
-              </div>
-              <div>
-                <label for="conn-token" class="bm-label">App Password (optional for analytics only)</label>
-                <input
-                  id="conn-token"
-                  v-model="tokenInput"
-                  type="password"
-                  class="bm-input"
-                  placeholder="xxxx-xxxx-xxxx-xxxx"
-                />
-              </div>
-            </template>
-
-            <div class="bm-modal-actions">
-              <BmButton variant="secondary" @click="connectOpen = false">Cancel</BmButton>
-              <BmButton type="submit" variant="primary" :loading="saving">
-                {{ targetNetwork === 'web' ? 'Connect website' : 'Sign in with Bluesky' }}
-              </BmButton>
-            </div>
-          </form>
-        </div>
-      </BmModal>
+      <SocialOAuthModal
+        ref="oauthModal"
+        @connected="onModalConnected"
+        @error="onModalError"
+      />
     </div>
   </AppShell>
 </template>
@@ -418,9 +326,9 @@ import { useRoute, useRouter } from 'vue-router';
 import AppShell from '@/components/layout/AppShell.vue';
 import BmBadge from '@/components/common/designSystem/atoms/BmBadge.vue';
 import BmButton from '@/components/common/designSystem/atoms/BmButton.vue';
-import BmModal from '@/components/common/designSystem/atoms/BmModal.vue';
 import BmTabs from '@/components/common/designSystem/atoms/BmTabs.vue';
 import NetworkBadge from '@/components/common/designSystem/atoms/NetworkBadge.vue';
+import SocialOAuthModal from '@/components/common/SocialOAuthModal.vue';
 import { useAppStore } from '@/stores/appStore';
 import { apiRequest } from '@/services/api';
 import type { BrandDetails, NetworkKey } from '@/types/api';
@@ -444,15 +352,9 @@ function tabFromPath(path: string): string {
 }
 
 const activeTab = ref(tabFromPath(route.path));
-const connectOpen = ref(false);
-const targetNetwork = ref<NetworkKey>('bluesky');
-const targetLabel = ref('Bluesky');
-const redirectingNetwork = ref<NetworkKey | ''>('');
-const handleInput = ref('');
-const tokenInput = ref('');
+const oauthModal = ref<InstanceType<typeof SocialOAuthModal> | null>(null);
 const websiteUrlInput = ref('');
 const verifyingSite = ref(false);
-const modalError = ref('');
 const saving = ref(false);
 const testingBeacon = ref(false);
 const syncingChannels = ref(false);
@@ -559,11 +461,7 @@ async function loadDetails(): Promise<void> {
     const net = route.query.connect as NetworkKey;
     const match = store.connections.find((c) => c.network === net);
     if (match) {
-      if (net === 'web' || net === 'bluesky') {
-        openConnectModal(net, match.label);
-      } else if (providerFor(net)?.configured) {
-        connectWithOAuth(net);
-      }
+      openChannelOAuth(net, match.label);
     }
   }
 }
@@ -613,21 +511,21 @@ async function toggleIntegration(key: keyof BrandDetails['integrations']): Promi
   await saveDetails('Integration preference updated.');
 }
 
-function openConnectModal(net: NetworkKey, label: string): void {
-  targetNetwork.value = net;
-  targetLabel.value = label;
-  const existing = store.connections.find((c) => c.network === net);
-  handleInput.value =
-    existing?.accountHandle ||
-    (net === 'web' ? details.value?.websiteDomain || '' : '');
-  tokenInput.value = '';
-  modalError.value = '';
-  connectOpen.value = true;
+function openChannelOAuth(net: NetworkKey, label: string): void {
+  errBanner.value = '';
+  oauthModal.value?.openChannel(net, label);
 }
 
-function connectWithOAuth(net: NetworkKey): void {
-  redirectingNetwork.value = net;
-  window.location.href = `/api/v2/oauth/${net}/authorize?blogId=${store.activeBlogId}&redirect=1`;
+async function onModalConnected(payload: { network: NetworkKey; detail?: string }): Promise<void> {
+  const label = store.connections.find((c) => c.network === payload.network)?.label || payload.network;
+  savedBanner.value = payload.detail
+    ? `${label} connected (${payload.detail}).`
+    : `${label} connected and synced.`;
+  await loadDetails();
+}
+
+function onModalError(msg: string): void {
+  errBanner.value = msg;
 }
 
 async function verifyLiveWebsite(): Promise<void> {
@@ -717,28 +615,6 @@ async function syncConnectedNow(): Promise<void> {
     errBanner.value = err instanceof Error ? err.message : 'Unable to sync connected channels.';
   } finally {
     syncingChannels.value = false;
-  }
-}
-
-async function confirmConnect(): Promise<void> {
-  saving.value = true;
-  modalError.value = '';
-  errBanner.value = '';
-  try {
-    const result = await store.toggleNetworkConnection(
-      targetNetwork.value,
-      handleInput.value,
-      true,
-      tokenInput.value || undefined
-    );
-    connectOpen.value = false;
-    savedBanner.value = result.detail
-      ? `${targetLabel.value} connected (${result.detail}).`
-      : `${targetLabel.value} connected.`;
-  } catch (err) {
-    modalError.value = err instanceof Error ? err.message : 'Sign-in failed.';
-  } finally {
-    saving.value = false;
   }
 }
 

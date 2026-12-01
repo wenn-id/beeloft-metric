@@ -17,6 +17,7 @@ export type NetworkKey =
 
 export type OAuthAppProviderKey =
   | 'meta'
+  | 'instagram'
   | 'threads'
   | 'google'
   | 'tiktok'
@@ -599,6 +600,8 @@ export interface EdgeEnv {
   X_CLIENT_SECRET?: string;
   LINKEDIN_CLIENT_ID?: string;
   LINKEDIN_CLIENT_SECRET?: string;
+  INSTAGRAM_APP_ID?: string;
+  INSTAGRAM_APP_SECRET?: string;
   THREADS_APP_ID?: string;
   THREADS_APP_SECRET?: string;
   PINTEREST_APP_ID?: string;

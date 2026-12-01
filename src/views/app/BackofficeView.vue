@@ -383,7 +383,7 @@ function tabFromPath(p: string): string {
 }
 
 interface OAuthAppRow {
-  provider: 'meta' | 'threads' | 'google' | 'tiktok' | 'twitter' | 'linkedin' | 'pinterest' | 'twitch';
+  provider: 'meta' | 'instagram' | 'threads' | 'google' | 'tiktok' | 'twitter' | 'linkedin' | 'pinterest' | 'twitch';
   label: string;
   networks: string[];
   consoleUrl: string;
@@ -399,6 +399,7 @@ const overview = ref<BackofficeOverview | null>(null);
 const oauthApps = ref<OAuthAppRow[]>([]);
 const oauthDrafts = ref<Record<string, { clientId: string; clientSecret: string }>>({
   meta: { clientId: '', clientSecret: '' },
+  instagram: { clientId: '', clientSecret: '' },
   threads: { clientId: '', clientSecret: '' },
   google: { clientId: '', clientSecret: '' },
   tiktok: { clientId: '', clientSecret: '' },

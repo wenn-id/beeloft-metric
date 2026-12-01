@@ -89,6 +89,15 @@
             <NetworkBadge network="web" />
             <span>Website &amp; Blog</span>
             <span v-if="isConnected('web')" class="bm-conn-tag">On</span>
+            <span
+              v-else
+              class="bm-side-plus"
+              role="button"
+              tabindex="0"
+              aria-label="Connect Website and Blog"
+              @click.stop="openQuickConnect('web')"
+              @keydown.enter.stop="openQuickConnect('web')"
+            >+</span>
           </button>
           <button
             type="button"
@@ -116,6 +125,15 @@
             <NetworkBadge :network="net" />
             <span>{{ channelLabel(net) }}</span>
             <span v-if="isConnected(net)" class="bm-conn-tag">On</span>
+            <span
+              v-else
+              class="bm-side-plus"
+              role="button"
+              tabindex="0"
+              :aria-label="`Connect ${channelLabel(net)}`"
+              @click.stop="openQuickConnect(net)"
+              @keydown.enter.stop="openQuickConnect(net)"
+            >+</span>
           </button>
         </div>
 
@@ -131,6 +149,15 @@
             <NetworkBadge network="gmb" />
             <span>Google Business Profile</span>
             <span v-if="isConnected('gmb')" class="bm-conn-tag">On</span>
+            <span
+              v-else
+              class="bm-side-plus"
+              role="button"
+              tabindex="0"
+              aria-label="Connect Google Business Profile"
+              @click.stop="openQuickConnect('gmb')"
+              @keydown.enter.stop="openQuickConnect('gmb')"
+            >+</span>
           </button>
           <button
             v-for="adNet in adChannels"
@@ -144,6 +171,15 @@
             <NetworkBadge :network="adNet" />
             <span>{{ channelLabel(adNet) }}</span>
             <span v-if="isConnected(adNet)" class="bm-conn-tag">On</span>
+            <span
+              v-else
+              class="bm-side-plus"
+              role="button"
+              tabindex="0"
+              :aria-label="`Connect ${channelLabel(adNet)}`"
+              @click.stop="openQuickConnect(adNet)"
+              @keydown.enter.stop="openQuickConnect(adNet)"
+            >+</span>
           </button>
         </div>
 
@@ -424,14 +460,45 @@
             @action="loadSummary"
           />
 
+          <!-- Branded Metricool-style Connect Hero Banner for disconnected channels -->
+          <div v-else-if="summary && !summary.connected && activeSection !== 'brandSummary'" class="bm-connect-landing">
+            <section class="bm-card bm-connect-banner">
+              <div class="bm-connect-banner__left">
+                <NetworkBadge :network="activeSection" />
+                <div>
+                  <h2>Connect your {{ sectionTitle }} account</h2>
+                  <p>
+                    Sign in with 1 click to track audience growth, impressions, reach, and top performing posts on {{ summary.brandName }}.
+                  </p>
+                </div>
+              </div>
+              <BmButton variant="primary" @click="openQuickConnect(activeSection as NetworkKey)">
+                Connect {{ sectionTitle }}
+              </BmButton>
+            </section>
+
+            <div class="bm-connect-preview-grid">
+              <article class="bm-card bm-connect-preview">
+                <h3>Get to know your audience</h3>
+                <p>
+                  Monitor follower growth, daily reach, and engagement rate across 7, 14, and 30 day windows in real time.
+                </p>
+              </article>
+              <article class="bm-card bm-connect-preview">
+                <h3>Compare top performing posts</h3>
+                <p>
+                  Automatically pull your recent posts, videos, and campaigns so you can double down on what converts best.
+                </p>
+              </article>
+            </div>
+          </div>
+
           <BmStateView
             v-else-if="summary && !summary.connected"
             kind="empty"
-            :title="activeSection === 'brandSummary' ? 'No channels connected to this brand yet' : `${sectionTitle} is not connected`"
-            :description="activeSection === 'brandSummary'
-              ? 'Connect at least one social profile, website, or ad account to populate Brand Summary analytics.'
-              : `Connect your ${sectionTitle} account on ${summary.brandName} to sync metrics here.`"
-            :action-label="activeSection === 'brandSummary' ? 'Go to Brand Connections' : `Connect ${sectionTitle}`"
+            title="No channels connected to this brand yet"
+            description="Click any + button on the left panel or open Brand Connections to sign in with your real social accounts or website."
+            action-label="Go to Brand Connections"
             @action="handleEmptyAction"
           />
 
@@ -565,6 +632,12 @@
         </template>
       </section>
     </div>
+
+    <SocialOAuthModal
+      ref="oauthModal"
+      @connected="onChannelConnected"
+      @error="onChannelError"
+    />
   </AppShell>
 </template>
 
@@ -576,6 +649,7 @@ import BmBadge from '@/components/common/designSystem/atoms/BmBadge.vue';
 import BmButton from '@/components/common/designSystem/atoms/BmButton.vue';
 import BmStateView from '@/components/common/designSystem/atoms/BmStateView.vue';
 import NetworkBadge from '@/components/common/designSystem/atoms/NetworkBadge.vue';
+import SocialOAuthModal from '@/components/common/SocialOAuthModal.vue';
 import AnimatedNumber from '@/components/common/motion/AnimatedNumber.vue';
 import InteractiveMetricChart from '@/components/common/motion/InteractiveMetricChart.vue';
 import TiltSurface from '@/components/common/motion/TiltSurface.vue';
@@ -607,6 +681,7 @@ const router = useRouter();
 const store = useAppStore();
 const mobileSectionsOpen = ref(false);
 const pageTitle = ref<HTMLElement | null>(null);
+const oauthModal = ref<InstanceType<typeof SocialOAuthModal> | null>(null);
 
 const socialChannels: NetworkKey[] = [
   'instagram',
@@ -778,14 +853,26 @@ async function addHashtag(): Promise<void> {
   await loadSummary();
 }
 
+function openQuickConnect(net: NetworkKey): void {
+  oauthModal.value?.openChannel(net, channelLabel(net));
+}
+
+async function onChannelConnected(payload: { network: NetworkKey; detail?: string }): Promise<void> {
+  syncFeedback.value = payload.detail
+    ? `${channelLabel(payload.network)} connected (${payload.detail}).`
+    : `${channelLabel(payload.network)} connected and synced.`;
+  await loadSummary();
+}
+
+function onChannelError(msg: string): void {
+  errorMsg.value = msg;
+}
+
 async function handleEmptyAction(): Promise<void> {
   if (activeSection.value === 'brandSummary') {
     await router.push(`/brands/connections?blogId=${store.activeBlogId}`);
   } else {
-    await router.push({
-      path: '/brands/connections',
-      query: { blogId: String(store.activeBlogId), connect: activeSection.value }
-    });
+    openQuickConnect(activeSection.value as NetworkKey);
   }
 }
 
@@ -1470,5 +1557,92 @@ onUnmounted(() => {
 .bm-side-item--active .bm-side-ico {
   background: color-mix(in srgb, var(--bm-accent) 16%, transparent);
   color: var(--bm-accent);
+}
+
+.bm-side-plus {
+  margin-left: auto;
+  width: 22px;
+  height: 22px;
+  border-radius: 9999px;
+  border: 1px solid var(--bm-divider);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1;
+  color: var(--bm-text-muted);
+  flex-shrink: 0;
+  transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease;
+}
+
+.bm-side-plus:hover {
+  background: var(--bm-text);
+  color: var(--bm-bg);
+  border-color: var(--bm-text);
+}
+
+.bm-connect-landing {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.bm-connect-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem 1.5rem;
+  padding: clamp(18px, 2.6vw, 28px);
+  background: color-mix(in srgb, var(--bm-accent) 7%, var(--bm-elevated));
+  border-color: color-mix(in srgb, var(--bm-accent) 24%, var(--bm-divider));
+}
+
+.bm-connect-banner__left {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  max-width: 56ch;
+}
+
+.bm-connect-banner__left :deep(.bm-net-svg) {
+  width: 34px;
+  height: 34px;
+}
+
+.bm-connect-banner h2 {
+  margin: 0 0 4px;
+  font-size: 1.15rem;
+}
+
+.bm-connect-banner p {
+  margin: 0;
+  font-size: 0.9rem;
+  color: var(--bm-text-muted);
+}
+
+.bm-connect-preview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 1rem;
+}
+
+.bm-connect-preview {
+  padding: 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bm-connect-preview h3 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.bm-connect-preview p {
+  margin: 0;
+  font-size: 0.875rem;
+  color: var(--bm-text-muted);
 }
 </style>

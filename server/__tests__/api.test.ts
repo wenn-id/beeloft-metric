@@ -971,6 +971,31 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
     expect(badCb.statusCode).toBe(302);
     expect(String(badCb.headers.location)).toContain('/brands/connections?oauth=error&network=youtube');
 
+    // Verify Instagram Business Login direct OAuth URL + popup postMessage bridge HTML
+    await app.inject({
+      method: 'PUT',
+      url: '/api/v2/backoffice/oauth-apps',
+      headers: { cookie: adminCookie },
+      payload: { provider: 'instagram', clientId: 'ig-biz-123', clientSecret: 'ig-biz-sec' }
+    });
+    const igDirectAuth = await app.inject({
+      method: 'GET',
+      url: `/api/v2/oauth/instagram/authorize?blogId=${blogId}&mode=popup&method=instagram`,
+      headers: { cookie: adminCookie }
+    });
+    expect(igDirectAuth.statusCode).toBe(200);
+    expect(igDirectAuth.json().data.authorizeUrl).toContain('https://www.instagram.com/oauth/authorize');
+    expect(igDirectAuth.json().data.authorizeUrl).toContain('oaspig_');
+
+    const popupCb = await app.inject({
+      method: 'GET',
+      url: '/api/v2/oauth/instagram/callback?code=fake&state=oaspig_expired'
+    });
+    expect(popupCb.statusCode).toBe(200);
+    expect(String(popupCb.headers['content-type'])).toContain('text/html');
+    expect(popupCb.body).toContain('bm-oauth-result');
+    expect(popupCb.body).toContain('window.opener.postMessage');
+
     // 5. Real tracker.js domain connection + live /s/collect hits reconcile into Website & Brand Summary
     const connWeb = await app.inject({
       method: 'POST',

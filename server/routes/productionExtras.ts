@@ -27,6 +27,7 @@ import { sendTransactionalEmail } from '../services/mailer.js';
 import { readMediaObject, uploadMediaObject } from '../services/media.js';
 import {
   buildOAuthAuthorizeUrl,
+  buildOAuthPopupBridgeHtml,
   exchangeOAuthCallback,
   listOAuthProviderStatuses,
   resolveProviderCredentials,
@@ -399,8 +400,16 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { network } = req.params as { network: NetworkKey };
-    const q = (req.query ?? {}) as { blogId?: string; redirect?: string };
+    const q = (req.query ?? {}) as {
+      blogId?: string;
+      redirect?: string;
+      mode?: string;
+      method?: string;
+    };
     const blogId = resolveBlogId(user.workspace, q.blogId);
+    const isPopup = q.mode === 'popup';
+    const authMethod = q.method === 'instagram' ? 'instagram' : q.method === 'facebook' ? 'facebook' : undefined;
+    const origin = getRequestOrigin(req);
 
     const res = await buildOAuthAuthorizeUrl({
       repo,
@@ -408,9 +417,21 @@ export function registerProductionExtraRoutes(
       userId: user.userId,
       blogId,
       network,
-      origin: getRequestOrigin(req)
+      origin,
+      mode: isPopup ? 'popup' : 'redirect',
+      authMethod
     });
     if ('error' in res) {
+      if (isPopup && q.redirect === '1') {
+        reply.header('Content-Type', 'text/html; charset=utf-8');
+        return buildOAuthPopupBridgeHtml({
+          origin,
+          ok: false,
+          network,
+          error: res.error,
+          fallbackRedirectUrl: `${origin}/brands/connections?blogId=${blogId}&oauth=error&network=${encodeURIComponent(network)}&reason=${encodeURIComponent(res.error)}`
+        });
+      }
       reply.code(400);
       return { error: res.error };
     }
@@ -420,16 +441,29 @@ export function registerProductionExtraRoutes(
     return { data: { authorizeUrl: res.authorizeUrl } };
   });
 
-  app.get('/api/v2/oauth/:network/callback', async (req) => {
+  app.get('/api/v2/oauth/:network/callback', async (req, reply) => {
     const { network } = req.params as { network: NetworkKey };
     const q = (req.query ?? {}) as { code?: string; state?: string; error?: string; error_description?: string };
     const origin = getRequestOrigin(req).replace(/\/+$/, '');
+    const stateStr = q.state || '';
+    const isPopup = stateStr.startsWith('oasp');
+
     if (q.error || !q.code || !q.state) {
       const reason = q.error_description || q.error || 'cancelled';
-      return {
-        __redirectUrl: `${origin}/brands/connections?oauth=error&network=${encodeURIComponent(network)}&reason=${encodeURIComponent(reason)}`
-      } satisfies RedirectHttpPayload;
+      const fallbackUrl = `${origin}/brands/connections?oauth=error&network=${encodeURIComponent(network)}&reason=${encodeURIComponent(reason)}`;
+      if (isPopup) {
+        reply.header('Content-Type', 'text/html; charset=utf-8');
+        return buildOAuthPopupBridgeHtml({
+          origin,
+          ok: false,
+          network,
+          error: reason,
+          fallbackRedirectUrl: fallbackUrl
+        });
+      }
+      return { __redirectUrl: fallbackUrl } satisfies RedirectHttpPayload;
     }
+
     const res = await exchangeOAuthCallback({
       repo,
       env: req.env,
@@ -437,10 +471,31 @@ export function registerProductionExtraRoutes(
       code: q.code,
       state: q.state
     });
+
     if ('error' in res) {
-      return {
-        __redirectUrl: `${origin}/brands/connections?oauth=error&network=${encodeURIComponent(network)}&reason=${encodeURIComponent(res.error)}`
-      } satisfies RedirectHttpPayload;
+      const fallbackUrl = `${origin}/brands/connections?oauth=error&network=${encodeURIComponent(network)}&reason=${encodeURIComponent(res.error)}`;
+      if (res.popup || isPopup) {
+        reply.header('Content-Type', 'text/html; charset=utf-8');
+        return buildOAuthPopupBridgeHtml({
+          origin,
+          ok: false,
+          network,
+          error: res.error,
+          fallbackRedirectUrl: fallbackUrl
+        });
+      }
+      return { __redirectUrl: fallbackUrl } satisfies RedirectHttpPayload;
+    }
+
+    if (res.popup) {
+      reply.header('Content-Type', 'text/html; charset=utf-8');
+      return buildOAuthPopupBridgeHtml({
+        origin,
+        ok: true,
+        network,
+        accountHandle: res.accountHandle,
+        fallbackRedirectUrl: res.redirectUrl
+      });
     }
     return { __redirectUrl: res.redirectUrl } satisfies RedirectHttpPayload;
   });
@@ -1569,7 +1624,7 @@ export function registerProductionExtraRoutes(
     const meta = await repo.getGlobalMeta();
     const origin = getRequestOrigin(req).replace(/\/+$/, '');
     const specs: Array<{
-      provider: 'meta' | 'threads' | 'google' | 'tiktok' | 'twitter' | 'linkedin' | 'pinterest' | 'twitch';
+      provider: 'meta' | 'instagram' | 'threads' | 'google' | 'tiktok' | 'twitter' | 'linkedin' | 'pinterest' | 'twitch';
       label: string;
       networks: NetworkKey[];
       consoleUrl: string;
@@ -1577,10 +1632,17 @@ export function registerProductionExtraRoutes(
     }> = [
       {
         provider: 'meta',
-        label: 'Meta (Instagram, Facebook Page, Meta Ads)',
+        label: 'Meta / Facebook Login (Instagram Full Access, Facebook Page, Meta Ads)',
         networks: ['instagram', 'facebook', 'metaAds'],
         consoleUrl: 'https://developers.facebook.com/apps/',
         envHint: 'META_APP_ID / META_APP_SECRET'
+      },
+      {
+        provider: 'instagram',
+        label: 'Instagram Business Login (Direct IG login without Facebook Page)',
+        networks: ['instagram'],
+        consoleUrl: 'https://developers.facebook.com/apps/',
+        envHint: 'INSTAGRAM_APP_ID / INSTAGRAM_APP_SECRET'
       },
       {
         provider: 'threads',
@@ -1655,12 +1717,12 @@ export function registerProductionExtraRoutes(
       return { error: 'Administrator privileges required.' };
     }
     const body = (req.body ?? {}) as {
-      provider?: 'meta' | 'threads' | 'google' | 'tiktok' | 'twitter' | 'linkedin' | 'pinterest' | 'twitch';
+      provider?: 'meta' | 'instagram' | 'threads' | 'google' | 'tiktok' | 'twitter' | 'linkedin' | 'pinterest' | 'twitch';
       clientId?: string;
       clientSecret?: string;
       clear?: boolean;
     };
-    const allowed = ['meta', 'threads', 'google', 'tiktok', 'twitter', 'linkedin', 'pinterest', 'twitch'];
+    const allowed = ['meta', 'instagram', 'threads', 'google', 'tiktok', 'twitter', 'linkedin', 'pinterest', 'twitch'];
     if (!body.provider || !allowed.includes(body.provider)) {
       reply.code(400);
       return { error: 'Invalid OAuth provider.' };
