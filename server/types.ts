@@ -229,6 +229,9 @@ export interface InboxMessage {
   authorName: string;
   text: string;
   sentAt: string;
+  deliveryStatus?: 'SENT' | 'FAILED';
+  deliveryDetail?: string;
+  externalMessageId?: string;
 }
 
 export interface InboxThread {
@@ -238,9 +241,18 @@ export interface InboxThread {
   channelType: 'DM' | 'COMMENT' | 'REVIEW';
   contactName: string;
   contactHandle: string;
+  externalSenderId?: string | null;
+  externalTargetId?: string | null;
   status: 'UNREAD' | 'PENDING' | 'RESOLVED';
   updatedAt: string;
   messages: InboxMessage[];
+}
+
+export interface PostDeliveryResult {
+  network: NetworkKey;
+  status: 'PUBLISHED' | 'FAILED' | 'UNSUPPORTED';
+  detail: string;
+  attemptedAt: string;
 }
 
 export interface PlannerPost {
@@ -253,6 +265,7 @@ export interface PlannerPost {
   networks: NetworkKey[];
   status: 'DRAFT' | 'SCHEDULED' | 'PUBLISHED' | 'FAILED';
   notes: string;
+  deliveryResults?: PostDeliveryResult[];
 }
 
 export interface DeletedPlannerPost extends PlannerPost {
@@ -273,7 +286,7 @@ export interface FlowExecutionLog {
   id: string;
   triggeredBy: string;
   actionTaken: string;
-  status: 'SUCCESS' | 'SKIPPED';
+  status: 'SUCCESS' | 'FAILED' | 'SKIPPED';
   timestamp: string;
 }
 
@@ -587,6 +600,7 @@ export interface EdgeEnv {
   DB?: D1DatabaseLike;
   MEDIA_BUCKET?: R2BucketLike;
   AI?: WorkersAiLike;
+  ALLOW_EPHEMERAL_MEMORY_FALLBACK?: string;
   PUBLIC_APP_URL?: string;
   ADMIN_BOOTSTRAP_TOKEN?: string;
   META_APP_ID?: string;
@@ -778,6 +792,23 @@ export interface PruneSummary {
   deletedRateLimits: number;
 }
 
+export interface ScheduledPostIndexRow {
+  postId: string;
+  userId: number;
+  blogId: number;
+  scheduledAt: string;
+  status: 'SCHEDULED' | 'PUBLISHING' | 'PUBLISHED' | 'FAILED';
+  claimedAt: string | null;
+}
+
+export interface BrandMembershipRow {
+  userId: number;
+  ownerUserId: number;
+  blogId: number;
+  role: TeamMember['role'];
+  createdAt: string;
+}
+
 export interface PlatformRepository {
   readonly driver: 'd1' | 'local-file' | 'memory';
   ensureReady(): Promise<void>;
@@ -821,7 +852,30 @@ export interface PlatformRepository {
   consumeOAuthState(state: string): Promise<OAuthStateRow | null>;
   saveOAuthCredential(row: OAuthCredentialRow): Promise<void>;
   getOAuthCredential(blogId: number, network: NetworkKey): Promise<OAuthCredentialRow | null>;
+  findOAuthCredentialByAccountId(
+    network: NetworkKey,
+    accountId: string
+  ): Promise<OAuthCredentialRow | null>;
   deleteOAuthCredential(blogId: number, network: NetworkKey): Promise<void>;
+
+  listDueScheduledPosts(
+    nowIso: string,
+    options?: { onlyUserId?: number; staleSeconds?: number; limit?: number }
+  ): Promise<ScheduledPostIndexRow[]>;
+  claimScheduledPost(postId: string, staleSeconds?: number): Promise<string | null>;
+  finalizeScheduledPost(
+    postId: string,
+    claimToken: string,
+    finalStatus: 'PUBLISHED' | 'FAILED'
+  ): Promise<void>;
+  listExpiredPlanUserIds(nowIso: string, onlyUserId?: number): Promise<number[]>;
+
+  claimWebhookEvent(eventKey: string, network: NetworkKey, blogId: number): Promise<boolean>;
+
+  grantBrandMemberships(rows: BrandMembershipRow[]): Promise<void>;
+  listBrandMembershipsForUser(userId: number): Promise<BrandMembershipRow[]>;
+  getBrandMembership(userId: number, blogId: number): Promise<BrandMembershipRow | null>;
+  revokeBrandMembershipsByOwnerAndUser(ownerUserId: number, userId: number): Promise<void>;
 
   saveMediaAsset(row: MediaAssetRow): Promise<void>;
   getMediaAsset(id: string): Promise<MediaAssetRow | null>;

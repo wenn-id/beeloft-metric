@@ -26,112 +26,126 @@ export async function runScheduledJobs(
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
 
-  const targetUserIds =
-    typeof options.onlyUserId === 'number'
-      ? [options.onlyUserId]
-      : (await repo.listUsers()).map((u) => u.userId);
-
   let publishedCount = 0;
   let failedCount = 0;
   let expiredTrialsCount = 0;
+  const touchedUserIds = new Set<number>();
 
-  for (const userId of targetUserIds) {
-    const user = await repo.getUserById(userId);
-    if (!user || user.status !== 'ACTIVE') continue;
-
-    let trialExpired = false;
-    if (evaluateUserTrialStatus(user, nowMs)) {
-      trialExpired = true;
+  // 1. Query ONLY users whose trial or paid subscription term has expired (indexed lookup, no full-table scan)
+  const expiredIds = await repo.listExpiredPlanUserIds(nowIso, options.onlyUserId);
+  for (const userId of expiredIds) {
+    touchedUserIds.add(userId);
+    const updated = await runAtomicUserMutation(repo, userId, (fresh) => {
+      if (fresh.status !== 'ACTIVE') return { save: false, value: false };
+      const changed = evaluateUserTrialStatus(fresh, nowMs);
+      return { save: changed, value: changed };
+    });
+    if (updated?.value) {
       expiredTrialsCount += 1;
     }
+  }
 
-    const postUpdates: Array<{
-      postId: string;
-      status: 'PUBLISHED' | 'FAILED';
-      notes: string;
-      notification: {
-        id: string;
-        title: string;
-        body: string;
-        category: 'update' | 'unread';
-        createdAt: string;
-        read: boolean;
-      };
-    }> = [];
+  // 2. Query ONLY due scheduled posts from lightweight index and claim each post atomically before dispatch
+  const duePosts = await repo.listDueScheduledPosts(nowIso, {
+    onlyUserId: options.onlyUserId,
+    staleSeconds: 120,
+    limit: 50
+  });
 
-    for (const post of user.workspace.plannerPosts) {
-      if (post.status !== 'SCHEDULED') continue;
-      const brand = user.workspace.brands.find((b) => b.blogId === post.blogId);
-      const normalizedIso = zonedLocalToUtcIso(post.scheduledAt, brand?.timezone || 'UTC');
-      const dueMs = normalizedIso ? Date.parse(normalizedIso) : Number.NaN;
-      if (!Number.isFinite(dueMs) || dueMs > nowMs) continue;
+  for (const due of duePosts) {
+    const claimToken = await repo.claimScheduledPost(due.postId, 120);
+    if (!claimToken) continue;
 
-      const res = await publishPostToConnectedNetworks({
-        repo,
-        env,
-        workspace: user.workspace,
-        post
-      });
-
-      if (res.allSucceeded) {
-        publishedCount += 1;
-        postUpdates.push({
-          postId: post.id,
-          status: 'PUBLISHED',
-          notes: post.notes,
-          notification: {
-            id: `ntf-pub-${post.id}-${Date.now()}`,
-            title: 'Scheduled post published',
-            body: `"${post.text.slice(0, 64)}" (${res.summaryNote})`,
-            category: 'update',
-            createdAt: nowIso,
-            read: false
-          }
-        });
-      } else {
-        failedCount += 1;
-        postUpdates.push({
-          postId: post.id,
-          status: 'FAILED',
-          notes: post.notes,
-          notification: {
-            id: `ntf-fail-${post.id}-${Date.now()}`,
-            title: 'Scheduled post failed',
-            body: `"${post.text.slice(0, 64)}" failed: ${res.summaryNote}`,
-            category: 'unread',
-            createdAt: nowIso,
-            read: false
-          }
-        });
-      }
+    touchedUserIds.add(due.userId);
+    const user = await repo.getUserById(due.userId);
+    if (!user || user.status !== 'ACTIVE') {
+      await repo.finalizeScheduledPost(due.postId, claimToken, 'FAILED');
+      continue;
     }
 
-    if (trialExpired || postUpdates.length > 0) {
-      await runAtomicUserMutation(
-        repo,
-        user.userId,
-        (fresh) => {
-          let changed = false;
-          if (evaluateUserTrialStatus(fresh, nowMs)) {
-            changed = true;
-          }
-          for (const upd of postUpdates) {
-            const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === upd.postId);
-            if (targetPost) {
-              targetPost.status = upd.status;
-              targetPost.notes = upd.notes;
-              changed = true;
-            }
-            if (!fresh.workspace.notifications.some((n) => n.id === upd.notification.id)) {
-              fresh.workspace.notifications.unshift(upd.notification);
-              changed = true;
-            }
-          }
-          fresh.workspace.notifications = fresh.workspace.notifications.slice(0, 50);
-          return { save: changed, value: true };
-        }
+    const post = user.workspace.plannerPosts.find((p) => p.id === due.postId);
+    if (!post || post.status !== 'SCHEDULED') {
+      await repo.finalizeScheduledPost(
+        due.postId,
+        claimToken,
+        post?.status === 'PUBLISHED' ? 'PUBLISHED' : 'FAILED'
       );
+      continue;
     }
+
+    const brand = user.workspace.brands.find((b) => b.blogId === post.blogId);
+    const normalizedIso = zonedLocalToUtcIso(post.scheduledAt, brand?.timezone || 'UTC');
+    const dueMs = normalizedIso ? Date.parse(normalizedIso) : Number.NaN;
+    if (!Number.isFinite(dueMs) || dueMs > nowMs) {
+      continue;
+    }
+
+    const res = await publishPostToConnectedNetworks({
+      repo,
+      env,
+      workspace: user.workspace,
+      post
+    });
+
+    const finalStatus: 'PUBLISHED' | 'FAILED' = res.allSucceeded ? 'PUBLISHED' : 'FAILED';
+    const notification = res.allSucceeded
+      ? {
+          id: `ntf-pub-${post.id}-${Date.now()}`,
+          title: 'Scheduled post published',
+          body: `"${post.text.slice(0, 64)}" (${res.summaryNote})`,
+          category: 'update' as const,
+          createdAt: nowIso,
+          read: false
+        }
+      : {
+          id: `ntf-fail-${post.id}-${Date.now()}`,
+          title: 'Scheduled post failed',
+          body: `"${post.text.slice(0, 64)}" failed: ${res.summaryNote}`,
+          category: 'unread' as const,
+          createdAt: nowIso,
+          read: false
+        };
+
+    // Persist immediately per post so an interruption never loses completed delivery records
+    await runAtomicUserMutation(repo, due.userId, (fresh) => {
+      const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
+      if (!targetPost) return { save: false, value: false };
+
+      targetPost.status = finalStatus;
+      targetPost.notes = res.summaryNote;
+      targetPost.deliveryResults = res.deliveryResults;
+
+      for (const dest of res.deliveryResults) {
+        if (dest.status !== 'PUBLISHED') continue;
+        const topId = `tp-${targetPost.id}-${dest.network}`;
+        if (!fresh.workspace.topPosts.some((tp) => tp.id === topId)) {
+          fresh.workspace.topPosts.unshift({
+            id: topId,
+            blogId: targetPost.blogId,
+            network: dest.network,
+            title: targetPost.text.slice(0, 90),
+            publishedAt: nowIso.slice(0, 10),
+            format: targetPost.media.length > 0 ? targetPost.media[0].type : 'Post',
+            impressions: 0,
+            reach: 0,
+            engagementRate: 0,
+            clicks: 0
+          });
+        }
+      }
+      fresh.workspace.topPosts = fresh.workspace.topPosts.slice(0, 100);
+
+      if (!fresh.workspace.notifications.some((n) => n.id === notification.id)) {
+        fresh.workspace.notifications.unshift(notification);
+      }
+      fresh.workspace.notifications = fresh.workspace.notifications.slice(0, 50);
+      return { save: true, value: true };
+    });
+
+    await repo.finalizeScheduledPost(due.postId, claimToken, finalStatus);
+
+    if (res.allSucceeded) publishedCount += 1;
+    else failedCount += 1;
   }
 
   let prunedRecords: PruneSummary | undefined;
@@ -140,7 +154,7 @@ export async function runScheduledJobs(
   }
 
   return {
-    checkedUsers: targetUserIds.length,
+    checkedUsers: typeof options.onlyUserId === 'number' ? 1 : touchedUserIds.size,
     publishedCount,
     failedCount,
     expiredTrialsCount,

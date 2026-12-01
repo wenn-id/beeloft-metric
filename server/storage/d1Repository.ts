@@ -1,7 +1,9 @@
 import { randomToken } from '../security/crypto.js';
+import { zonedLocalToUtcIso } from '../services/timezone.js';
 import {
   WorkspaceConflictError,
   type BrandIndexRow,
+  type BrandMembershipRow,
   type D1DatabaseLike,
   type InvitationRow,
   type MediaAssetRow,
@@ -14,7 +16,9 @@ import {
   type PlatformRepository,
   type PruneSummary,
   type RateLimitResult,
+  type ScheduledPostIndexRow,
   type SessionRow,
+  type TeamMember,
   type UserAccountRow,
   type WebEventRow
 } from '../types.js';
@@ -188,7 +192,41 @@ const SCHEMA_STATEMENTS = [
     order_id TEXT PRIMARY KEY,
     claim_token TEXT NOT NULL,
     claimed_at TEXT NOT NULL
-  )`
+  )`,
+  `CREATE TABLE IF NOT EXISTS scheduled_posts (
+    post_id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    blog_id INTEGER NOT NULL,
+    scheduled_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'SCHEDULED',
+    claimed_at TEXT,
+    claim_token TEXT,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_scheduled_posts_due ON scheduled_posts(status, scheduled_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_scheduled_posts_user ON scheduled_posts(user_id, status)`,
+  `CREATE TABLE IF NOT EXISTS user_plan_expiries (
+    user_id INTEGER PRIMARY KEY,
+    expires_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_user_plan_expiries_at ON user_plan_expiries(expires_at)`,
+  `CREATE TABLE IF NOT EXISTS processed_webhook_events (
+    event_key TEXT PRIMARY KEY,
+    network TEXT NOT NULL,
+    blog_id INTEGER NOT NULL,
+    received_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_processed_webhook_received ON processed_webhook_events(received_at)`,
+  `CREATE TABLE IF NOT EXISTS brand_memberships (
+    user_id INTEGER NOT NULL,
+    owner_user_id INTEGER NOT NULL,
+    blog_id INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, blog_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_brand_memberships_owner ON brand_memberships(owner_user_id, user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_oauth_credentials_account ON oauth_credentials(network, account_id)`
 ];
 
 function defaultGlobalMeta(): PlatformGlobalMeta {
@@ -559,6 +597,76 @@ export class D1PlatformRepository implements PlatformRepository {
             .bind(rep.id, user.userId, rep.blogId, now, user.userId, writeToken)
         );
       }
+    }
+
+    // Sync lightweight scheduled_posts index (never overwrite active PUBLISHING claims)
+    stmts.push(
+      this.db
+        .prepare(
+          `DELETE FROM scheduled_posts
+           WHERE user_id = ? AND status != 'PUBLISHING'
+             AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+        )
+        .bind(user.userId, user.userId, writeToken)
+    );
+
+    const brandTzMap = new Map<number, string>();
+    for (const brand of user.workspace.brands) {
+      brandTzMap.set(brand.blogId, brand.timezone || 'UTC');
+    }
+    for (const post of user.workspace.plannerPosts) {
+      if (post.status !== 'SCHEDULED') continue;
+      const normalizedIso =
+        zonedLocalToUtcIso(post.scheduledAt, brandTzMap.get(post.blogId) || 'UTC') ||
+        post.scheduledAt;
+      stmts.push(
+        this.db
+          .prepare(
+            `INSERT OR REPLACE INTO scheduled_posts (
+               post_id, user_id, blog_id, scheduled_at, status, claimed_at, claim_token, updated_at
+             )
+             SELECT ?, ?, ?, ?, 'SCHEDULED', NULL, NULL, ?
+             WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)
+               AND NOT EXISTS (SELECT 1 FROM scheduled_posts WHERE post_id = ? AND status = 'PUBLISHING')`
+          )
+          .bind(
+            post.id,
+            user.userId,
+            post.blogId,
+            normalizedIso,
+            now,
+            user.userId,
+            writeToken,
+            post.id
+          )
+      );
+    }
+
+    // Sync user_plan_expiries index so cron only loads accounts with due expirations
+    if (user.role !== 'ADMIN' && user.plan !== 'FREE' && user.status === 'ACTIVE') {
+      const expiresAt =
+        user.workspace.user.trialActive && user.workspace.user.trialEndsAt
+          ? user.workspace.user.trialEndsAt
+          : user.workspace.user.validUntil || '2099-12-31T23:59:59.000Z';
+      stmts.push(
+        this.db
+          .prepare(
+            `INSERT OR REPLACE INTO user_plan_expiries (user_id, expires_at)
+             SELECT ?, ?
+             WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+          )
+          .bind(user.userId, expiresAt, user.userId, writeToken)
+      );
+    } else {
+      stmts.push(
+        this.db
+          .prepare(
+            `DELETE FROM user_plan_expiries
+             WHERE user_id = ?
+               AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+          )
+          .bind(user.userId, user.userId, writeToken)
+      );
     }
 
     stmts.push(
@@ -937,6 +1045,214 @@ export class D1PlatformRepository implements PlatformRepository {
       .run();
   }
 
+  async findOAuthCredentialByAccountId(
+    network: NetworkKey,
+    accountId: string
+  ): Promise<OAuthCredentialRow | null> {
+    await this.ensureReady();
+    const cleanId = accountId.trim();
+    if (!cleanId) return null;
+    const row = await this.db
+      .prepare('SELECT * FROM oauth_credentials WHERE network = ? AND account_id = ? LIMIT 1')
+      .bind(network, cleanId)
+      .first<Record<string, unknown>>();
+    if (!row) return null;
+    return {
+      blogId: Number(row.blog_id),
+      userId: Number(row.user_id),
+      network: String(row.network) as NetworkKey,
+      accessToken: String(row.access_token),
+      refreshToken: row.refresh_token ? String(row.refresh_token) : null,
+      expiresAt: row.expires_at ? String(row.expires_at) : null,
+      accountId: row.account_id ? String(row.account_id) : null,
+      accountHandle: row.account_handle ? String(row.account_handle) : null,
+      updatedAt: String(row.updated_at)
+    };
+  }
+
+  async listDueScheduledPosts(
+    nowIso: string,
+    options?: { onlyUserId?: number; staleSeconds?: number; limit?: number }
+  ): Promise<ScheduledPostIndexRow[]> {
+    await this.ensureReady();
+    const staleSeconds = options?.staleSeconds ?? 120;
+    const staleIso = new Date(Date.parse(nowIso) - staleSeconds * 1000).toISOString();
+    const limit = Math.max(1, Math.min(200, options?.limit ?? 50));
+
+    const res =
+      typeof options?.onlyUserId === 'number'
+        ? await this.db
+            .prepare(
+              `SELECT post_id, user_id, blog_id, scheduled_at, status, claimed_at
+               FROM scheduled_posts
+               WHERE user_id = ?
+                 AND scheduled_at <= ?
+                 AND (status = 'SCHEDULED' OR (status = 'PUBLISHING' AND claimed_at <= ?))
+               ORDER BY scheduled_at ASC
+               LIMIT ?`
+            )
+            .bind(options.onlyUserId, nowIso, staleIso, limit)
+            .all<Record<string, unknown>>()
+        : await this.db
+            .prepare(
+              `SELECT post_id, user_id, blog_id, scheduled_at, status, claimed_at
+               FROM scheduled_posts
+               WHERE scheduled_at <= ?
+                 AND (status = 'SCHEDULED' OR (status = 'PUBLISHING' AND claimed_at <= ?))
+               ORDER BY scheduled_at ASC
+               LIMIT ?`
+            )
+            .bind(nowIso, staleIso, limit)
+            .all<Record<string, unknown>>();
+
+    return res.results.map((r) => ({
+      postId: String(r.post_id),
+      userId: Number(r.user_id),
+      blogId: Number(r.blog_id),
+      scheduledAt: String(r.scheduled_at),
+      status: String(r.status) as ScheduledPostIndexRow['status'],
+      claimedAt: r.claimed_at ? String(r.claimed_at) : null
+    }));
+  }
+
+  async claimScheduledPost(postId: string, staleSeconds = 120): Promise<string | null> {
+    await this.ensureReady();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const staleIso = new Date(nowMs - staleSeconds * 1000).toISOString();
+    const claimToken = randomToken('pub', 10);
+
+    const results = await this.db.batch([
+      this.db
+        .prepare(
+          `UPDATE scheduled_posts
+           SET status = 'PUBLISHING', claimed_at = ?, claim_token = ?, updated_at = ?
+           WHERE post_id = ?
+             AND (status = 'SCHEDULED' OR (status = 'PUBLISHING' AND claimed_at <= ?))`
+        )
+        .bind(nowIso, claimToken, nowIso, postId, staleIso),
+      this.db
+        .prepare('SELECT claim_token FROM scheduled_posts WHERE post_id = ?')
+        .bind(postId)
+    ]);
+
+    const checkRes = results[1] as { results?: Array<{ claim_token?: string }> } | undefined;
+    return String(checkRes?.results?.[0]?.claim_token || '') === claimToken ? claimToken : null;
+  }
+
+  async finalizeScheduledPost(
+    postId: string,
+    claimToken: string,
+    finalStatus: 'PUBLISHED' | 'FAILED'
+  ): Promise<void> {
+    await this.ensureReady();
+    const nowIso = new Date().toISOString();
+    await this.db
+      .prepare(
+        `UPDATE scheduled_posts
+         SET status = ?, claim_token = NULL, updated_at = ?
+         WHERE post_id = ? AND claim_token = ?`
+      )
+      .bind(finalStatus, nowIso, postId, claimToken)
+      .run();
+  }
+
+  async listExpiredPlanUserIds(nowIso: string, onlyUserId?: number): Promise<number[]> {
+    await this.ensureReady();
+    const res =
+      typeof onlyUserId === 'number'
+        ? await this.db
+            .prepare('SELECT user_id FROM user_plan_expiries WHERE user_id = ? AND expires_at <= ?')
+            .bind(onlyUserId, nowIso)
+            .all<{ user_id: number }>()
+        : await this.db
+            .prepare('SELECT user_id FROM user_plan_expiries WHERE expires_at <= ? LIMIT 100')
+            .bind(nowIso)
+            .all<{ user_id: number }>();
+    return res.results.map((r) => Number(r.user_id));
+  }
+
+  async claimWebhookEvent(eventKey: string, network: NetworkKey, blogId: number): Promise<boolean> {
+    await this.ensureReady();
+    const nowIso = new Date().toISOString();
+    const row = await this.db
+      .prepare(
+        `INSERT INTO processed_webhook_events (event_key, network, blog_id, received_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(event_key) DO NOTHING
+         RETURNING event_key`
+      )
+      .bind(eventKey, network, blogId, nowIso)
+      .first<{ event_key: string }>();
+    return Boolean(row?.event_key);
+  }
+
+  async grantBrandMemberships(rows: BrandMembershipRow[]): Promise<void> {
+    await this.ensureReady();
+    if (rows.length === 0) return;
+    await this.db.batch(
+      rows.map((r) =>
+        this.db
+          .prepare(
+            `INSERT INTO brand_memberships (user_id, owner_user_id, blog_id, role, created_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(user_id, blog_id) DO UPDATE SET
+               owner_user_id = excluded.owner_user_id,
+               role = excluded.role`
+          )
+          .bind(r.userId, r.ownerUserId, r.blogId, r.role, r.createdAt)
+      )
+    );
+  }
+
+  async listBrandMembershipsForUser(userId: number): Promise<BrandMembershipRow[]> {
+    await this.ensureReady();
+    const res = await this.db
+      .prepare(
+        `SELECT user_id, owner_user_id, blog_id, role, created_at
+         FROM brand_memberships
+         WHERE user_id = ?
+         ORDER BY created_at ASC`
+      )
+      .bind(userId)
+      .all<Record<string, unknown>>();
+    return res.results.map((r) => ({
+      userId: Number(r.user_id),
+      ownerUserId: Number(r.owner_user_id),
+      blogId: Number(r.blog_id),
+      role: String(r.role) as TeamMember['role'],
+      createdAt: String(r.created_at)
+    }));
+  }
+
+  async getBrandMembership(userId: number, blogId: number): Promise<BrandMembershipRow | null> {
+    await this.ensureReady();
+    const row = await this.db
+      .prepare(
+        `SELECT user_id, owner_user_id, blog_id, role, created_at
+         FROM brand_memberships
+         WHERE user_id = ? AND blog_id = ?`
+      )
+      .bind(userId, blogId)
+      .first<Record<string, unknown>>();
+    if (!row) return null;
+    return {
+      userId: Number(row.user_id),
+      ownerUserId: Number(row.owner_user_id),
+      blogId: Number(row.blog_id),
+      role: String(row.role) as TeamMember['role'],
+      createdAt: String(row.created_at)
+    };
+  }
+
+  async revokeBrandMembershipsByOwnerAndUser(ownerUserId: number, userId: number): Promise<void> {
+    await this.ensureReady();
+    await this.db
+      .prepare('DELETE FROM brand_memberships WHERE owner_user_id = ? AND user_id = ?')
+      .bind(ownerUserId, userId)
+      .run();
+  }
+
   async saveMediaAsset(row: MediaAssetRow): Promise<void> {
     await this.ensureReady();
     await this.db
@@ -1249,12 +1565,21 @@ export class D1PlatformRepository implements PlatformRepository {
         .first<{ c: number }>()
     ]);
 
+    const thirtyDaysAgoIso = new Date(nowMs - 30 * 86400 * 1000).toISOString();
     await this.db.batch([
       this.db.prepare('DELETE FROM sessions WHERE expires_at <= ?').bind(nowIso),
       this.db.prepare('DELETE FROM password_resets WHERE used = 1 OR expires_at <= ?').bind(nowIso),
       this.db.prepare('DELETE FROM oauth_states WHERE created_at <= ?').bind(oauthCutoffIso),
       this.db.prepare('DELETE FROM web_events WHERE created_at <= ?').bind(webCutoffIso),
-      this.db.prepare('DELETE FROM rate_limits WHERE reset_at <= ?').bind(nowMs)
+      this.db.prepare('DELETE FROM rate_limits WHERE reset_at <= ?').bind(nowMs),
+      this.db
+        .prepare('DELETE FROM processed_webhook_events WHERE received_at <= ?')
+        .bind(thirtyDaysAgoIso),
+      this.db
+        .prepare(
+          "DELETE FROM scheduled_posts WHERE status IN ('PUBLISHED', 'FAILED') AND updated_at <= ?"
+        )
+        .bind(thirtyDaysAgoIso)
     ]);
 
     return {

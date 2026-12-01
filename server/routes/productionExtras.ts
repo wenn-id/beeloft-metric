@@ -28,11 +28,13 @@ import { readMediaObject, uploadMediaObject } from '../services/media.js';
 import {
   buildOAuthAuthorizeUrl,
   buildOAuthPopupBridgeHtml,
+  dispatchOutboundSocialReply,
   exchangeOAuthCallback,
   listOAuthProviderStatuses,
   resolveProviderCredentials,
   verifyWebhookSignature
 } from '../services/oauthAndSocial.js';
+import { listAccessibleBrands, resolveBrandAccess } from '../security/brandAccess.js';
 import { computeRealtimeAnalytics } from '../services/trackerScript.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { applyAdminEntitlements, createBrandRecord, PLAN_QUOTAS, UNLIMITED_BRAND_LIMIT } from '../workspaceTemplate.js';
@@ -81,14 +83,15 @@ export function registerProductionExtraRoutes(
   app.get('/api/admin/simpleProfiles', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
-    return user.workspace.brands
-      .filter((b) => !b.deleted)
-      .map((b) => ({
-        blogId: b.blogId,
-        name: b.name,
-        timezone: b.timezone,
-        connectionsCount: Object.values(b.connections).filter((c) => c.connected).length
-      }));
+    const accessible = await listAccessibleBrands(repo, user);
+    return accessible.map((b) => ({
+      blogId: b.blogId,
+      name: b.name,
+      timezone: b.timezone,
+      connectionsCount: b.connectionsCount,
+      isShared: b.isShared,
+      accessRole: b.accessRole
+    }));
   });
 
   app.post('/api/admin/add-profile', async (req, reply) => {
@@ -207,9 +210,12 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string };
-    const blogId = resolveBlogId(user.workspace, q.blogId);
-    const brand = user.workspace.brands.find((b) => b.blogId === blogId);
-    return { timezone: brand?.timezone || 'Asia/Jakarta' };
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    return { timezone: access.brand.timezone || 'Asia/Jakarta' };
   });
 
   app.post('/api/profile/timezone', async (req, reply) => {
@@ -220,17 +226,23 @@ export function registerProductionExtraRoutes(
       reply.code(400);
       return { error: 'Invalid brand or timezone.' };
     }
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
     const updated = await runAtomicUserMutation(
       repo,
-      user.userId,
+      access.owner.userId,
       (fresh) => {
-        const blogId = resolveBlogId(fresh.workspace, body.blogId);
-        const brand = fresh.workspace.brands.find((b) => b.blogId === blogId);
+        const brand = fresh.workspace.brands.find(
+          (b) => b.blogId === access.brand.blogId && !b.deleted
+        );
         if (!brand) return { save: false, value: null };
         brand.timezone = body.timezone!;
         return { save: true, value: brand.timezone };
       },
-      { initialUser: user }
+      { initialUser: access.owner }
     );
     if (!updated?.value) {
       reply.code(400);
@@ -260,15 +272,20 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string };
-    const blogId = resolveBlogId(user.workspace, q.blogId);
-    const brand = user.workspace.brands.find((b) => b.blogId === blogId);
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const blogId = access.brand.blogId;
+    const brand = access.brand;
     const webConnected =
-      Boolean(brand?.connections.web?.connected) || (blogId > 0 && (await repo.hasBrandWebEvents(blogId)));
+      Boolean(brand.connections.web?.connected) || (blogId > 0 && (await repo.hasBrandWebEvents(blogId)));
     const overview = await computeRealtimeAnalytics(repo, blogId, webConnected);
     return {
       data: {
         ...overview,
-        trackingKey: brand?.trackingKey || '',
+        trackingKey: brand.trackingKey || '',
         trackerUrl: `${getRequestOrigin(req)}/tracker.js`
       }
     };
@@ -278,10 +295,15 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string };
-    const blogId = resolveBlogId(user.workspace, q.blogId);
-    const brand = user.workspace.brands.find((b) => b.blogId === blogId);
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const blogId = access.brand.blogId;
+    const brand = access.brand;
     const webConnected =
-      Boolean(brand?.connections.web?.connected) || (blogId > 0 && (await repo.hasBrandWebEvents(blogId)));
+      Boolean(brand.connections.web?.connected) || (blogId > 0 && (await repo.hasBrandWebEvents(blogId)));
     const snapshot = await computeRealtimeAnalytics(repo, blogId, webConnected);
 
     reply.header('Content-Type', 'text/event-stream; charset=utf-8');
@@ -433,7 +455,12 @@ export function registerProductionExtraRoutes(
       mode?: string;
       method?: string;
     };
-    const blogId = resolveBlogId(user.workspace, q.blogId);
+    const access = await resolveBrandAccess(repo, user, q.blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const blogId = access.brand.blogId;
     const isPopup = q.mode === 'popup';
     const authMethod = q.method === 'instagram' ? 'instagram' : q.method === 'facebook' ? 'facebook' : undefined;
     const origin = getRequestOrigin(req);
@@ -441,7 +468,7 @@ export function registerProductionExtraRoutes(
     const res = await buildOAuthAuthorizeUrl({
       repo,
       env: req.env,
-      userId: user.userId,
+      userId: access.owner.userId,
       blogId,
       network,
       origin,
@@ -560,101 +587,315 @@ export function registerProductionExtraRoutes(
       return { error: 'Invalid webhook signature.' };
     }
 
-    const body = (req.body ?? {}) as {
+    interface NormalizedWebhookEvent {
+      externalEventId: string | null;
+      accountId: string | null;
       blogId?: number;
       trackingKey?: string;
-      channelType?: 'DM' | 'COMMENT' | 'REVIEW';
-      contactName?: string;
-      contactHandle?: string;
-      text?: string;
-    };
-
-    let ownerRow = body.blogId ? await repo.getBrandOwner(Number(body.blogId)) : null;
-    if (!ownerRow && body.trackingKey) {
-      ownerRow = await repo.getBrandByTrackingKey(body.trackingKey);
-    }
-    if (!ownerRow) {
-      return { ok: true, note: 'Event acknowledged (no matching brand).' };
+      channelType: 'DM' | 'COMMENT' | 'REVIEW';
+      contactName: string;
+      contactHandle: string;
+      senderId: string | null;
+      commentId: string | null;
+      text: string;
     }
 
-    const user = await repo.getUserById(ownerRow.userId);
-    if (!user) return { ok: true };
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const normalizedEvents: NormalizedWebhookEvent[] = [];
 
-    const text = (body.text || '').trim();
-    if (!text) return { ok: true };
+    if (Array.isArray(body.entry)) {
+      for (const rawEntry of body.entry as Array<Record<string, unknown>>) {
+        const entryAccountId = rawEntry.id ? String(rawEntry.id) : null;
 
-    const nowIso = new Date().toISOString();
-    const contactHandle = body.contactHandle?.trim() || '@visitor';
-    const contactName = body.contactName?.trim() || contactHandle;
-    const channelType = body.channelType || 'COMMENT';
+        // 1. Meta Messaging events (Instagram Direct & Facebook Messenger)
+        if (Array.isArray(rawEntry.messaging)) {
+          for (const item of rawEntry.messaging as Array<Record<string, unknown>>) {
+            const msgObj = (item.message ?? {}) as Record<string, unknown>;
+            if (msgObj.is_echo === true) continue;
+            const text = typeof msgObj.text === 'string' ? msgObj.text.trim() : '';
+            if (!text) continue;
+            const senderObj = (item.sender ?? {}) as Record<string, unknown>;
+            const senderId = senderObj.id ? String(senderObj.id) : null;
+            if (senderId && entryAccountId && senderId === entryAccountId) continue;
+            const mid = msgObj.mid ? String(msgObj.mid) : null;
+            const handle = senderId ? `@${senderId}` : '@visitor';
+            normalizedEvents.push({
+              externalEventId: mid,
+              accountId: entryAccountId,
+              channelType: 'DM',
+              contactName: handle,
+              contactHandle: handle,
+              senderId,
+              commentId: null,
+              text
+            });
+          }
+        }
 
-    let thread = user.workspace.inboxThreads.find(
-      (t) =>
-        t.blogId === ownerRow!.blogId &&
-        t.network === network &&
-        t.contactHandle === contactHandle
-    );
+        // 2. Meta Changes events (Instagram comments & Facebook feed comments)
+        if (Array.isArray(rawEntry.changes)) {
+          for (const change of rawEntry.changes as Array<Record<string, unknown>>) {
+            const field = String(change.field || '');
+            const val = (change.value ?? {}) as Record<string, unknown>;
+            const isComment =
+              field === 'comments' ||
+              field === 'live_comments' ||
+              (field === 'feed' && String(val.item || '') === 'comment');
+            if (!isComment) continue;
+            if (val.verb && String(val.verb) !== 'add') continue;
+            const text =
+              typeof val.text === 'string'
+                ? val.text.trim()
+                : typeof val.message === 'string'
+                  ? val.message.trim()
+                  : '';
+            if (!text) continue;
 
-    if (!thread) {
-      thread = {
-        id: randomToken('thr', 4),
-        blogId: ownerRow.blogId,
-        network,
+            const fromObj = (val.from ?? {}) as Record<string, unknown>;
+            const senderId = fromObj.id ? String(fromObj.id) : null;
+            if (senderId && entryAccountId && senderId === entryAccountId) continue;
+            const commentId = val.id
+              ? String(val.id)
+              : val.comment_id
+                ? String(val.comment_id)
+                : null;
+            const rawUsername = typeof fromObj.username === 'string' ? fromObj.username.trim() : '';
+            const rawName = typeof fromObj.name === 'string' ? fromObj.name.trim() : '';
+            const contactHandle = rawUsername
+              ? rawUsername.startsWith('@')
+                ? rawUsername
+                : `@${rawUsername}`
+              : senderId
+                ? `@${senderId}`
+                : '@visitor';
+            const contactName = rawName || rawUsername || contactHandle;
+
+            normalizedEvents.push({
+              externalEventId: commentId,
+              accountId: entryAccountId,
+              channelType: 'COMMENT',
+              contactName,
+              contactHandle,
+              senderId,
+              commentId,
+              text
+            });
+          }
+        }
+      }
+    } else if (typeof body.text === 'string' && body.text.trim()) {
+      const contactHandle =
+        typeof body.contactHandle === 'string' && body.contactHandle.trim()
+          ? body.contactHandle.trim()
+          : '@visitor';
+      const contactName =
+        typeof body.contactName === 'string' && body.contactName.trim()
+          ? body.contactName.trim()
+          : contactHandle;
+      const rawType = body.channelType;
+      const channelType =
+        rawType === 'DM' || rawType === 'COMMENT' || rawType === 'REVIEW' ? rawType : 'COMMENT';
+      normalizedEvents.push({
+        externalEventId: typeof body.eventId === 'string' && body.eventId.trim() ? body.eventId.trim() : null,
+        accountId: typeof body.accountId === 'string' && body.accountId.trim() ? body.accountId.trim() : null,
+        blogId: body.blogId ? Number(body.blogId) : undefined,
+        trackingKey: typeof body.trackingKey === 'string' ? body.trackingKey : undefined,
         channelType,
         contactName,
         contactHandle,
-        status: 'UNREAD',
-        updatedAt: nowIso,
-        messages: []
-      };
-      user.workspace.inboxThreads.unshift(thread);
+        senderId: typeof body.senderId === 'string' ? body.senderId.trim() : null,
+        commentId: typeof body.commentId === 'string' ? body.commentId.trim() : null,
+        text: body.text.trim()
+      });
     }
 
-    thread.messages.push({
-      id: randomToken('msg', 4),
-      sender: 'contact',
-      authorName: contactName,
-      text,
-      sentAt: nowIso
-    });
-    thread.status = 'UNREAD';
-    thread.updatedAt = nowIso;
+    if (normalizedEvents.length === 0) {
+      return { ok: true, processedEvents: 0, deduplicatedEvents: 0, triggeredFlows: 0, deliveredFlows: 0 };
+    }
 
-    // Trigger active Comment-to-DM Flows automatically
+    let processedEvents = 0;
+    let deduplicatedEvents = 0;
     let triggeredFlows = 0;
-    if (channelType === 'COMMENT') {
-      const activeFlows = user.workspace.flows.filter(
-        (f) => f.blogId === ownerRow!.blogId && f.network === network && f.status === 'ACTIVE'
-      );
-      for (const fl of activeFlows) {
-        const matches =
-          fl.commentTrigger === 'all' ||
-          fl.keywords.some((kw) => text.toUpperCase().includes(kw.trim().toUpperCase()));
-        if (matches) {
-          triggeredFlows += 1;
-          fl.executionsCount += 1;
-          fl.executions.unshift({
-            id: randomToken('fex', 4),
-            triggeredBy: `${contactHandle}: "${text.slice(0, 60)}"`,
-            actionTaken: `Sent DM "${fl.dmText.slice(0, 50)}" (${fl.buttonUrl})`,
-            status: 'SUCCESS',
-            timestamp: nowIso
-          });
-          fl.executions = fl.executions.slice(0, 50);
+    let deliveredFlows = 0;
+    let lastThreadId: string | undefined;
+
+    for (const ev of normalizedEvents) {
+      let targetUserId = 0;
+      let targetBlogId = 0;
+
+      if (ev.accountId) {
+        let cred = await repo.findOAuthCredentialByAccountId(network, ev.accountId);
+        if (!cred && network === 'instagram') {
+          cred = await repo.findOAuthCredentialByAccountId('facebook', ev.accountId);
+        }
+        if (cred) {
+          targetUserId = cred.userId;
+          targetBlogId = cred.blogId;
+        }
+      }
+      if (!targetBlogId && ev.blogId) {
+        const ownerRow = await repo.getBrandOwner(ev.blogId);
+        if (ownerRow) {
+          targetUserId = ownerRow.userId;
+          targetBlogId = ownerRow.blogId;
+        }
+      }
+      if (!targetBlogId && ev.trackingKey) {
+        const ownerRow = await repo.getBrandByTrackingKey(ev.trackingKey);
+        if (ownerRow) {
+          targetUserId = ownerRow.userId;
+          targetBlogId = ownerRow.blogId;
+        }
+      }
+      if (!targetUserId || !targetBlogId) continue;
+
+      if (ev.externalEventId) {
+        const claimed = await repo.claimWebhookEvent(
+          `${network}:${ev.externalEventId}`,
+          network,
+          targetBlogId
+        );
+        if (!claimed) {
+          deduplicatedEvents += 1;
+          continue;
+        }
+      }
+
+      const ownerSnapshot = await repo.getUserById(targetUserId);
+      if (!ownerSnapshot) continue;
+
+      const nowIso = new Date().toISOString();
+      const matchedFlows =
+        ev.channelType === 'COMMENT'
+          ? ownerSnapshot.workspace.flows.filter(
+              (f) =>
+                f.blogId === targetBlogId &&
+                f.network === network &&
+                f.status === 'ACTIVE' &&
+                (f.commentTrigger === 'all' ||
+                  f.keywords.some((kw) => ev.text.toUpperCase().includes(kw.trim().toUpperCase())))
+            )
+          : [];
+
+      const flowDeliveries: Array<{
+        flowId: string;
+        dmPayload: string;
+        status: 'SENT' | 'FAILED';
+        detail: string;
+        providerMessageId?: string;
+      }> = [];
+
+      for (const fl of matchedFlows) {
+        const dmPayload = `${fl.dmText} ${fl.buttonUrl}`.trim();
+        const delivery = await dispatchOutboundSocialReply({
+          repo,
+          env: req.env,
+          blogId: targetBlogId,
+          network,
+          channelType: 'COMMENT',
+          mode: 'dm',
+          recipientId: ev.senderId,
+          commentId: ev.commentId,
+          text: dmPayload
+        });
+        triggeredFlows += 1;
+        if (delivery.status === 'SENT') deliveredFlows += 1;
+        flowDeliveries.push({
+          flowId: fl.id,
+          dmPayload,
+          status: delivery.status,
+          detail: delivery.detail,
+          providerMessageId: delivery.providerMessageId
+        });
+      }
+
+      const updated = await runAtomicUserMutation(repo, targetUserId, (fresh) => {
+        let thread = fresh.workspace.inboxThreads.find(
+          (t) =>
+            t.blogId === targetBlogId &&
+            t.network === network &&
+            ((ev.senderId && t.externalSenderId === ev.senderId) ||
+              t.contactHandle === ev.contactHandle)
+        );
+        if (!thread) {
+          thread = {
+            id: randomToken('thr', 4),
+            blogId: targetBlogId,
+            network,
+            channelType: ev.channelType,
+            contactName: ev.contactName,
+            contactHandle: ev.contactHandle,
+            externalSenderId: ev.senderId,
+            externalTargetId: ev.commentId || ev.senderId,
+            status: 'UNREAD',
+            updatedAt: nowIso,
+            messages: []
+          };
+          fresh.workspace.inboxThreads.unshift(thread);
+        } else {
+          if (ev.senderId) thread.externalSenderId = ev.senderId;
+          if (ev.commentId) thread.externalTargetId = ev.commentId;
+          else if (ev.senderId && !thread.externalTargetId) thread.externalTargetId = ev.senderId;
+          thread.channelType = ev.channelType;
+        }
+
+        thread.messages.push({
+          id: randomToken('msg', 4),
+          sender: 'contact',
+          authorName: ev.contactName,
+          text: ev.text,
+          sentAt: nowIso,
+          externalMessageId: ev.externalEventId || undefined
+        });
+        thread.status = 'UNREAD';
+        thread.updatedAt = nowIso;
+
+        for (const fd of flowDeliveries) {
+          const fl = fresh.workspace.flows.find((item) => item.id === fd.flowId);
+          if (fl) {
+            fl.executionsCount += 1;
+            fl.executions.unshift({
+              id: randomToken('fex', 4),
+              triggeredBy: `${ev.contactHandle}: "${ev.text.slice(0, 60)}"`,
+              actionTaken:
+                fd.status === 'SENT'
+                  ? `Sent DM "${fl.dmText.slice(0, 50)}" (${fd.detail})`
+                  : `DM delivery failed: ${fd.detail}`,
+              status: fd.status === 'SENT' ? 'SUCCESS' : 'FAILED',
+              timestamp: nowIso
+            });
+            fl.executions = fl.executions.slice(0, 50);
+          }
 
           thread.messages.push({
             id: randomToken('msg', 4),
             sender: 'operator',
             authorName: 'Automation Flow',
-            text: `${fl.dmText} ${fl.buttonUrl}`.trim(),
-            sentAt: nowIso
+            text: fd.dmPayload,
+            sentAt: nowIso,
+            deliveryStatus: fd.status,
+            deliveryDetail: fd.detail,
+            externalMessageId: fd.providerMessageId
           });
         }
+
+        return { save: true, value: thread.id };
+      });
+
+      if (updated?.value) {
+        processedEvents += 1;
+        lastThreadId = updated.value;
       }
     }
 
-    await repo.saveUser(user);
-    return { ok: true, threadId: thread.id, triggeredFlows };
+    return {
+      ok: true,
+      processedEvents,
+      deduplicatedEvents,
+      threadId: lastThreadId,
+      triggeredFlows,
+      deliveredFlows
+    };
   });
 
   app.post('/api/v2/planner/run-scheduler', async (req, reply) => {
@@ -1234,12 +1475,12 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { blogId } = req.params as { blogId: string };
-    const brand = user.workspace.brands.find((b) => b.blogId === Number(blogId) && !b.deleted);
-    if (!brand) {
-      reply.code(404);
-      return { error: 'Brand not found.' };
+    const access = await resolveBrandAccess(repo, user, blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
     }
-    return { data: brand };
+    return { data: access.brand };
   });
 
   app.put('/api/v2/settings/brands/:blogId/details', async (req, reply) => {
@@ -1247,11 +1488,18 @@ export function registerProductionExtraRoutes(
     if (!user) return { error: 'Authentication required.' };
     const { blogId } = req.params as { blogId: string };
     const body = (req.body ?? {}) as Partial<Brand>;
+    const access = await resolveBrandAccess(repo, user, blogId, { requireAdmin: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
     const updated = await runAtomicUserMutation(
       repo,
-      user.userId,
+      access.owner.userId,
       (fresh) => {
-        const brand = fresh.workspace.brands.find((b) => b.blogId === Number(blogId) && !b.deleted);
+        const brand = fresh.workspace.brands.find(
+          (b) => b.blogId === access.brand.blogId && !b.deleted
+        );
         if (!brand) return { save: false, value: { status: 404 as const, error: 'Brand not found.' } };
         if (fresh.role !== 'ADMIN' && body.whiteLabel?.enabled && !PLAN_QUOTAS[fresh.plan].allowWhiteLabel) {
           return {
@@ -1272,7 +1520,7 @@ export function registerProductionExtraRoutes(
         if (body.integrations) brand.integrations = { ...brand.integrations, ...body.integrations };
         return { save: true, value: { status: 200 as const, brand } };
       },
-      { initialUser: user }
+      { initialUser: access.owner }
     );
     if (!updated || updated.value.status === 404) {
       reply.code(404);
@@ -1547,13 +1795,27 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
-    const target = user.workspace.teamMembers.find((m) => m.id === id);
-    if (!target || target.role === 'OWNER') {
+    const removed = await runAtomicUserMutation(
+      repo,
+      user.userId,
+      (fresh) => {
+        const target = fresh.workspace.teamMembers.find((m) => m.id === id);
+        if (!target || target.role === 'OWNER') {
+          return { save: false, value: null };
+        }
+        fresh.workspace.teamMembers = fresh.workspace.teamMembers.filter((m) => m.id !== id);
+        return { save: true, value: target.email };
+      },
+      { initialUser: user }
+    );
+    if (!removed?.value) {
       reply.code(400);
       return { error: 'Cannot remove owner or missing member.' };
     }
-    user.workspace.teamMembers = user.workspace.teamMembers.filter((m) => m.id !== id);
-    await repo.saveUser(user);
+    const targetUser = await repo.getUserByEmail(removed.value);
+    if (targetUser) {
+      await repo.revokeBrandMembershipsByOwnerAndUser(user.userId, targetUser.userId);
+    }
     return { ok: true };
   });
 

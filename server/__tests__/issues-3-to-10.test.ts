@@ -897,6 +897,25 @@ describe('Audit Remediation Issues #3 through #10 (Real SQLite D1 + API + Servic
     const blogId = reg.json().primaryBlogId as number;
     const userId = reg.json().user.userId as number;
 
+    // Connect a real Twitter OAuth credential and mock provider acceptance for epoch scheduling test
+    await repo.saveOAuthCredential({
+      blogId,
+      userId,
+      network: 'twitter',
+      accessToken: 'tw_live_token_jakarta_test',
+      refreshToken: null,
+      expiresAt: new Date(Date.now() + 86400_000).toISOString(),
+      accountId: 'tw-jkt-1',
+      accountHandle: '@jkt_brand',
+      updatedAt: new Date().toISOString()
+    });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ data: { id: 'tweet_jkt_1' } }), {
+        status: 201,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    );
+
     // 1. Schedule a naive local Jakarta time 2 minutes ago (which is +6h58m ahead of UTC clock string-wise!)
     const twoMinAgoUtc = new Date(Date.now() - 2 * 60 * 1000).toISOString();
     const twoMinAgoJakartaLocal = utcIsoToZonedLocal(twoMinAgoUtc, 'Asia/Jakarta');
@@ -909,7 +928,7 @@ describe('Audit Remediation Issues #3 through #10 (Real SQLite D1 + API + Servic
         blogId,
         scheduledAt: twoMinAgoJakartaLocal,
         text: 'Jakarta due post should fire immediately',
-        networks: ['instagram']
+        networks: ['twitter']
       }
     });
     expect(dueCreate.statusCode).toBe(200);
@@ -929,7 +948,7 @@ describe('Audit Remediation Issues #3 through #10 (Real SQLite D1 + API + Servic
         blogId,
         scheduledAt: thirtyMinAheadJakartaLocal,
         text: 'Jakarta future post must wait',
-        networks: ['instagram']
+        networks: ['twitter']
       }
     });
     expect(futureCreate.statusCode).toBe(200);

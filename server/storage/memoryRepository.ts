@@ -1,7 +1,9 @@
 import { randomToken } from '../security/crypto.js';
+import { zonedLocalToUtcIso } from '../services/timezone.js';
 import {
   WorkspaceConflictError,
   type BrandIndexRow,
+  type BrandMembershipRow,
   type InvitationRow,
   type MediaAssetRow,
   type NetworkKey,
@@ -13,6 +15,7 @@ import {
   type PlatformRepository,
   type PruneSummary,
   type RateLimitResult,
+  type ScheduledPostIndexRow,
   type SessionRow,
   type UserAccountRow,
   type WebEventRow
@@ -34,6 +37,10 @@ export interface PlatformSnapshot {
   couponRedemptions?: Array<{ orderId: string; couponCode: string; userId: number; createdAt: string }>;
   billingFulfillmentLocks?: Array<{ orderId: string; claimToken: string; claimedAt: string }>;
   dailyApiCounters?: Record<string, number>;
+  scheduledPosts?: Array<ScheduledPostIndexRow & { claimToken: string | null; updatedAt: string }>;
+  userPlanExpiries?: Array<{ userId: number; expiresAt: string }>;
+  processedWebhookEvents?: Array<{ eventKey: string; network: NetworkKey; blogId: number; receivedAt: string }>;
+  brandMemberships?: BrandMembershipRow[];
   globalMeta: PlatformGlobalMeta;
 }
 
@@ -54,6 +61,10 @@ export function createEmptySnapshot(): PlatformSnapshot {
     couponRedemptions: [],
     billingFulfillmentLocks: [],
     dailyApiCounters: {},
+    scheduledPosts: [],
+    userPlanExpiries: [],
+    processedWebhookEvents: [],
+    brandMemberships: [],
     globalMeta: {
       coupons: [
         {
@@ -242,6 +253,46 @@ export class MemoryPlatformRepository implements PlatformRepository {
     if (pos >= 0) this.data.users[pos] = copy;
     else this.data.users.push(copy);
 
+    // Sync scheduledPosts index (preserve active PUBLISHING claims)
+    if (!this.data.scheduledPosts) this.data.scheduledPosts = [];
+    const publishingIds = new Set(
+      this.data.scheduledPosts
+        .filter((sp) => sp.userId === copy.userId && sp.status === 'PUBLISHING')
+        .map((sp) => sp.postId)
+    );
+    this.data.scheduledPosts = this.data.scheduledPosts.filter(
+      (sp) => !(sp.userId === copy.userId && sp.status !== 'PUBLISHING')
+    );
+    const brandTz = new Map<number, string>();
+    for (const b of copy.workspace.brands) brandTz.set(b.blogId, b.timezone || 'UTC');
+    for (const post of copy.workspace.plannerPosts) {
+      if (post.status !== 'SCHEDULED' || publishingIds.has(post.id)) continue;
+      const normalizedIso =
+        zonedLocalToUtcIso(post.scheduledAt, brandTz.get(post.blogId) || 'UTC') ||
+        post.scheduledAt;
+      this.data.scheduledPosts.push({
+        postId: post.id,
+        userId: copy.userId,
+        blogId: post.blogId,
+        scheduledAt: normalizedIso,
+        status: 'SCHEDULED',
+        claimedAt: null,
+        claimToken: null,
+        updatedAt: now
+      });
+    }
+
+    // Sync userPlanExpiries index
+    if (!this.data.userPlanExpiries) this.data.userPlanExpiries = [];
+    this.data.userPlanExpiries = this.data.userPlanExpiries.filter((e) => e.userId !== copy.userId);
+    if (copy.role !== 'ADMIN' && copy.plan !== 'FREE' && copy.status === 'ACTIVE') {
+      const expiresAt =
+        copy.workspace.user.trialActive && copy.workspace.user.trialEndsAt
+          ? copy.workspace.user.trialEndsAt
+          : copy.workspace.user.validUntil || '2099-12-31T23:59:59.000Z';
+      this.data.userPlanExpiries.push({ userId: copy.userId, expiresAt });
+    }
+
     user.version = nextVersion;
     user.updatedAt = now;
     await this.flush();
@@ -429,6 +480,144 @@ export class MemoryPlatformRepository implements PlatformRepository {
     await this.ensureReady();
     this.data.oauthCredentials = this.data.oauthCredentials.filter(
       (c) => !(c.blogId === blogId && c.network === network)
+    );
+    await this.flush();
+  }
+
+  async findOAuthCredentialByAccountId(
+    network: NetworkKey,
+    accountId: string
+  ): Promise<OAuthCredentialRow | null> {
+    await this.ensureReady();
+    const cleanId = accountId.trim();
+    if (!cleanId) return null;
+    const hit = this.data.oauthCredentials.find(
+      (c) => c.network === network && c.accountId === cleanId
+    );
+    return hit ? { ...hit } : null;
+  }
+
+  async listDueScheduledPosts(
+    nowIso: string,
+    options?: { onlyUserId?: number; staleSeconds?: number; limit?: number }
+  ): Promise<ScheduledPostIndexRow[]> {
+    await this.ensureReady();
+    const staleSeconds = options?.staleSeconds ?? 120;
+    const staleIso = new Date(Date.parse(nowIso) - staleSeconds * 1000).toISOString();
+    const limit = Math.max(1, Math.min(200, options?.limit ?? 50));
+    return (this.data.scheduledPosts ?? [])
+      .filter((row) => {
+        if (typeof options?.onlyUserId === 'number' && row.userId !== options.onlyUserId) {
+          return false;
+        }
+        if (row.scheduledAt > nowIso) return false;
+        return (
+          row.status === 'SCHEDULED' ||
+          (row.status === 'PUBLISHING' && Boolean(row.claimedAt) && row.claimedAt! <= staleIso)
+        );
+      })
+      .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt))
+      .slice(0, limit)
+      .map(({ claimToken: _ignored, updatedAt: _u, ...rest }) => ({ ...rest }));
+  }
+
+  async claimScheduledPost(postId: string, staleSeconds = 120): Promise<string | null> {
+    await this.ensureReady();
+    if (!this.data.scheduledPosts) this.data.scheduledPosts = [];
+    const row = this.data.scheduledPosts.find((p) => p.postId === postId);
+    if (!row) return null;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const staleIso = new Date(nowMs - staleSeconds * 1000).toISOString();
+    const claimable =
+      row.status === 'SCHEDULED' ||
+      (row.status === 'PUBLISHING' && Boolean(row.claimedAt) && row.claimedAt! <= staleIso);
+    if (!claimable) return null;
+    const claimToken = randomToken('pub', 10);
+    row.status = 'PUBLISHING';
+    row.claimedAt = nowIso;
+    row.claimToken = claimToken;
+    row.updatedAt = nowIso;
+    await this.flush();
+    return claimToken;
+  }
+
+  async finalizeScheduledPost(
+    postId: string,
+    claimToken: string,
+    finalStatus: 'PUBLISHED' | 'FAILED'
+  ): Promise<void> {
+    await this.ensureReady();
+    const row = (this.data.scheduledPosts ?? []).find(
+      (p) => p.postId === postId && p.claimToken === claimToken
+    );
+    if (!row) return;
+    row.status = finalStatus;
+    row.claimToken = null;
+    row.updatedAt = new Date().toISOString();
+    await this.flush();
+  }
+
+  async listExpiredPlanUserIds(nowIso: string, onlyUserId?: number): Promise<number[]> {
+    await this.ensureReady();
+    return (this.data.userPlanExpiries ?? [])
+      .filter((e) => {
+        if (typeof onlyUserId === 'number' && e.userId !== onlyUserId) return false;
+        return e.expiresAt <= nowIso;
+      })
+      .slice(0, 100)
+      .map((e) => e.userId);
+  }
+
+  async claimWebhookEvent(eventKey: string, network: NetworkKey, blogId: number): Promise<boolean> {
+    await this.ensureReady();
+    if (!this.data.processedWebhookEvents) this.data.processedWebhookEvents = [];
+    if (this.data.processedWebhookEvents.some((e) => e.eventKey === eventKey)) {
+      return false;
+    }
+    this.data.processedWebhookEvents.push({
+      eventKey,
+      network,
+      blogId,
+      receivedAt: new Date().toISOString()
+    });
+    await this.flush();
+    return true;
+  }
+
+  async grantBrandMemberships(rows: BrandMembershipRow[]): Promise<void> {
+    await this.ensureReady();
+    if (!this.data.brandMemberships) this.data.brandMemberships = [];
+    for (const row of rows) {
+      const idx = this.data.brandMemberships.findIndex(
+        (m) => m.userId === row.userId && m.blogId === row.blogId
+      );
+      if (idx >= 0) this.data.brandMemberships[idx] = { ...row };
+      else this.data.brandMemberships.push({ ...row });
+    }
+    await this.flush();
+  }
+
+  async listBrandMembershipsForUser(userId: number): Promise<BrandMembershipRow[]> {
+    await this.ensureReady();
+    return (this.data.brandMemberships ?? [])
+      .filter((m) => m.userId === userId)
+      .map((m) => ({ ...m }));
+  }
+
+  async getBrandMembership(userId: number, blogId: number): Promise<BrandMembershipRow | null> {
+    await this.ensureReady();
+    const hit = (this.data.brandMemberships ?? []).find(
+      (m) => m.userId === userId && m.blogId === blogId
+    );
+    return hit ? { ...hit } : null;
+  }
+
+  async revokeBrandMembershipsByOwnerAndUser(ownerUserId: number, userId: number): Promise<void> {
+    await this.ensureReady();
+    if (!this.data.brandMemberships) return;
+    this.data.brandMemberships = this.data.brandMemberships.filter(
+      (m) => !(m.ownerUserId === ownerUserId && m.userId === userId)
     );
     await this.flush();
   }

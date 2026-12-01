@@ -72,6 +72,7 @@
                   <NetworkBadge v-for="n in post.networks" :key="n" :network="n" />
                 </div>
                 <p class="bm-post-slot__copy">{{ post.text }}</p>
+                <p v-if="post.notes && post.status === 'FAILED'" class="bm-error-text">{{ post.notes }}</p>
                 <div class="bm-post-slot__actions">
                   <button
                     v-if="post.status === 'SCHEDULED'"
@@ -122,7 +123,10 @@
                     <NetworkBadge v-for="n in post.networks" :key="n" :network="n" />
                   </div>
                 </td>
-                <td>{{ post.text }}</td>
+                <td>
+                  <div>{{ post.text }}</div>
+                  <small v-if="post.notes && post.status === 'FAILED'" class="bm-error-text">{{ post.notes }}</small>
+                </td>
                 <td><BmBadge :tone="postTone(post.status)">{{ post.status }}</BmBadge></td>
                 <td>
                   <div class="bm-row-actions">

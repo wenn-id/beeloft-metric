@@ -21,9 +21,16 @@ import {
   verifyPassword,
   verifyTotpCode
 } from '../security/crypto.js';
+import {
+  findWorkspaceOwnerForItem,
+  listAccessibleBlogIds,
+  listAccessibleBrands,
+  resolveBrandAccess
+} from '../security/brandAccess.js';
 import { sendTransactionalEmail } from '../services/mailer.js';
 import type { BinaryHttpPayload } from '../services/media.js';
 import {
+  dispatchOutboundSocialReply,
   publishPostToConnectedNetworks,
   recordInitialMetricSnapshot,
   syncBrandChannelMetrics,
@@ -276,12 +283,12 @@ export function registerProductionCoreRoutes(
 
     const { vid } = req.params as { vid: string };
     const q = (req.query ?? {}) as { blogId?: string };
-    const ownedBlogIds = user.workspace.brands.filter((b) => !b.deleted).map((b) => b.blogId);
-    let targetBlogIds = ownedBlogIds;
+    const accessibleBlogIds = await listAccessibleBlogIds(repo, user);
+    let targetBlogIds = accessibleBlogIds;
 
     if (q.blogId !== undefined && String(q.blogId).trim() !== '') {
       const requestedId = Number(q.blogId);
-      if (!Number.isFinite(requestedId) || !ownedBlogIds.includes(requestedId)) {
+      if (!Number.isFinite(requestedId) || !accessibleBlogIds.includes(requestedId)) {
         reply.code(404);
         return { error: 'Brand not found.' };
       }
@@ -309,8 +316,8 @@ export function registerProductionCoreRoutes(
   app.get('/api/v2/attribution/recent', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
-    const ownedBlogIds = user.workspace.brands.filter((b) => !b.deleted).map((b) => b.blogId);
-    const liveRows = await repo.listRecentBrandEvents(ownedBlogIds, 15);
+    const accessibleBlogIds = await listAccessibleBlogIds(repo, user);
+    const liveRows = await repo.listRecentBrandEvents(accessibleBlogIds, 15);
     const seen = new Set<string>();
     const combined = liveRows.map((r) => {
       seen.add(r.id);
@@ -370,6 +377,7 @@ export function registerProductionCoreRoutes(
     await repo.incrementApiCallCounter();
 
     const meta = await repo.getGlobalMeta();
+    const accessibleBrands = await listAccessibleBrands(repo, user);
     const { passwordHash: _ignored, ...safeUser } = user.workspace.user;
     return {
       ...safeUser,
@@ -382,18 +390,7 @@ export function registerProductionCoreRoutes(
         ...user.workspace.user.features,
         ENABLE_BACKOFFICE: user.role === 'ADMIN'
       },
-      brands: user.workspace.brands
-        .filter((b) => !b.deleted)
-        .map((b) => ({
-          blogId: b.blogId,
-          userId: user.userId,
-          name: b.name,
-          timezone: b.timezone,
-          currency: b.currency,
-          isSample: false,
-          trackingKey: b.trackingKey,
-          connectionsCount: Object.values(b.connections).filter((c) => c.connected).length
-        }))
+      brands: accessibleBrands
     };
   });
 
@@ -792,14 +789,18 @@ export function registerProductionCoreRoutes(
       }
     }
 
-    await runAtomicUserMutation(repo, inv.ownerUserId, (owner) => {
+    const ownerMutation = await runAtomicUserMutation(repo, inv.ownerUserId, (owner) => {
       const member = owner.workspace.teamMembers.find(
         (m) => m.email.toLowerCase() === inv.email.toLowerCase()
       );
-      if (!member) return { save: false, value: null };
-      member.status = 'ACTIVE';
-      return { save: true, value: true };
+      if (member) member.status = 'ACTIVE';
+      const activeOwnerBrandIds = new Set(
+        owner.workspace.brands.filter((b) => !b.deleted).map((b) => b.blogId)
+      );
+      const validAssigned = inv.assignedBrands.filter((bid) => activeOwnerBrandIds.has(bid));
+      return { save: Boolean(member), value: validAssigned };
     });
+    const grantedBlogIds = ownerMutation?.value ?? [];
     await repo.markInvitationAccepted(inv.token);
 
     if (!collaborator) {
@@ -840,9 +841,23 @@ export function registerProductionCoreRoutes(
       await repo.saveUser(collaborator);
     }
 
+    if (grantedBlogIds.length > 0 && collaborator.userId !== inv.ownerUserId) {
+      const nowIso = new Date().toISOString();
+      await repo.grantBrandMemberships(
+        grantedBlogIds.map((blogId) => ({
+          userId: collaborator!.userId,
+          ownerUserId: inv.ownerUserId,
+          blogId,
+          role: inv.role,
+          createdAt: nowIso
+        }))
+      );
+    }
+
     await issueUserSession({ repo, req, reply, userId: collaborator.userId });
-    const primaryBlogId = collaborator.workspace.brands.find((b) => !b.deleted)?.blogId ?? 0;
-    return { ok: true, primaryBlogId };
+    const ownPrimaryBlogId = collaborator.workspace.brands.find((b) => !b.deleted)?.blogId ?? 0;
+    const primaryBlogId = grantedBlogIds[0] ?? ownPrimaryBlogId;
+    return { ok: true, primaryBlogId, assignedBrands: grantedBlogIds };
   });
 
   app.patch('/api/v2/settings/users/profile', async (req, reply) => {
@@ -963,21 +978,7 @@ export function registerProductionCoreRoutes(
   app.get('/api/v2/brands', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
-    return {
-      data: user.workspace.brands
-        .filter((b) => !b.deleted)
-        .map((b) => ({
-          blogId: b.blogId,
-          userId: user.userId,
-          name: b.name,
-          timezone: b.timezone,
-          currency: b.currency,
-          isSample: false,
-          trackingKey: b.trackingKey,
-          websiteDomain: b.websiteDomain || '',
-          connectionsCount: Object.values(b.connections).filter((c) => c.connected).length
-        }))
-    };
+    return { data: await listAccessibleBrands(repo, user) };
   });
 
   app.post('/api/v2/brands', async (req, reply) => {
@@ -1017,13 +1018,20 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { blogId } = req.params as { blogId: string };
+    const access = await resolveBrandAccess(repo, user, blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
     const body = (req.body ?? {}) as { name?: string; timezone?: string; currency?: string; websiteDomain?: string };
 
     const updated = await runAtomicUserMutation(
       repo,
-      user.userId,
+      access.owner.userId,
       (fresh) => {
-        const brand = findBrand(fresh.workspace, blogId);
+        const brand = fresh.workspace.brands.find(
+          (b) => b.blogId === access.brand.blogId && !b.deleted
+        );
         if (!brand) return { save: false, value: null };
         if (typeof body.name === 'string' && body.name.trim()) brand.name = body.name.trim();
         if (typeof body.timezone === 'string' && body.timezone.trim()) brand.timezone = body.timezone.trim();
@@ -1031,7 +1039,7 @@ export function registerProductionCoreRoutes(
         if (typeof body.websiteDomain === 'string') brand.websiteDomain = body.websiteDomain.trim();
         return { save: true, value: brand };
       },
-      { initialUser: user }
+      { initialUser: access.owner }
     );
     if (!updated?.value) {
       reply.code(404);
@@ -1044,18 +1052,18 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { blogId } = req.params as { blogId: string };
-    const brand = findBrand(user.workspace, blogId);
-    if (!brand) {
-      reply.code(404);
-      return { error: 'Brand not found.' };
+    const access = await resolveBrandAccess(repo, user, blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
     }
     const result = await syncBrandChannelMetrics({
       repo,
       env: req.env,
-      workspace: user.workspace,
-      brand
+      workspace: access.owner.workspace,
+      brand: access.brand
     });
-    await repo.saveUser(user);
+    await repo.saveUser(access.owner);
     return { data: result };
   });
 
@@ -1063,11 +1071,12 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { blogId } = req.params as { blogId: string };
-    const brand = findBrand(user.workspace, blogId);
-    if (!brand) {
-      reply.code(404);
-      return { error: 'Brand not found.' };
+    const access = await resolveBrandAccess(repo, user, blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
     }
+    const brand = access.brand;
     const body = (req.body ?? {}) as { url?: string };
     const rawUrl = (body.url || brand.websiteDomain || '').trim();
     if (!rawUrl) {
@@ -1085,15 +1094,27 @@ export function registerProductionCoreRoutes(
 
     if (result.reachable && result.domain) {
       const nowIso = new Date().toISOString();
-      brand.websiteDomain = result.domain;
-      brand.connections.web.connected = true;
-      brand.connections.web.verified = true;
-      brand.connections.web.authMode = 'tracker';
-      brand.connections.web.accountId = trackingKey;
-      brand.connections.web.accountHandle = result.domain;
-      brand.connections.web.lastSync = nowIso;
-      recordInitialMetricSnapshot(user.workspace, brand, 'web', 0);
-      await repo.saveUser(user);
+      await runAtomicUserMutation(
+        repo,
+        access.owner.userId,
+        (fresh) => {
+          const targetBrand = fresh.workspace.brands.find(
+            (b) => b.blogId === brand.blogId && !b.deleted
+          );
+          if (!targetBrand) return { save: false, value: false };
+          targetBrand.trackingKey = trackingKey;
+          targetBrand.websiteDomain = result.domain!;
+          targetBrand.connections.web.connected = true;
+          targetBrand.connections.web.verified = true;
+          targetBrand.connections.web.authMode = 'tracker';
+          targetBrand.connections.web.accountId = trackingKey;
+          targetBrand.connections.web.accountHandle = result.domain!;
+          targetBrand.connections.web.lastSync = nowIso;
+          recordInitialMetricSnapshot(fresh.workspace, targetBrand, 'web', 0);
+          return { save: true, value: true };
+        },
+        { initialUser: access.owner }
+      );
     }
 
     return { data: result };
@@ -1103,11 +1124,12 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string };
-    const brand = findBrand(user.workspace, q.blogId);
-    if (!brand) {
-      reply.code(404);
-      return { error: 'Brand not found.' };
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
     }
+    const brand = access.brand;
     const hasLiveWebEvents = !brand.connections.web?.connected
       ? await repo.hasBrandWebEvents(brand.blogId)
       : false;
@@ -1147,8 +1169,12 @@ export function registerProductionCoreRoutes(
     if (!user) return { error: 'Authentication required.' };
     const { network } = req.params as { network: NetworkKey };
     const q = (req.query ?? {}) as { blogId?: string };
-    const brand = findBrand(user.workspace, q.blogId);
-    const conn = brand?.connections[network];
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const conn = access.brand.connections[network];
     if (!conn || !conn.connected) return { data: {} };
     return {
       data: {
@@ -1174,8 +1200,15 @@ export function registerProductionCoreRoutes(
       accountId?: string;
       connect?: boolean;
     };
-    const brand = findBrand(user.workspace, body.blogId ?? q.blogId);
-    if (!brand || !brand.connections[network]) {
+    const access = await resolveBrandAccess(repo, user, body.blogId ?? q.blogId, {
+      requireWrite: true
+    });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const brand = access.brand;
+    if (!brand.connections[network]) {
       reply.code(404);
       return { error: 'Brand or network not found.' };
     }
@@ -1199,16 +1232,16 @@ export function registerProductionCoreRoutes(
         target.accountId = brand.trackingKey || `web-${brand.blogId}`;
         target.lastSync = nowIso;
         brand.websiteDomain = cleanDomain;
-        recordInitialMetricSnapshot(user.workspace, brand, 'web', 0);
-        await repo.saveUser(user);
+        recordInitialMetricSnapshot(access.owner.workspace, brand, 'web', 0);
+        await repo.saveUser(access.owner);
         return { data: target, detail: `Website tracker linked to ${cleanDomain}` };
       }
 
       const verified = await verifyAndConnectRealChannel({
         repo,
         env: req.env,
-        userId: user.userId,
-        workspace: user.workspace,
+        userId: access.owner.userId,
+        workspace: access.owner.workspace,
         brand,
         network,
         handle: body.handle,
@@ -1220,7 +1253,7 @@ export function registerProductionCoreRoutes(
         return { error: verified.error };
       }
 
-      await repo.saveUser(user);
+      await repo.saveUser(access.owner);
       return { data: target, detail: verified.detail };
     } else {
       target.connected = false;
@@ -1230,7 +1263,7 @@ export function registerProductionCoreRoutes(
       target.accountId = null;
       target.lastSync = null;
       await repo.deleteOAuthCredential(brand.blogId, network);
-      await repo.saveUser(user);
+      await repo.saveUser(access.owner);
       return { data: target };
     }
   });
@@ -1243,11 +1276,13 @@ export function registerProductionCoreRoutes(
     if (!user) return { error: 'Authentication required.' };
 
     const q = (req.query ?? {}) as { blogId?: string; network?: string; days?: string };
-    const brand = findBrand(user.workspace, q.blogId);
-    if (!brand) {
-      reply.code(404);
-      return { error: 'Brand not found.' };
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
     }
+    const workspace = access.owner.workspace;
+    const brand = access.brand;
 
     const days = Math.min(30, Math.max(7, Number(q.days) || 30));
     const network = q.network || 'brandSummary';
@@ -1259,7 +1294,7 @@ export function registerProductionCoreRoutes(
 
     // Reconcile live Website & Blog daily telemetry directly from real web_events in D1
     const buildLiveWebSeries = async (): Promise<DailyMetricPoint[]> => {
-      const stored = user.workspace.metricsSeries[String(brand.blogId)]?.web ?? [];
+      const stored = workspace.metricsSeries[String(brand.blogId)]?.web ?? [];
       const map = new Map<string, DailyMetricPoint>();
       for (const pt of stored) {
         map.set(pt.date, { ...pt });
@@ -1325,7 +1360,7 @@ export function registerProductionCoreRoutes(
         };
       }
 
-      const brandSeriesMap = user.workspace.metricsSeries[String(brand.blogId)] ?? {};
+      const brandSeriesMap = workspace.metricsSeries[String(brand.blogId)] ?? {};
       const liveWebSeries = hasLiveWeb ? await buildLiveWebSeries() : [];
       const allDates = new Map<string, DailyMetricPoint>();
 
@@ -1410,7 +1445,7 @@ export function registerProductionCoreRoutes(
             }
           ],
           series: slice,
-          topPosts: user.workspace.topPosts.filter((p) => p.blogId === brand.blogId)
+          topPosts: workspace.topPosts.filter((p) => p.blogId === brand.blogId)
         }
       };
     }
@@ -1442,7 +1477,7 @@ export function registerProductionCoreRoutes(
     const sourceSeries =
       network === 'web'
         ? await buildLiveWebSeries()
-        : (user.workspace.metricsSeries[String(brand.blogId)]?.[network] ?? []);
+        : (workspace.metricsSeries[String(brand.blogId)]?.[network] ?? []);
     for (const pt of sourceSeries) {
       dateMap.set(pt.date, { ...pt });
     }
@@ -1493,7 +1528,7 @@ export function registerProductionCoreRoutes(
           }
         ],
         series: netSeries,
-        topPosts: user.workspace.topPosts.filter((p) => p.blogId === brand.blogId && p.network === network)
+        topPosts: workspace.topPosts.filter((p) => p.blogId === brand.blogId && p.network === network)
       }
     };
   });
@@ -1731,8 +1766,12 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string; status?: string; network?: string };
-    const blogId = resolveTargetBlogId(user.workspace, q.blogId);
-    let threads = user.workspace.inboxThreads.filter((t) => t.blogId === blogId);
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    let threads = access.owner.workspace.inboxThreads.filter((t) => t.blogId === access.brand.blogId);
     if (q.status && q.status !== 'ALL') {
       threads = threads.filter((t) => t.status === q.status);
     }
@@ -1751,23 +1790,65 @@ export function registerProductionCoreRoutes(
       reply.code(400);
       return { error: 'Reply message cannot be empty.' };
     }
-    const thread = user.workspace.inboxThreads.find((t) => t.id === id);
-    if (!thread) {
-      reply.code(404);
-      return { error: 'Conversation thread not found.' };
+
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = owner.workspace.inboxThreads.find((t) => t.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Conversation thread not found.' : found.error };
     }
+
+    const replyText = body.text.trim();
+    const delivery = await dispatchOutboundSocialReply({
+      repo,
+      env: req.env,
+      blogId: found.blogId,
+      network: found.item.network,
+      channelType: found.item.channelType,
+      mode: found.item.channelType === 'DM' ? 'dm' : 'comment_reply',
+      recipientId: found.item.externalSenderId,
+      commentId: found.item.externalTargetId,
+      text: replyText
+    });
+
     const msg = {
       id: randomToken('msg', 4),
       sender: 'operator' as const,
       authorName: user.name,
-      text: body.text.trim(),
-      sentAt: new Date().toISOString()
+      text: replyText,
+      sentAt: new Date().toISOString(),
+      deliveryStatus: delivery.status,
+      deliveryDetail: delivery.detail,
+      externalMessageId: delivery.providerMessageId
     };
-    thread.messages.push(msg);
-    thread.status = 'PENDING';
-    thread.updatedAt = msg.sentAt;
-    await repo.saveUser(user);
-    return { data: thread };
+
+    const updated = await runAtomicUserMutation(
+      repo,
+      found.owner.userId,
+      (fresh) => {
+        const thread = fresh.workspace.inboxThreads.find((t) => t.id === id);
+        if (!thread) return { save: false, value: null };
+        thread.messages.push(msg);
+        if (delivery.status === 'SENT') {
+          thread.status = 'PENDING';
+        }
+        thread.updatedAt = msg.sentAt;
+        return { save: true, value: thread };
+      },
+      { initialUser: found.owner }
+    );
+    if (!updated?.value) {
+      reply.code(404);
+      return { error: 'Conversation thread not found.' };
+    }
+    return { data: updated.value, delivery };
   });
 
   app.patch('/api/v2/inbox/threads/:id/status', async (req, reply) => {
@@ -1775,14 +1856,39 @@ export function registerProductionCoreRoutes(
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as { status?: 'UNREAD' | 'PENDING' | 'RESOLVED' };
-    const thread = user.workspace.inboxThreads.find((t) => t.id === id);
-    if (!thread || !body.status) {
+    if (!body.status) {
+      reply.code(400);
+      return { error: 'Thread status is required.' };
+    }
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = owner.workspace.inboxThreads.find((t) => t.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Thread not found or status missing.' : found.error };
+    }
+    const updated = await runAtomicUserMutation(
+      repo,
+      found.owner.userId,
+      (fresh) => {
+        const thread = fresh.workspace.inboxThreads.find((t) => t.id === id);
+        if (!thread) return { save: false, value: null };
+        thread.status = body.status!;
+        return { save: true, value: thread };
+      },
+      { initialUser: found.owner }
+    );
+    if (!updated?.value) {
       reply.code(404);
       return { error: 'Thread not found or status missing.' };
     }
-    thread.status = body.status;
-    await repo.saveUser(user);
-    return { data: thread };
+    return { data: updated.value };
   });
 
   // ==========================================
@@ -1792,9 +1898,13 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string };
-    const blogId = resolveTargetBlogId(user.workspace, q.blogId);
-    const posts = user.workspace.plannerPosts
-      .filter((p) => p.blogId === blogId)
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const posts = access.owner.workspace.plannerPosts
+      .filter((p) => p.blogId === access.brand.blogId)
       .sort((a, b) => {
         const msA = Date.parse(a.scheduledAt);
         const msB = Date.parse(b.scheduledAt);
@@ -1813,8 +1923,12 @@ export function registerProductionCoreRoutes(
       return { error: 'Post copy, schedule date/time, and at least one network are required.' };
     }
 
-    const brand = findBrand(user.workspace, body.blogId);
-    const normalizedScheduledAt = zonedLocalToUtcIso(body.scheduledAt, brand?.timezone || 'UTC');
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const normalizedScheduledAt = zonedLocalToUtcIso(body.scheduledAt, access.brand.timezone || 'UTC');
     if (!normalizedScheduledAt) {
       reply.code(400);
       return { error: 'Invalid schedule date/time format.' };
@@ -1822,7 +1936,7 @@ export function registerProductionCoreRoutes(
 
     const result = await runAtomicUserMutation(
       repo,
-      user.userId,
+      access.owner.userId,
       (fresh) => {
         const quota = PLAN_QUOTAS[fresh.plan];
         if (fresh.role !== 'ADMIN' && quota.monthlyScheduledPostLimit !== null) {
@@ -1841,10 +1955,9 @@ export function registerProductionCoreRoutes(
           }
         }
 
-        const blogId = resolveTargetBlogId(fresh.workspace, body.blogId);
         const post: PlannerPost = {
           id: randomToken('pln', 4),
-          blogId,
+          blogId: access.brand.blogId,
           scheduledAt: normalizedScheduledAt,
           text: body.text!.trim(),
           firstComment: body.firstComment?.trim() || '',
@@ -1856,7 +1969,7 @@ export function registerProductionCoreRoutes(
         fresh.workspace.plannerPosts.push(post);
         return { save: true, value: { status: 200 as const, post } };
       },
-      { initialUser: user }
+      { initialUser: access.owner }
     );
 
     if (!result) {
@@ -1875,15 +1988,24 @@ export function registerProductionCoreRoutes(
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as Partial<PlannerPost>;
-    const existingPost = user.workspace.plannerPosts.find((p) => p.id === id);
-    if (!existingPost) {
-      reply.code(404);
-      return { error: 'Scheduled post not found.' };
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = owner.workspace.plannerPosts.find((p) => p.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Scheduled post not found.' : found.error };
     }
+    const existingPost = found.item;
 
     let normalizedScheduledAt: string | undefined;
     if (typeof body.scheduledAt === 'string') {
-      const targetBrand = user.workspace.brands.find((b) => b.blogId === existingPost.blogId);
+      const targetBrand = found.owner.workspace.brands.find((b) => b.blogId === existingPost.blogId);
       const parsed = zonedLocalToUtcIso(body.scheduledAt, targetBrand?.timezone || 'UTC');
       if (!parsed) {
         reply.code(400);
@@ -1895,7 +2017,16 @@ export function registerProductionCoreRoutes(
     let publishedNow = false;
     let publishStatus: PlannerPost['status'] | undefined;
     let publishNotes: string | undefined;
+    let publishDeliveryResults: PlannerPost['deliveryResults'];
+    let claimToken: string | null = null;
     if (body.status === 'PUBLISHED' && existingPost.status !== 'PUBLISHED') {
+      if (existingPost.status === 'SCHEDULED') {
+        claimToken = await repo.claimScheduledPost(existingPost.id, 120);
+        if (!claimToken) {
+          reply.code(409);
+          return { error: 'This post is already being published by another process.' };
+        }
+      }
       const draftPost: PlannerPost = {
         ...existingPost,
         text: typeof body.text === 'string' ? body.text.trim() : existingPost.text,
@@ -1904,20 +2035,21 @@ export function registerProductionCoreRoutes(
         networks: Array.isArray(body.networks) && body.networks.length ? body.networks : existingPost.networks,
         media: Array.isArray(body.media) ? body.media : existingPost.media
       };
-      await publishPostToConnectedNetworks({
+      const pubRes = await publishPostToConnectedNetworks({
         repo,
         env: req.env,
-        workspace: user.workspace,
+        workspace: found.owner.workspace,
         post: draftPost
       });
       publishedNow = true;
       publishStatus = draftPost.status;
       publishNotes = draftPost.notes;
+      publishDeliveryResults = pubRes.deliveryResults;
     }
 
     const updated = await runAtomicUserMutation(
       repo,
-      user.userId,
+      found.owner.userId,
       (fresh) => {
         const post = fresh.workspace.plannerPosts.find((p) => p.id === id);
         if (!post) return { save: false, value: null };
@@ -1929,13 +2061,41 @@ export function registerProductionCoreRoutes(
         if (publishedNow && publishStatus) {
           post.status = publishStatus;
           post.notes = publishNotes || post.notes;
+          post.deliveryResults = publishDeliveryResults;
+          const nowDate = new Date().toISOString().slice(0, 10);
+          for (const dest of publishDeliveryResults ?? []) {
+            if (dest.status !== 'PUBLISHED') continue;
+            const topId = `tp-${post.id}-${dest.network}`;
+            if (!fresh.workspace.topPosts.some((tp) => tp.id === topId)) {
+              fresh.workspace.topPosts.unshift({
+                id: topId,
+                blogId: post.blogId,
+                network: dest.network,
+                title: post.text.slice(0, 90),
+                publishedAt: nowDate,
+                format: post.media.length > 0 ? post.media[0].type : 'Post',
+                impressions: 0,
+                reach: 0,
+                engagementRate: 0,
+                clicks: 0
+              });
+            }
+          }
+          fresh.workspace.topPosts = fresh.workspace.topPosts.slice(0, 100);
         } else if (typeof body.status === 'string') {
           post.status = body.status;
         }
         return { save: true, value: post };
       },
-      { initialUser: user }
+      { initialUser: found.owner }
     );
+    if (claimToken) {
+      await repo.finalizeScheduledPost(
+        existingPost.id,
+        claimToken,
+        publishStatus === 'PUBLISHED' ? 'PUBLISHED' : 'FAILED'
+      );
+    }
     if (!updated?.value) {
       reply.code(404);
       return { error: 'Scheduled post not found.' };
@@ -1947,9 +2107,22 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = owner.workspace.plannerPosts.find((p) => p.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Scheduled post not found.' : found.error };
+    }
     const updated = await runAtomicUserMutation(
       repo,
-      user.userId,
+      found.owner.userId,
       (fresh) => {
         const idx = fresh.workspace.plannerPosts.findIndex((p) => p.id === id);
         if (idx === -1) return { save: false, value: false };
@@ -1957,7 +2130,7 @@ export function registerProductionCoreRoutes(
         fresh.workspace.deletedPosts.unshift({ ...removed, deletedAt: new Date().toISOString() });
         return { save: true, value: true };
       },
-      { initialUser: user }
+      { initialUser: found.owner }
     );
     if (!updated?.value) {
       reply.code(404);

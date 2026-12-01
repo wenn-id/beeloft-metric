@@ -9,6 +9,7 @@ import {
 export class NodeFilePlatformRepository extends MemoryPlatformRepository {
   private readonly filePath: string;
   private loaded = false;
+  private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(filePath?: string) {
     super(createEmptySnapshot(), async (snapshot) => {
@@ -21,25 +22,59 @@ export class NodeFilePlatformRepository extends MemoryPlatformRepository {
 
   override async ensureReady(): Promise<void> {
     if (this.loaded) return;
-    this.loaded = true;
+    let raw: string;
     try {
-      const raw = await fs.readFile(this.filePath, 'utf-8');
-      const parsed = JSON.parse(raw) as Partial<PlatformSnapshot>;
-      this.data = {
-        ...createEmptySnapshot(),
-        ...parsed,
-        globalMeta: {
-          ...createEmptySnapshot().globalMeta,
-          ...(parsed.globalMeta ?? {})
-        }
-      };
-    } catch {
-      await this.writeSnapshot(this.data);
+      raw = await fs.readFile(this.filePath, 'utf-8');
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT') {
+        this.loaded = true;
+        await this.writeSnapshot(this.data);
+        return;
+      }
+      throw err;
     }
+
+    let parsed: Partial<PlatformSnapshot>;
+    try {
+      parsed = JSON.parse(raw) as Partial<PlatformSnapshot>;
+    } catch (err) {
+      throw new Error(
+        `Corrupt local database JSON at ${this.filePath}: ${err instanceof Error ? err.message : 'parse error'}. Refusing to overwrite file.`
+      );
+    }
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(
+        `Corrupt local database JSON at ${this.filePath}: expected root object. Refusing to overwrite file.`
+      );
+    }
+
+    this.data = {
+      ...createEmptySnapshot(),
+      ...parsed,
+      globalMeta: {
+        ...createEmptySnapshot().globalMeta,
+        ...(parsed.globalMeta ?? {})
+      }
+    };
+    this.loaded = true;
   }
 
   private async writeSnapshot(snapshot: PlatformSnapshot): Promise<void> {
-    await fs.mkdir(path.dirname(this.filePath), { recursive: true });
-    await fs.writeFile(this.filePath, JSON.stringify(snapshot, null, 2), 'utf-8');
+    const serialized = JSON.stringify(snapshot, null, 2);
+    const task = this.writeQueue.then(async () => {
+      await fs.mkdir(path.dirname(this.filePath), { recursive: true });
+      const tmpPath = `${this.filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+      try {
+        await fs.writeFile(tmpPath, serialized, 'utf-8');
+        await fs.rename(tmpPath, this.filePath);
+      } catch (err) {
+        await fs.unlink(tmpPath).catch(() => {});
+        throw err;
+      }
+    });
+    this.writeQueue = task.catch(() => {});
+    return task;
   }
 }

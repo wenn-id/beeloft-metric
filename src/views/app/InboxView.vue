@@ -136,9 +136,18 @@
               >
                 <div class="bm-msg__head">
                   <strong>{{ msg.authorName }}</strong>
+                  <BmBadge
+                    v-if="msg.sender === 'operator' && msg.deliveryStatus"
+                    :tone="msg.deliveryStatus === 'SENT' ? 'success' : 'danger'"
+                  >
+                    {{ msg.deliveryStatus }}
+                  </BmBadge>
                   <time class="tabular-nums">{{ msg.sentAt.slice(0, 16).replace('T', ' ') }}</time>
                 </div>
                 <p>{{ msg.text }}</p>
+                <small v-if="msg.deliveryStatus === 'FAILED' && msg.deliveryDetail" class="bm-detail-meta">
+                  {{ msg.deliveryDetail }}
+                </small>
               </article>
             </div>
 

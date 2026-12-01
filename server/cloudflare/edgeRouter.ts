@@ -86,7 +86,7 @@ const fallbackMemoryRepo = new MemoryPlatformRepository();
 const d1RepoCache = new WeakMap<D1DatabaseLike, D1PlatformRepository>();
 const matcherCache = new WeakMap<PlatformRepository, EdgeRouteMatcher>();
 
-export function resolveEdgeRepository(env?: EdgeEnv): PlatformRepository {
+export function resolveEdgeRepository(env?: EdgeEnv): PlatformRepository | null {
   if (env?.DB) {
     let cached = d1RepoCache.get(env.DB);
     if (!cached) {
@@ -95,7 +95,10 @@ export function resolveEdgeRepository(env?: EdgeEnv): PlatformRepository {
     }
     return cached;
   }
-  return fallbackMemoryRepo;
+  if (env?.ALLOW_EPHEMERAL_MEMORY_FALLBACK === 'true') {
+    return fallbackMemoryRepo;
+  }
+  return null;
 }
 
 function resolveRouteMatcher(repo: PlatformRepository): EdgeRouteMatcher {
@@ -180,7 +183,60 @@ export async function handleEdgeApiRequest(
     return new Response(null, { status: 204, headers: preflightHeaders });
   }
 
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    const maxBytes = url.pathname === '/api/v2/media/upload' ? 15 * 1024 * 1024 : 1 * 1024 * 1024;
+    const declaredLen = Number(request.headers.get('content-length') || '0');
+    if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+      const tooLargeHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
+      applySecurityHeaders(tooLargeHeaders, isHttps);
+      return new Response(
+        JSON.stringify({ error: `Request payload exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB limit.` }),
+        { status: 413, headers: tooLargeHeaders }
+      );
+    }
+  }
+
   const repo = resolveEdgeRepository(env);
+  if (!repo) {
+    if (request.method === 'GET' && url.pathname === '/tracker.js') {
+      const matcher = resolveRouteMatcher(fallbackMemoryRepo);
+      const trackerHit = matcher.match('GET', '/tracker.js');
+      if (trackerHit) {
+        const trackerHeaders = new Headers();
+        const trackerReply: RouteReply = {
+          code() {
+            return trackerReply;
+          },
+          header(k: string, v: string) {
+            trackerHeaders.set(k, v);
+            return trackerReply;
+          },
+          setCookie() {
+            return trackerReply;
+          },
+          clearCookie() {
+            return trackerReply;
+          }
+        };
+        const script = await trackerHit.handler(
+          { origin: `${url.protocol}//${url.host}`, env },
+          trackerReply
+        );
+        applySecurityHeaders(trackerHeaders, isHttps);
+        return new Response(String(script), { status: 200, headers: trackerHeaders });
+      }
+    }
+    const unavailHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
+    applySecurityHeaders(unavailHeaders, isHttps);
+    return new Response(
+      JSON.stringify({
+        ok: false,
+        d1Bound: false,
+        error: 'Cloudflare D1 database binding (DB) is not configured on this Worker deployment.'
+      }),
+      { status: 503, headers: unavailHeaders }
+    );
+  }
   const matcher = resolveRouteMatcher(repo);
 
   const hit = matcher.match(request.method, url.pathname);
@@ -340,5 +396,8 @@ export async function handleEdgeApiRequest(
 
 export async function handleEdgeScheduled(env?: EdgeEnv): Promise<void> {
   const repo = resolveEdgeRepository(env);
+  if (!repo) {
+    throw new Error('Cloudflare D1 database binding (DB) is required to run scheduled jobs.');
+  }
   await runScheduledJobs(repo, env, { pruneExpired: true });
 }

@@ -1,0 +1,241 @@
+import type { Brand, PlatformRepository, TeamMember, UserAccountRow } from '../types.js';
+
+export interface AccessibleBrandSummary {
+  blogId: number;
+  userId: number;
+  ownerUserId: number;
+  name: string;
+  timezone: string;
+  currency: string;
+  isSample: false;
+  trackingKey?: string;
+  websiteDomain: string;
+  connectionsCount: number;
+  isShared: boolean;
+  accessRole: TeamMember['role'];
+}
+
+export interface BrandAccessContext {
+  ok: true;
+  owner: UserAccountRow;
+  brand: Brand;
+  role: TeamMember['role'];
+  isShared: boolean;
+}
+
+export interface BrandAccessError {
+  ok: false;
+  status: 403 | 404;
+  error: string;
+}
+
+export function canMutateBrandRole(role: TeamMember['role']): boolean {
+  return role === 'OWNER' || role === 'ADMIN' || role === 'EDITOR';
+}
+
+export function canAdminBrandRole(role: TeamMember['role']): boolean {
+  return role === 'OWNER' || role === 'ADMIN';
+}
+
+export async function listAccessibleBrands(
+  repo: PlatformRepository,
+  user: UserAccountRow
+): Promise<AccessibleBrandSummary[]> {
+  const results: AccessibleBrandSummary[] = [];
+  const seenBlogIds = new Set<number>();
+
+  for (const b of user.workspace.brands) {
+    if (b.deleted) continue;
+    seenBlogIds.add(b.blogId);
+    results.push({
+      blogId: b.blogId,
+      userId: user.userId,
+      ownerUserId: user.userId,
+      name: b.name,
+      timezone: b.timezone,
+      currency: b.currency,
+      isSample: false,
+      trackingKey: b.trackingKey,
+      websiteDomain: b.websiteDomain || '',
+      connectionsCount: Object.values(b.connections).filter((c) => c.connected).length,
+      isShared: false,
+      accessRole: 'OWNER'
+    });
+  }
+
+  const memberships = await repo.listBrandMembershipsForUser(user.userId);
+  if (memberships.length === 0) return results;
+
+  const ownerCache = new Map<number, UserAccountRow | null>();
+  for (const mem of memberships) {
+    if (seenBlogIds.has(mem.blogId)) continue;
+    if (!ownerCache.has(mem.ownerUserId)) {
+      ownerCache.set(mem.ownerUserId, await repo.getUserById(mem.ownerUserId));
+    }
+    const owner = ownerCache.get(mem.ownerUserId);
+    if (!owner || owner.status !== 'ACTIVE') continue;
+    const brand = owner.workspace.brands.find((b) => b.blogId === mem.blogId && !b.deleted);
+    if (!brand) continue;
+
+    seenBlogIds.add(brand.blogId);
+    results.push({
+      blogId: brand.blogId,
+      userId: owner.userId,
+      ownerUserId: owner.userId,
+      name: brand.name,
+      timezone: brand.timezone,
+      currency: brand.currency,
+      isSample: false,
+      trackingKey: brand.trackingKey,
+      websiteDomain: brand.websiteDomain || '',
+      connectionsCount: Object.values(brand.connections).filter((c) => c.connected).length,
+      isShared: true,
+      accessRole: mem.role
+    });
+  }
+
+  return results;
+}
+
+export async function listAccessibleBlogIds(
+  repo: PlatformRepository,
+  user: UserAccountRow
+): Promise<number[]> {
+  const list = await listAccessibleBrands(repo, user);
+  return list.map((b) => b.blogId);
+}
+
+export async function resolveBrandAccess(
+  repo: PlatformRepository,
+  user: UserAccountRow,
+  rawBlogId: unknown,
+  options?: { requireWrite?: boolean; requireAdmin?: boolean }
+): Promise<BrandAccessContext | BrandAccessError> {
+  const hasExplicit =
+    rawBlogId !== undefined && rawBlogId !== null && String(rawBlogId).trim() !== '';
+
+  if (hasExplicit) {
+    const requestedId = Number(rawBlogId);
+    if (!Number.isFinite(requestedId) || requestedId <= 0) {
+      return { ok: false, status: 404, error: 'Brand not found.' };
+    }
+
+    const ownBrand = user.workspace.brands.find((b) => b.blogId === requestedId && !b.deleted);
+    if (ownBrand) {
+      return { ok: true, owner: user, brand: ownBrand, role: 'OWNER', isShared: false };
+    }
+
+    const membership = await repo.getBrandMembership(user.userId, requestedId);
+    if (!membership) {
+      return { ok: false, status: 404, error: 'Brand not found.' };
+    }
+
+    const owner = await repo.getUserById(membership.ownerUserId);
+    const sharedBrand =
+      owner && owner.status === 'ACTIVE'
+        ? owner.workspace.brands.find((b) => b.blogId === requestedId && !b.deleted)
+        : undefined;
+    if (!owner || !sharedBrand) {
+      return { ok: false, status: 404, error: 'Brand not found.' };
+    }
+
+    if (options?.requireAdmin && !canAdminBrandRole(membership.role)) {
+      return { ok: false, status: 403, error: 'Brand admin permissions are required for this action.' };
+    }
+    if (options?.requireWrite && !canMutateBrandRole(membership.role)) {
+      return {
+        ok: false,
+        status: 403,
+        error: `Your ${membership.role} role has read-only access to this brand.`
+      };
+    }
+
+    return { ok: true, owner, brand: sharedBrand, role: membership.role, isShared: true };
+  }
+
+  const defaultOwn = user.workspace.brands.find((b) => !b.deleted);
+  if (defaultOwn) {
+    return { ok: true, owner: user, brand: defaultOwn, role: 'OWNER', isShared: false };
+  }
+
+  const memberships = await repo.listBrandMembershipsForUser(user.userId);
+  for (const mem of memberships) {
+    const owner = await repo.getUserById(mem.ownerUserId);
+    const sharedBrand =
+      owner && owner.status === 'ACTIVE'
+        ? owner.workspace.brands.find((b) => b.blogId === mem.blogId && !b.deleted)
+        : undefined;
+    if (!owner || !sharedBrand) continue;
+    if (options?.requireAdmin && !canAdminBrandRole(mem.role)) {
+      return { ok: false, status: 403, error: 'Brand admin permissions are required for this action.' };
+    }
+    if (options?.requireWrite && !canMutateBrandRole(mem.role)) {
+      return {
+        ok: false,
+        status: 403,
+        error: `Your ${mem.role} role has read-only access to this brand.`
+      };
+    }
+    return { ok: true, owner, brand: sharedBrand, role: mem.role, isShared: true };
+  }
+
+  return { ok: false, status: 404, error: 'Brand not found.' };
+}
+
+export async function findWorkspaceOwnerForItem<T>(
+  repo: PlatformRepository,
+  user: UserAccountRow,
+  finder: (owner: UserAccountRow) => { item: T; blogId: number } | null,
+  options?: { requireWrite?: boolean; requireAdmin?: boolean }
+): Promise<
+  | { ok: true; owner: UserAccountRow; item: T; blogId: number; role: TeamMember['role']; isShared: boolean }
+  | BrandAccessError
+> {
+  const ownHit = finder(user);
+  if (ownHit) {
+    return {
+      ok: true,
+      owner: user,
+      item: ownHit.item,
+      blogId: ownHit.blogId,
+      role: 'OWNER',
+      isShared: false
+    };
+  }
+
+  const memberships = await repo.listBrandMembershipsForUser(user.userId);
+  const byOwner = new Map<number, Map<number, TeamMember['role']>>();
+  for (const mem of memberships) {
+    if (!byOwner.has(mem.ownerUserId)) byOwner.set(mem.ownerUserId, new Map());
+    byOwner.get(mem.ownerUserId)!.set(mem.blogId, mem.role);
+  }
+
+  for (const [ownerUserId, allowedBrands] of byOwner.entries()) {
+    const owner = await repo.getUserById(ownerUserId);
+    if (!owner || owner.status !== 'ACTIVE') continue;
+    const hit = finder(owner);
+    if (!hit) continue;
+    const role = allowedBrands.get(hit.blogId);
+    if (!role) continue;
+    if (options?.requireAdmin && !canAdminBrandRole(role)) {
+      return { ok: false, status: 403, error: 'Brand admin permissions are required for this action.' };
+    }
+    if (options?.requireWrite && !canMutateBrandRole(role)) {
+      return {
+        ok: false,
+        status: 403,
+        error: `Your ${role} role has read-only access to this brand.`
+      };
+    }
+    return {
+      ok: true,
+      owner,
+      item: hit.item,
+      blogId: hit.blogId,
+      role,
+      isShared: true
+    };
+  }
+
+  return { ok: false, status: 404, error: 'Resource not found.' };
+}

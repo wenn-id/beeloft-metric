@@ -511,8 +511,8 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
     expect(wh.statusCode).toBe(200);
     expect(wh.json().triggeredFlows).toBe(1);
 
-    // Schedule a post in the past and run scheduler job
-    const pastIso = new Date(Date.now() - 10 * 60 * 1000).toISOString().slice(0, 16);
+    // Schedule a post in the past on an unconnected network -> scheduler MUST record FAILED (not fake PUBLISHED)
+    const pastIso = new Date(Date.now() - 10 * 60 * 1000).toISOString();
     await appExpired.inject({
       method: 'POST',
       url: '/api/v2/planner/posts',
@@ -531,7 +531,8 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
       headers: { cookie }
     });
     expect(cronRes.statusCode).toBe(200);
-    expect(cronRes.json().data.publishedCount).toBe(1);
+    expect(cronRes.json().data.publishedCount).toBe(0);
+    expect(cronRes.json().data.failedCount).toBe(1);
 
     await appExpired.close();
 
@@ -723,8 +724,9 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
   });
 
   it('serves API, security headers, and tracker requests directly through the Cloudflare Worker fetch handler', async () => {
+    const testEnv = { ALLOW_EPHEMERAL_MEMORY_FALLBACK: 'true' };
     const reqReady = new Request('https://beeloftmetric.biz.id/api/v2/system/readiness');
-    const resReady = await workerEntry.fetch(reqReady, {});
+    const resReady = await workerEntry.fetch(reqReady, testEnv);
     expect(resReady.status).toBe(200);
     expect(resReady.headers.get('x-content-type-options')).toBe('nosniff');
     expect(resReady.headers.get('strict-transport-security')).toContain('max-age=');

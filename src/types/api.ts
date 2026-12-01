@@ -149,6 +149,9 @@ export interface InboxMessage {
   authorName: string;
   text: string;
   sentAt: string;
+  deliveryStatus?: 'SENT' | 'FAILED';
+  deliveryDetail?: string;
+  externalMessageId?: string;
 }
 
 export interface InboxThread {
@@ -158,9 +161,18 @@ export interface InboxThread {
   channelType: 'DM' | 'COMMENT' | 'REVIEW';
   contactName: string;
   contactHandle: string;
+  externalSenderId?: string | null;
+  externalTargetId?: string | null;
   status: 'UNREAD' | 'PENDING' | 'RESOLVED';
   updatedAt: string;
   messages: InboxMessage[];
+}
+
+export interface PostDeliveryResult {
+  network: NetworkKey;
+  status: 'PUBLISHED' | 'FAILED' | 'UNSUPPORTED';
+  detail: string;
+  attemptedAt: string;
 }
 
 export interface PlannerPost {
@@ -173,6 +185,7 @@ export interface PlannerPost {
   networks: NetworkKey[];
   status: 'DRAFT' | 'SCHEDULED' | 'PUBLISHED' | 'FAILED';
   notes: string;
+  deliveryResults?: PostDeliveryResult[];
 }
 
 export interface AutoList {
