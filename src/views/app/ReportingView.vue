@@ -345,7 +345,7 @@ import BmModal from '@/components/common/designSystem/atoms/BmModal.vue';
 import BmStateView from '@/components/common/designSystem/atoms/BmStateView.vue';
 import BmTabs from '@/components/common/designSystem/atoms/BmTabs.vue';
 import { useAppStore } from '@/stores/appStore';
-import { apiRequest, useStaticGithubPagesPreview } from '@/services/api';
+import { apiRequest } from '@/services/api';
 import type {
   CampaignDashboardItem,
   ReportArchiveItem,
@@ -515,21 +515,12 @@ async function toggleArchiveCamp(id: string): Promise<void> {
 
 async function downloadReport(rep: ReportArchiveItem): Promise<void> {
   const endpoint = `/api/v2/reports/${encodeURIComponent(rep.id)}/download`;
-  let blob: Blob;
-  let ext = 'pdf';
-
-  if (useStaticGithubPagesPreview()) {
-    const content = await apiRequest<string>(endpoint);
-    blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    ext = 'txt';
-  } else {
-    const res = await fetch(endpoint, { credentials: 'include' });
-    if (!res.ok) {
-      throw new Error(`Report download failed (HTTP ${res.status}).`);
-    }
-    blob = await res.blob();
-    ext = blob.type.includes('pdf') ? 'pdf' : 'txt';
+  const res = await fetch(endpoint, { credentials: 'include' });
+  if (!res.ok) {
+    throw new Error(`Report download failed (HTTP ${res.status}).`);
   }
+  const blob = await res.blob();
+  const ext = blob.type.includes('pdf') ? 'pdf' : 'txt';
 
   const blobUrl = URL.createObjectURL(blob);
   const link = document.createElement('a');

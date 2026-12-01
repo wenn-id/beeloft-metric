@@ -2,14 +2,11 @@ import { defineConfig } from 'vite';
 import vue from '@vitejs/plugin-vue';
 import { fileURLToPath, URL } from 'node:url';
 
-const isGhPages = process.env.GITHUB_PAGES === 'true';
-
 export default defineConfig({
-  base: isGhPages ? '/beeloft-metric/' : '/',
+  base: '/',
   plugins: [vue()],
-  define: isGhPages ? { 'import.meta.env.VITE_STATIC_API': JSON.stringify('true') } : {},
   build: {
-    outDir: isGhPages ? 'docs' : 'dist',
+    outDir: 'dist',
     emptyOutDir: true,
     rollupOptions: {
       output: {

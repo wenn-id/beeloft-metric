@@ -1,13 +1,56 @@
-import { buildConnectionMap } from './seed.js';
 import { randomToken } from './security/crypto.js';
 import type {
   BeeloftDatabase,
   Brand,
+  BrandConnection,
   FlowTemplate,
+  NetworkKey,
   ReportTemplate,
   UserAccountRow,
   UserProfile
 } from './types.js';
+
+export const NETWORK_CATALOG: Array<{
+  network: NetworkKey;
+  label: string;
+  category: BrandConnection['category'];
+}> = [
+  { network: 'web', label: 'Website & Blog', category: 'websites' },
+  { network: 'instagram', label: 'Instagram', category: 'social' },
+  { network: 'facebook', label: 'Facebook Page', category: 'social' },
+  { network: 'tiktok', label: 'TikTok', category: 'social' },
+  { network: 'youtube', label: 'YouTube', category: 'social' },
+  { network: 'linkedin', label: 'LinkedIn', category: 'social' },
+  { network: 'twitter', label: 'X (Twitter)', category: 'social' },
+  { network: 'pinterest', label: 'Pinterest', category: 'social' },
+  { network: 'threads', label: 'Threads', category: 'social' },
+  { network: 'bluesky', label: 'Bluesky', category: 'social' },
+  { network: 'twitch', label: 'Twitch', category: 'social' },
+  { network: 'gmb', label: 'Google Business Profile', category: 'business' },
+  { network: 'metaAds', label: 'Meta Ads', category: 'advertising' },
+  { network: 'googleAds', label: 'Google Ads', category: 'advertising' },
+  { network: 'tiktokAds', label: 'TikTok Ads', category: 'advertising' }
+];
+
+export function buildConnectionMap(
+  connectedOverrides: Partial<Record<NetworkKey, string>>
+): Record<NetworkKey, BrandConnection> {
+  const map = {} as Record<NetworkKey, BrandConnection>;
+  const now = new Date().toISOString();
+  for (const item of NETWORK_CATALOG) {
+    const handle = connectedOverrides[item.network] ?? null;
+    map[item.network] = {
+      network: item.network,
+      label: item.label,
+      category: item.category,
+      connected: Boolean(handle),
+      accountId: handle ? `${item.network}-${handle.replace(/[^a-zA-Z0-9]/g, '')}` : null,
+      accountHandle: handle,
+      lastSync: handle ? now : null
+    };
+  }
+  return map;
+}
 
 export const NEW_USER_TRIAL_DAYS = 7;
 export const NEW_USER_TRIAL_PLAN: UserProfile['plan'] = 'STARTER';

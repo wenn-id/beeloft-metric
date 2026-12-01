@@ -22,7 +22,6 @@
     "src/**/*.d.ts",
     "src/**/*.vue",
     "server/types.ts",
-    "server/seed.ts",
     "server/workspaceTemplate.ts",
     "server/security/**/*.ts",
     "server/storage/concurrency.ts",
