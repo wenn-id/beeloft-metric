@@ -426,7 +426,7 @@ export async function buildOAuthAuthorizeUrl(params: {
     u.searchParams.set('client_key', tt.clientId);
     u.searchParams.set('redirect_uri', callbackUri);
     u.searchParams.set('state', state);
-    u.searchParams.set('scope', 'user.info.basic,user.info.stats,video.list,video.publish');
+    u.searchParams.set('scope', 'user.info.basic,user.info.stats,video.list');
     u.searchParams.set('response_type', 'code');
     u.searchParams.set('disable_auto_auth', '1');
     authorizeUrl = u.toString();
