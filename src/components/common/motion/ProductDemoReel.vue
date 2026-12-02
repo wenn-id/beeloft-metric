@@ -4,7 +4,10 @@
     <div
       ref="viewportEl"
       class="bm-cinema__viewport"
-      :class="{ 'bm-cinema__viewport--interactive': !isModal }"
+      :class="{
+        'bm-cinema__viewport--interactive': !isModal,
+        'bm-cinema__viewport--hide-cursor': useMagneticPill && stageHovered && !overCornerDock
+      }"
       @pointerenter="onViewportPointerEnter"
       @pointermove="onViewportPointerMove"
       @pointerleave="onViewportPointerLeave"
@@ -570,42 +573,51 @@ const magneticPillStyle = computed(() => {
   };
 });
 
+function getLocalPointer(event: PointerEvent): { x: number; y: number } | null {
+  const el = viewportEl.value;
+  if (!el) return null;
+  const rect = el.getBoundingClientRect();
+  const scaleX = rect.width / Math.max(1, el.offsetWidth);
+  const scaleY = rect.height / Math.max(1, el.offsetHeight);
+  return {
+    x: (event.clientX - rect.left) / Math.max(0.1, scaleX),
+    y: (event.clientY - rect.top) / Math.max(0.1, scaleY)
+  };
+}
+
 function onViewportPointerEnter(event: PointerEvent): void {
-  if (!useMagneticPill.value || event.pointerType === 'touch' || !viewportEl.value) return;
-  const rect = viewportEl.value.getBoundingClientRect();
-  const x = event.clientX - rect.left;
-  const y = event.clientY - rect.top;
-  targetPillX = x;
-  targetPillY = y;
-  if (!pillInitialized) {
-    pillX.value = x;
-    pillY.value = y;
-    pillInitialized = true;
-  } else {
-    pillX.value = x;
-    pillY.value = y;
-  }
+  if (!useMagneticPill.value || event.pointerType === 'touch') return;
+  const pt = getLocalPointer(event);
+  if (!pt) return;
+  targetPillX = pt.x;
+  targetPillY = pt.y;
+  pillX.value = pt.x;
+  pillY.value = pt.y;
+  pillInitialized = true;
   stageHovered.value = true;
 }
 
 function onViewportPointerMove(event: PointerEvent): void {
-  if (!useMagneticPill.value || event.pointerType === 'touch' || !viewportEl.value) return;
-  const rect = viewportEl.value.getBoundingClientRect();
-  targetPillX = event.clientX - rect.left;
-  targetPillY = event.clientY - rect.top;
+  if (!useMagneticPill.value || event.pointerType === 'touch') return;
+  const pt = getLocalPointer(event);
+  if (!pt) return;
+  targetPillX = pt.x;
+  targetPillY = pt.y;
   if (!stageHovered.value) {
-    pillX.value = targetPillX;
-    pillY.value = targetPillY;
+    pillX.value = pt.x;
+    pillY.value = pt.y;
     pillInitialized = true;
     stageHovered.value = true;
   }
 }
 
 function onViewportPointerLeave(event: PointerEvent): void {
-  if (!useMagneticPill.value || !viewportEl.value) return;
-  const rect = viewportEl.value.getBoundingClientRect();
-  targetPillX = event.clientX - rect.left;
-  targetPillY = event.clientY - rect.top;
+  if (!useMagneticPill.value) return;
+  const pt = getLocalPointer(event);
+  if (pt) {
+    targetPillX = pt.x;
+    targetPillY = pt.y;
+  }
   stageHovered.value = false;
   overCornerDock.value = false;
 }
@@ -1754,6 +1766,12 @@ onBeforeUnmount(() => {
 
 .bm-cinema__viewport--interactive {
   cursor: pointer;
+}
+
+.bm-cinema__viewport--hide-cursor,
+.bm-cinema__viewport--hide-cursor .bm-cinema__canvas,
+.bm-cinema__viewport--hide-cursor .bm-cinema__play-intro {
+  cursor: none;
 }
 
 /* Antigravity-signature floating white pill CTA ("Play intro") */

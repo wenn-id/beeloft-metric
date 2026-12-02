@@ -517,11 +517,11 @@ const heroLiftStyle = computed(() => {
 const stageStyle = computed(() => {
   if (reducedMotion) return {};
   const r = stageReveal.value;
-  const eased = 1 - Math.pow(1 - r, 2.2);
+  const smooth = r * r * (3 - 2 * r);
   const compactViewport = typeof window !== 'undefined' && window.innerWidth < 768;
-  const minScale = compactViewport ? 0.92 : 0.72;
-  const scale = minScale + eased * (1 - minScale);
-  const y = Math.round((1 - eased) * 26);
+  const minScale = compactViewport ? 0.88 : 0.48;
+  const scale = minScale + smooth * (1 - minScale);
+  const y = Math.round((1 - smooth) * 20);
   return {
     transformOrigin: 'center top',
     transform: `translate3d(0, ${y}px, 0) scale(${scale.toFixed(4)})`
@@ -680,7 +680,7 @@ function updateScrollDynamics(): void {
   }
   if (showcaseSection.value) {
     const rect = showcaseSection.value.getBoundingClientRect();
-    const progress = (vh * 1.02 - rect.top) / (vh * 0.88);
+    const progress = (vh * 0.98 - rect.top) / (vh * 0.9);
     stageReveal.value = Math.min(1, Math.max(0, progress));
   }
 }
