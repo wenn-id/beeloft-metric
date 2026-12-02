@@ -97,10 +97,28 @@ if (!/^\s*\[\[r2_buckets\]\]/m.test(toml)) {
   }
 }
 
-console.log('5. Building production frontend bundle (dist/)...');
+console.log('5. Verifying mandatory APP_ENCRYPTION_KEY secret on Worker...');
+try {
+  const secretListOut = run('npx wrangler secret list --format json', { capture: true });
+  const secrets = JSON.parse(secretListOut);
+  const hasEncryptionKey = Array.isArray(secrets) && secrets.some((s) => s?.name === 'APP_ENCRYPTION_KEY');
+  if (!hasEncryptionKey) {
+    console.warn(
+      '   WARNING: APP_ENCRYPTION_KEY is not configured yet. Production OAuth/TOTP secret writes will fail closed until you run: npx wrangler secret put APP_ENCRYPTION_KEY'
+    );
+  } else {
+    console.log('   APP_ENCRYPTION_KEY secret verified.');
+  }
+} catch {
+  console.warn(
+    '   Note: Could not inspect Worker secrets before first deploy. Ensure APP_ENCRYPTION_KEY is set via `npx wrangler secret put APP_ENCRYPTION_KEY`.'
+  );
+}
+
+console.log('6. Building production frontend bundle (dist/)...');
 run('npm run build');
 
-console.log('6. Deploying Worker + Static Assets + Cron to beeloftmetric.biz.id...');
+console.log('7. Deploying Worker + Static Assets + Cron to beeloftmetric.biz.id...');
 run('npx wrangler deploy');
 
 console.log('\nDeployment complete: https://beeloftmetric.biz.id');

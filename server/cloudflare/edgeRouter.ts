@@ -106,12 +106,19 @@ const matcherCache = new WeakMap<PlatformRepository, EdgeRouteMatcher>();
 
 export function resolveEdgeRepository(env?: EdgeEnv): PlatformRepository | null {
   if (env?.DB) {
+    const requireEncryptionKey = env.ALLOW_EPHEMERAL_MEMORY_FALLBACK !== 'true';
     let cached = d1RepoCache.get(env.DB);
     if (!cached) {
-      cached = new D1PlatformRepository(env.DB, { encryptionKey: env.APP_ENCRYPTION_KEY });
+      cached = new D1PlatformRepository(env.DB, {
+        encryptionKey: env.APP_ENCRYPTION_KEY,
+        requireEncryptionKey
+      });
       d1RepoCache.set(env.DB, cached);
-    } else if (env.APP_ENCRYPTION_KEY) {
-      cached.setEncryptionKey(env.APP_ENCRYPTION_KEY);
+    } else {
+      if (env.APP_ENCRYPTION_KEY) {
+        cached.setEncryptionKey(env.APP_ENCRYPTION_KEY);
+      }
+      cached.setRequireEncryptionKey(requireEncryptionKey);
     }
     return cached;
   }

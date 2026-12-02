@@ -79,26 +79,26 @@
             </span>
             <span>Brand Summary</span>
           </button>
-          <button
-            type="button"
-            class="bm-side-item"
-            :class="{ 'bm-side-item--active': activeSection === 'web' }"
-            :aria-current="activeSection === 'web' ? 'page' : undefined"
-            @click="selectSection('web')"
-          >
-            <NetworkBadge network="web" />
-            <span>Website &amp; Blog</span>
-            <span v-if="isConnected('web')" class="bm-conn-tag">On</span>
-            <span
-              v-else
+          <div class="bm-side-row" :class="{ 'bm-side-row--active': activeSection === 'web' }">
+            <button
+              type="button"
+              class="bm-side-item"
+              :class="{ 'bm-side-item--active': activeSection === 'web' }"
+              :aria-current="activeSection === 'web' ? 'page' : undefined"
+              @click="selectSection('web')"
+            >
+              <NetworkBadge network="web" />
+              <span>Website &amp; Blog</span>
+              <span v-if="isConnected('web')" class="bm-conn-tag">On</span>
+            </button>
+            <button
+              v-if="!isConnected('web')"
+              type="button"
               class="bm-side-plus"
-              role="button"
-              tabindex="0"
               aria-label="Connect Website and Blog"
-              @click.stop="openQuickConnect('web')"
-              @keydown.enter.stop="openQuickConnect('web')"
-            >+</span>
-          </button>
+              @click="openQuickConnect('web')"
+            >+</button>
+          </div>
           <button
             type="button"
             class="bm-side-item"
@@ -113,74 +113,80 @@
 
         <div class="bm-sidebar-group">
           <p class="bm-sidebar-heading">Social Networks</p>
-          <button
+          <div
             v-for="net in socialChannels"
             :key="net"
-            type="button"
-            class="bm-side-item"
-            :class="{ 'bm-side-item--active': activeSection === net }"
-            :aria-current="activeSection === net ? 'page' : undefined"
-            @click="selectSection(net)"
+            class="bm-side-row"
+            :class="{ 'bm-side-row--active': activeSection === net }"
           >
-            <NetworkBadge :network="net" />
-            <span>{{ channelLabel(net) }}</span>
-            <span v-if="isConnected(net)" class="bm-conn-tag">On</span>
-            <span
-              v-else
+            <button
+              type="button"
+              class="bm-side-item"
+              :class="{ 'bm-side-item--active': activeSection === net }"
+              :aria-current="activeSection === net ? 'page' : undefined"
+              @click="selectSection(net)"
+            >
+              <NetworkBadge :network="net" />
+              <span>{{ channelLabel(net) }}</span>
+              <span v-if="isConnected(net)" class="bm-conn-tag">On</span>
+            </button>
+            <button
+              v-if="!isConnected(net)"
+              type="button"
               class="bm-side-plus"
-              role="button"
-              tabindex="0"
               :aria-label="`Connect ${channelLabel(net)}`"
-              @click.stop="openQuickConnect(net)"
-              @keydown.enter.stop="openQuickConnect(net)"
-            >+</span>
-          </button>
+              @click="openQuickConnect(net)"
+            >+</button>
+          </div>
         </div>
 
         <div class="bm-sidebar-group">
           <p class="bm-sidebar-heading">Local & Paid</p>
-          <button
-            type="button"
-            class="bm-side-item"
-            :class="{ 'bm-side-item--active': activeSection === 'gmb' }"
-            :aria-current="activeSection === 'gmb' ? 'page' : undefined"
-            @click="selectSection('gmb')"
-          >
-            <NetworkBadge network="gmb" />
-            <span>Google Business Profile</span>
-            <span v-if="isConnected('gmb')" class="bm-conn-tag">On</span>
-            <span
-              v-else
+          <div class="bm-side-row" :class="{ 'bm-side-row--active': activeSection === 'gmb' }">
+            <button
+              type="button"
+              class="bm-side-item"
+              :class="{ 'bm-side-item--active': activeSection === 'gmb' }"
+              :aria-current="activeSection === 'gmb' ? 'page' : undefined"
+              @click="selectSection('gmb')"
+            >
+              <NetworkBadge network="gmb" />
+              <span>Google Business Profile</span>
+              <span v-if="isConnected('gmb')" class="bm-conn-tag">On</span>
+            </button>
+            <button
+              v-if="!isConnected('gmb')"
+              type="button"
               class="bm-side-plus"
-              role="button"
-              tabindex="0"
               aria-label="Connect Google Business Profile"
-              @click.stop="openQuickConnect('gmb')"
-              @keydown.enter.stop="openQuickConnect('gmb')"
-            >+</span>
-          </button>
-          <button
+              @click="openQuickConnect('gmb')"
+            >+</button>
+          </div>
+          <div
             v-for="adNet in adChannels"
             :key="adNet"
-            type="button"
-            class="bm-side-item"
-            :class="{ 'bm-side-item--active': activeSection === adNet }"
-            :aria-current="activeSection === adNet ? 'page' : undefined"
-            @click="selectSection(adNet)"
+            class="bm-side-row"
+            :class="{ 'bm-side-row--active': activeSection === adNet }"
           >
-            <NetworkBadge :network="adNet" />
-            <span>{{ channelLabel(adNet) }}</span>
-            <span v-if="isConnected(adNet)" class="bm-conn-tag">On</span>
-            <span
-              v-else
+            <button
+              type="button"
+              class="bm-side-item"
+              :class="{ 'bm-side-item--active': activeSection === adNet }"
+              :aria-current="activeSection === adNet ? 'page' : undefined"
+              @click="selectSection(adNet)"
+            >
+              <NetworkBadge :network="adNet" />
+              <span>{{ channelLabel(adNet) }}</span>
+              <span v-if="isConnected(adNet)" class="bm-conn-tag">On</span>
+            </button>
+            <button
+              v-if="!isConnected(adNet)"
+              type="button"
               class="bm-side-plus"
-              role="button"
-              tabindex="0"
               :aria-label="`Connect ${channelLabel(adNet)}`"
-              @click.stop="openQuickConnect(adNet)"
-              @keydown.enter.stop="openQuickConnect(adNet)"
-            >+</span>
-          </button>
+              @click="openQuickConnect(adNet)"
+            >+</button>
+          </div>
         </div>
 
         <div class="bm-sidebar-group">
@@ -1587,12 +1593,34 @@ onUnmounted(() => {
   color: var(--bm-accent);
 }
 
+.bm-side-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 10px;
+}
+
+.bm-side-row--active {
+  background: var(--bm-surface);
+}
+
+.bm-side-row .bm-side-item {
+  flex: 1;
+  min-width: 0;
+}
+
+.bm-side-row--active .bm-side-item {
+  background: transparent;
+}
+
 .bm-side-plus {
-  margin-left: auto;
-  width: 22px;
-  height: 22px;
+  width: 28px;
+  height: 28px;
+  margin-right: 4px;
+  padding: 0;
   border-radius: 9999px;
   border: 1px solid var(--bm-divider);
+  background: transparent;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1601,6 +1629,7 @@ onUnmounted(() => {
   line-height: 1;
   color: var(--bm-text-muted);
   flex-shrink: 0;
+  cursor: pointer;
   transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease;
 }
 

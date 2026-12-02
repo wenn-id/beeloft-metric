@@ -99,7 +99,7 @@
             <tbody>
               <tr v-for="rep in history" :key="rep.id">
                 <td><strong>{{ rep.title }}</strong></td>
-                <td><BmBadge tone="neutral">{{ rep.format }}</BmBadge></td>
+                <td><BmBadge tone="neutral">{{ rep.format === 'PPTX' ? 'PDF' : rep.format }}</BmBadge></td>
                 <td class="tabular-nums">{{ rep.dateFrom }} to {{ rep.dateTo }}</td>
                 <td class="tabular-nums">{{ rep.summaryMetrics.impressions.toLocaleString() }}</td>
                 <td class="tabular-nums">{{ rep.summaryMetrics.reach.toLocaleString() }}</td>
@@ -598,29 +598,12 @@ onMounted(loadReports);
 }
 
 .bm-rep-grid--system .bm-tpl-card:first-child {
-  --bm-text: #111215;
-  --bm-text-muted: #2d3748;
-  --bm-elevated: #e8f0fe;
-  --bm-surface: #dce6fa;
-  --bm-border-soft: #b8cae8;
-  --bm-divider: #c5d4ee;
-  --bm-control-border: #8fa9d6;
-  --bm-accent: #1558d6;
+  --bm-text: var(--bm-category-text);
+  --bm-text-muted: var(--bm-category-muted);
 
   border-color: transparent;
   background: var(--bm-category-bg);
-  color: var(--bm-text);
-}
-
-:global([data-theme='dark']) .bm-rep-grid--system .bm-tpl-card:first-child {
-  --bm-text: #f5f7fa;
-  --bm-text-muted: #d0def2;
-  --bm-elevated: #1c273d;
-  --bm-surface: #23324d;
-  --bm-border-soft: #384d73;
-  --bm-divider: #2c3e5e;
-  --bm-control-border: #4a628d;
-  --bm-accent: #8ab4f8;
+  color: var(--bm-category-text);
 }
 
 .bm-tpl-card__head {

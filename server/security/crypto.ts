@@ -247,11 +247,20 @@ export function isEncryptedValue(value: string | null | undefined): boolean {
 
 export async function encryptAtRest(
   plaintext: string,
-  secretKey?: string | null
+  secretKey?: string | null,
+  options?: { requireKey?: boolean }
 ): Promise<string> {
-  const trimmedKey = secretKey?.trim();
-  if (!trimmedKey || !plaintext) return plaintext;
+  if (!plaintext) return plaintext;
   if (isEncryptedValue(plaintext)) return plaintext;
+  const trimmedKey = secretKey?.trim();
+  if (!trimmedKey) {
+    if (options?.requireKey) {
+      throw new Error(
+        'APP_ENCRYPTION_KEY is required in Cloudflare Worker secrets before storing sensitive credentials.'
+      );
+    }
+    return plaintext;
+  }
 
   const key = await deriveAesGcmKey(trimmedKey);
   const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));

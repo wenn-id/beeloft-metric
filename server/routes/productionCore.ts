@@ -43,7 +43,7 @@ import {
 } from '../services/analyticsMetrics.js';
 import { computeNextAutoListRunIso } from '../services/autolistSchedule.js';
 import { buildMetricsCsv, buildReportPdfBytes } from '../services/reportExport.js';
-import { zonedLocalToUtcIso } from '../services/timezone.js';
+import { resolveZonedLocalDateTime, type DstGapPolicy } from '../services/timezone.js';
 import {
   buildEmbedTrackerScript,
   recordBrandWebEvent,
@@ -1072,7 +1072,7 @@ export function registerProductionCoreRoutes(
     await repo.saveUser(user);
     if (emailChanged && freshVerificationToken) {
       const origin = getRequestOrigin(req);
-      const verifyUrl = `${origin}/verify-email?token=${encodeURIComponent(freshVerificationToken)}`;
+      const verifyUrl = `${origin}/activate-user?token=${encodeURIComponent(freshVerificationToken)}`;
       await sendTransactionalEmail(req.env, {
         to: user.email,
         subject: 'Verify your new BeeloftMetric email address',
@@ -1718,7 +1718,14 @@ export function registerProductionCoreRoutes(
       reply.code(access.status);
       return { error: access.error };
     }
-    return { data: access.owner.workspace.reportsHistory.filter((r) => r.blogId === access.brand.blogId) };
+    return {
+      data: access.owner.workspace.reportsHistory
+        .filter((r) => r.blogId === access.brand.blogId)
+        .map((r) => ({
+          ...r,
+          format: 'PDF' as const
+        }))
+    };
   });
 
   app.post('/api/v2/reports/generate', async (req, reply) => {
@@ -1815,7 +1822,7 @@ export function registerProductionCoreRoutes(
       : [];
 
     const pdfBytes = buildReportPdfBytes({
-      report,
+      report: { ...report, format: 'PDF' },
       brand,
       recentSeries
     });
@@ -2032,7 +2039,7 @@ export function registerProductionCoreRoutes(
   app.post('/api/v2/planner/posts', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
-    const body = (req.body ?? {}) as Partial<PlannerPost>;
+    const body = (req.body ?? {}) as Partial<PlannerPost> & { dstGapPolicy?: DstGapPolicy };
     if (!body.text?.trim() || !body.scheduledAt || !body.networks?.length) {
       reply.code(400);
       return { error: 'Post copy, schedule date/time, and at least one network are required.' };
@@ -2052,11 +2059,25 @@ export function registerProductionCoreRoutes(
       reply.code(access.status);
       return { error: access.error };
     }
-    const normalizedScheduledAt = zonedLocalToUtcIso(body.scheduledAt, access.brand.timezone || 'UTC');
-    if (!normalizedScheduledAt) {
+    const resolvedSchedule = resolveZonedLocalDateTime(
+      body.scheduledAt,
+      access.brand.timezone || 'UTC',
+      { dstGapPolicy: body.dstGapPolicy === 'shift-forward' ? 'shift-forward' : 'reject' }
+    );
+    if (!resolvedSchedule.ok) {
       reply.code(400);
-      return { error: 'Invalid schedule date/time format.' };
+      return {
+        error: resolvedSchedule.error,
+        ...(resolvedSchedule.reason === 'nonexistent_dst_time'
+          ? {
+              code: 'NONEXISTENT_DST_TIME',
+              suggestedLocalTime: resolvedSchedule.suggestedLocalTime,
+              suggestedUtcIso: resolvedSchedule.suggestedUtcIso
+            }
+          : {})
+      };
     }
+    const normalizedScheduledAt = resolvedSchedule.utcIso;
 
     const result = await runAtomicUserMutation(
       repo,
@@ -2111,7 +2132,7 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
-    const body = (req.body ?? {}) as Partial<PlannerPost>;
+    const body = (req.body ?? {}) as Partial<PlannerPost> & { dstGapPolicy?: DstGapPolicy };
     const found = await findWorkspaceOwnerForItem(
       repo,
       user,
@@ -2130,12 +2151,25 @@ export function registerProductionCoreRoutes(
     let normalizedScheduledAt: string | undefined;
     if (typeof body.scheduledAt === 'string') {
       const targetBrand = found.owner.workspace.brands.find((b) => b.blogId === existingPost.blogId);
-      const parsed = zonedLocalToUtcIso(body.scheduledAt, targetBrand?.timezone || 'UTC');
-      if (!parsed) {
+      const parsed = resolveZonedLocalDateTime(
+        body.scheduledAt,
+        targetBrand?.timezone || 'UTC',
+        { dstGapPolicy: body.dstGapPolicy === 'shift-forward' ? 'shift-forward' : 'reject' }
+      );
+      if (!parsed.ok) {
         reply.code(400);
-        return { error: 'Invalid schedule date/time format.' };
+        return {
+          error: parsed.error,
+          ...(parsed.reason === 'nonexistent_dst_time'
+            ? {
+                code: 'NONEXISTENT_DST_TIME',
+                suggestedLocalTime: parsed.suggestedLocalTime,
+                suggestedUtcIso: parsed.suggestedUtcIso
+              }
+            : {})
+        };
       }
-      normalizedScheduledAt = parsed;
+      normalizedScheduledAt = parsed.utcIso;
     }
 
     if (
@@ -2583,11 +2617,20 @@ export function registerProductionCoreRoutes(
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as Partial<SmartLink>;
-    const link = user.workspace.smartLinks.find((s) => s.id === id);
-    if (!link) {
-      reply.code(404);
-      return { error: 'SmartLink not found.' };
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = owner.workspace.smartLinks.find((s) => s.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'SmartLink not found.' : found.error };
     }
+    const link = found.item;
 
     if (typeof body.slug === 'string' && body.slug.trim()) {
       const nextSlug = body.slug
@@ -2629,7 +2672,7 @@ export function registerProductionCoreRoutes(
       }
       link.buttons = sanitizedButtons;
     }
-    await repo.saveUser(user);
+    await repo.saveUser(found.owner);
     return { data: link };
   });
 
@@ -2785,14 +2828,23 @@ export function registerProductionCoreRoutes(
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as Partial<AdCampaign>;
-    const cmp = user.workspace.adCampaigns.find((c) => c.id === id);
-    if (!cmp) {
-      reply.code(404);
-      return { error: 'Campaign not found.' };
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = owner.workspace.adCampaigns.find((c) => c.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Campaign not found.' : found.error };
     }
+    const cmp = found.item;
     if (body.status === 'ACTIVE' || body.status === 'PAUSED') cmp.status = body.status;
     if (typeof body.dailyBudget === 'number' && body.dailyBudget > 0) cmp.dailyBudget = body.dailyBudget;
-    await repo.saveUser(user);
+    await repo.saveUser(found.owner);
     return { data: cmp };
   });
 }

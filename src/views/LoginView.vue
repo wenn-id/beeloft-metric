@@ -223,7 +223,7 @@ const statusBanner = ref('');
 const submitting = ref(false);
 
 const mode = computed(() => {
-  if (route.path === '/activate-user') return 'verify';
+  if (route.path === '/activate-user' || route.path === '/verify-email') return 'verify';
   if (route.path === '/activate-collaborator') return 'invite';
   if (route.path === '/new-password') return 'reset';
   return 'login';

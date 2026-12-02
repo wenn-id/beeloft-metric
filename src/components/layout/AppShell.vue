@@ -111,7 +111,6 @@
           <button
             type="button"
             class="bm-topbar-btn bm-notif-btn"
-            aria-label="Alerts and notifications"
             :aria-expanded="notifDrawerOpen"
             @click="openNotifDrawer"
           >
@@ -119,6 +118,7 @@
             <span v-if="store.unreadNotificationsCount > 0" class="bm-count-pill tabular-nums">
               {{ store.unreadNotificationsCount }}
             </span>
+            <span v-if="store.unreadNotificationsCount > 0" class="sr-only">unread notifications</span>
           </button>
 
           <button

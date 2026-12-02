@@ -92,32 +92,36 @@
         </form>
       </section>
 
-      <!-- Tab 4: Mail / SMTP Configuration -->
+      <!-- Tab 4: Organization Mail Delivery Configuration -->
       <section v-else-if="agency" class="bm-card bm-form-card">
-        <h2>Agency SMTP Mail Configuration</h2>
+        <h2>Organization Mail Delivery</h2>
+        <p class="bm-page-sub">
+          Leave HTTPS Mail Relay URL blank to send via the built-in Resend platform transport, or enter a public https:// webhook relay endpoint. Raw TCP SMTP hosts are not supported on Cloudflare Edge Workers.
+        </p>
         <form class="bm-form-stack" @submit.prevent="saveAgency">
-          <div class="bm-two-col">
-            <div>
-              <label for="smtp-host" class="bm-label">SMTP Host</label>
-              <input id="smtp-host" v-model="agency.smtpHost" type="text" class="bm-input" required />
-            </div>
-            <div>
-              <label for="smtp-port" class="bm-label">Port</label>
-              <input id="smtp-port" v-model.number="agency.smtpPort" type="number" class="bm-input" required />
-            </div>
+          <div>
+            <label for="smtp-host" class="bm-label">HTTPS Mail Relay URL (optional)</label>
+            <input
+              id="smtp-host"
+              v-model="agency.smtpHost"
+              type="url"
+              class="bm-input"
+              placeholder="https://mail-relay.yourdomain.com/send (leave blank for Resend)"
+            />
           </div>
-          <div class="bm-two-col">
-            <div>
-              <label for="smtp-user" class="bm-label">SMTP Username</label>
-              <input id="smtp-user" v-model="agency.smtpUser" type="text" class="bm-input" required />
-            </div>
-            <div>
-              <label for="smtp-sender" class="bm-label">Sender email</label>
-              <input id="smtp-sender" v-model="agency.senderEmail" type="email" class="bm-input" required />
-            </div>
+          <div>
+            <label for="smtp-sender" class="bm-label">Sender email</label>
+            <input
+              id="smtp-sender"
+              v-model="agency.senderEmail"
+              type="email"
+              class="bm-input"
+              placeholder="no-reply@beeloftmetric.biz.id"
+              required
+            />
           </div>
           <div class="bm-smtp-actions">
-            <BmButton type="submit" variant="primary">Save SMTP settings</BmButton>
+            <BmButton type="submit" variant="primary">Save mail settings</BmButton>
             <BmButton variant="secondary" @click="sendTestMail">Send test email</BmButton>
           </div>
           <p v-if="agency.lastTestStatus" class="bm-test-note">{{ agency.lastTestStatus }}</p>

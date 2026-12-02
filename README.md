@@ -19,18 +19,26 @@ Production multi-tenant social analytics, publishing calendar, 3D real-time web 
 
 ## Deploy to `beeloftmetric.biz.id` (Cloudflare)
 
+### Required Production Secret (`APP_ENCRYPTION_KEY`)
+
+Before storing OAuth tokens, TOTP 2FA secrets, or admin OAuth client secrets in production Cloudflare D1, you **must** configure `APP_ENCRYPTION_KEY` (at least 32 random characters). Production D1 secret writes fail closed if this secret is absent.
+
+```bash
+npx wrangler secret put APP_ENCRYPTION_KEY
+```
+
+To rotate `APP_ENCRYPTION_KEY` or migrate legacy plaintext credentials to `enc:v1:` AES-256-GCM ciphertext, use `D1PlatformRepository.reencryptStoredCredentials(newKey)` against the target D1 database before updating the Worker secret.
+
+### Build, Migrate & Deploy
+
 ```bash
 npx wrangler login
 npm run cf:deploy
 ```
 
-Apply hardening D1 migration to remote database:
+`npm run cf:deploy` automatically applies all idempotent SQL migrations (`migrations/0001` through `migrations/0006`) to remote D1, builds `dist/`, and deploys the Worker.
 
-```bash
-npx wrangler d1 execute beeloft-metric-db --remote --file=migrations/0002_hardening_sequences_and_ratelimits.sql
-```
-
-See [CLOUDFLARE_DEPLOY.md](./CLOUDFLARE_DEPLOY.md) for optional OAuth2, Resend/SMTP, AI, and Midtrans/Stripe secret setup via `npx wrangler secret put`.
+See [CLOUDFLARE_DEPLOY.md](./CLOUDFLARE_DEPLOY.md) for required `APP_ENCRYPTION_KEY` setup, key rotation, and optional OAuth2, Resend/HTTPS relay, AI, and Midtrans/Stripe secret setup via `npx wrangler secret put`.
 
 ## Local Development & Testing
 

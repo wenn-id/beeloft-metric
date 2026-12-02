@@ -73,7 +73,7 @@ export async function runScheduledJobs(
       al.cursor = (cursor + 1) % entries.length;
       al.postsCount = entries.length;
       al.lastRunAt = nowIso;
-      al.nextRunAt = computeNextAutoListRunIso(al.scheduleRule, brand.timezone || 'UTC', nowMs + 60_000);
+      al.nextRunAt = computeNextAutoListRunIso(al.scheduleRule, brand.timezone || 'UTC', nowMs, nextMs);
 
       fresh.workspace.plannerPosts.push({
         id: randomToken('alpost', 5),

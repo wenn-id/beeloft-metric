@@ -1,4 +1,4 @@
-import { decryptAtRest, encryptAtRest, randomToken, sha256Hex } from '../security/crypto.js';
+import { decryptAtRest, encryptAtRest, isEncryptedValue, randomToken, sha256Hex } from '../security/crypto.js';
 import { zonedLocalToUtcIso } from '../services/timezone.js';
 import {
   extractExposedAuthTokensFromUrl,
@@ -330,12 +330,14 @@ async function mapUserRow(
 export class D1PlatformRepository implements PlatformRepository {
   readonly driver = 'd1' as const;
   private encryptionKey?: string;
+  private requireEncryptionKey: boolean;
 
   constructor(
     private readonly db: D1DatabaseLike,
-    options?: { encryptionKey?: string }
+    options?: { encryptionKey?: string; requireEncryptionKey?: boolean }
   ) {
     this.encryptionKey = options?.encryptionKey?.trim() || undefined;
+    this.requireEncryptionKey = Boolean(options?.requireEncryptionKey);
   }
 
   setEncryptionKey(key?: string): void {
@@ -343,6 +345,93 @@ export class D1PlatformRepository implements PlatformRepository {
     if (clean) {
       this.encryptionKey = clean;
     }
+  }
+
+  setRequireEncryptionKey(required: boolean): void {
+    this.requireEncryptionKey = required;
+  }
+
+  async reencryptStoredCredentials(newKey?: string): Promise<{
+    oauthCredentialsUpdated: number;
+    totpSecretsUpdated: number;
+    oauthAppsUpdated: number;
+  }> {
+    await this.ensureReady();
+    const targetKey = (newKey?.trim() || this.encryptionKey || '').trim();
+    if (!targetKey) {
+      throw new Error('APP_ENCRYPTION_KEY is required to encrypt or rotate stored credentials.');
+    }
+    const rotating = Boolean(newKey?.trim() && newKey.trim() !== this.encryptionKey);
+    const oldKey = this.encryptionKey;
+    let oauthCredentialsUpdated = 0;
+    let totpSecretsUpdated = 0;
+    let oauthAppsUpdated = 0;
+
+    const creds = await this.db
+      .prepare('SELECT blog_id, network, access_token, refresh_token FROM oauth_credentials')
+      .all<Record<string, unknown>>();
+    for (const row of creds.results) {
+      const rawAccess = String(row.access_token || '');
+      const rawRefresh = row.refresh_token ? String(row.refresh_token) : null;
+      const needsUpdate =
+        rotating ||
+        (Boolean(rawAccess) && !isEncryptedValue(rawAccess)) ||
+        (Boolean(rawRefresh) && !isEncryptedValue(rawRefresh));
+      if (!needsUpdate) continue;
+      const plainAccess = await decryptAtRest(rawAccess, oldKey);
+      const plainRefresh = rawRefresh ? await decryptAtRest(rawRefresh, oldKey) : null;
+      const encAccess = await encryptAtRest(plainAccess, targetKey, { requireKey: true });
+      const encRefresh = plainRefresh
+        ? await encryptAtRest(plainRefresh, targetKey, { requireKey: true })
+        : null;
+      await this.db
+        .prepare('UPDATE oauth_credentials SET access_token = ?, refresh_token = ? WHERE blog_id = ? AND network = ?')
+        .bind(encAccess, encRefresh, Number(row.blog_id), String(row.network))
+        .run();
+      oauthCredentialsUpdated += 1;
+    }
+
+    const users = await this.db
+      .prepare('SELECT user_id, totp_secret FROM users WHERE totp_secret IS NOT NULL')
+      .all<{ user_id: number; totp_secret: string }>();
+    for (const u of users.results) {
+      if (!rotating && isEncryptedValue(u.totp_secret)) continue;
+      const plain = await decryptAtRest(u.totp_secret, oldKey);
+      const enc = await encryptAtRest(plain, targetKey, { requireKey: true });
+      await this.db
+        .prepare('UPDATE users SET totp_secret = ? WHERE user_id = ?')
+        .bind(enc, Number(u.user_id))
+        .run();
+      totpSecretsUpdated += 1;
+    }
+
+    const metaRow = await this.db
+      .prepare("SELECT value_json FROM platform_meta WHERE key = 'global'")
+      .first<{ value_json: string }>();
+    if (metaRow?.value_json) {
+      const parsed = JSON.parse(metaRow.value_json) as PlatformGlobalMeta;
+      if (parsed.oauthAppConfig) {
+        let dirty = false;
+        for (const provider of Object.keys(parsed.oauthAppConfig) as OAuthAppProviderKey[]) {
+          const pair = parsed.oauthAppConfig[provider];
+          if (!pair?.clientSecret) continue;
+          if (!rotating && isEncryptedValue(pair.clientSecret)) continue;
+          const plain = await decryptAtRest(pair.clientSecret, oldKey);
+          pair.clientSecret = await encryptAtRest(plain, targetKey, { requireKey: true });
+          oauthAppsUpdated += 1;
+          dirty = true;
+        }
+        if (dirty) {
+          await this.db
+            .prepare("INSERT OR REPLACE INTO platform_meta (key, value_json) VALUES ('global', ?)")
+            .bind(JSON.stringify(parsed))
+            .run();
+        }
+      }
+    }
+
+    this.encryptionKey = targetKey;
+    return { oauthCredentialsUpdated, totpSecretsUpdated, oauthAppsUpdated };
   }
 
   async ensureReady(): Promise<void> {
@@ -845,7 +934,9 @@ export class D1PlatformRepository implements PlatformRepository {
     const emailLower = user.email.trim().toLowerCase();
     const workspaceJson = JSON.stringify(user.workspace);
     const storedTotpSecret = user.totpSecret
-      ? await encryptAtRest(user.totpSecret, this.encryptionKey)
+      ? await encryptAtRest(user.totpSecret, this.encryptionKey, {
+          requireKey: this.requireEncryptionKey
+        })
       : null;
     const revStmt =
       expectedVersion === 0
@@ -1699,9 +1790,13 @@ export class D1PlatformRepository implements PlatformRepository {
 
   async saveOAuthCredential(row: OAuthCredentialRow): Promise<void> {
     await this.ensureReady();
-    const storedAccessToken = await encryptAtRest(row.accessToken, this.encryptionKey);
+    const storedAccessToken = await encryptAtRest(row.accessToken, this.encryptionKey, {
+      requireKey: this.requireEncryptionKey
+    });
     const storedRefreshToken = row.refreshToken
-      ? await encryptAtRest(row.refreshToken, this.encryptionKey)
+      ? await encryptAtRest(row.refreshToken, this.encryptionKey, {
+          requireKey: this.requireEncryptionKey
+        })
       : null;
     await this.db
       .prepare(
@@ -2445,7 +2540,9 @@ export class D1PlatformRepository implements PlatformRepository {
       for (const provider of Object.keys(toStore.oauthAppConfig) as OAuthAppProviderKey[]) {
         const pair = toStore.oauthAppConfig[provider];
         if (pair?.clientSecret) {
-          pair.clientSecret = await encryptAtRest(pair.clientSecret, this.encryptionKey);
+          pair.clientSecret = await encryptAtRest(pair.clientSecret, this.encryptionKey, {
+            requireKey: this.requireEncryptionKey
+          });
         }
       }
     }

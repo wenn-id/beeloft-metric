@@ -92,11 +92,55 @@ export function countPublishedPostsInRange(
   dateFrom: string,
   dateTo: string
 ): number {
-  return workspace.plannerPosts.filter((p) => {
-    if (p.blogId !== blogId || p.status !== 'PUBLISHED') return false;
-    const day = (p.scheduledAt || '').slice(0, 10);
-    return day >= dateFrom && day <= dateTo;
-  }).length;
+  let postsCount = 0;
+  for (const p of workspace.plannerPosts) {
+    if (p.blogId !== blogId) continue;
+    const receipts = Array.isArray(p.deliveryResults) ? p.deliveryResults : [];
+    if (receipts.length > 0) {
+      const hasDeliveredInRange = receipts.some((r) => {
+        if (r.status !== 'PUBLISHED') return false;
+        const deliveredDay = (r.attemptedAt || '').slice(0, 10);
+        return deliveredDay >= dateFrom && deliveredDay <= dateTo;
+      });
+      if (hasDeliveredInRange) postsCount += 1;
+      continue;
+    }
+    if (p.status !== 'PUBLISHED') continue;
+    const fallbackDay = (p.scheduledAt || '').slice(0, 10);
+    if (fallbackDay >= dateFrom && fallbackDay <= dateTo) {
+      postsCount += 1;
+    }
+  }
+  return postsCount;
+}
+
+export function countPublishedDeliveriesInRange(
+  workspace: BeeloftDatabase,
+  blogId: number,
+  dateFrom: string,
+  dateTo: string
+): number {
+  let deliveriesCount = 0;
+  for (const p of workspace.plannerPosts) {
+    if (p.blogId !== blogId) continue;
+    const receipts = Array.isArray(p.deliveryResults) ? p.deliveryResults : [];
+    if (receipts.length > 0) {
+      for (const r of receipts) {
+        if (r.status !== 'PUBLISHED') continue;
+        const deliveredDay = (r.attemptedAt || '').slice(0, 10);
+        if (deliveredDay >= dateFrom && deliveredDay <= dateTo) {
+          deliveriesCount += 1;
+        }
+      }
+      continue;
+    }
+    if (p.status !== 'PUBLISHED') continue;
+    const fallbackDay = (p.scheduledAt || '').slice(0, 10);
+    if (fallbackDay >= dateFrom && fallbackDay <= dateTo) {
+      deliveriesCount += Math.max(1, p.networks.length);
+    }
+  }
+  return deliveriesCount;
 }
 
 export interface CanonicalBrandMetrics {
@@ -113,6 +157,7 @@ export interface CanonicalBrandMetrics {
   latestFollowers: number;
   followersDelta: number;
   postsPublished: number;
+  deliveriesPublished: number;
 }
 
 export async function computeCanonicalBrandMetrics(params: {
@@ -135,6 +180,12 @@ export async function computeCanonicalBrandMetrics(params: {
   );
   const connectedNetworks = connectedConns.map((c) => c.network);
   const postsPublished = countPublishedPostsInRange(workspace, brand.blogId, dateFrom, dateTo);
+  const deliveriesPublished = countPublishedDeliveriesInRange(
+    workspace,
+    brand.blogId,
+    dateFrom,
+    dateTo
+  );
 
   let selectedNetworks: NetworkKey[];
   if (network === 'brandSummary') {
@@ -152,7 +203,8 @@ export async function computeCanonicalBrandMetrics(params: {
         clicks: 0,
         latestFollowers: 0,
         followersDelta: 0,
-        postsPublished
+        postsPublished,
+        deliveriesPublished
       };
     }
     selectedNetworks = connectedNetworks;
@@ -173,7 +225,8 @@ export async function computeCanonicalBrandMetrics(params: {
         clicks: 0,
         latestFollowers: 0,
         followersDelta: 0,
-        postsPublished
+        postsPublished,
+        deliveriesPublished
       };
     }
     selectedNetworks = [network as NetworkKey];
@@ -256,6 +309,7 @@ export async function computeCanonicalBrandMetrics(params: {
     clicks,
     latestFollowers,
     followersDelta,
-    postsPublished
+    postsPublished,
+    deliveriesPublished
   };
 }

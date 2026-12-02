@@ -527,19 +527,23 @@ describe('Issues #21-#25 Remediation Suite', () => {
       'utf-8'
     );
 
-    // 1. Alerts button accessible name includes visible text "Alerts"
-    expect(appShellSrc).toContain('aria-label="Alerts and notifications"');
+    // 1. Alerts button derives accessible name naturally from rendered "Alerts" + unread count (WCAG 2.5.3)
     expect(appShellSrc).not.toContain('aria-label="Open notifications drawer"');
+    expect(appShellSrc).not.toContain('aria-label="Alerts and notifications"');
+    expect(appShellSrc).toContain('<span>Alerts</span>');
 
     // 2. Demo chart bar labels achieve >= 4.5:1 against #f9fafc card surface
     expect(demoSrc).not.toContain('#7b8494');
     expect(wcagContrastRatio('#4b5563', '#f9fafc')).toBeGreaterThanOrEqual(4.5);
     expect(wcagContrastRatio('#8c4d00', '#fef7e0')).toBeGreaterThanOrEqual(4.5);
 
-    // 3. Reporting first system template card neutral badge achieves >= 4.5:1 in BOTH light and dark themes
+    // 3. Reporting first system template card uses semantic category tokens with >= 4.5:1 in BOTH light and dark themes
     expect(reportingSrc).not.toContain('#c4baf7');
-    expect(reportingSrc).toContain(":global([data-theme='dark']) .bm-rep-grid--system .bm-tpl-card:first-child");
-    expect(wcagContrastRatio('#2d3748', '#dce6fa')).toBeGreaterThanOrEqual(4.5);
-    expect(wcagContrastRatio('#d0def2', '#23324d')).toBeGreaterThanOrEqual(4.5);
+    expect(reportingSrc).toContain('color: var(--bm-category-text);');
+    expect(reportingSrc).not.toContain(":global([data-theme='dark'])");
+    expect(wcagContrastRatio('#111215', '#eef3fe')).toBeGreaterThanOrEqual(4.5);
+    expect(wcagContrastRatio('#394457', '#eef3fe')).toBeGreaterThanOrEqual(4.5);
+    expect(wcagContrastRatio('#f5f7fa', '#172133')).toBeGreaterThanOrEqual(4.5);
+    expect(wcagContrastRatio('#b8c6db', '#172133')).toBeGreaterThanOrEqual(4.5);
   });
 });

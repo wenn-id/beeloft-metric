@@ -1,5 +1,6 @@
 <template>
-  <span ref="rootEl" class="bm-tw" :aria-label="fullPlainText">
+  <span ref="rootEl" class="bm-tw">
+    <span class="sr-only">{{ fullPlainText }}</span>
     <span class="bm-tw__ghost" aria-hidden="true">
       <template v-for="(line, idx) in lines" :key="idx">
         <span>{{ line }}</span>

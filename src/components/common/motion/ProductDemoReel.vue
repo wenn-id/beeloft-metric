@@ -336,7 +336,7 @@
         v-if="!isModal"
         type="button"
         class="bm-cinema__play-intro"
-        aria-label="Play full intro demo in theater view"
+        aria-label="Play intro in theater view"
         @click="openTheaterModal"
       >
         <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">

@@ -55,6 +55,7 @@ const router = createRouter({
     },
     {
       path: '/activate-user',
+      alias: '/verify-email',
       component: LoginView,
       meta: { ...editorialPublic, title: 'Verify Email | BeeloftMetric' }
     },

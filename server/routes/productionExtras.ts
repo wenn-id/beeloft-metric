@@ -32,7 +32,7 @@ import {
 } from '../services/oauthFlow.js';
 import { dispatchOutboundSocialReply, verifyWebhookSignature } from '../services/socialPublish.js';
 import { listOAuthProviderStatuses, resolveProviderCredentials } from '../services/socialTransport.js';
-import { listAccessibleBrands, resolveBrandAccess } from '../security/brandAccess.js';
+import { findWorkspaceOwnerForItem, listAccessibleBrands, resolveBrandAccess } from '../security/brandAccess.js';
 import { computeRealtimeAnalytics } from '../services/trackerScript.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { applyAdminEntitlements, createBrandRecord, PLAN_QUOTAS, UNLIMITED_BRAND_LIMIT } from '../workspaceTemplate.js';
@@ -361,13 +361,21 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
-    const idx = user.workspace.competitors.findIndex((c) => c.id === id);
-    if (idx === -1) {
-      reply.code(404);
-      return { error: 'Competitor not found.' };
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = owner.workspace.competitors.find((c) => c.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Competitor not found.' : found.error };
     }
-    user.workspace.competitors.splice(idx, 1);
-    await repo.saveUser(user);
+    found.owner.workspace.competitors = found.owner.workspace.competitors.filter((c) => c.id !== id);
+    await repo.saveUser(found.owner);
     return { ok: true };
   });
 
@@ -1031,8 +1039,21 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
-    user.workspace.libraryPosts = user.workspace.libraryPosts.filter((l) => l.id !== id);
-    await repo.saveUser(user);
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = owner.workspace.libraryPosts.find((l) => l.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Library template not found.' : found.error };
+    }
+    found.owner.workspace.libraryPosts = found.owner.workspace.libraryPosts.filter((l) => l.id !== id);
+    await repo.saveUser(found.owner);
     return { ok: true };
   });
 
@@ -1052,16 +1073,25 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
-    const idx = user.workspace.deletedPosts.findIndex((p) => p.id === id);
-    if (idx === -1) {
-      reply.code(404);
-      return { error: 'Deleted post not found.' };
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = owner.workspace.deletedPosts.find((p) => p.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Deleted post not found.' : found.error };
     }
-    const [restored] = user.workspace.deletedPosts.splice(idx, 1);
+    const idx = found.owner.workspace.deletedPosts.findIndex((p) => p.id === id);
+    const [restored] = found.owner.workspace.deletedPosts.splice(idx, 1);
     const { deletedAt: _ignored, ...activePost } = restored;
     activePost.status = 'SCHEDULED';
-    user.workspace.plannerPosts.push(activePost);
-    await repo.saveUser(user);
+    found.owner.workspace.plannerPosts.push(activePost);
+    await repo.saveUser(found.owner);
     return { data: activePost };
   });
 
@@ -1133,13 +1163,22 @@ export function registerProductionExtraRoutes(
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as { status?: 'ACTIVE' | 'PAUSED' };
-    const flow = user.workspace.flows.find((f) => f.id === id);
-    if (!flow) {
-      reply.code(404);
-      return { error: 'Flow not found.' };
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = owner.workspace.flows.find((f) => f.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Flow not found.' : found.error };
     }
+    const flow = found.item;
     flow.status = body.status ?? (flow.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE');
-    await repo.saveUser(user);
+    await repo.saveUser(found.owner);
     return { data: flow };
   });
 
@@ -1147,12 +1186,15 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
-    const flow = user.workspace.flows.find((f) => f.id === id);
-    if (!flow) {
-      reply.code(404);
-      return { error: 'Flow not found.' };
+    const found = await findWorkspaceOwnerForItem(repo, user, (owner) => {
+      const hit = owner.workspace.flows.find((f) => f.id === id);
+      return hit ? { item: hit, blogId: hit.blogId } : null;
+    });
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Flow not found.' : found.error };
     }
-    return { data: flow.executions };
+    return { data: found.item.executions };
   });
 
   app.get('/api/v2/integrations/ai/languages', async () => ({
@@ -1293,18 +1335,31 @@ export function registerProductionExtraRoutes(
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as { status?: 'PENDING' | 'APPROVED' | 'REJECTED'; reviewerNote?: string };
-    const task = user.workspace.reviewTasks.find((t) => t.id === id);
-    if (!task || !body.status) {
-      reply.code(404);
-      return { error: 'Review task not found or status invalid.' };
+    if (!body.status) {
+      reply.code(400);
+      return { error: 'Task status is required.' };
     }
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = owner.workspace.reviewTasks.find((t) => t.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Review task not found or status invalid.' : found.error };
+    }
+    const task = found.item;
     task.status = body.status;
     if (typeof body.reviewerNote === 'string') task.reviewerNote = body.reviewerNote.trim();
-    const post = user.workspace.plannerPosts.find((p) => p.id === task.postId);
+    const post = found.owner.workspace.plannerPosts.find((p) => p.id === task.postId);
     if (post && body.status === 'APPROVED') {
       post.status = 'SCHEDULED';
     }
-    await repo.saveUser(user);
+    await repo.saveUser(found.owner);
     return { data: task };
   });
 
@@ -1362,13 +1417,22 @@ export function registerProductionExtraRoutes(
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as { status?: 'ACTIVE' | 'PAUSED' };
-    const item = user.workspace.adGroups.find((g) => g.id === id);
-    if (!item) {
-      reply.code(404);
-      return { error: 'Ad group not found.' };
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = owner.workspace.adGroups.find((g) => g.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Ad group not found.' : found.error };
     }
+    const item = found.item;
     item.status = body.status ?? (item.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE');
-    await repo.saveUser(user);
+    await repo.saveUser(found.owner);
     return { data: item };
   });
 
@@ -1388,13 +1452,22 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
-    const ad = user.workspace.adCreatives.find((a) => a.id === id);
-    if (!ad) {
-      reply.code(404);
-      return { error: 'Ad creative not found.' };
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = owner.workspace.adCreatives.find((a) => a.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Ad creative not found.' : found.error };
     }
+    const ad = found.item;
     ad.status = ad.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE';
-    await repo.saveUser(user);
+    await repo.saveUser(found.owner);
     return { data: ad };
   });
 
@@ -1457,14 +1530,22 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
-    const rec = user.workspace.adRecommendations.find((r) => r.id === id);
-    if (!rec) {
-      reply.code(404);
-      return { error: 'Recommendation not found.' };
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = owner.workspace.adRecommendations.find((r) => r.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Recommendation not found.' : found.error };
     }
-    rec.applied = true;
-    await repo.saveUser(user);
-    return { data: rec };
+    found.item.applied = true;
+    await repo.saveUser(found.owner);
+    return { data: found.item };
   });
 
   // ==========================================
@@ -1495,11 +1576,14 @@ export function registerProductionExtraRoutes(
 
   app.get('/api/v2/reporting/studio/reports/:id', async (req, reply) => {
     const { id } = req.params as { id: string };
-    // First check authenticated user
+    // First check authenticated user (own brands + shared collaborator brands)
     const authUser = await resolveAuthenticatedUser(req, repo);
     if (authUser) {
-      const ownReport = authUser.workspace.studioReports.find((r) => r.id === id);
-      if (ownReport) return { data: ownReport };
+      const found = await findWorkspaceOwnerForItem(repo, authUser, (owner) => {
+        const hit = owner.workspace.studioReports.find((r) => r.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      });
+      if (found.ok) return { data: found.item };
     }
     // Check global public Studio index
     const pubRef = await repo.getPublicStudioReportOwner(id);
@@ -1543,16 +1627,25 @@ export function registerProductionExtraRoutes(
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as { blocks?: StudioBlock[]; title?: string; publicEnabled?: boolean };
-    const report = user.workspace.studioReports.find((r) => r.id === id);
-    if (!report) {
-      reply.code(404);
-      return { error: 'Studio report not found.' };
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = owner.workspace.studioReports.find((r) => r.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Studio report not found.' : found.error };
     }
+    const report = found.item;
     if (Array.isArray(body.blocks)) report.blocks = body.blocks;
     if (typeof body.title === 'string' && body.title.trim()) report.title = body.title.trim();
     if (typeof body.publicEnabled === 'boolean') report.publicEnabled = body.publicEnabled;
     report.updatedAt = new Date().toISOString();
-    await repo.saveUser(user);
+    await repo.saveUser(found.owner);
     return { data: report };
   });
 
@@ -1560,13 +1653,22 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
-    const report = user.workspace.studioReports.find((r) => r.id === id);
-    if (!report) {
-      reply.code(404);
-      return { error: 'Studio report not found.' };
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = owner.workspace.studioReports.find((r) => r.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Studio report not found.' : found.error };
     }
+    const report = found.item;
     report.publicEnabled = true;
-    await repo.saveUser(user);
+    await repo.saveUser(found.owner);
     return { data: { publicUrl: `${getRequestOrigin(req)}/reporting/studio/public/${report.id}` } };
   });
 
@@ -1626,14 +1728,22 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
-    const item = user.workspace.campaignsDashboard.find((c) => c.id === id);
-    if (!item) {
-      reply.code(404);
-      return { error: 'Campaign tracker not found.' };
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = owner.workspace.campaignsDashboard.find((c) => c.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Campaign tracker not found.' : found.error };
     }
-    item.archived = !item.archived;
-    await repo.saveUser(user);
-    return { data: item };
+    found.item.archived = !found.item.archived;
+    await repo.saveUser(found.owner);
+    return { data: found.item };
   });
 
   // ==========================================
@@ -2056,16 +2166,21 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const body = (req.body ?? {}) as Partial<BeeloftDatabaseAgencyPatch>;
-    if (typeof body.smtpHost === 'string' && /^https?:\/\//i.test(body.smtpHost.trim())) {
-      const safeRelay = sanitizePublicHttpsUrl(body.smtpHost);
-      if (!safeRelay) {
-        reply.code(400);
-        return {
-          error:
-            'Custom mail relay URL must be a public https:// endpoint (localhost and private/IP addresses are blocked).'
-        };
+    if (typeof body.smtpHost === 'string') {
+      const trimmedHost = body.smtpHost.trim();
+      if (trimmedHost) {
+        const safeRelay = sanitizePublicHttpsUrl(trimmedHost);
+        if (!safeRelay) {
+          reply.code(400);
+          return {
+            error:
+              'Custom mail relay URL must be a public https:// endpoint (raw TCP SMTP hosts and private/localhost addresses are not supported on Edge Workers). Leave blank to use the built-in Resend transport.'
+          };
+        }
+        body.smtpHost = safeRelay;
+      } else {
+        body.smtpHost = '';
       }
-      body.smtpHost = safeRelay;
     }
     user.workspace.agencySettings = { ...user.workspace.agencySettings, ...body };
     await repo.saveUser(user);
@@ -2088,14 +2203,15 @@ export function registerProductionExtraRoutes(
 
     const body = (req.body ?? {}) as { recipient?: string };
     const to = body.recipient?.trim() || user.email;
-    const smtpHost = user.workspace.agencySettings.smtpHost;
-    const customRelay = /^https?:\/\//i.test(smtpHost) ? smtpHost : undefined;
+    const smtpHost = (user.workspace.agencySettings.smtpHost || '').trim();
+    const customRelay = smtpHost || undefined;
     const orgName = user.workspace.agencySettings.organizationName;
 
     const result = await sendTransactionalEmail(req.env, {
       to,
       senderEmail: user.workspace.agencySettings.senderEmail || undefined,
       customRelayUrl: customRelay,
+      requireCustomRelay: Boolean(customRelay),
       subject: `BeeloftMetric Test Email (${orgName})`,
       text: `This is a live test email sent from BeeloftMetric for ${orgName}.`,
       html: `<p>This is a live test email sent from <strong>BeeloftMetric</strong> for ${escapeHtml(orgName)}.</p>`
@@ -2103,7 +2219,14 @@ export function registerProductionExtraRoutes(
 
     user.workspace.agencySettings.lastTestStatus = `${result.delivered ? 'Delivered' : 'Not delivered'} (${result.provider}): ${result.detail}`;
     await repo.saveUser(user);
-    return { data: { status: user.workspace.agencySettings.lastTestStatus, delivered: result.delivered } };
+    return {
+      data: {
+        status: user.workspace.agencySettings.lastTestStatus,
+        delivered: result.delivered,
+        provider: result.provider,
+        detail: result.detail
+      }
+    };
   });
 
   app.get('/api/v2/affiliation', async (req, reply) => {

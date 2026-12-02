@@ -8,12 +8,60 @@ export interface EmailSendParams {
   html: string;
   senderEmail?: string;
   customRelayUrl?: string;
+  /** When true, only use the configured customRelayUrl and never silently fall back to global platform providers. */
+  requireCustomRelay?: boolean;
 }
 
 export interface EmailSendResult {
   delivered: boolean;
   provider: 'resend' | 'mailchannels' | 'webhook-relay' | 'unconfigured';
   detail: string;
+}
+
+async function sendViaWebhookRelay(
+  rawRelay: string,
+  fromEmail: string,
+  params: EmailSendParams
+): Promise<EmailSendResult> {
+  const safeRelay = sanitizePublicHttpsUrl(rawRelay);
+  if (!safeRelay) {
+    return {
+      delivered: false,
+      provider: 'webhook-relay',
+      detail: 'Blocked mail relay URL: only public https:// hostnames are allowed.'
+    };
+  }
+  try {
+    const res = await fetchWithTimeout(safeRelay, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        from: fromEmail,
+        to: params.to,
+        subject: params.subject,
+        text: params.text,
+        html: params.html
+      })
+    });
+    if (res.ok) {
+      return {
+        delivered: true,
+        provider: 'webhook-relay',
+        detail: `Delivered via HTTPS mail relay (${safeRelay})`
+      };
+    }
+    return {
+      delivered: false,
+      provider: 'webhook-relay',
+      detail: `HTTPS mail relay rejected request (HTTP ${res.status})`
+    };
+  } catch (err) {
+    return {
+      delivered: false,
+      provider: 'webhook-relay',
+      detail: err instanceof Error ? err.message : 'HTTPS mail relay network error'
+    };
+  }
 }
 
 export async function sendTransactionalEmail(
@@ -27,6 +75,19 @@ export async function sendTransactionalEmail(
   const resendFrom = rawFrom.includes('<') ? rawFrom : `BeeloftMetric <${rawFrom}>`;
   const bareFromMatch = rawFrom.match(/<([^>]+)>/);
   const fromEmail = (bareFromMatch ? bareFromMatch[1] : rawFrom).trim();
+
+  // Prioritize tenant-configured HTTPS mail relay over global platform providers so org settings and tests actually hit the tenant relay
+  const tenantRelay = params.customRelayUrl?.trim();
+  if (tenantRelay) {
+    return sendViaWebhookRelay(tenantRelay, fromEmail, params);
+  }
+  if (params.requireCustomRelay) {
+    return {
+      delivered: false,
+      provider: 'webhook-relay',
+      detail: 'No HTTPS mail relay URL is configured for this organization.'
+    };
+  }
 
   if (env?.RESEND_API_KEY) {
     try {
@@ -107,53 +168,15 @@ export async function sendTransactionalEmail(
     }
   }
 
-  const rawRelay = params.customRelayUrl?.trim() || env?.SMTP_RELAY_URL?.trim();
-  if (rawRelay) {
-    const safeRelay = sanitizePublicHttpsUrl(rawRelay);
-    if (!safeRelay) {
-      return {
-        delivered: false,
-        provider: 'webhook-relay',
-        detail: 'Blocked mail relay URL: only public https:// hostnames are allowed.'
-      };
-    }
-    try {
-      const res = await fetchWithTimeout(safeRelay, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          from: fromEmail,
-          to: params.to,
-          subject: params.subject,
-          text: params.text,
-          html: params.html
-        })
-      });
-      if (res.ok) {
-        return {
-          delivered: true,
-          provider: 'webhook-relay',
-          detail: `Dispatched to mail relay (${safeRelay})`
-        };
-      }
-      return {
-        delivered: false,
-        provider: 'webhook-relay',
-        detail: `Mail relay returned HTTP ${res.status}`
-      };
-    } catch (err) {
-      return {
-        delivered: false,
-        provider: 'webhook-relay',
-        detail: err instanceof Error ? err.message : 'Mail relay unreachable'
-      };
-    }
+  const envRelay = env?.SMTP_RELAY_URL?.trim();
+  if (envRelay) {
+    return sendViaWebhookRelay(envRelay, fromEmail, params);
   }
 
   return {
     delivered: false,
     provider: 'unconfigured',
     detail:
-      'No transactional email provider configured yet. Set RESEND_API_KEY, MAILCHANNELS_API_KEY, or SMTP_RELAY_URL in Cloudflare environment variables.'
+      'No transactional email provider configured yet. Set RESEND_API_KEY, MAILCHANNELS_API_KEY, or an HTTPS Mail Relay URL.'
   };
 }

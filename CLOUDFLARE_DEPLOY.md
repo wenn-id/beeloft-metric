@@ -22,7 +22,19 @@ Apa yang dilakukan `npm run cf:deploy` secara otomatis:
 
 ---
 
-## 2. Konfigurasi Secret Opsional (OAuth Sosial, Email, Payment Gateway & AI)
+## 2. Secret Wajib Produksi (`APP_ENCRYPTION_KEY`)
+
+Sebelum menyimpan token OAuth sosial, TOTP 2FA secret, atau OAuth app client secret di D1 produksi, **wajib** mengatur `APP_ENCRYPTION_KEY` (minimal 32 karakter acak, simpan backup aman di password manager). Penulisan secret ke D1 produksi akan menolak (fail closed) jika secret ini belum terpasang.
+
+```bash
+npx wrangler secret put APP_ENCRYPTION_KEY
+```
+
+Untuk rotasi kunci atau enkripsi ulang data lama ke format `enc:v1:` (AES-256-GCM), jalankan `reencryptStoredCredentials(newKey)` pada repository D1 lalu perbarui `APP_ENCRYPTION_KEY` lewat `npx wrangler secret put APP_ENCRYPTION_KEY`.
+
+---
+
+## 3. Konfigurasi Secret Opsional (OAuth Sosial, Email, Payment Gateway & AI)
 
 Fitur inti (Multi-user Auth, 2FA TOTP, Real-Time Website Tracker `tracker.js`, Public SmartLinks `/bio/:slug`, Planner Calendar, R2 Media Upload, Inbox, Studio Reports, dan Workers AI) langsung berjalan tanpa secret tambahan.
 
