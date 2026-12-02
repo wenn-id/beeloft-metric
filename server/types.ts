@@ -242,6 +242,7 @@ export interface InboxThread {
   contactName: string;
   contactHandle: string;
   externalSenderId?: string | null;
+  externalCommentId?: string | null;
   externalTargetId?: string | null;
   status: 'UNREAD' | 'PENDING' | 'RESOLVED';
   updatedAt: string;
@@ -253,6 +254,9 @@ export interface PostDeliveryResult {
   status: 'PUBLISHED' | 'FAILED' | 'UNSUPPORTED';
   detail: string;
   attemptedAt: string;
+  providerPostId?: string;
+  acceptedParts?: string[];
+  unsupportedParts?: string[];
 }
 
 export interface PlannerPost {
@@ -452,6 +456,7 @@ export interface TeamMember {
   kind: 'user' | 'team' | 'client';
   assignedBrands: number[];
   status: 'ACTIVE' | 'INVITED';
+  collaboratorUserId?: number;
 }
 
 export interface AgencySettings {
@@ -496,11 +501,14 @@ export interface CouponItem {
 
 export interface InvoiceItem {
   id: string;
+  orderId?: string | null;
+  userId?: number | null;
   date: string;
   customerEmail: string;
   plan: string;
   amountUsd: number;
   status: 'PAID' | 'REFUNDED';
+  createdAt?: string;
 }
 
 export interface AttributionEvent {
@@ -704,8 +712,9 @@ export interface InvitationRow {
   role: TeamMember['role'];
   kind: TeamMember['kind'];
   assignedBrands: number[];
-  status: 'PENDING' | 'ACCEPTED';
+  status: 'PENDING' | 'ACCEPTING' | 'ACCEPTED' | 'REVOKED';
   createdAt: string;
+  memberId?: string | null;
 }
 
 export interface BrandIndexRow {
@@ -858,9 +867,16 @@ export interface PlatformRepository {
   getPasswordReset(tokenHash: string): Promise<PasswordResetRow | null>;
   markPasswordResetUsed(tokenHash: string): Promise<void>;
 
-  createInvitation(inv: InvitationRow): Promise<void>;
+  createInvitation(inv: InvitationRow, memberId?: string): Promise<void>;
   getInvitation(token: string): Promise<InvitationRow | null>;
+  claimInvitationAcceptance(
+    token: string,
+    maxAgeMs?: number
+  ): Promise<'claimed' | 'not_found' | 'already_accepted' | 'revoked' | 'expired' | 'in_progress'>;
+  releaseInvitationClaim(token: string): Promise<void>;
   markInvitationAccepted(token: string): Promise<void>;
+  revokeInvitation(token: string): Promise<void>;
+  revokeInvitationsForMember(ownerUserId: number, memberId: string, email: string): Promise<number>;
 
   getBrandOwner(blogId: number): Promise<BrandIndexRow | null>;
   getBrandByTrackingKey(trackingKey: string): Promise<BrandIndexRow | null>;
@@ -901,6 +917,13 @@ export interface PlatformRepository {
     options?: { onlyUserId?: number; staleSeconds?: number; limit?: number }
   ): Promise<ScheduledPostIndexRow[]>;
   claimScheduledPost(postId: string, staleSeconds?: number): Promise<string | null>;
+  claimManualPostPublish(params: {
+    postId: string;
+    userId: number;
+    blogId: number;
+    scheduledAt: string;
+    staleSeconds?: number;
+  }): Promise<string | null>;
   finalizeScheduledPost(
     postId: string,
     claimToken: string,
@@ -912,7 +935,29 @@ export interface PlatformRepository {
   ): Promise<AutoListScheduleIndexRow[]>;
   listExpiredPlanUserIds(nowIso: string, onlyUserId?: number): Promise<number[]>;
 
-  claimWebhookEvent(eventKey: string, network: NetworkKey, blogId: number): Promise<boolean>;
+  claimWebhookEvent(
+    eventKey: string,
+    network: NetworkKey,
+    blogId: number,
+    staleSeconds?: number
+  ): Promise<boolean>;
+  completeWebhookEvent(eventKey: string): Promise<void>;
+  releaseWebhookEvent(eventKey: string): Promise<void>;
+
+  recordInvoice(invoice: InvoiceItem): Promise<void>;
+  listInvoices(limit?: number): Promise<InvoiceItem[]>;
+  backfillDerivedIndexes(): Promise<{
+    scheduledPosts: number;
+    autolists: number;
+    memberships: number;
+    invoices: number;
+    planExpiries: number;
+  }>;
+  scrubHistoricalTelemetry(): Promise<{
+    scrubbedWebEvents: number;
+    scrubbedWorkspaces: number;
+    invalidatedTokens: number;
+  }>;
 
   grantBrandMemberships(rows: BrandMembershipRow[]): Promise<void>;
   listBrandMembershipsForUser(userId: number): Promise<BrandMembershipRow[]>;

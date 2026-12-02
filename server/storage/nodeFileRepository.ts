@@ -59,6 +59,8 @@ export class NodeFilePlatformRepository extends MemoryPlatformRepository {
       }
     };
     this.loaded = true;
+    await this.backfillDerivedIndexes();
+    await this.scrubHistoricalTelemetry();
   }
 
   private async writeSnapshot(snapshot: PlatformSnapshot): Promise<void> {

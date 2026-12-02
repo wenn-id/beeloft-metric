@@ -132,7 +132,15 @@ export async function runScheduledJobs(
       repo,
       env,
       workspace: user.workspace,
-      post
+      post,
+      onDestinationResult: async (partialResults) => {
+        await runAtomicUserMutation(repo, due.userId, (fresh) => {
+          const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
+          if (!targetPost) return { save: false, value: false };
+          targetPost.deliveryResults = partialResults;
+          return { save: true, value: true };
+        });
+      }
     });
 
     const finalStatus: 'PUBLISHED' | 'FAILED' = res.allSucceeded ? 'PUBLISHED' : 'FAILED';

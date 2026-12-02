@@ -556,14 +556,14 @@ describe('Audit Remediation Issues #3 through #10 (Real SQLite D1 + API + Servic
         }
       }
     });
-    const origSaveMeta = repo.saveGlobalMeta.bind(repo);
+    const origRecordInvoice = repo.recordInvoice.bind(repo);
     let failOnce = true;
-    vi.spyOn(repo, 'saveGlobalMeta').mockImplementation(async (m) => {
+    vi.spyOn(repo, 'recordInvoice').mockImplementation(async (inv) => {
       if (failOnce) {
         failOnce = false;
         throw new Error('Simulated transient D1 failure before order completion');
       }
-      return origSaveMeta(m);
+      return origRecordInvoice(inv);
     });
 
     const crashedAttempt = await app.inject({
@@ -618,7 +618,7 @@ describe('Audit Remediation Issues #3 through #10 (Real SQLite D1 + API + Servic
       maxRedemptions: 1,
       active: true
     });
-    await origSaveMeta(finalMeta);
+    await repo.saveGlobalMeta(finalMeta);
 
     const concurrentCheckouts = await Promise.all([
       app.inject({
@@ -786,7 +786,12 @@ describe('Audit Remediation Issues #3 through #10 (Real SQLite D1 + API + Servic
       updatedAt: new Date().toISOString()
     });
 
-    const fbPost = { ...directPost, id: 'pln-ig-fb' };
+    const fbPost = {
+      ...directPost,
+      id: 'pln-ig-fb',
+      status: 'SCHEDULED' as const,
+      deliveryResults: undefined
+    };
     const fbRes = await publishPostToConnectedNetworks({
       repo,
       workspace: user.workspace,

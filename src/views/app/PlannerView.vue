@@ -501,6 +501,9 @@
             <span>Submit approval task to My Tasks reviewer queue</span>
           </label>
 
+          <p v-if="composerCapabilityWarnings.length > 0" class="bm-error-text" role="status">
+            {{ composerCapabilityWarnings.join(' ') }}
+          </p>
           <p v-if="formError" class="bm-error-text">{{ formError }}</p>
 
           <div class="bm-modal-actions">
@@ -685,6 +688,35 @@ const postForm = ref({
   media: [] as Array<{ url: string; type: 'IMAGE' | 'VIDEO' }>,
   networks: ['instagram', 'linkedin'] as NetworkKey[],
   requestReview: false
+});
+
+const composerCapabilityWarnings = computed(() => {
+  const warnings: string[] = [];
+  const nets = postForm.value.networks;
+  const hasImage = postForm.value.media.some((m) => m.type === 'IMAGE');
+  const hasVideo = postForm.value.media.some((m) => m.type === 'VIDEO');
+  const hasFirstComment = Boolean(postForm.value.firstComment.trim());
+  const textOnlySelected = nets.filter((n) =>
+    ['twitter', 'bluesky', 'threads', 'facebook', 'linkedin'].includes(n)
+  );
+  const unsupportedDirect = nets.filter((n) => ['tiktok', 'youtube'].includes(n));
+
+  if (unsupportedDirect.length > 0) {
+    warnings.push(`Direct API publishing is not yet supported for: ${unsupportedDirect.join(', ')}.`);
+  }
+  if (nets.includes('instagram') && !hasImage) {
+    warnings.push('Instagram requires an attached image for Graph API publishing.');
+  }
+  if (hasVideo) {
+    warnings.push('Video direct publishing is not currently supported by connected publishers.');
+  }
+  if (hasImage && textOnlySelected.length > 0) {
+    warnings.push(`Image attachments are not supported on: ${textOnlySelected.join(', ')} (text-only publishers).`);
+  }
+  if (hasFirstComment && nets.length > 0) {
+    warnings.push('First-comment auto-posting is not supported on the selected destinations and will block dispatch.');
+  }
+  return warnings;
 });
 
 const uploadingMedia = ref(false);

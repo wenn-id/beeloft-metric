@@ -11,32 +11,151 @@ import type {
   PostDeliveryResult
 } from '../types.js';
 
-const PUBLISH_SUPPORTED_NETWORKS = new Set<NetworkKey>([
-  'twitter',
-  'bluesky',
-  'threads',
-  'facebook',
-  'instagram',
-  'linkedin'
-]);
+export interface NetworkPublishCapability {
+  supportsImage: boolean;
+  supportsVideo: boolean;
+  requiresMedia: boolean;
+  supportsFirstComment: boolean;
+  maxTextLength?: number;
+}
+
+export const NETWORK_PUBLISH_CAPABILITIES: Partial<Record<NetworkKey, NetworkPublishCapability>> = {
+  twitter: {
+    supportsImage: false,
+    supportsVideo: false,
+    requiresMedia: false,
+    supportsFirstComment: false
+  },
+  bluesky: {
+    supportsImage: false,
+    supportsVideo: false,
+    requiresMedia: false,
+    supportsFirstComment: false,
+    maxTextLength: 300
+  },
+  threads: {
+    supportsImage: false,
+    supportsVideo: false,
+    requiresMedia: false,
+    supportsFirstComment: false
+  },
+  facebook: {
+    supportsImage: false,
+    supportsVideo: false,
+    requiresMedia: false,
+    supportsFirstComment: false
+  },
+  instagram: {
+    supportsImage: true,
+    supportsVideo: false,
+    requiresMedia: true,
+    supportsFirstComment: false
+  },
+  linkedin: {
+    supportsImage: false,
+    supportsVideo: false,
+    requiresMedia: false,
+    supportsFirstComment: false
+  }
+};
+
+export function validatePostDestinationCapabilities(
+  post: Pick<PlannerPost, 'text' | 'firstComment' | 'media'>,
+  net: NetworkKey
+):
+  | { ok: true; acceptedParts: string[] }
+  | { ok: false; status: 'UNSUPPORTED' | 'FAILED'; detail: string; unsupportedParts: string[] } {
+  const cap = NETWORK_PUBLISH_CAPABILITIES[net];
+  if (!cap) {
+    return {
+      ok: false,
+      status: 'UNSUPPORTED',
+      detail: 'Direct publishing API is not supported for this network',
+      unsupportedParts: ['network']
+    };
+  }
+
+  const unsupportedParts: string[] = [];
+  const hasImage = post.media.some((m) => m.type === 'IMAGE');
+  const hasVideo = post.media.some((m) => m.type === 'VIDEO');
+  const hasFirstComment = Boolean(post.firstComment?.trim());
+
+  if (hasImage && !cap.supportsImage) unsupportedParts.push('image');
+  if (hasVideo && !cap.supportsVideo) unsupportedParts.push('video');
+  if (hasFirstComment && !cap.supportsFirstComment) unsupportedParts.push('firstComment');
+
+  if (unsupportedParts.length > 0) {
+    return {
+      ok: false,
+      status: 'UNSUPPORTED',
+      detail: `Destination ${net} does not support: ${unsupportedParts.join(', ')}`,
+      unsupportedParts
+    };
+  }
+
+  if (cap.maxTextLength && post.text.length > cap.maxTextLength) {
+    return {
+      ok: false,
+      status: 'FAILED',
+      detail: `Post text exceeds ${cap.maxTextLength} character limit for ${net}`,
+      unsupportedParts: []
+    };
+  }
+
+  const acceptedParts: string[] = ['text'];
+  if (hasImage && cap.supportsImage) acceptedParts.push('image');
+  if (hasVideo && cap.supportsVideo) acceptedParts.push('video');
+  if (hasFirstComment && cap.supportsFirstComment) acceptedParts.push('firstComment');
+  return { ok: true, acceptedParts };
+}
 
 export async function publishPostToConnectedNetworks(params: {
   repo: PlatformRepository;
   env?: EdgeEnv;
   workspace: BeeloftDatabase;
   post: PlannerPost;
+  onDestinationResult?: (partialResults: PostDeliveryResult[]) => Promise<void>;
 }): Promise<{ allSucceeded: boolean; summaryNote: string; deliveryResults: PostDeliveryResult[] }> {
   const results: string[] = [];
   const deliveryResults: PostDeliveryResult[] = [];
   let anyFailure = params.post.networks.length === 0;
   const nowIso = new Date().toISOString();
 
+  // Preserve previously accepted destination receipts so partial retries never duplicate sends
+  const priorPublished = new Map<NetworkKey, PostDeliveryResult>();
+  for (const prev of params.post.deliveryResults ?? []) {
+    if (prev.status === 'PUBLISHED') {
+      priorPublished.set(prev.network, prev);
+    }
+  }
+
+  const emitProgress = async () => {
+    if (params.onDestinationResult) {
+      await params.onDestinationResult(deliveryResults.map((item) => ({ ...item })));
+    }
+  };
+
   for (const net of params.post.networks) {
-    if (!PUBLISH_SUPPORTED_NETWORKS.has(net)) {
+    const existingReceipt = priorPublished.get(net);
+    if (existingReceipt) {
+      deliveryResults.push({ ...existingReceipt });
+      results.push(`${net}: already published (skipped duplicate)`);
+      continue;
+    }
+
+    const capCheck = validatePostDestinationCapabilities(params.post, net);
+    if (!capCheck.ok) {
       anyFailure = true;
-      const detail = 'Direct publishing API is not supported for this network';
-      deliveryResults.push({ network: net, status: 'UNSUPPORTED', detail, attemptedAt: nowIso });
-      results.push(`${net}: unsupported (${detail})`);
+      deliveryResults.push({
+        network: net,
+        status: capCheck.status,
+        detail: capCheck.detail,
+        attemptedAt: nowIso,
+        acceptedParts: [],
+        unsupportedParts: capCheck.unsupportedParts.length > 0 ? capCheck.unsupportedParts : undefined
+      });
+      results.push(`${net}: ${capCheck.status.toLowerCase()} (${capCheck.detail})`);
+      await emitProgress();
       continue;
     }
 
@@ -48,8 +167,15 @@ export async function publishPostToConnectedNetworks(params: {
     ) {
       anyFailure = true;
       const detail = 'Missing connected write OAuth credential';
-      deliveryResults.push({ network: net, status: 'FAILED', detail, attemptedAt: nowIso });
+      deliveryResults.push({
+        network: net,
+        status: 'FAILED',
+        detail,
+        attemptedAt: nowIso,
+        acceptedParts: []
+      });
       results.push(`${net}: failed (${detail})`);
+      await emitProgress();
       continue;
     }
 
@@ -59,6 +185,7 @@ export async function publishPostToConnectedNetworks(params: {
       cred: storedCred
     });
 
+    const attemptIso = new Date().toISOString();
     try {
       if (net === 'twitter') {
         const res = await fetchWithTimeout('https://api.twitter.com/2/tweets', {
@@ -69,20 +196,40 @@ export async function publishPostToConnectedNetworks(params: {
           },
           body: JSON.stringify({ text: params.post.text })
         });
+        const body = (await res.json().catch(() => ({}))) as { data?: { id?: string } };
         if (!res.ok) {
           anyFailure = true;
           const detail = `HTTP ${res.status}`;
-          deliveryResults.push({ network: net, status: 'FAILED', detail, attemptedAt: nowIso });
+          deliveryResults.push({
+            network: net,
+            status: 'FAILED',
+            detail,
+            attemptedAt: attemptIso,
+            acceptedParts: []
+          });
           results.push(`twitter: ${detail}`);
         } else {
-          deliveryResults.push({ network: net, status: 'PUBLISHED', detail: 'Posted live', attemptedAt: nowIso });
+          deliveryResults.push({
+            network: net,
+            status: 'PUBLISHED',
+            detail: 'Posted live',
+            attemptedAt: attemptIso,
+            providerPostId: body.data?.id,
+            acceptedParts: capCheck.acceptedParts
+          });
           results.push('twitter: posted live');
         }
       } else if (net === 'bluesky') {
         if (!cred.accountId) {
           anyFailure = true;
           const detail = 'Connected Bluesky credential is missing account DID';
-          deliveryResults.push({ network: net, status: 'FAILED', detail, attemptedAt: nowIso });
+          deliveryResults.push({
+            network: net,
+            status: 'FAILED',
+            detail,
+            attemptedAt: attemptIso,
+            acceptedParts: []
+          });
           results.push(`bluesky: ${detail}`);
         } else {
           const res = await fetchWithTimeout('https://bsky.social/xrpc/com.atproto.repo.createRecord', {
@@ -96,18 +243,32 @@ export async function publishPostToConnectedNetworks(params: {
               collection: 'app.bsky.feed.post',
               record: {
                 $type: 'app.bsky.feed.post',
-                text: params.post.text.slice(0, 300),
-                createdAt: new Date().toISOString()
+                text: params.post.text,
+                createdAt: attemptIso
               }
             })
           });
+          const body = (await res.json().catch(() => ({}))) as { uri?: string; cid?: string };
           if (!res.ok) {
             anyFailure = true;
             const detail = `HTTP ${res.status}`;
-            deliveryResults.push({ network: net, status: 'FAILED', detail, attemptedAt: nowIso });
+            deliveryResults.push({
+              network: net,
+              status: 'FAILED',
+              detail,
+              attemptedAt: attemptIso,
+              acceptedParts: []
+            });
             results.push(`bluesky: ${detail}`);
           } else {
-            deliveryResults.push({ network: net, status: 'PUBLISHED', detail: 'Posted live', attemptedAt: nowIso });
+            deliveryResults.push({
+              network: net,
+              status: 'PUBLISHED',
+              detail: 'Posted live',
+              attemptedAt: attemptIso,
+              providerPostId: body.uri || body.cid,
+              acceptedParts: capCheck.acceptedParts
+            });
             results.push('bluesky: posted live');
           }
         }
@@ -120,20 +281,40 @@ export async function publishPostToConnectedNetworks(params: {
         if (!cRes.ok || !cj.id) {
           anyFailure = true;
           const detail = `container HTTP ${cRes.status}`;
-          deliveryResults.push({ network: net, status: 'FAILED', detail, attemptedAt: nowIso });
+          deliveryResults.push({
+            network: net,
+            status: 'FAILED',
+            detail,
+            attemptedAt: attemptIso,
+            acceptedParts: []
+          });
           results.push(`threads: ${detail}`);
         } else {
           const pRes = await fetchWithTimeout(
             `https://graph.threads.net/v1.0/me/threads_publish?creation_id=${encodeURIComponent(cj.id)}&access_token=${encodeURIComponent(cred.accessToken)}`,
             { method: 'POST' }
           );
+          const pj = (await pRes.json().catch(() => ({}))) as { id?: string };
           if (!pRes.ok) {
             anyFailure = true;
             const detail = `publish HTTP ${pRes.status}`;
-            deliveryResults.push({ network: net, status: 'FAILED', detail, attemptedAt: nowIso });
+            deliveryResults.push({
+              network: net,
+              status: 'FAILED',
+              detail,
+              attemptedAt: attemptIso,
+              acceptedParts: []
+            });
             results.push(`threads: ${detail}`);
           } else {
-            deliveryResults.push({ network: net, status: 'PUBLISHED', detail: 'Posted live', attemptedAt: nowIso });
+            deliveryResults.push({
+              network: net,
+              status: 'PUBLISHED',
+              detail: 'Posted live',
+              attemptedAt: attemptIso,
+              providerPostId: pj.id || cj.id,
+              acceptedParts: capCheck.acceptedParts
+            });
             results.push('threads: posted live');
           }
         }
@@ -141,7 +322,13 @@ export async function publishPostToConnectedNetworks(params: {
         if (!cred.accountId) {
           anyFailure = true;
           const detail = 'Connected Facebook credential is missing Page ID';
-          deliveryResults.push({ network: net, status: 'FAILED', detail, attemptedAt: nowIso });
+          deliveryResults.push({
+            network: net,
+            status: 'FAILED',
+            detail,
+            attemptedAt: attemptIso,
+            acceptedParts: []
+          });
           results.push(`facebook: ${detail}`);
         } else {
           const res = await fetchWithTimeout(`https://graph.facebook.com/v20.0/${encodeURIComponent(cred.accountId)}/feed`, {
@@ -152,27 +339,54 @@ export async function publishPostToConnectedNetworks(params: {
               access_token: cred.accessToken
             })
           });
+          const body = (await res.json().catch(() => ({}))) as { id?: string; post_id?: string };
           if (!res.ok) {
             anyFailure = true;
             const detail = `HTTP ${res.status}`;
-            deliveryResults.push({ network: net, status: 'FAILED', detail, attemptedAt: nowIso });
+            deliveryResults.push({
+              network: net,
+              status: 'FAILED',
+              detail,
+              attemptedAt: attemptIso,
+              acceptedParts: []
+            });
             results.push(`facebook: ${detail}`);
           } else {
-            deliveryResults.push({ network: net, status: 'PUBLISHED', detail: 'Posted live', attemptedAt: nowIso });
+            deliveryResults.push({
+              network: net,
+              status: 'PUBLISHED',
+              detail: 'Posted live',
+              attemptedAt: attemptIso,
+              providerPostId: body.id || body.post_id,
+              acceptedParts: capCheck.acceptedParts
+            });
             results.push('facebook: posted live');
           }
         }
       } else if (net === 'instagram') {
-        const mediaUrl = params.post.media[0]?.url;
+        const mediaItem = params.post.media.find((m) => m.type === 'IMAGE');
+        const mediaUrl = mediaItem?.url;
         if (!cred.accessToken.startsWith('igdirect:') && !cred.accountId) {
           anyFailure = true;
           const detail = 'Connected Instagram credential is missing Business Account ID';
-          deliveryResults.push({ network: net, status: 'FAILED', detail, attemptedAt: nowIso });
+          deliveryResults.push({
+            network: net,
+            status: 'FAILED',
+            detail,
+            attemptedAt: attemptIso,
+            acceptedParts: []
+          });
           results.push(`instagram: ${detail}`);
         } else if (!mediaUrl) {
           anyFailure = true;
           const detail = 'media attachment required by Instagram Graph API';
-          deliveryResults.push({ network: net, status: 'FAILED', detail, attemptedAt: nowIso });
+          deliveryResults.push({
+            network: net,
+            status: 'FAILED',
+            detail,
+            attemptedAt: attemptIso,
+            acceptedParts: []
+          });
           results.push(`instagram: ${detail}`);
         } else {
           const { rawToken, graphBase, targetNode } = resolveInstagramGraphContext(cred);
@@ -189,7 +403,13 @@ export async function publishPostToConnectedNetworks(params: {
           if (!containerRes.ok || !containerJson.id) {
             anyFailure = true;
             const detail = `container error HTTP ${containerRes.status}`;
-            deliveryResults.push({ network: net, status: 'FAILED', detail, attemptedAt: nowIso });
+            deliveryResults.push({
+              network: net,
+              status: 'FAILED',
+              detail,
+              attemptedAt: attemptIso,
+              acceptedParts: []
+            });
             results.push(`instagram: ${detail}`);
           } else {
             const pubRes = await fetchWithTimeout(`${graphBase}/${targetNode}/media_publish`, {
@@ -200,13 +420,27 @@ export async function publishPostToConnectedNetworks(params: {
                 access_token: rawToken
               })
             });
+            const pubJson = (await pubRes.json().catch(() => ({}))) as { id?: string };
             if (!pubRes.ok) {
               anyFailure = true;
               const detail = `publish HTTP ${pubRes.status}`;
-              deliveryResults.push({ network: net, status: 'FAILED', detail, attemptedAt: nowIso });
+              deliveryResults.push({
+                network: net,
+                status: 'FAILED',
+                detail,
+                attemptedAt: attemptIso,
+                acceptedParts: []
+              });
               results.push(`instagram: ${detail}`);
             } else {
-              deliveryResults.push({ network: net, status: 'PUBLISHED', detail: 'Posted live', attemptedAt: nowIso });
+              deliveryResults.push({
+                network: net,
+                status: 'PUBLISHED',
+                detail: 'Posted live',
+                attemptedAt: attemptIso,
+                providerPostId: pubJson.id || containerJson.id,
+                acceptedParts: capCheck.acceptedParts
+              });
               results.push('instagram: posted live');
             }
           }
@@ -215,7 +449,13 @@ export async function publishPostToConnectedNetworks(params: {
         if (!cred.accountId) {
           anyFailure = true;
           const detail = 'Connected LinkedIn credential is missing member URN ID';
-          deliveryResults.push({ network: net, status: 'FAILED', detail, attemptedAt: nowIso });
+          deliveryResults.push({
+            network: net,
+            status: 'FAILED',
+            detail,
+            attemptedAt: attemptIso,
+            acceptedParts: []
+          });
           results.push(`linkedin: ${detail}`);
         } else {
           const res = await fetchWithTimeout('https://api.linkedin.com/v2/ugcPosts', {
@@ -237,13 +477,27 @@ export async function publishPostToConnectedNetworks(params: {
               visibility: { 'com.linkedin.ugc.MemberNetworkVisibility': 'PUBLIC' }
             })
           });
+          const body = (await res.json().catch(() => ({}))) as { id?: string };
           if (!res.ok) {
             anyFailure = true;
             const detail = `HTTP ${res.status}`;
-            deliveryResults.push({ network: net, status: 'FAILED', detail, attemptedAt: nowIso });
+            deliveryResults.push({
+              network: net,
+              status: 'FAILED',
+              detail,
+              attemptedAt: attemptIso,
+              acceptedParts: []
+            });
             results.push(`linkedin: ${detail}`);
           } else {
-            deliveryResults.push({ network: net, status: 'PUBLISHED', detail: 'Posted live', attemptedAt: nowIso });
+            deliveryResults.push({
+              network: net,
+              status: 'PUBLISHED',
+              detail: 'Posted live',
+              attemptedAt: attemptIso,
+              providerPostId: res.headers.get('x-restli-id') || body.id,
+              acceptedParts: capCheck.acceptedParts
+            });
             results.push('linkedin: posted live');
           }
         }
@@ -251,9 +505,17 @@ export async function publishPostToConnectedNetworks(params: {
     } catch (err) {
       anyFailure = true;
       const detail = err instanceof Error ? err.message : 'network failure';
-      deliveryResults.push({ network: net, status: 'FAILED', detail, attemptedAt: nowIso });
+      deliveryResults.push({
+        network: net,
+        status: 'FAILED',
+        detail,
+        attemptedAt: attemptIso,
+        acceptedParts: []
+      });
       results.push(`${net}: ${detail}`);
     }
+
+    await emitProgress();
   }
 
   const publishedDestinations = deliveryResults.filter((d) => d.status === 'PUBLISHED');
@@ -265,7 +527,7 @@ export async function publishPostToConnectedNetworks(params: {
         blogId: params.post.blogId,
         network: dest.network,
         title: params.post.text.slice(0, 90),
-        publishedAt: nowIso.slice(0, 10),
+        publishedAt: (dest.attemptedAt || nowIso).slice(0, 10),
         format: params.post.media.length > 0 ? params.post.media[0].type : 'Post',
         impressions: 0,
         reach: 0,
@@ -290,6 +552,27 @@ export interface OutboundReplyResult {
   status: 'SENT' | 'FAILED';
   providerMessageId?: string;
   detail: string;
+}
+
+function buildMetaMessagingRecipient(params: {
+  channelType: 'DM' | 'COMMENT' | 'REVIEW';
+  recipientId?: string | null;
+  commentId?: string | null;
+}): { recipient: { id: string } | { comment_id: string } } | { error: string } {
+  if (params.channelType === 'COMMENT') {
+    if (params.commentId) {
+      return { recipient: { comment_id: params.commentId } };
+    }
+    if (params.recipientId) {
+      return { recipient: { id: params.recipientId } };
+    }
+    return { error: 'Missing external comment or recipient ID for private reply delivery' };
+  }
+  // Ordinary DM replies MUST target recipient.id, never comment_id
+  if (!params.recipientId) {
+    return { error: 'Missing external conversation recipient ID for DM delivery' };
+  }
+  return { recipient: { id: params.recipientId } };
 }
 
 export async function dispatchOutboundSocialReply(params: {
@@ -346,20 +629,15 @@ export async function dispatchOutboundSocialReply(params: {
         return { status: 'SENT', providerMessageId: body.id, detail: 'Delivered via Instagram Graph API' };
       }
 
-      if (!params.commentId && !params.recipientId) {
-        return {
-          status: 'FAILED',
-          detail: 'Missing external Instagram recipient or comment ID for outbound delivery'
-        };
+      const target = buildMetaMessagingRecipient(params);
+      if ('error' in target) {
+        return { status: 'FAILED', detail: target.error };
       }
-      const recipient = params.commentId
-        ? { comment_id: params.commentId }
-        : { id: params.recipientId! };
       const res = await fetchWithTimeout(`${graphBase}/${targetNode}/messages`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          recipient,
+          recipient: target.recipient,
           message: { text: params.text },
           access_token: rawToken
         })
@@ -402,22 +680,23 @@ export async function dispatchOutboundSocialReply(params: {
         return { status: 'SENT', providerMessageId: body.id, detail: 'Delivered via Facebook Graph API' };
       }
 
-      if (!cred.accountId || (!params.commentId && !params.recipientId)) {
+      if (!cred.accountId) {
         return {
           status: 'FAILED',
-          detail: 'Missing Facebook Page ID or external recipient ID for outbound delivery'
+          detail: 'Missing Facebook Page ID for outbound delivery'
         };
       }
-      const recipient = params.commentId
-        ? { comment_id: params.commentId }
-        : { id: params.recipientId! };
+      const target = buildMetaMessagingRecipient(params);
+      if ('error' in target) {
+        return { status: 'FAILED', detail: target.error };
+      }
       const res = await fetchWithTimeout(
         `https://graph.facebook.com/v20.0/${encodeURIComponent(cred.accountId)}/messages`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            recipient,
+            recipient: target.recipient,
             message: { text: params.text },
             access_token: cred.accessToken
           })

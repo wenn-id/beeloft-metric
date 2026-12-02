@@ -21,7 +21,10 @@ export {
 } from './socialSync.js';
 export {
   dispatchOutboundSocialReply,
+  NETWORK_PUBLISH_CAPABILITIES,
   publishPostToConnectedNetworks,
+  validatePostDestinationCapabilities,
   verifyWebhookSignature,
+  type NetworkPublishCapability,
   type OutboundReplyResult
 } from './socialPublish.js';

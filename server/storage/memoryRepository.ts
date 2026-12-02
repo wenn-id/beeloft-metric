@@ -1,5 +1,10 @@
-import { randomToken } from '../security/crypto.js';
+import { randomToken, sha256Hex } from '../security/crypto.js';
 import { zonedLocalToUtcIso } from '../services/timezone.js';
+import {
+  extractExposedAuthTokensFromUrl,
+  sanitizeTelemetryPath,
+  sanitizeTelemetryReferrer
+} from '../services/trackerScript.js';
 import {
   WorkspaceConflictError,
   type AutoListScheduleIndexRow,
@@ -7,6 +12,7 @@ import {
   type BrandMembershipRow,
   type DailyMetricPoint,
   type InvitationRow,
+  type InvoiceItem,
   type MediaAssetRow,
   type NetworkKey,
   type OAuthCredentialRow,
@@ -23,6 +29,8 @@ import {
   type UserAccountRow,
   type WebEventRow
 } from '../types.js';
+
+const DEFAULT_INVITATION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface PlatformSnapshot {
   users: UserAccountRow[];
@@ -44,7 +52,9 @@ export interface PlatformSnapshot {
   autolistSchedules?: AutoListScheduleIndexRow[];
   userPlanExpiries?: Array<{ userId: number; expiresAt: string }>;
   processedWebhookEvents?: Array<{ eventKey: string; network: NetworkKey; blogId: number; receivedAt: string }>;
+  webhookEventCompletions?: Array<{ eventKey: string; completedAt: string }>;
   brandMemberships?: BrandMembershipRow[];
+  invoices?: InvoiceItem[];
   globalMeta: PlatformGlobalMeta;
 }
 
@@ -379,10 +389,14 @@ export class MemoryPlatformRepository implements PlatformRepository {
     }
   }
 
-  async createInvitation(inv: InvitationRow): Promise<void> {
+  async createInvitation(inv: InvitationRow, memberId?: string): Promise<void> {
     await this.ensureReady();
     this.data.invitations = this.data.invitations.filter((i) => i.token !== inv.token);
-    this.data.invitations.push({ ...inv, email: inv.email.toLowerCase() });
+    this.data.invitations.push({
+      ...inv,
+      email: inv.email.toLowerCase(),
+      memberId: memberId ?? inv.memberId ?? null
+    });
     await this.flush();
   }
 
@@ -392,13 +406,68 @@ export class MemoryPlatformRepository implements PlatformRepository {
     return hit ? { ...hit, assignedBrands: [...hit.assignedBrands] } : null;
   }
 
+  async claimInvitationAcceptance(
+    token: string,
+    maxAgeMs = DEFAULT_INVITATION_MAX_AGE_MS
+  ): Promise<'claimed' | 'not_found' | 'already_accepted' | 'revoked' | 'expired' | 'in_progress'> {
+    await this.ensureReady();
+    const hit = this.data.invitations.find((i) => i.token === token);
+    if (!hit) return 'not_found';
+    if (hit.status === 'ACCEPTED') return 'already_accepted';
+    if (hit.status === 'REVOKED') return 'revoked';
+    if (hit.status === 'ACCEPTING') return 'in_progress';
+    const cutoffIso = new Date(Date.now() - maxAgeMs).toISOString();
+    if (hit.createdAt <= cutoffIso) return 'expired';
+    hit.status = 'ACCEPTING';
+    await this.flush();
+    return 'claimed';
+  }
+
+  async releaseInvitationClaim(token: string): Promise<void> {
+    await this.ensureReady();
+    const hit = this.data.invitations.find((i) => i.token === token);
+    if (hit && hit.status === 'ACCEPTING') {
+      hit.status = 'PENDING';
+      await this.flush();
+    }
+  }
+
   async markInvitationAccepted(token: string): Promise<void> {
     await this.ensureReady();
     const hit = this.data.invitations.find((i) => i.token === token);
-    if (hit) {
+    if (hit && (hit.status === 'PENDING' || hit.status === 'ACCEPTING')) {
       hit.status = 'ACCEPTED';
       await this.flush();
     }
+  }
+
+  async revokeInvitation(token: string): Promise<void> {
+    await this.ensureReady();
+    const hit = this.data.invitations.find((i) => i.token === token);
+    if (hit && (hit.status === 'PENDING' || hit.status === 'ACCEPTING')) {
+      hit.status = 'REVOKED';
+      await this.flush();
+    }
+  }
+
+  async revokeInvitationsForMember(
+    ownerUserId: number,
+    memberId: string,
+    email: string
+  ): Promise<number> {
+    await this.ensureReady();
+    const targetEmail = email.trim().toLowerCase();
+    let count = 0;
+    for (const inv of this.data.invitations) {
+      if (inv.ownerUserId !== ownerUserId) continue;
+      if (inv.status !== 'PENDING' && inv.status !== 'ACCEPTING') continue;
+      if (inv.memberId === memberId || inv.email.toLowerCase() === targetEmail) {
+        inv.status = 'REVOKED';
+        count += 1;
+      }
+    }
+    if (count > 0) await this.flush();
+    return count;
   }
 
   async getBrandOwner(blogId: number): Promise<BrandIndexRow | null> {
@@ -696,6 +765,45 @@ export class MemoryPlatformRepository implements PlatformRepository {
     return claimToken;
   }
 
+  async claimManualPostPublish(params: {
+    postId: string;
+    userId: number;
+    blogId: number;
+    scheduledAt: string;
+    staleSeconds?: number;
+  }): Promise<string | null> {
+    await this.ensureReady();
+    if (!this.data.scheduledPosts) this.data.scheduledPosts = [];
+    const staleSeconds = params.staleSeconds ?? 120;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const staleIso = new Date(nowMs - staleSeconds * 1000).toISOString();
+
+    let row = this.data.scheduledPosts.find((p) => p.postId === params.postId);
+    if (!row) {
+      row = {
+        postId: params.postId,
+        userId: params.userId,
+        blogId: params.blogId,
+        scheduledAt: params.scheduledAt,
+        status: 'FAILED',
+        claimedAt: null,
+        claimToken: null,
+        updatedAt: nowIso
+      };
+      this.data.scheduledPosts.push(row);
+    }
+    if (row.status === 'PUBLISHED') return null;
+    if (row.status === 'PUBLISHING' && row.claimedAt && row.claimedAt > staleIso) return null;
+    const claimToken = randomToken('pub', 10);
+    row.status = 'PUBLISHING';
+    row.claimedAt = nowIso;
+    row.claimToken = claimToken;
+    row.updatedAt = nowIso;
+    await this.flush();
+    return claimToken;
+  }
+
   async finalizeScheduledPost(
     postId: string,
     claimToken: string,
@@ -741,9 +849,24 @@ export class MemoryPlatformRepository implements PlatformRepository {
       .map((e) => e.userId);
   }
 
-  async claimWebhookEvent(eventKey: string, network: NetworkKey, blogId: number): Promise<boolean> {
+  async claimWebhookEvent(
+    eventKey: string,
+    network: NetworkKey,
+    blogId: number,
+    staleSeconds = 60
+  ): Promise<boolean> {
     await this.ensureReady();
     if (!this.data.processedWebhookEvents) this.data.processedWebhookEvents = [];
+    if (!this.data.webhookEventCompletions) this.data.webhookEventCompletions = [];
+    if (this.data.webhookEventCompletions.some((c) => c.eventKey === eventKey)) {
+      return false;
+    }
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const staleIso = new Date(nowMs - staleSeconds * 1000).toISOString();
+    this.data.processedWebhookEvents = this.data.processedWebhookEvents.filter(
+      (e) => !(e.eventKey === eventKey && e.receivedAt <= staleIso)
+    );
     if (this.data.processedWebhookEvents.some((e) => e.eventKey === eventKey)) {
       return false;
     }
@@ -751,10 +874,37 @@ export class MemoryPlatformRepository implements PlatformRepository {
       eventKey,
       network,
       blogId,
-      receivedAt: new Date().toISOString()
+      receivedAt: nowIso
     });
     await this.flush();
     return true;
+  }
+
+  async completeWebhookEvent(eventKey: string): Promise<void> {
+    await this.ensureReady();
+    if (!this.data.webhookEventCompletions) this.data.webhookEventCompletions = [];
+    if (!this.data.webhookEventCompletions.some((c) => c.eventKey === eventKey)) {
+      this.data.webhookEventCompletions.push({
+        eventKey,
+        completedAt: new Date().toISOString()
+      });
+      await this.flush();
+    }
+  }
+
+  async releaseWebhookEvent(eventKey: string): Promise<void> {
+    await this.ensureReady();
+    if (!this.data.processedWebhookEvents) return;
+    if ((this.data.webhookEventCompletions ?? []).some((c) => c.eventKey === eventKey)) {
+      return;
+    }
+    const before = this.data.processedWebhookEvents.length;
+    this.data.processedWebhookEvents = this.data.processedWebhookEvents.filter(
+      (e) => e.eventKey !== eventKey
+    );
+    if (this.data.processedWebhookEvents.length !== before) {
+      await this.flush();
+    }
   }
 
   async grantBrandMemberships(rows: BrandMembershipRow[]): Promise<void> {
@@ -929,9 +1079,214 @@ export class MemoryPlatformRepository implements PlatformRepository {
     return (this.data.couponRedemptions ?? []).filter((r) => r.couponCode === normalized).length;
   }
 
+  async recordInvoice(invoice: InvoiceItem): Promise<void> {
+    await this.ensureReady();
+    if (!this.data.invoices) this.data.invoices = [];
+    const orderId =
+      invoice.orderId ?? (invoice.id.startsWith('INV-') ? invoice.id.slice(4) : null);
+    const exists = this.data.invoices.some(
+      (i) => i.id === invoice.id || (orderId !== null && i.orderId === orderId)
+    );
+    if (exists) return;
+    this.data.invoices.unshift({
+      ...invoice,
+      orderId,
+      createdAt: invoice.createdAt || new Date().toISOString()
+    });
+    await this.flush();
+  }
+
+  async listInvoices(limit = 200): Promise<InvoiceItem[]> {
+    await this.ensureReady();
+    const safeLimit = Math.max(1, Math.min(500, limit));
+    const list: InvoiceItem[] = [...(this.data.invoices ?? [])];
+    const seen = new Set(list.map((i) => i.id));
+    for (const legacy of this.data.globalMeta.invoices ?? []) {
+      if (!legacy?.id || seen.has(legacy.id)) continue;
+      seen.add(legacy.id);
+      list.push({ ...legacy });
+    }
+    return list.slice(0, safeLimit).map((i) => ({ ...i }));
+  }
+
+  async backfillDerivedIndexes() {
+    await this.ensureReady();
+    const now = new Date().toISOString();
+    if (!this.data.scheduledPosts) this.data.scheduledPosts = [];
+    if (!this.data.autolistSchedules) this.data.autolistSchedules = [];
+    if (!this.data.userPlanExpiries) this.data.userPlanExpiries = [];
+    if (!this.data.brandMemberships) this.data.brandMemberships = [];
+    if (!this.data.invoices) this.data.invoices = [];
+
+    const emailToUserId = new Map<string, number>();
+    for (const u of this.data.users) {
+      emailToUserId.set(u.email.trim().toLowerCase(), u.userId);
+    }
+
+    let scheduledPosts = 0;
+    let autolists = 0;
+    let memberships = 0;
+    let invoices = 0;
+    let planExpiries = 0;
+
+    for (const u of this.data.users) {
+      const brandTz = new Map<number, string>();
+      const activeBrands = new Set<number>();
+      for (const b of u.workspace.brands) {
+        brandTz.set(b.blogId, b.timezone || 'UTC');
+        if (!b.deleted) activeBrands.add(b.blogId);
+      }
+      for (const post of u.workspace.plannerPosts) {
+        if (post.status !== 'SCHEDULED') continue;
+        if (this.data.scheduledPosts.some((sp) => sp.postId === post.id)) continue;
+        const normalizedIso =
+          zonedLocalToUtcIso(post.scheduledAt, brandTz.get(post.blogId) || 'UTC') ||
+          post.scheduledAt;
+        this.data.scheduledPosts.push({
+          postId: post.id,
+          userId: u.userId,
+          blogId: post.blogId,
+          scheduledAt: normalizedIso,
+          status: 'SCHEDULED',
+          claimedAt: null,
+          claimToken: null,
+          updatedAt: now
+        });
+        scheduledPosts += 1;
+      }
+      for (const al of u.workspace.autolists) {
+        if (!al.active || (al.entries?.length ?? 0) === 0 || !al.nextRunAt) continue;
+        if (this.data.autolistSchedules.some((a) => a.autolistId === al.id)) continue;
+        this.data.autolistSchedules.push({
+          autolistId: al.id,
+          userId: u.userId,
+          blogId: al.blogId,
+          nextRunAt: al.nextRunAt
+        });
+        autolists += 1;
+      }
+      if (u.role !== 'ADMIN' && u.plan !== 'FREE' && u.status === 'ACTIVE') {
+        if (!this.data.userPlanExpiries.some((e) => e.userId === u.userId)) {
+          const expiresAt =
+            u.workspace.user.trialActive && u.workspace.user.trialEndsAt
+              ? u.workspace.user.trialEndsAt
+              : u.workspace.user.validUntil || '2099-12-31T23:59:59.000Z';
+          this.data.userPlanExpiries.push({ userId: u.userId, expiresAt });
+          planExpiries += 1;
+        }
+      }
+      for (const member of u.workspace.teamMembers) {
+        if (member.status !== 'ACTIVE' || member.role === 'OWNER') continue;
+        const collabUserId =
+          typeof member.collaboratorUserId === 'number'
+            ? member.collaboratorUserId
+            : emailToUserId.get(member.email.trim().toLowerCase());
+        if (!collabUserId || collabUserId === u.userId) continue;
+        for (const blogId of member.assignedBrands) {
+          if (!activeBrands.has(blogId)) continue;
+          if (this.data.brandMemberships.some((m) => m.userId === collabUserId && m.blogId === blogId)) {
+            continue;
+          }
+          this.data.brandMemberships.push({
+            userId: collabUserId,
+            ownerUserId: u.userId,
+            blogId,
+            role: member.role,
+            createdAt: now
+          });
+          memberships += 1;
+        }
+      }
+    }
+
+    for (const inv of this.data.globalMeta.invoices ?? []) {
+      if (!inv?.id) continue;
+      const orderId = inv.orderId ?? (inv.id.startsWith('INV-') ? inv.id.slice(4) : null);
+      if (this.data.invoices.some((i) => i.id === inv.id || (orderId && i.orderId === orderId))) {
+        continue;
+      }
+      this.data.invoices.push({ ...inv, orderId });
+      invoices += 1;
+    }
+
+    if (scheduledPosts + autolists + memberships + invoices + planExpiries > 0) {
+      await this.flush();
+    }
+    return { scheduledPosts, autolists, memberships, invoices, planExpiries };
+  }
+
+  async scrubHistoricalTelemetry() {
+    await this.ensureReady();
+    let scrubbedWebEvents = 0;
+    let scrubbedWorkspaces = 0;
+    const exposedTokens: Array<{ kind: 'verification' | 'reset' | 'invite'; token: string }> = [];
+
+    for (const ev of this.data.webEvents) {
+      exposedTokens.push(...extractExposedAuthTokensFromUrl(ev.path));
+      exposedTokens.push(...extractExposedAuthTokensFromUrl(ev.referrer));
+      const cleanPath = sanitizeTelemetryPath(ev.path);
+      const cleanRef = sanitizeTelemetryReferrer(ev.referrer);
+      if (cleanPath !== ev.path || cleanRef !== ev.referrer) {
+        ev.path = cleanPath;
+        ev.referrer = cleanRef;
+        scrubbedWebEvents += 1;
+      }
+    }
+
+    for (const u of this.data.users) {
+      let changed = false;
+      for (const ev of u.workspace.attributionEvents) {
+        exposedTokens.push(...extractExposedAuthTokensFromUrl(ev.path));
+        exposedTokens.push(...extractExposedAuthTokensFromUrl(ev.referral));
+        const cleanPath = sanitizeTelemetryPath(ev.path);
+        const cleanRef = sanitizeTelemetryReferrer(ev.referral);
+        if (cleanPath !== ev.path || cleanRef !== ev.referral) {
+          ev.path = cleanPath;
+          ev.referral = cleanRef;
+          changed = true;
+        }
+      }
+      if (changed) scrubbedWorkspaces += 1;
+    }
+
+    let invalidatedTokens = 0;
+    const seen = new Set<string>();
+    for (const item of exposedTokens) {
+      const k = `${item.kind}:${item.token}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      if (item.kind === 'verification') {
+        const hit = this.data.users.find((u) => u.verificationToken === item.token);
+        if (hit) {
+          hit.verificationToken = null;
+          invalidatedTokens += 1;
+        }
+      } else if (item.kind === 'reset') {
+        const tokenHash = await sha256Hex(item.token);
+        const hit = this.data.passwordResets.find((r) => r.tokenHash === tokenHash && !r.used);
+        if (hit) {
+          hit.used = true;
+          invalidatedTokens += 1;
+        }
+      } else if (item.kind === 'invite') {
+        const hit = this.data.invitations.find((i) => i.token === item.token && i.status === 'PENDING');
+        if (hit) {
+          hit.status = 'REVOKED';
+          invalidatedTokens += 1;
+        }
+      }
+    }
+
+    if (scrubbedWebEvents + scrubbedWorkspaces + invalidatedTokens > 0) {
+      await this.flush();
+    }
+    return { scrubbedWebEvents, scrubbedWorkspaces, invalidatedTokens };
+  }
+
   async getGlobalMeta(): Promise<PlatformGlobalMeta> {
     await this.ensureReady();
     const copy = JSON.parse(JSON.stringify(this.data.globalMeta)) as PlatformGlobalMeta;
+    copy.invoices = await this.listInvoices(200);
     const today = new Date().toISOString().slice(0, 10);
     const counter = this.data.dailyApiCounters?.[today];
     if (typeof counter === 'number') {
@@ -946,7 +1301,14 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async saveGlobalMeta(meta: PlatformGlobalMeta): Promise<void> {
     await this.ensureReady();
-    this.data.globalMeta = JSON.parse(JSON.stringify(meta));
+    const next = JSON.parse(JSON.stringify(meta)) as PlatformGlobalMeta;
+    for (const inv of next.invoices ?? []) {
+      if (inv?.id) {
+        await this.recordInvoice(inv);
+      }
+    }
+    next.invoices = [];
+    this.data.globalMeta = next;
     await this.flush();
   }
 

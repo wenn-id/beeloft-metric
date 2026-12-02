@@ -46,10 +46,42 @@ const SENSITIVE_TELEMETRY_PREFIXES = [
   '/new-password',
   '/activate-user',
   '/activate-collaborator',
+  '/verify-email',
   '/oauth',
   '/api/v2/oauth',
   '/api/v2/auth'
 ];
+
+export interface ExposedAuthToken {
+  kind: 'verification' | 'reset' | 'invite';
+  token: string;
+}
+
+export function extractExposedAuthTokensFromUrl(raw: unknown): ExposedAuthToken[] {
+  if (typeof raw !== 'string') return [];
+  const trimmed = raw.trim();
+  if (!trimmed || !trimmed.includes('?')) return [];
+  try {
+    const parsed = /^https?:\/\//i.test(trimmed)
+      ? new URL(trimmed)
+      : new URL(trimmed.startsWith('/') ? `https://local.invalid${trimmed}` : `https://local.invalid/${trimmed}`);
+    const pathname = parsed.pathname.toLowerCase();
+    const token = parsed.searchParams.get('token')?.trim();
+    if (!token) return [];
+    if (pathname.startsWith('/activate-user') || pathname.startsWith('/verify-email')) {
+      return [{ kind: 'verification', token }];
+    }
+    if (pathname.startsWith('/new-password')) {
+      return [{ kind: 'reset', token }];
+    }
+    if (pathname.startsWith('/activate-collaborator')) {
+      return [{ kind: 'invite', token }];
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
 
 export function sanitizeTelemetryPath(raw: unknown): string {
   if (typeof raw !== 'string') return '/';

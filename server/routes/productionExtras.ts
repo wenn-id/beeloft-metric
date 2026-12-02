@@ -756,34 +756,126 @@ export function registerProductionExtraRoutes(
       }
       if (!targetUserId || !targetBlogId) continue;
 
-      if (ev.externalEventId) {
-        const claimed = await repo.claimWebhookEvent(
-          `${network}:${ev.externalEventId}`,
-          network,
-          targetBlogId
-        );
+      const eventKey = ev.externalEventId ? `${network}:${ev.externalEventId}` : null;
+      if (eventKey) {
+        const claimed = await repo.claimWebhookEvent(eventKey, network, targetBlogId, 60);
         if (!claimed) {
           deduplicatedEvents += 1;
           continue;
         }
       }
 
-      const ownerSnapshot = await repo.getUserById(targetUserId);
-      if (!ownerSnapshot) continue;
-
       const nowIso = new Date().toISOString();
-      const matchedFlows =
-        ev.channelType === 'COMMENT'
-          ? ownerSnapshot.workspace.flows.filter(
-              (f) =>
-                f.blogId === targetBlogId &&
-                f.network === network &&
-                f.status === 'ACTIVE' &&
-                (f.commentTrigger === 'all' ||
-                  f.keywords.some((kw) => ev.text.toUpperCase().includes(kw.trim().toUpperCase())))
-            )
-          : [];
+      let inboundResult: {
+        threadId: string;
+        alreadyRecorded: boolean;
+        matchedFlows: Array<{ id: string; dmText: string; buttonUrl: string }>;
+      } | null = null;
 
+      try {
+        // 1. Persist incoming inbox message FIRST before any outbound automation
+        const saved = await runAtomicUserMutation(repo, targetUserId, (fresh) => {
+          let thread = fresh.workspace.inboxThreads.find(
+            (t) =>
+              t.blogId === targetBlogId &&
+              t.network === network &&
+              t.channelType === ev.channelType &&
+              ((ev.senderId && t.externalSenderId === ev.senderId) ||
+                t.contactHandle === ev.contactHandle)
+          );
+          if (!thread) {
+            thread = {
+              id: randomToken('thr', 4),
+              blogId: targetBlogId,
+              network,
+              channelType: ev.channelType,
+              contactName: ev.contactName,
+              contactHandle: ev.contactHandle,
+              externalSenderId: ev.senderId,
+              externalCommentId: ev.channelType === 'COMMENT' ? ev.commentId : null,
+              externalTargetId: ev.channelType === 'COMMENT' ? ev.commentId : null,
+              status: 'UNREAD',
+              updatedAt: nowIso,
+              messages: []
+            };
+            fresh.workspace.inboxThreads.unshift(thread);
+          } else {
+            if (ev.senderId) thread.externalSenderId = ev.senderId;
+            if (ev.channelType === 'COMMENT' && ev.commentId) {
+              thread.externalCommentId = ev.commentId;
+              thread.externalTargetId = ev.commentId;
+            } else if (ev.channelType === 'DM') {
+              thread.externalCommentId = null;
+              thread.externalTargetId = null;
+            }
+          }
+
+          const alreadyRecorded = Boolean(
+            ev.externalEventId &&
+              thread.messages.some(
+                (m) => m.sender === 'contact' && m.externalMessageId === ev.externalEventId
+              )
+          );
+          if (!alreadyRecorded) {
+            thread.messages.push({
+              id: randomToken('msg', 4),
+              sender: 'contact',
+              authorName: ev.contactName,
+              text: ev.text,
+              sentAt: nowIso,
+              externalMessageId: ev.externalEventId || undefined
+            });
+            thread.status = 'UNREAD';
+            thread.updatedAt = nowIso;
+          }
+
+          const matchedFlows =
+            ev.channelType === 'COMMENT'
+              ? fresh.workspace.flows
+                  .filter(
+                    (f) =>
+                      f.blogId === targetBlogId &&
+                      f.network === network &&
+                      f.status === 'ACTIVE' &&
+                      (f.commentTrigger === 'all' ||
+                        f.keywords.some((kw) =>
+                          ev.text.toUpperCase().includes(kw.trim().toUpperCase())
+                        ))
+                  )
+                  .map((f) => ({ id: f.id, dmText: f.dmText, buttonUrl: f.buttonUrl }))
+              : [];
+
+          return {
+            save: !alreadyRecorded,
+            value: { threadId: thread.id, alreadyRecorded, matchedFlows }
+          };
+        });
+
+        inboundResult = saved?.value ?? null;
+        if (!inboundResult) {
+          if (eventKey) await repo.releaseWebhookEvent(eventKey);
+          continue;
+        }
+        if (eventKey) {
+          await repo.completeWebhookEvent(eventKey);
+        }
+      } catch (err) {
+        if (eventKey) {
+          await repo.releaseWebhookEvent(eventKey);
+        }
+        throw err;
+      }
+
+      if (inboundResult.alreadyRecorded) {
+        deduplicatedEvents += 1;
+        lastThreadId = inboundResult.threadId;
+        continue;
+      }
+
+      processedEvents += 1;
+      lastThreadId = inboundResult.threadId;
+
+      // 2. Track outbound automation independently from inbound message ingestion
       const flowDeliveries: Array<{
         flowId: string;
         dmPayload: string;
@@ -792,106 +884,83 @@ export function registerProductionExtraRoutes(
         providerMessageId?: string;
       }> = [];
 
-      for (const fl of matchedFlows) {
+      for (const fl of inboundResult.matchedFlows) {
+        const flowKey = eventKey ? `flow:${eventKey}:${fl.id}` : null;
+        if (flowKey) {
+          const claimedFlow = await repo.claimWebhookEvent(flowKey, network, targetBlogId, 60);
+          if (!claimedFlow) continue;
+        }
         const dmPayload = `${fl.dmText} ${fl.buttonUrl}`.trim();
-        const delivery = await dispatchOutboundSocialReply({
-          repo,
-          env: req.env,
-          blogId: targetBlogId,
-          network,
-          channelType: 'COMMENT',
-          mode: 'dm',
-          recipientId: ev.senderId,
-          commentId: ev.commentId,
-          text: dmPayload
-        });
-        triggeredFlows += 1;
-        if (delivery.status === 'SENT') deliveredFlows += 1;
-        flowDeliveries.push({
-          flowId: fl.id,
-          dmPayload,
-          status: delivery.status,
-          detail: delivery.detail,
-          providerMessageId: delivery.providerMessageId
-        });
-      }
-
-      const updated = await runAtomicUserMutation(repo, targetUserId, (fresh) => {
-        let thread = fresh.workspace.inboxThreads.find(
-          (t) =>
-            t.blogId === targetBlogId &&
-            t.network === network &&
-            ((ev.senderId && t.externalSenderId === ev.senderId) ||
-              t.contactHandle === ev.contactHandle)
-        );
-        if (!thread) {
-          thread = {
-            id: randomToken('thr', 4),
+        try {
+          const delivery = await dispatchOutboundSocialReply({
+            repo,
+            env: req.env,
             blogId: targetBlogId,
             network,
-            channelType: ev.channelType,
-            contactName: ev.contactName,
-            contactHandle: ev.contactHandle,
-            externalSenderId: ev.senderId,
-            externalTargetId: ev.commentId || ev.senderId,
-            status: 'UNREAD',
-            updatedAt: nowIso,
-            messages: []
-          };
-          fresh.workspace.inboxThreads.unshift(thread);
-        } else {
-          if (ev.senderId) thread.externalSenderId = ev.senderId;
-          if (ev.commentId) thread.externalTargetId = ev.commentId;
-          else if (ev.senderId && !thread.externalTargetId) thread.externalTargetId = ev.senderId;
-          thread.channelType = ev.channelType;
-        }
-
-        thread.messages.push({
-          id: randomToken('msg', 4),
-          sender: 'contact',
-          authorName: ev.contactName,
-          text: ev.text,
-          sentAt: nowIso,
-          externalMessageId: ev.externalEventId || undefined
-        });
-        thread.status = 'UNREAD';
-        thread.updatedAt = nowIso;
-
-        for (const fd of flowDeliveries) {
-          const fl = fresh.workspace.flows.find((item) => item.id === fd.flowId);
-          if (fl) {
-            fl.executionsCount += 1;
-            fl.executions.unshift({
-              id: randomToken('fex', 4),
-              triggeredBy: `${ev.contactHandle}: "${ev.text.slice(0, 60)}"`,
-              actionTaken:
-                fd.status === 'SENT'
-                  ? `Sent DM "${fl.dmText.slice(0, 50)}" (${fd.detail})`
-                  : `DM delivery failed: ${fd.detail}`,
-              status: fd.status === 'SENT' ? 'SUCCESS' : 'FAILED',
-              timestamp: nowIso
-            });
-            fl.executions = fl.executions.slice(0, 50);
-          }
-
-          thread.messages.push({
-            id: randomToken('msg', 4),
-            sender: 'operator',
-            authorName: 'Automation Flow',
-            text: fd.dmPayload,
-            sentAt: nowIso,
-            deliveryStatus: fd.status,
-            deliveryDetail: fd.detail,
-            externalMessageId: fd.providerMessageId
+            channelType: 'COMMENT',
+            mode: 'dm',
+            recipientId: ev.senderId,
+            commentId: ev.commentId,
+            text: dmPayload
+          });
+          triggeredFlows += 1;
+          if (delivery.status === 'SENT') deliveredFlows += 1;
+          flowDeliveries.push({
+            flowId: fl.id,
+            dmPayload,
+            status: delivery.status,
+            detail: delivery.detail,
+            providerMessageId: delivery.providerMessageId
+          });
+          if (flowKey) await repo.completeWebhookEvent(flowKey);
+        } catch (err) {
+          if (flowKey) await repo.releaseWebhookEvent(flowKey);
+          triggeredFlows += 1;
+          flowDeliveries.push({
+            flowId: fl.id,
+            dmPayload,
+            status: 'FAILED',
+            detail: err instanceof Error ? err.message : 'Outbound automation failed'
           });
         }
+      }
 
-        return { save: true, value: thread.id };
-      });
-
-      if (updated?.value) {
-        processedEvents += 1;
-        lastThreadId = updated.value;
+      if (flowDeliveries.length > 0) {
+        const targetThreadId = inboundResult.threadId;
+        await runAtomicUserMutation(repo, targetUserId, (fresh) => {
+          const thread = fresh.workspace.inboxThreads.find((t) => t.id === targetThreadId);
+          for (const fd of flowDeliveries) {
+            const fl = fresh.workspace.flows.find((item) => item.id === fd.flowId);
+            if (fl) {
+              fl.executionsCount += 1;
+              fl.executions.unshift({
+                id: randomToken('fex', 4),
+                triggeredBy: `${ev.contactHandle}: "${ev.text.slice(0, 60)}"`,
+                actionTaken:
+                  fd.status === 'SENT'
+                    ? `Sent DM "${fl.dmText.slice(0, 50)}" (${fd.detail})`
+                    : `DM delivery failed: ${fd.detail}`,
+                status: fd.status === 'SENT' ? 'SUCCESS' : 'FAILED',
+                timestamp: nowIso
+              });
+              fl.executions = fl.executions.slice(0, 50);
+            }
+            if (thread) {
+              thread.messages.push({
+                id: randomToken('msg', 4),
+                sender: 'operator',
+                authorName: 'Automation Flow',
+                text: fd.dmPayload,
+                sentAt: nowIso,
+                deliveryStatus: fd.status,
+                deliveryDetail: fd.detail,
+                externalMessageId: fd.providerMessageId
+              });
+              thread.updatedAt = nowIso;
+            }
+          }
+          return { save: true, value: true };
+        });
       }
     }
 
@@ -1900,17 +1969,21 @@ export function registerProductionExtraRoutes(
     await repo.saveUser(user);
 
     const inviteToken = randomToken('inv', 20);
-    await repo.createInvitation({
-      token: inviteToken,
-      ownerUserId: user.userId,
-      email: member.email,
-      name: member.name,
-      role: member.role,
-      kind: member.kind,
-      assignedBrands,
-      status: 'PENDING',
-      createdAt: new Date().toISOString()
-    });
+    await repo.createInvitation(
+      {
+        token: inviteToken,
+        ownerUserId: user.userId,
+        email: member.email,
+        name: member.name,
+        role: member.role,
+        kind: member.kind,
+        assignedBrands,
+        status: 'PENDING',
+        createdAt: new Date().toISOString(),
+        memberId: member.id
+      },
+      member.id
+    );
 
     const acceptUrl = `${getRequestOrigin(req)}/activate-collaborator?token=${encodeURIComponent(inviteToken)}`;
     const delivery = await sendTransactionalEmail(req.env, {
@@ -1941,7 +2014,14 @@ export function registerProductionExtraRoutes(
           return { save: false, value: null };
         }
         fresh.workspace.teamMembers = fresh.workspace.teamMembers.filter((m) => m.id !== id);
-        return { save: true, value: target.email };
+        return {
+          save: true,
+          value: {
+            id: target.id,
+            email: target.email,
+            collaboratorUserId: target.collaboratorUserId ?? null
+          }
+        };
       },
       { initialUser: user }
     );
@@ -1949,9 +2029,19 @@ export function registerProductionExtraRoutes(
       reply.code(400);
       return { error: 'Cannot remove owner or missing member.' };
     }
-    const targetUser = await repo.getUserByEmail(removed.value);
-    if (targetUser) {
-      await repo.revokeBrandMembershipsByOwnerAndUser(user.userId, targetUser.userId);
+
+    await repo.revokeInvitationsForMember(user.userId, removed.value.id, removed.value.email);
+
+    if (typeof removed.value.collaboratorUserId === 'number') {
+      await repo.revokeBrandMembershipsByOwnerAndUser(
+        user.userId,
+        removed.value.collaboratorUserId
+      );
+    } else {
+      const targetUser = await repo.getUserByEmail(removed.value.email);
+      if (targetUser) {
+        await repo.revokeBrandMembershipsByOwnerAndUser(user.userId, targetUser.userId);
+      }
     }
     return { ok: true };
   });

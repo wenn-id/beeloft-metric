@@ -292,35 +292,20 @@ export async function activatePaidPlan(
   if (!updated) return;
 
   const invoiceId = orderId ? `INV-${orderId}` : randomToken('inv', 4).toUpperCase();
-  const meta = await repo.getGlobalMeta();
-  let metaDirty = false;
+  await repo.recordInvoice({
+    id: invoiceId,
+    orderId: orderId ?? null,
+    userId,
+    date: paidAtIso.slice(0, 10),
+    customerEmail: updated.value,
+    plan,
+    amountUsd,
+    status: 'PAID',
+    createdAt: paidAtIso
+  });
 
   if (couponCode) {
-    const liveCount = await repo.countCouponRedemptions(couponCode);
-    const cpn = meta.coupons.find((c) => c.code === couponCode);
-    if (cpn) {
-      const targetCount = Math.max(cpn.redemptions, liveCount);
-      if (cpn.redemptions !== targetCount) {
-        cpn.redemptions = targetCount;
-        metaDirty = true;
-      }
-    }
-  }
-
-  if (!meta.invoices.some((i) => i.id === invoiceId)) {
-    meta.invoices.unshift({
-      id: invoiceId,
-      date: paidAtIso.slice(0, 10),
-      customerEmail: updated.value,
-      plan,
-      amountUsd,
-      status: 'PAID' as const
-    });
-    metaDirty = true;
-  }
-
-  if (metaDirty) {
-    await repo.saveGlobalMeta(meta);
+    await syncCouponRedemptionCount(repo, couponCode);
   }
 }
 

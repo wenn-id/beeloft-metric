@@ -324,11 +324,11 @@ export function registerProductionCoreRoutes(
         visitorId: r.visitorId,
         sessionId: r.sessionId,
         type: r.eventType,
-        path: r.path,
+        path: sanitizeTelemetryPath(r.path),
         eventName: r.eventName,
         utmSource: r.utmSource,
         utmMedium: r.utmMedium,
-        referral: r.referrer,
+        referral: sanitizeTelemetryReferrer(r.referrer),
         timestamp: r.createdAt
       }))
     };
@@ -352,18 +352,22 @@ export function registerProductionCoreRoutes(
             : r.eventType === 'telemetry'
               ? ('telemetry' as const)
               : ('event' as const),
-        path: r.path,
+        path: sanitizeTelemetryPath(r.path),
         eventName: r.eventName,
         utmSource: r.utmSource,
         utmMedium: r.utmMedium,
-        referral: r.referrer,
+        referral: sanitizeTelemetryReferrer(r.referrer),
         timestamp: r.createdAt
       };
     });
     if (combined.length < 15) {
       for (const legacy of user.workspace.attributionEvents) {
         if (seen.has(legacy.id)) continue;
-        combined.push(legacy);
+        combined.push({
+          ...legacy,
+          path: sanitizeTelemetryPath(legacy.path),
+          referral: sanitizeTelemetryReferrer(legacy.referral)
+        });
         if (combined.length >= 15) break;
       }
     }
@@ -801,9 +805,21 @@ export function registerProductionCoreRoutes(
     }
 
     const inv = await repo.getInvitation(body.token.trim());
-    if (!inv || inv.status === 'ACCEPTED') {
+    if (!inv || inv.status === 'ACCEPTED' || inv.status === 'REVOKED') {
       reply.code(400);
-      return { error: 'Invitation token is invalid or has already been accepted.' };
+      return { error: 'Invitation token is invalid, revoked, or has already been accepted.' };
+    }
+
+    const ownerPreview = await repo.getUserById(inv.ownerUserId);
+    const rosterExists = Boolean(
+      ownerPreview?.workspace.teamMembers.some((m) =>
+        inv.memberId ? m.id === inv.memberId : m.email.toLowerCase() === inv.email.toLowerCase()
+      )
+    );
+    if (!ownerPreview || !rosterExists) {
+      await repo.revokeInvitation(inv.token);
+      reply.code(400);
+      return { error: 'This invitation has been revoked by the workspace owner.' };
     }
 
     let collaborator = await repo.getUserByEmail(inv.email);
@@ -840,75 +856,135 @@ export function registerProductionCoreRoutes(
       }
     }
 
-    const ownerMutation = await runAtomicUserMutation(repo, inv.ownerUserId, (owner) => {
-      const member = owner.workspace.teamMembers.find(
-        (m) => m.email.toLowerCase() === inv.email.toLowerCase()
-      );
-      if (member) member.status = 'ACTIVE';
-      const activeOwnerBrandIds = new Set(
-        owner.workspace.brands.filter((b) => !b.deleted).map((b) => b.blogId)
-      );
-      const validAssigned = inv.assignedBrands.filter((bid) => activeOwnerBrandIds.has(bid));
-      return { save: Boolean(member), value: validAssigned };
-    });
-    const grantedBlogIds = ownerMutation?.value ?? [];
-    await repo.markInvitationAccepted(inv.token);
-
-    if (!collaborator) {
-      const { userId, blogId } = await repo.allocateIds();
-      const { hashHex, saltHex } = await hashPassword(body.password);
-      const apiToken = `bm_live_${userId}_${randomToken('', 12)}`;
-      const workspace = createCleanUserWorkspace({
-        userId,
-        blogId,
-        email: inv.email,
-        name: inv.name,
-        apiToken,
-        plan: NEW_USER_TRIAL_PLAN,
-        startTrial: true,
-        isAdmin: false,
-        emailVerified: true,
-        origin: getRequestOrigin(req)
-      });
-      const nowIso = new Date().toISOString();
-      collaborator = {
-        userId,
-        email: inv.email.toLowerCase(),
-        name: inv.name,
-        passwordHash: hashHex,
-        passwordSalt: saltHex,
-        apiToken,
-        totpSecret: null,
-        totpEnabled: false,
-        plan: NEW_USER_TRIAL_PLAN,
-        status: 'ACTIVE',
-        emailVerified: true,
-        verificationToken: null,
-        role: 'USER',
-        workspace,
-        createdAt: nowIso,
-        updatedAt: nowIso
+    // Mutually exclusive atomic claim against concurrent acceptance, expiry, and revocation
+    const claimState = await repo.claimInvitationAcceptance(inv.token);
+    if (claimState !== 'claimed') {
+      if (claimState === 'in_progress') {
+        reply.code(409);
+        return { error: 'Invitation acceptance is already in progress. Please retry shortly.' };
+      }
+      reply.code(400);
+      return {
+        error:
+          claimState === 'expired'
+            ? 'This invitation link has expired. Ask the workspace owner for a new invitation.'
+            : 'Invitation token is invalid, revoked, or has already been accepted.'
       };
-      await repo.saveUser(collaborator);
     }
 
-    if (grantedBlogIds.length > 0 && collaborator.userId !== inv.ownerUserId) {
-      const nowIso = new Date().toISOString();
-      await repo.grantBrandMemberships(
-        grantedBlogIds.map((blogId) => ({
-          userId: collaborator!.userId,
-          ownerUserId: inv.ownerUserId,
+    let grantedBlogIds: number[] = [];
+    let verificationEmailSent = false;
+    try {
+      let freshVerificationToken: string | null = null;
+      if (!collaborator) {
+        const { userId, blogId } = await repo.allocateIds();
+        const { hashHex, saltHex } = await hashPassword(body.password);
+        const apiToken = `bm_live_${userId}_${randomToken('', 12)}`;
+        freshVerificationToken = randomToken('vrf', 18);
+        const workspace = createCleanUserWorkspace({
+          userId,
           blogId,
-          role: inv.role,
-          createdAt: nowIso
-        }))
-      );
+          email: inv.email,
+          name: inv.name,
+          apiToken,
+          plan: NEW_USER_TRIAL_PLAN,
+          startTrial: true,
+          isAdmin: false,
+          emailVerified: false,
+          origin: getRequestOrigin(req)
+        });
+        const nowIso = new Date().toISOString();
+        collaborator = {
+          userId,
+          email: inv.email.toLowerCase(),
+          name: inv.name,
+          passwordHash: hashHex,
+          passwordSalt: saltHex,
+          apiToken,
+          totpSecret: null,
+          totpEnabled: false,
+          plan: NEW_USER_TRIAL_PLAN,
+          status: 'ACTIVE',
+          emailVerified: false,
+          verificationToken: freshVerificationToken,
+          role: 'USER',
+          workspace,
+          createdAt: nowIso,
+          updatedAt: nowIso
+        };
+        await repo.saveUser(collaborator);
+      }
+
+      const collabUserId = collaborator.userId;
+      const ownerMutation = await runAtomicUserMutation(repo, inv.ownerUserId, (owner) => {
+        const member = owner.workspace.teamMembers.find((m) =>
+          inv.memberId ? m.id === inv.memberId : m.email.toLowerCase() === inv.email.toLowerCase()
+        );
+        if (!member) {
+          return { save: false, value: { revoked: true, validAssigned: [] as number[] } };
+        }
+        member.status = 'ACTIVE';
+        member.collaboratorUserId = collabUserId;
+        const activeOwnerBrandIds = new Set(
+          owner.workspace.brands.filter((b) => !b.deleted).map((b) => b.blogId)
+        );
+        const validAssigned = inv.assignedBrands.filter((bid) => activeOwnerBrandIds.has(bid));
+        return { save: true, value: { revoked: false, validAssigned } };
+      });
+
+      if (!ownerMutation || ownerMutation.value.revoked) {
+        await repo.revokeInvitation(inv.token);
+        reply.code(400);
+        return { error: 'This invitation has been revoked by the workspace owner.' };
+      }
+
+      grantedBlogIds = ownerMutation.value.validAssigned;
+      if (grantedBlogIds.length > 0 && collaborator.userId !== inv.ownerUserId) {
+        const nowIso = new Date().toISOString();
+        await repo.grantBrandMemberships(
+          grantedBlogIds.map((blogId) => ({
+            userId: collaborator!.userId,
+            ownerUserId: inv.ownerUserId,
+            blogId,
+            role: inv.role,
+            createdAt: nowIso
+          }))
+        );
+      }
+
+      // Mark accepted ONLY after provisioning and membership grants have succeeded
+      await repo.markInvitationAccepted(inv.token);
+
+      const tokenToVerify =
+        freshVerificationToken ||
+        (!collaborator.emailVerified && collaborator.verificationToken
+          ? collaborator.verificationToken
+          : null);
+      if (tokenToVerify) {
+        const verifyUrl = `${getRequestOrigin(req)}/activate-user?token=${encodeURIComponent(tokenToVerify)}`;
+        const mailRes = await sendTransactionalEmail(req.env, {
+          to: collaborator.email,
+          subject: 'Verify your BeeloftMetric email address',
+          text: `Welcome to BeeloftMetric, ${collaborator.name}.\nConfirm control of your email address by opening:\n${verifyUrl}`,
+          html: `<p>Welcome to BeeloftMetric, <strong>${escapeHtml(collaborator.name)}</strong>.</p><p><a href="${escapeHtml(verifyUrl)}">Verify your email address</a></p>`
+        });
+        verificationEmailSent = mailRes.delivered;
+      }
+    } catch (err) {
+      await repo.releaseInvitationClaim(inv.token);
+      throw err;
     }
 
     await issueUserSession({ repo, req, reply, userId: collaborator.userId });
     const ownPrimaryBlogId = collaborator.workspace.brands.find((b) => !b.deleted)?.blogId ?? 0;
     const primaryBlogId = grantedBlogIds[0] ?? ownPrimaryBlogId;
-    return { ok: true, primaryBlogId, assignedBrands: grantedBlogIds };
+    return {
+      ok: true,
+      primaryBlogId,
+      assignedBrands: grantedBlogIds,
+      emailVerified: collaborator.emailVerified,
+      verificationEmailSent
+    };
   });
 
   app.patch('/api/v2/settings/users/profile', async (req, reply) => {
@@ -1844,15 +1920,16 @@ export function registerProductionCoreRoutes(
     }
 
     const replyText = body.text.trim();
+    const isDmThread = found.item.channelType === 'DM';
     const delivery = await dispatchOutboundSocialReply({
       repo,
       env: req.env,
       blogId: found.blogId,
       network: found.item.network,
       channelType: found.item.channelType,
-      mode: found.item.channelType === 'DM' ? 'dm' : 'comment_reply',
-      recipientId: found.item.externalSenderId,
-      commentId: found.item.externalTargetId,
+      mode: isDmThread ? 'dm' : 'comment_reply',
+      recipientId: found.item.externalSenderId || (isDmThread ? found.item.externalTargetId : null) || null,
+      commentId: isDmThread ? null : (found.item.externalCommentId || found.item.externalTargetId || null),
       text: replyText
     });
 
@@ -1961,6 +2038,15 @@ export function registerProductionCoreRoutes(
       return { error: 'Post copy, schedule date/time, and at least one network are required.' };
     }
 
+    if (body.status !== undefined && body.status !== 'DRAFT' && body.status !== 'SCHEDULED') {
+      reply.code(400);
+      return {
+        error:
+          'New planner posts must start as DRAFT or SCHEDULED. Use the publish workflow to dispatch to connected networks.'
+      };
+    }
+    const initialStatus: 'DRAFT' | 'SCHEDULED' = body.status === 'DRAFT' ? 'DRAFT' : 'SCHEDULED';
+
     const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
     if (!access.ok) {
       reply.code(access.status);
@@ -2001,7 +2087,7 @@ export function registerProductionCoreRoutes(
           firstComment: body.firstComment?.trim() || '',
           media: Array.isArray(body.media) ? body.media : [],
           networks: body.networks!,
-          status: body.status || 'SCHEDULED',
+          status: initialStatus,
           notes: body.notes?.trim() || ''
         };
         fresh.workspace.plannerPosts.push(post);
@@ -2052,87 +2138,119 @@ export function registerProductionCoreRoutes(
       normalizedScheduledAt = parsed;
     }
 
+    if (
+      body.status !== undefined &&
+      body.status !== 'DRAFT' &&
+      body.status !== 'SCHEDULED' &&
+      body.status !== 'PUBLISHED' &&
+      body.status !== 'FAILED'
+    ) {
+      reply.code(400);
+      return { error: 'Invalid planner post status.' };
+    }
+
     let publishedNow = false;
     let publishStatus: PlannerPost['status'] | undefined;
     let publishNotes: string | undefined;
     let publishDeliveryResults: PlannerPost['deliveryResults'];
     let claimToken: string | null = null;
     if (body.status === 'PUBLISHED' && existingPost.status !== 'PUBLISHED') {
-      if (existingPost.status === 'SCHEDULED') {
-        claimToken = await repo.claimScheduledPost(existingPost.id, 120);
-        if (!claimToken) {
-          reply.code(409);
-          return { error: 'This post is already being published by another process.' };
-        }
-      }
-      const draftPost: PlannerPost = {
-        ...existingPost,
-        text: typeof body.text === 'string' ? body.text.trim() : existingPost.text,
+      claimToken = await repo.claimManualPostPublish({
+        postId: existingPost.id,
+        userId: found.owner.userId,
+        blogId: existingPost.blogId,
         scheduledAt: normalizedScheduledAt ?? existingPost.scheduledAt,
-        firstComment: typeof body.firstComment === 'string' ? body.firstComment : existingPost.firstComment,
-        networks: Array.isArray(body.networks) && body.networks.length ? body.networks : existingPost.networks,
-        media: Array.isArray(body.media) ? body.media : existingPost.media
-      };
-      const pubRes = await publishPostToConnectedNetworks({
-        repo,
-        env: req.env,
-        workspace: found.owner.workspace,
-        post: draftPost
+        staleSeconds: 120
       });
-      publishedNow = true;
-      publishStatus = draftPost.status;
-      publishNotes = draftPost.notes;
-      publishDeliveryResults = pubRes.deliveryResults;
+      if (!claimToken) {
+        reply.code(409);
+        return { error: 'This post is already being published by another process.' };
+      }
+      try {
+        const draftPost: PlannerPost = {
+          ...existingPost,
+          text: typeof body.text === 'string' ? body.text.trim() : existingPost.text,
+          scheduledAt: normalizedScheduledAt ?? existingPost.scheduledAt,
+          firstComment: typeof body.firstComment === 'string' ? body.firstComment : existingPost.firstComment,
+          networks: Array.isArray(body.networks) && body.networks.length ? body.networks : existingPost.networks,
+          media: Array.isArray(body.media) ? body.media : existingPost.media
+        };
+        const pubRes = await publishPostToConnectedNetworks({
+          repo,
+          env: req.env,
+          workspace: found.owner.workspace,
+          post: draftPost,
+          onDestinationResult: async (partialResults) => {
+            await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
+              const target = fresh.workspace.plannerPosts.find((p) => p.id === id);
+              if (!target) return { save: false, value: false };
+              target.deliveryResults = partialResults;
+              return { save: true, value: true };
+            });
+          }
+        });
+        publishedNow = true;
+        publishStatus = draftPost.status;
+        publishNotes = draftPost.notes;
+        publishDeliveryResults = pubRes.deliveryResults;
+      } catch (err) {
+        await repo.finalizeScheduledPost(existingPost.id, claimToken, 'FAILED');
+        throw err;
+      }
     }
 
-    const updated = await runAtomicUserMutation(
-      repo,
-      found.owner.userId,
-      (fresh) => {
-        const post = fresh.workspace.plannerPosts.find((p) => p.id === id);
-        if (!post) return { save: false, value: null };
-        if (typeof body.text === 'string') post.text = body.text.trim();
-        if (normalizedScheduledAt !== undefined) post.scheduledAt = normalizedScheduledAt;
-        if (typeof body.firstComment === 'string') post.firstComment = body.firstComment;
-        if (Array.isArray(body.networks) && body.networks.length) post.networks = body.networks;
-        if (Array.isArray(body.media)) post.media = body.media;
-        if (publishedNow && publishStatus) {
-          post.status = publishStatus;
-          post.notes = publishNotes || post.notes;
-          post.deliveryResults = publishDeliveryResults;
-          const nowDate = new Date().toISOString().slice(0, 10);
-          for (const dest of publishDeliveryResults ?? []) {
-            if (dest.status !== 'PUBLISHED') continue;
-            const topId = `tp-${post.id}-${dest.network}`;
-            if (!fresh.workspace.topPosts.some((tp) => tp.id === topId)) {
-              fresh.workspace.topPosts.unshift({
-                id: topId,
-                blogId: post.blogId,
-                network: dest.network,
-                title: post.text.slice(0, 90),
-                publishedAt: nowDate,
-                format: post.media.length > 0 ? post.media[0].type : 'Post',
-                impressions: 0,
-                reach: 0,
-                engagementRate: 0,
-                clicks: 0
-              });
+    let updated: { user: typeof found.owner; value: PlannerPost | null } | null = null;
+    try {
+      updated = await runAtomicUserMutation(
+        repo,
+        found.owner.userId,
+        (fresh) => {
+          const post = fresh.workspace.plannerPosts.find((p) => p.id === id);
+          if (!post) return { save: false, value: null };
+          if (typeof body.text === 'string') post.text = body.text.trim();
+          if (normalizedScheduledAt !== undefined) post.scheduledAt = normalizedScheduledAt;
+          if (typeof body.firstComment === 'string') post.firstComment = body.firstComment;
+          if (Array.isArray(body.networks) && body.networks.length) post.networks = body.networks;
+          if (Array.isArray(body.media)) post.media = body.media;
+          if (publishedNow && publishStatus) {
+            post.status = publishStatus;
+            post.notes = publishNotes || post.notes;
+            post.deliveryResults = publishDeliveryResults;
+            const nowDate = new Date().toISOString().slice(0, 10);
+            for (const dest of publishDeliveryResults ?? []) {
+              if (dest.status !== 'PUBLISHED') continue;
+              const topId = `tp-${post.id}-${dest.network}`;
+              if (!fresh.workspace.topPosts.some((tp) => tp.id === topId)) {
+                fresh.workspace.topPosts.unshift({
+                  id: topId,
+                  blogId: post.blogId,
+                  network: dest.network,
+                  title: post.text.slice(0, 90),
+                  publishedAt: (dest.attemptedAt || nowDate).slice(0, 10),
+                  format: post.media.length > 0 ? post.media[0].type : 'Post',
+                  impressions: 0,
+                  reach: 0,
+                  engagementRate: 0,
+                  clicks: 0
+                });
+              }
             }
+            fresh.workspace.topPosts = fresh.workspace.topPosts.slice(0, 100);
+          } else if (typeof body.status === 'string' && body.status !== 'PUBLISHED') {
+            post.status = body.status;
           }
-          fresh.workspace.topPosts = fresh.workspace.topPosts.slice(0, 100);
-        } else if (typeof body.status === 'string') {
-          post.status = body.status;
-        }
-        return { save: true, value: post };
-      },
-      { initialUser: found.owner }
-    );
-    if (claimToken) {
-      await repo.finalizeScheduledPost(
-        existingPost.id,
-        claimToken,
-        publishStatus === 'PUBLISHED' ? 'PUBLISHED' : 'FAILED'
+          return { save: true, value: post };
+        },
+        { initialUser: found.owner }
       );
+    } finally {
+      if (claimToken) {
+        await repo.finalizeScheduledPost(
+          existingPost.id,
+          claimToken,
+          publishStatus === 'PUBLISHED' ? 'PUBLISHED' : 'FAILED'
+        );
+      }
     }
     if (!updated?.value) {
       reply.code(404);

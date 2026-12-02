@@ -1,5 +1,10 @@
-import { decryptAtRest, encryptAtRest, randomToken } from '../security/crypto.js';
+import { decryptAtRest, encryptAtRest, randomToken, sha256Hex } from '../security/crypto.js';
 import { zonedLocalToUtcIso } from '../services/timezone.js';
+import {
+  extractExposedAuthTokensFromUrl,
+  sanitizeTelemetryPath,
+  sanitizeTelemetryReferrer
+} from '../services/trackerScript.js';
 import {
   WorkspaceConflictError,
   type AutoListScheduleIndexRow,
@@ -8,6 +13,7 @@ import {
   type D1DatabaseLike,
   type DailyMetricPoint,
   type InvitationRow,
+  type InvoiceItem,
   type MediaAssetRow,
   type NetworkKey,
   type OAuthAppProviderKey,
@@ -27,7 +33,9 @@ import {
   type WebEventRow
 } from '../types.js';
 
-const READY_DBS = new WeakSet<D1DatabaseLike>();
+const READY_PROMISES = new WeakMap<D1DatabaseLike, Promise<void>>();
+const BACKFILL_META_KEY = 'index_backfill_v2';
+const DEFAULT_INVITATION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS users (
@@ -239,7 +247,30 @@ const SCHEMA_STATEMENTS = [
     active INTEGER NOT NULL DEFAULT 1,
     updated_at TEXT NOT NULL
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_autolist_schedules_due ON autolist_schedules(active, next_run_at)`
+  `CREATE INDEX IF NOT EXISTS idx_autolist_schedules_due ON autolist_schedules(active, next_run_at)`,
+  `CREATE TABLE IF NOT EXISTS invoices (
+    id TEXT PRIMARY KEY,
+    order_id TEXT UNIQUE,
+    user_id INTEGER,
+    date TEXT NOT NULL,
+    customer_email TEXT NOT NULL,
+    plan TEXT NOT NULL,
+    amount_usd REAL NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PAID',
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_invoices_created ON invoices(created_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS invitation_links (
+    member_id TEXT PRIMARY KEY,
+    owner_user_id INTEGER NOT NULL,
+    token TEXT NOT NULL UNIQUE
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_invitation_links_owner ON invitation_links(owner_user_id, token)`,
+  `CREATE TABLE IF NOT EXISTS webhook_event_completions (
+    event_key TEXT PRIMARY KEY,
+    completed_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_webhook_completions_at ON webhook_event_completions(completed_at)`
 ];
 
 function defaultGlobalMeta(): PlatformGlobalMeta {
@@ -315,9 +346,356 @@ export class D1PlatformRepository implements PlatformRepository {
   }
 
   async ensureReady(): Promise<void> {
-    if (READY_DBS.has(this.db)) return;
+    const existing = READY_PROMISES.get(this.db);
+    if (existing) {
+      await existing;
+      return;
+    }
+    const initPromise = (async () => {
+      await this.db.batch(SCHEMA_STATEMENTS.map((sql) => this.db.prepare(sql)));
+      const marker = await this.db
+        .prepare('SELECT value_json FROM platform_meta WHERE key = ?')
+        .bind(BACKFILL_META_KEY)
+        .first<{ value_json: string }>();
+      if (!marker?.value_json) {
+        await this.runBackfillDerivedIndexesInternal();
+        await this.runScrubHistoricalTelemetryInternal();
+        await this.db
+          .prepare('INSERT OR REPLACE INTO platform_meta (key, value_json) VALUES (?, ?)')
+          .bind(BACKFILL_META_KEY, JSON.stringify({ completedAt: new Date().toISOString() }))
+          .run();
+      }
+    })();
+    READY_PROMISES.set(this.db, initPromise);
+    try {
+      await initPromise;
+    } catch (err) {
+      READY_PROMISES.delete(this.db);
+      throw err;
+    }
+  }
+
+  private async runBackfillDerivedIndexesInternal(): Promise<{
+    scheduledPosts: number;
+    autolists: number;
+    memberships: number;
+    invoices: number;
+    planExpiries: number;
+  }> {
+    const nowIso = new Date().toISOString();
+    const usersRes = await this.db
+      .prepare('SELECT user_id, email, plan, status, role, workspace_json, created_at FROM users')
+      .all<Record<string, unknown>>();
+
+    const emailToUserId = new Map<string, number>();
+    const parsedUsers: Array<{
+      userId: number;
+      email: string;
+      plan: string;
+      status: string;
+      role: string;
+      createdAt: string;
+      workspace: UserAccountRow['workspace'];
+    }> = [];
+
+    for (const row of usersRes.results) {
+      const userId = Number(row.user_id);
+      const email = String(row.email || '').trim().toLowerCase();
+      emailToUserId.set(email, userId);
+      try {
+        const workspace = JSON.parse(String(row.workspace_json || '{}')) as UserAccountRow['workspace'];
+        parsedUsers.push({
+          userId,
+          email,
+          plan: String(row.plan || 'FREE'),
+          status: String(row.status || 'ACTIVE'),
+          role: String(row.role || 'USER'),
+          createdAt: String(row.created_at || nowIso),
+          workspace
+        });
+      } catch {
+        // Skip malformed legacy row
+      }
+    }
+
+    const stmts: ReturnType<D1DatabaseLike['prepare']>[] = [];
+    let scheduledPosts = 0;
+    let autolists = 0;
+    let memberships = 0;
+    let invoices = 0;
+    let planExpiries = 0;
+
+    for (const u of parsedUsers) {
+      const brands = Array.isArray(u.workspace.brands) ? u.workspace.brands : [];
+      const brandTzMap = new Map<number, string>();
+      const activeBrandIds = new Set<number>();
+      for (const b of brands) {
+        brandTzMap.set(b.blogId, b.timezone || 'UTC');
+        if (!b.deleted) activeBrandIds.add(b.blogId);
+      }
+
+      // 1. Backfill scheduled_posts without touching active PUBLISHING/finalized rows
+      const plannerPosts = Array.isArray(u.workspace.plannerPosts) ? u.workspace.plannerPosts : [];
+      for (const post of plannerPosts) {
+        if (post.status !== 'SCHEDULED') continue;
+        const normalizedIso =
+          zonedLocalToUtcIso(post.scheduledAt, brandTzMap.get(post.blogId) || 'UTC') ||
+          post.scheduledAt;
+        stmts.push(
+          this.db
+            .prepare(
+              `INSERT OR IGNORE INTO scheduled_posts (
+                 post_id, user_id, blog_id, scheduled_at, status, claimed_at, claim_token, updated_at
+               ) VALUES (?, ?, ?, ?, 'SCHEDULED', NULL, NULL, ?)`
+            )
+            .bind(post.id, u.userId, post.blogId, normalizedIso, nowIso)
+        );
+        scheduledPosts += 1;
+      }
+
+      // 2. Backfill autolist_schedules
+      const userAutoLists = Array.isArray(u.workspace.autolists) ? u.workspace.autolists : [];
+      for (const al of userAutoLists) {
+        if (!al.active || (al.entries?.length ?? 0) === 0 || !al.nextRunAt) continue;
+        stmts.push(
+          this.db
+            .prepare(
+              `INSERT OR IGNORE INTO autolist_schedules (
+                 autolist_id, user_id, blog_id, next_run_at, active, updated_at
+               ) VALUES (?, ?, ?, ?, 1, ?)`
+            )
+            .bind(al.id, u.userId, al.blogId, al.nextRunAt, nowIso)
+        );
+        autolists += 1;
+      }
+
+      // 3. Backfill user_plan_expiries
+      if (u.role !== 'ADMIN' && u.plan !== 'FREE' && u.status === 'ACTIVE') {
+        const expiresAt =
+          u.workspace.user?.trialActive && u.workspace.user?.trialEndsAt
+            ? u.workspace.user.trialEndsAt
+            : u.workspace.user?.validUntil || '2099-12-31T23:59:59.000Z';
+        stmts.push(
+          this.db
+            .prepare('INSERT OR IGNORE INTO user_plan_expiries (user_id, expires_at) VALUES (?, ?)')
+            .bind(u.userId, expiresAt)
+        );
+        planExpiries += 1;
+      }
+
+      // 4. Backfill brand_memberships from active collaborator roster entries
+      const teamMembers = Array.isArray(u.workspace.teamMembers) ? u.workspace.teamMembers : [];
+      for (const member of teamMembers) {
+        if (member.status !== 'ACTIVE' || member.role === 'OWNER') continue;
+        const collabUserId =
+          typeof member.collaboratorUserId === 'number' && Number.isFinite(member.collaboratorUserId)
+            ? member.collaboratorUserId
+            : emailToUserId.get(String(member.email || '').trim().toLowerCase());
+        if (!collabUserId || collabUserId === u.userId) continue;
+        const assigned = Array.isArray(member.assignedBrands) ? member.assignedBrands : [];
+        for (const blogId of assigned) {
+          if (!activeBrandIds.has(blogId)) continue;
+          stmts.push(
+            this.db
+              .prepare(
+                `INSERT OR IGNORE INTO brand_memberships (user_id, owner_user_id, blog_id, role, created_at)
+                 VALUES (?, ?, ?, ?, ?)`
+              )
+              .bind(collabUserId, u.userId, blogId, member.role, nowIso)
+          );
+          memberships += 1;
+        }
+      }
+    }
+
+    // 5. Backfill legacy platform_meta.invoices into normalized invoices table
+    const metaRow = await this.db
+      .prepare("SELECT value_json FROM platform_meta WHERE key = 'global'")
+      .first<{ value_json: string }>();
+    if (metaRow?.value_json) {
+      try {
+        const parsedMeta = JSON.parse(metaRow.value_json) as Partial<PlatformGlobalMeta>;
+        if (Array.isArray(parsedMeta.invoices)) {
+          for (const inv of parsedMeta.invoices) {
+            if (!inv?.id) continue;
+            const inferredOrderId =
+              inv.orderId ?? (inv.id.startsWith('INV-') ? inv.id.slice(4) : null);
+            stmts.push(
+              this.db
+                .prepare(
+                  `INSERT INTO invoices (
+                     id, order_id, user_id, date, customer_email, plan, amount_usd, status, created_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT DO NOTHING`
+                )
+                .bind(
+                  inv.id,
+                  inferredOrderId,
+                  inv.userId ?? null,
+                  inv.date || nowIso.slice(0, 10),
+                  inv.customerEmail || '',
+                  inv.plan || 'STARTER',
+                  Number(inv.amountUsd || 0),
+                  inv.status === 'REFUNDED' ? 'REFUNDED' : 'PAID',
+                  inv.createdAt || (inv.date ? `${inv.date}T00:00:00.000Z` : nowIso)
+                )
+            );
+            invoices += 1;
+          }
+        }
+      } catch {
+        // Ignore malformed meta JSON
+      }
+    }
+
+    // Execute in safe chunks so large datasets never exceed D1 batch limits
+    for (let i = 0; i < stmts.length; i += 80) {
+      await this.db.batch(stmts.slice(i, i + 80));
+    }
+
+    return { scheduledPosts, autolists, memberships, invoices, planExpiries };
+  }
+
+  private async runScrubHistoricalTelemetryInternal(): Promise<{
+    scrubbedWebEvents: number;
+    scrubbedWorkspaces: number;
+    invalidatedTokens: number;
+  }> {
+    let scrubbedWebEvents = 0;
+    let scrubbedWorkspaces = 0;
+    const exposedTokens: Array<{ kind: 'verification' | 'reset' | 'invite'; token: string }> = [];
+
+    const eventsRes = await this.db
+      .prepare(
+        `SELECT id, path, referrer FROM web_events
+         WHERE path LIKE '%?%' OR path LIKE '%#%'
+            OR LOWER(path) LIKE '/new-password%'
+            OR LOWER(path) LIKE '/activate-%'
+            OR LOWER(path) LIKE '/verify-email%'
+            OR LOWER(path) LIKE '/oauth%'
+            OR LOWER(path) LIKE '/api/v2/auth%'
+            OR LOWER(path) LIKE '/api/v2/oauth%'
+            OR referrer LIKE '%?%' OR referrer LIKE '%#%'
+            OR LOWER(referrer) LIKE '%/new-password%'
+            OR LOWER(referrer) LIKE '%/activate-%'
+            OR LOWER(referrer) LIKE '%/verify-email%'`
+      )
+      .all<{ id: string; path: string; referrer: string | null }>();
+
+    const eventUpdates: ReturnType<D1DatabaseLike['prepare']>[] = [];
+    for (const row of eventsRes.results) {
+      exposedTokens.push(...extractExposedAuthTokensFromUrl(row.path));
+      exposedTokens.push(...extractExposedAuthTokensFromUrl(row.referrer));
+      const cleanPath = sanitizeTelemetryPath(row.path);
+      const cleanRef = sanitizeTelemetryReferrer(row.referrer);
+      if (cleanPath !== row.path || cleanRef !== row.referrer) {
+        eventUpdates.push(
+          this.db
+            .prepare('UPDATE web_events SET path = ?, referrer = ? WHERE id = ?')
+            .bind(cleanPath, cleanRef, row.id)
+        );
+        scrubbedWebEvents += 1;
+      }
+    }
+    for (let i = 0; i < eventUpdates.length; i += 80) {
+      await this.db.batch(eventUpdates.slice(i, i + 80));
+    }
+
+    const usersRes = await this.db
+      .prepare('SELECT user_id, workspace_json FROM users')
+      .all<{ user_id: number; workspace_json: string }>();
+
+    for (const row of usersRes.results) {
+      let ws: UserAccountRow['workspace'];
+      try {
+        ws = JSON.parse(String(row.workspace_json)) as UserAccountRow['workspace'];
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(ws.attributionEvents) || ws.attributionEvents.length === 0) continue;
+      let changed = false;
+      for (const ev of ws.attributionEvents) {
+        exposedTokens.push(...extractExposedAuthTokensFromUrl(ev.path));
+        exposedTokens.push(...extractExposedAuthTokensFromUrl(ev.referral));
+        const cleanPath = sanitizeTelemetryPath(ev.path);
+        const cleanRef = sanitizeTelemetryReferrer(ev.referral);
+        if (cleanPath !== ev.path || cleanRef !== ev.referral) {
+          ev.path = cleanPath;
+          ev.referral = cleanRef;
+          changed = true;
+        }
+      }
+      if (changed) {
+        await this.db
+          .prepare('UPDATE users SET workspace_json = ? WHERE user_id = ?')
+          .bind(JSON.stringify(ws), Number(row.user_id))
+          .run();
+        scrubbedWorkspaces += 1;
+      }
+    }
+
+    let invalidatedTokens = 0;
+    const seenTokens = new Set<string>();
+    for (const item of exposedTokens) {
+      const dedupKey = `${item.kind}:${item.token}`;
+      if (seenTokens.has(dedupKey)) continue;
+      seenTokens.add(dedupKey);
+      if (item.kind === 'verification') {
+        const hit = await this.db
+          .prepare('SELECT user_id FROM users WHERE verification_token = ?')
+          .bind(item.token)
+          .first<{ user_id: number }>();
+        if (hit) {
+          await this.db
+            .prepare('UPDATE users SET verification_token = NULL WHERE user_id = ?')
+            .bind(Number(hit.user_id))
+            .run();
+          invalidatedTokens += 1;
+        }
+      } else if (item.kind === 'reset') {
+        const tokenHash = await sha256Hex(item.token);
+        const hit = await this.db
+          .prepare('SELECT token_hash FROM password_resets WHERE token_hash = ? AND used = 0')
+          .bind(tokenHash)
+          .first<{ token_hash: string }>();
+        if (hit) {
+          await this.db
+            .prepare('UPDATE password_resets SET used = 1 WHERE token_hash = ?')
+            .bind(tokenHash)
+            .run();
+          invalidatedTokens += 1;
+        }
+      } else if (item.kind === 'invite') {
+        const hit = await this.db
+          .prepare("SELECT token FROM invitations WHERE token = ? AND status = 'PENDING'")
+          .bind(item.token)
+          .first<{ token: string }>();
+        if (hit) {
+          await this.db
+            .prepare("UPDATE invitations SET status = 'REVOKED' WHERE token = ? AND status = 'PENDING'")
+            .bind(item.token)
+            .run();
+          invalidatedTokens += 1;
+        }
+      }
+    }
+
+    return { scrubbedWebEvents, scrubbedWorkspaces, invalidatedTokens };
+  }
+
+  async backfillDerivedIndexes() {
     await this.db.batch(SCHEMA_STATEMENTS.map((sql) => this.db.prepare(sql)));
-    READY_DBS.add(this.db);
+    const result = await this.runBackfillDerivedIndexesInternal();
+    await this.db
+      .prepare('INSERT OR REPLACE INTO platform_meta (key, value_json) VALUES (?, ?)')
+      .bind(BACKFILL_META_KEY, JSON.stringify({ completedAt: new Date().toISOString() }))
+      .run();
+    return result;
+  }
+
+  async scrubHistoricalTelemetry() {
+    await this.ensureReady();
+    return this.runScrubHistoricalTelemetryInternal();
   }
 
   async countUsers(): Promise<number> {
@@ -838,34 +1216,57 @@ export class D1PlatformRepository implements PlatformRepository {
     await this.db.prepare('UPDATE password_resets SET used = 1 WHERE token_hash = ?').bind(tokenHash).run();
   }
 
-  async createInvitation(inv: InvitationRow): Promise<void> {
+  async createInvitation(inv: InvitationRow, memberId?: string): Promise<void> {
     await this.ensureReady();
-    await this.db
-      .prepare(
-        `INSERT OR REPLACE INTO invitations (token, owner_user_id, email, name, role, kind, assigned_brands_json, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .bind(
-        inv.token,
-        inv.ownerUserId,
-        inv.email.toLowerCase(),
-        inv.name,
-        inv.role,
-        inv.kind,
-        JSON.stringify(inv.assignedBrands),
-        inv.status,
-        inv.createdAt
-      )
-      .run();
+    const stmts: ReturnType<D1DatabaseLike['prepare']>[] = [
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO invitations (token, owner_user_id, email, name, role, kind, assigned_brands_json, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          inv.token,
+          inv.ownerUserId,
+          inv.email.toLowerCase(),
+          inv.name,
+          inv.role,
+          inv.kind,
+          JSON.stringify(inv.assignedBrands),
+          inv.status,
+          inv.createdAt
+        )
+    ];
+    const resolvedMemberId = memberId ?? inv.memberId;
+    if (resolvedMemberId) {
+      stmts.push(
+        this.db
+          .prepare(
+            `INSERT OR REPLACE INTO invitation_links (member_id, owner_user_id, token)
+             VALUES (?, ?, ?)`
+          )
+          .bind(resolvedMemberId, inv.ownerUserId, inv.token)
+      );
+    }
+    await this.db.batch(stmts);
   }
 
   async getInvitation(token: string): Promise<InvitationRow | null> {
     await this.ensureReady();
     const row = await this.db
-      .prepare('SELECT * FROM invitations WHERE token = ?')
+      .prepare(
+        `SELECT i.*, l.member_id
+         FROM invitations i
+         LEFT JOIN invitation_links l ON l.token = i.token
+         WHERE i.token = ?`
+      )
       .bind(token)
       .first<Record<string, unknown>>();
     if (!row) return null;
+    const rawStatus = String(row.status);
+    const status: InvitationRow['status'] =
+      rawStatus === 'ACCEPTED' || rawStatus === 'ACCEPTING' || rawStatus === 'REVOKED'
+        ? rawStatus
+        : 'PENDING';
     return {
       token: String(row.token),
       ownerUserId: Number(row.owner_user_id),
@@ -874,14 +1275,87 @@ export class D1PlatformRepository implements PlatformRepository {
       role: String(row.role) as InvitationRow['role'],
       kind: String(row.kind) as InvitationRow['kind'],
       assignedBrands: JSON.parse(String(row.assigned_brands_json || '[]')),
-      status: String(row.status) === 'ACCEPTED' ? 'ACCEPTED' : 'PENDING',
-      createdAt: String(row.created_at)
+      status,
+      createdAt: String(row.created_at),
+      memberId: row.member_id ? String(row.member_id) : null
     };
+  }
+
+  async claimInvitationAcceptance(
+    token: string,
+    maxAgeMs = DEFAULT_INVITATION_MAX_AGE_MS
+  ): Promise<'claimed' | 'not_found' | 'already_accepted' | 'revoked' | 'expired' | 'in_progress'> {
+    await this.ensureReady();
+    const cutoffIso = new Date(Date.now() - maxAgeMs).toISOString();
+    const claimedRow = await this.db
+      .prepare(
+        `UPDATE invitations
+         SET status = 'ACCEPTING'
+         WHERE token = ? AND status = 'PENDING' AND created_at > ?
+         RETURNING token`
+      )
+      .bind(token, cutoffIso)
+      .first<{ token: string }>();
+    if (claimedRow?.token) return 'claimed';
+
+    const existing = await this.db
+      .prepare('SELECT status, created_at FROM invitations WHERE token = ?')
+      .bind(token)
+      .first<{ status: string; created_at: string }>();
+    if (!existing) return 'not_found';
+    if (existing.status === 'ACCEPTED') return 'already_accepted';
+    if (existing.status === 'REVOKED') return 'revoked';
+    if (existing.status === 'ACCEPTING') return 'in_progress';
+    if (existing.created_at <= cutoffIso) return 'expired';
+    return 'in_progress';
+  }
+
+  async releaseInvitationClaim(token: string): Promise<void> {
+    await this.ensureReady();
+    await this.db
+      .prepare("UPDATE invitations SET status = 'PENDING' WHERE token = ? AND status = 'ACCEPTING'")
+      .bind(token)
+      .run();
   }
 
   async markInvitationAccepted(token: string): Promise<void> {
     await this.ensureReady();
-    await this.db.prepare("UPDATE invitations SET status = 'ACCEPTED' WHERE token = ?").bind(token).run();
+    await this.db
+      .prepare("UPDATE invitations SET status = 'ACCEPTED' WHERE token = ? AND status IN ('PENDING', 'ACCEPTING')")
+      .bind(token)
+      .run();
+  }
+
+  async revokeInvitation(token: string): Promise<void> {
+    await this.ensureReady();
+    await this.db
+      .prepare("UPDATE invitations SET status = 'REVOKED' WHERE token = ? AND status IN ('PENDING', 'ACCEPTING')")
+      .bind(token)
+      .run();
+  }
+
+  async revokeInvitationsForMember(
+    ownerUserId: number,
+    memberId: string,
+    email: string
+  ): Promise<number> {
+    await this.ensureReady();
+    const normalizedEmail = email.trim().toLowerCase();
+    const res = await this.db
+      .prepare(
+        `UPDATE invitations
+         SET status = 'REVOKED'
+         WHERE owner_user_id = ?
+           AND status IN ('PENDING', 'ACCEPTING')
+           AND (
+             LOWER(email) = ?
+             OR token IN (SELECT token FROM invitation_links WHERE member_id = ? AND owner_user_id = ?)
+           )
+         RETURNING token`
+      )
+      .bind(ownerUserId, normalizedEmail, memberId, ownerUserId)
+      .all<{ token: string }>();
+    return res.results.length;
   }
 
   async getBrandOwner(blogId: number): Promise<BrandIndexRow | null> {
@@ -1407,6 +1881,46 @@ export class D1PlatformRepository implements PlatformRepository {
     return String(checkRes?.results?.[0]?.claim_token || '') === claimToken ? claimToken : null;
   }
 
+  async claimManualPostPublish(params: {
+    postId: string;
+    userId: number;
+    blogId: number;
+    scheduledAt: string;
+    staleSeconds?: number;
+  }): Promise<string | null> {
+    await this.ensureReady();
+    const staleSeconds = params.staleSeconds ?? 120;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const staleIso = new Date(nowMs - staleSeconds * 1000).toISOString();
+    const claimToken = randomToken('pub', 10);
+
+    const results = await this.db.batch([
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO scheduled_posts (
+             post_id, user_id, blog_id, scheduled_at, status, claimed_at, claim_token, updated_at
+           ) VALUES (?, ?, ?, ?, 'FAILED', NULL, NULL, ?)`
+        )
+        .bind(params.postId, params.userId, params.blogId, params.scheduledAt, nowIso),
+      this.db
+        .prepare(
+          `UPDATE scheduled_posts
+           SET status = 'PUBLISHING', claimed_at = ?, claim_token = ?, updated_at = ?
+           WHERE post_id = ?
+             AND status != 'PUBLISHED'
+             AND (status != 'PUBLISHING' OR claimed_at <= ?)`
+        )
+        .bind(nowIso, claimToken, nowIso, params.postId, staleIso),
+      this.db
+        .prepare('SELECT claim_token FROM scheduled_posts WHERE post_id = ?')
+        .bind(params.postId)
+    ]);
+
+    const checkRes = results[2] as { results?: Array<{ claim_token?: string }> } | undefined;
+    return String(checkRes?.results?.[0]?.claim_token || '') === claimToken ? claimToken : null;
+  }
+
   async finalizeScheduledPost(
     postId: string,
     claimToken: string,
@@ -1476,19 +1990,63 @@ export class D1PlatformRepository implements PlatformRepository {
     return res.results.map((r) => Number(r.user_id));
   }
 
-  async claimWebhookEvent(eventKey: string, network: NetworkKey, blogId: number): Promise<boolean> {
+  async claimWebhookEvent(
+    eventKey: string,
+    network: NetworkKey,
+    blogId: number,
+    staleSeconds = 60
+  ): Promise<boolean> {
+    await this.ensureReady();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const staleIso = new Date(nowMs - staleSeconds * 1000).toISOString();
+
+    const results = await this.db.batch([
+      this.db
+        .prepare(
+          `DELETE FROM processed_webhook_events
+           WHERE event_key = ?
+             AND received_at <= ?
+             AND NOT EXISTS (SELECT 1 FROM webhook_event_completions WHERE event_key = ?)`
+        )
+        .bind(eventKey, staleIso, eventKey),
+      this.db
+        .prepare(
+          `INSERT INTO processed_webhook_events (event_key, network, blog_id, received_at)
+           SELECT ?, ?, ?, ?
+           WHERE NOT EXISTS (SELECT 1 FROM webhook_event_completions WHERE event_key = ?)
+           ON CONFLICT(event_key) DO NOTHING
+           RETURNING event_key`
+        )
+        .bind(eventKey, network, blogId, nowIso, eventKey)
+    ]);
+
+    const insertRes = results[1] as { results?: Array<{ event_key?: string }> } | undefined;
+    return Boolean(insertRes?.results?.[0]?.event_key);
+  }
+
+  async completeWebhookEvent(eventKey: string): Promise<void> {
     await this.ensureReady();
     const nowIso = new Date().toISOString();
-    const row = await this.db
+    await this.db
       .prepare(
-        `INSERT INTO processed_webhook_events (event_key, network, blog_id, received_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(event_key) DO NOTHING
-         RETURNING event_key`
+        `INSERT OR IGNORE INTO webhook_event_completions (event_key, completed_at)
+         VALUES (?, ?)`
       )
-      .bind(eventKey, network, blogId, nowIso)
-      .first<{ event_key: string }>();
-    return Boolean(row?.event_key);
+      .bind(eventKey, nowIso)
+      .run();
+  }
+
+  async releaseWebhookEvent(eventKey: string): Promise<void> {
+    await this.ensureReady();
+    await this.db
+      .prepare(
+        `DELETE FROM processed_webhook_events
+         WHERE event_key = ?
+           AND NOT EXISTS (SELECT 1 FROM webhook_event_completions WHERE event_key = ?)`
+      )
+      .bind(eventKey, eventKey)
+      .run();
   }
 
   async grantBrandMemberships(rows: BrandMembershipRow[]): Promise<void> {
@@ -1760,17 +2318,72 @@ export class D1PlatformRepository implements PlatformRepository {
     return Number(row?.cnt ?? 0);
   }
 
+  async recordInvoice(invoice: InvoiceItem): Promise<void> {
+    await this.ensureReady();
+    const nowIso = new Date().toISOString();
+    const orderId =
+      invoice.orderId ?? (invoice.id.startsWith('INV-') ? invoice.id.slice(4) : null);
+    await this.db
+      .prepare(
+        `INSERT INTO invoices (
+           id, order_id, user_id, date, customer_email, plan, amount_usd, status, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT DO NOTHING`
+      )
+      .bind(
+        invoice.id,
+        orderId,
+        invoice.userId ?? null,
+        invoice.date || nowIso.slice(0, 10),
+        invoice.customerEmail,
+        invoice.plan,
+        invoice.amountUsd,
+        invoice.status === 'REFUNDED' ? 'REFUNDED' : 'PAID',
+        invoice.createdAt || nowIso
+      )
+      .run();
+  }
+
+  async listInvoices(limit = 200): Promise<InvoiceItem[]> {
+    await this.ensureReady();
+    const safeLimit = Math.max(1, Math.min(500, limit));
+    const res = await this.db
+      .prepare(
+        `SELECT id, order_id, user_id, date, customer_email, plan, amount_usd, status, created_at
+         FROM invoices
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?`
+      )
+      .bind(safeLimit)
+      .all<Record<string, unknown>>();
+    return res.results.map((r) => ({
+      id: String(r.id),
+      orderId: r.order_id ? String(r.order_id) : null,
+      userId: r.user_id !== null && r.user_id !== undefined ? Number(r.user_id) : null,
+      date: String(r.date),
+      customerEmail: String(r.customer_email),
+      plan: String(r.plan),
+      amountUsd: Number(r.amount_usd),
+      status: String(r.status) === 'REFUNDED' ? 'REFUNDED' : 'PAID',
+      createdAt: String(r.created_at)
+    }));
+  }
+
   async getGlobalMeta(): Promise<PlatformGlobalMeta> {
     await this.ensureReady();
     const today = new Date().toISOString().slice(0, 10);
-    const [row, counterRow] = await Promise.all([
+    const [row, counterRow, invoiceRows, couponCountsRes] = await Promise.all([
       this.db
         .prepare("SELECT value_json FROM platform_meta WHERE key = 'global'")
         .first<{ value_json: string }>(),
       this.db
         .prepare('SELECT count FROM daily_api_counters WHERE day = ?')
         .bind(today)
-        .first<{ count: number }>()
+        .first<{ count: number }>(),
+      this.listInvoices(200),
+      this.db
+        .prepare('SELECT coupon_code, COUNT(*) AS cnt FROM coupon_redemptions GROUP BY coupon_code')
+        .all<{ coupon_code: string; cnt: number }>()
     ]);
     let meta: PlatformGlobalMeta;
     if (!row?.value_json) {
@@ -1787,6 +2400,25 @@ export class D1PlatformRepository implements PlatformRepository {
         }
       }
     }
+    const couponMap = new Map<string, number>();
+    for (const c of couponCountsRes.results) {
+      couponMap.set(String(c.coupon_code).toUpperCase(), Number(c.cnt));
+    }
+    for (const cpn of meta.coupons) {
+      const liveCount = couponMap.get(cpn.code.toUpperCase());
+      if (typeof liveCount === 'number' && liveCount > cpn.redemptions) {
+        cpn.redemptions = liveCount;
+      }
+    }
+    const mergedInvoices = [...invoiceRows];
+    const seenIds = new Set(mergedInvoices.map((i) => i.id));
+    for (const legacyInv of meta.invoices ?? []) {
+      if (!legacyInv?.id || seenIds.has(legacyInv.id)) continue;
+      seenIds.add(legacyInv.id);
+      mergedInvoices.push(legacyInv);
+    }
+    meta.invoices = mergedInvoices;
+
     const prevDate = meta.apiCallsDate;
     meta.apiCallsDate = today;
     meta.apiCallsToday =
@@ -1801,6 +2433,14 @@ export class D1PlatformRepository implements PlatformRepository {
   async saveGlobalMeta(meta: PlatformGlobalMeta): Promise<void> {
     await this.ensureReady();
     const toStore: PlatformGlobalMeta = JSON.parse(JSON.stringify(meta));
+    if (Array.isArray(toStore.invoices) && toStore.invoices.length > 0) {
+      for (const inv of toStore.invoices) {
+        if (inv?.id) {
+          await this.recordInvoice(inv);
+        }
+      }
+    }
+    toStore.invoices = [];
     if (toStore.oauthAppConfig) {
       for (const provider of Object.keys(toStore.oauthAppConfig) as OAuthAppProviderKey[]) {
         const pair = toStore.oauthAppConfig[provider];
@@ -1895,6 +2535,9 @@ export class D1PlatformRepository implements PlatformRepository {
       this.db.prepare('DELETE FROM rate_limits WHERE reset_at <= ?').bind(nowMs),
       this.db
         .prepare('DELETE FROM processed_webhook_events WHERE received_at <= ?')
+        .bind(thirtyDaysAgoIso),
+      this.db
+        .prepare('DELETE FROM webhook_event_completions WHERE completed_at <= ?')
         .bind(thirtyDaysAgoIso),
       this.db
         .prepare(
