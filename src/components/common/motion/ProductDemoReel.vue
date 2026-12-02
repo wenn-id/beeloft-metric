@@ -1007,11 +1007,11 @@ onBeforeUnmount(() => {
 .bm-cinema {
   position: relative;
   width: 100%;
-  border-radius: 28px;
+  border-radius: 32px;
   overflow: hidden;
   background: #030407;
   border: 1px solid rgba(255, 255, 255, 0.08);
-  box-shadow: 0 32px 84px -24px rgba(11, 12, 16, 0.42);
+  box-shadow: 0 36px 96px -24px rgba(11, 12, 16, 0.44);
 }
 
 .bm-cinema--modal {
@@ -1024,11 +1024,16 @@ onBeforeUnmount(() => {
   position: relative;
   width: 100%;
   aspect-ratio: 16 / 9;
-  min-height: 440px;
-  max-height: 760px;
+  min-height: clamp(520px, 84svh, 920px);
+  max-height: 92svh;
   background: #030407;
   overflow: hidden;
   user-select: none;
+}
+
+.bm-cinema--modal .bm-cinema__viewport {
+  min-height: 440px;
+  max-height: 82svh;
 }
 
 .bm-cinema__canvas {
@@ -1083,10 +1088,10 @@ onBeforeUnmount(() => {
 .bm-demo-win-shell {
   position: absolute;
   left: 50%;
-  top: 47%;
+  top: 49%;
   z-index: 3;
-  width: min(78%, 940px);
-  height: 76%;
+  width: min(82%, 1180px);
+  height: 78%;
   pointer-events: none;
   will-change: transform, opacity;
 }

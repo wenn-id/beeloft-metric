@@ -4,18 +4,11 @@
     <BrandHeaderPublic :show-announcement="true" />
 
     <main id="landing-main" tabindex="-1">
-      <!-- Continuous Opening Canvas: Sticky Orbital Bar-Pulse behind Hero + Rising Video Stage -->
-      <div ref="openingBand" class="bm-ag-opening-band">
-        <HeroSignalField
-          :dark="store.theme === 'dark'"
-          :scroll-progress="heroScroll"
-          variant="hero"
-          :sticky-backdrop="true"
-        />
+      <!-- 1. Centered Weightless Hero (Typewriter Entrance -> Lockup & Pill CTAs Bloom) -->
+      <section ref="heroSection" class="bm-ag-hero" aria-labelledby="landing-title">
+        <HeroSignalField :dark="store.theme === 'dark'" :scroll-progress="heroScroll" variant="hero" />
 
-        <!-- 1. Centered Weightless Hero (Typewriter Entrance -> Lockup & Pill CTAs Bloom) -->
-        <section ref="heroSection" class="bm-ag-hero" aria-labelledby="landing-title">
-          <div class="bm-ag-hero__content" :style="heroLiftStyle">
+        <div class="bm-ag-hero__content" :style="heroLiftStyle">
           <div class="bm-ag-hero__lockup" :class="{ 'bm-is-visible': heroTyped }">
             <svg width="26" height="26" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <defs>
@@ -241,7 +234,6 @@
           </div>
         </div>
       </section>
-      </div>
 
       <!-- 3. Undulating Floating Icon Wave + Scroll-Triggered Typewriter Statement -->
       <section class="bm-ag-wave-section" aria-labelledby="platform-statement">
@@ -500,7 +492,6 @@ import type { AttributionEvent, DailyMetricPoint } from '@/types/api';
 
 const store = useAppStore();
 const landing = ref<HTMLElement | null>(null);
-const openingBand = ref<HTMLElement | null>(null);
 const heroSection = ref<HTMLElement | null>(null);
 const showcaseSection = ref<HTMLElement | null>(null);
 
@@ -518,8 +509,8 @@ const heroLiftStyle = computed(() => {
   if (reducedMotion) return {};
   const p = heroScroll.value;
   return {
-    transform: `translate3d(0, ${Math.round(-p * 22)}px, 0)`,
-    opacity: String(Math.max(0.45, 1 - Math.max(0, p - 0.35) * 0.85))
+    transform: `translate3d(0, ${Math.round(-p * 32)}px, 0) scale(${(1 - p * 0.025).toFixed(4)})`,
+    opacity: String(Math.max(0.28, 1 - p * 0.85))
   };
 });
 
@@ -528,7 +519,7 @@ const stageStyle = computed(() => {
   const r = stageReveal.value;
   const eased = 1 - Math.pow(1 - r, 2.2);
   const compactViewport = typeof window !== 'undefined' && window.innerWidth < 768;
-  const minScale = compactViewport ? 0.92 : 0.74;
+  const minScale = compactViewport ? 0.92 : 0.72;
   const scale = minScale + eased * (1 - minScale);
   const y = Math.round((1 - eased) * 26);
   return {
@@ -685,7 +676,7 @@ function updateScrollDynamics(): void {
   if (heroSection.value) {
     const rect = heroSection.value.getBoundingClientRect();
     const h = Math.max(1, rect.height);
-    heroScroll.value = Math.min(1, Math.max(0, -rect.top / (h * 1.38)));
+    heroScroll.value = Math.min(1, Math.max(0, -rect.top / (h * 0.85)));
   }
   if (showcaseSection.value) {
     const rect = showcaseSection.value.getBoundingClientRect();
@@ -743,22 +734,15 @@ onBeforeUnmount(() => {
   padding-inline: clamp(18px, 3vw, 40px);
 }
 
-/* Continuous Opening Band: Sticky Orbital Canvas spans Hero + Cinema Stage entry */
-.bm-ag-opening-band {
-  position: relative;
-  background: var(--bm-bg);
-}
-
 /* 1. Centered Antigravity Hero */
 .bm-ag-hero {
   position: relative;
-  z-index: 1;
   min-height: calc(100svh - 104px);
   display: grid;
   place-items: center;
   padding: clamp(56px, 8vw, 110px) clamp(18px, 4vw, 40px) clamp(76px, 10vw, 118px);
-  background: transparent;
-  pointer-events: none;
+  background: var(--bm-bg);
+  overflow: clip;
 }
 
 .bm-ag-hero__content {
@@ -769,7 +753,6 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   align-items: center;
-  pointer-events: auto;
   will-change: transform, opacity;
 }
 
@@ -875,9 +858,9 @@ onBeforeUnmount(() => {
   position: relative;
   z-index: 2;
   width: 100%;
-  max-width: min(1460px, 96vw);
+  max-width: min(1840px, 96vw);
   margin-inline: auto;
-  padding: 12px clamp(12px, 1.8vw, 24px) clamp(56px, 6.5vw, 96px);
+  padding: 8px clamp(10px, 1.5vw, 24px) clamp(64px, 7vw, 108px);
   scroll-margin-top: 24px;
 }
 
