@@ -82,6 +82,12 @@ export interface Brand {
   aiConfig: BrandAiConfig;
   integrations: BrandIntegrations;
   connections: Record<NetworkKey, BrandConnection>;
+  metaAdsSyncCursor?: {
+    nextUrl?: string;
+    after?: string;
+    syncedSoFar?: number;
+    updatedAt?: string;
+  } | null;
 }
 
 export interface UserProfile {
@@ -256,6 +262,7 @@ export interface PostDeliveryResult {
   detail: string;
   attemptedAt: string;
   providerPostId?: string;
+  contentRevision?: string;
   acceptedParts?: string[];
   acceptedAttachmentIds?: string[];
   unsupportedParts?: string[];
@@ -333,6 +340,9 @@ export interface ReviewTask {
   postId: string;
   postText: string;
   network: NetworkKey;
+  networks?: NetworkKey[];
+  firstComment?: string;
+  media?: Array<{ id?: string; url: string; type: 'IMAGE' | 'VIDEO' }>;
   scheduledAt: string;
   requesterEmail: string;
   assigneeEmail: string;
@@ -340,6 +350,7 @@ export interface ReviewTask {
   status: 'PENDING' | 'APPROVED' | 'REJECTED';
   reviewerNote: string;
   createdAt: string;
+  submissionId?: string;
   contentRevision?: string;
   standalone?: boolean;
   stale?: boolean;
@@ -411,6 +422,10 @@ export interface AdCampaign {
   providerManageUrl?: string;
   currency?: string;
   currencyOffset?: number;
+  activeStatusOps?: string[];
+  statusOverlapDetected?: boolean;
+  activeBudgetOps?: string[];
+  budgetOverlapDetected?: boolean;
 }
 
 export interface AdGroup {
@@ -1001,7 +1016,8 @@ export interface PlatformRepository {
   finalizeScheduledPost(
     postId: string,
     claimToken: string,
-    finalStatus: 'PUBLISHED' | 'FAILED'
+    finalStatus: 'PUBLISHED' | 'FAILED' | 'SCHEDULED',
+    rescheduleAtIso?: string
   ): Promise<void>;
   listDueAutoLists(
     nowIso: string,
@@ -1119,6 +1135,8 @@ export interface PlatformRepository {
   saveGlobalMeta(meta: PlatformGlobalMeta): Promise<void>;
   incrementApiCallCounter(): Promise<number>;
   checkRateLimit(bucketKey: string, maxHits: number, windowSeconds: number): Promise<RateLimitResult>;
+  getRetentionPruneState(): Promise<{ lastPruneAt: string | null; deferredTicks: number }>;
+  recordRetentionPruneDeferred(): Promise<void>;
   pruneExpiredRecords(webEventRetentionDays?: number): Promise<PruneSummary>;
 }
 

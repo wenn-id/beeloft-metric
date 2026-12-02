@@ -2,6 +2,7 @@ import { fetchWithTimeout } from '../security/authGuard.js';
 import { hmacSha256Hex, randomToken, sha256Hex, timingSafeEqualStr } from '../security/crypto.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { isFeatureEnabledForAccount } from './featureFlags.js';
+import { computePlannerContentRevision } from './plannerRevision.js';
 import {
   ensureFreshOAuthCredential,
   metaGraphUrl,
@@ -161,24 +162,43 @@ export async function publishPostToConnectedNetworks(params: {
   const results: string[] = [];
   let anyFailure = params.post.networks.length === 0;
   const nowIso = new Date().toISOString();
+  const currentContentRevision = await computePlannerContentRevision({
+    text: params.post.text,
+    firstComment: params.post.firstComment,
+    media: params.post.media
+  });
 
-  // Seed durable receipt map with ALL prior receipts BEFORE iterating so early checkpoints
-  // can NEVER erase an already-confirmed PUBLISHED receipt for a later destination.
+  // Seed durable receipt map ONLY with prior receipts that match this exact outbound content revision
+  // so editing a partially published post can NEVER inherit a PUBLISHED receipt for copy never sent.
   const receiptMap = new Map<NetworkKey, PostDeliveryResult>();
   const priorPublished = new Map<NetworkKey, PostDeliveryResult>();
   for (const prev of params.post.deliveryResults ?? []) {
-    receiptMap.set(prev.network, { ...prev });
+    const sameContent =
+      !prev.contentRevision || prev.contentRevision === currentContentRevision;
+    if (!sameContent) continue;
+    receiptMap.set(prev.network, { ...prev, contentRevision: prev.contentRevision ?? currentContentRevision });
     if (prev.status === 'PUBLISHED') {
-      priorPublished.set(prev.network, { ...prev });
+      priorPublished.set(prev.network, {
+        ...prev,
+        contentRevision: prev.contentRevision ?? currentContentRevision
+      });
     }
   }
 
   const recordReceipt = (item: PostDeliveryResult) => {
-    const existing = receiptMap.get(item.network);
-    if (existing?.status === 'PUBLISHED' && item.status !== 'PUBLISHED') {
+    const stamped: PostDeliveryResult = {
+      ...item,
+      contentRevision: item.contentRevision ?? currentContentRevision
+    };
+    const existing = receiptMap.get(stamped.network);
+    if (
+      existing?.status === 'PUBLISHED' &&
+      existing.contentRevision === stamped.contentRevision &&
+      stamped.status !== 'PUBLISHED'
+    ) {
       return;
     }
-    receiptMap.set(item.network, { ...item });
+    receiptMap.set(stamped.network, stamped);
   };
 
   const snapshotReceipts = (): PostDeliveryResult[] => {
@@ -203,7 +223,8 @@ export async function publishPostToConnectedNetworks(params: {
     }
   };
 
-  for (const net of params.post.networks) {
+  for (let netIdx = 0; netIdx < params.post.networks.length; netIdx += 1) {
+    const net = params.post.networks[netIdx];
     const existingReceipt = priorPublished.get(net);
     if (existingReceipt) {
       recordReceipt(existingReceipt);
@@ -223,7 +244,6 @@ export async function publishPostToConnectedNetworks(params: {
         unsupportedParts: capCheck.unsupportedParts.length > 0 ? capCheck.unsupportedParts : undefined
       });
       results.push(`${net}: ${capCheck.status.toLowerCase()} (${capCheck.detail})`);
-      await emitProgress();
       continue;
     }
 
@@ -243,7 +263,6 @@ export async function publishPostToConnectedNetworks(params: {
         acceptedParts: []
       });
       results.push(`${net}: failed (${detail})`);
-      await emitProgress();
       continue;
     }
 
@@ -638,7 +657,12 @@ export async function publishPostToConnectedNetworks(params: {
       results.push(`${net}: ${detail}`);
     }
 
-    await emitProgress();
+    // Checkpoint after any intermediate external provider attempt so a mid-flight Worker crash
+    // before the final destination never loses earlier confirmed receipts, while skipping redundant
+    // checkpoints on single-destination posts or pre-HTTP missing-credential/capability rejections.
+    if (netIdx < params.post.networks.length - 1) {
+      await emitProgress();
+    }
   }
 
   const deliveryResults = snapshotReceipts();

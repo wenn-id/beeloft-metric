@@ -39,13 +39,33 @@
         <article v-for="t in tasks" :key="t.id" class="bm-card bm-task-card">
           <div class="bm-task-card__top">
             <span class="bm-task-meta">
-              <NetworkBadge :network="t.network" />
+              <span class="bm-task-networks">
+                <NetworkBadge
+                  v-for="net in (t.networks && t.networks.length ? t.networks : [t.network])"
+                  :key="net"
+                  :network="net"
+                />
+              </span>
               <time class="tabular-nums">{{ t.scheduledAt.replace('T', ' ') }}</time>
             </span>
             <BmBadge :tone="statusTone(t.status)">{{ t.status }}</BmBadge>
           </div>
 
           <p class="bm-task-copy">{{ t.postText }}</p>
+          <p v-if="t.firstComment" class="bm-task-comment">
+            <strong>First comment:</strong> {{ t.firstComment }}
+          </p>
+          <div v-if="t.media && t.media.length > 0" class="bm-task-media">
+            <div v-for="(item, idx) in t.media" :key="item.id || `${t.id}-m-${idx}`" class="bm-task-media__item">
+              <img
+                v-if="item.type === 'IMAGE'"
+                :src="item.url"
+                :alt="`Attachment ${idx + 1} for task ${t.id}`"
+                class="bm-task-media__img"
+              />
+              <span v-else class="bm-task-media__video">VIDEO · {{ item.url }}</span>
+            </div>
+          </div>
           <p class="bm-task-sub">
             From: {{ t.requesterEmail }} | Reviewer: {{ t.assigneeEmail }}
           </p>
@@ -222,14 +242,53 @@ onMounted(loadTasks);
 
 .bm-task-meta {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
   font-size: 0.8125rem;
   font-weight: 700;
 }
 
+.bm-task-networks {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
 .bm-task-copy {
   font-weight: 500;
+  white-space: pre-wrap;
+}
+
+.bm-task-comment {
+  padding: 0.5rem 0.625rem;
+  border-radius: var(--bm-radius-sm);
+  background: var(--bm-subtle);
+  font-size: 0.8125rem;
+}
+
+.bm-task-media {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.bm-task-media__img {
+  width: 72px;
+  height: 72px;
+  object-fit: cover;
+  border-radius: var(--bm-radius-sm);
+  border: 1px solid var(--bm-control-border);
+}
+
+.bm-task-media__video {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.35rem 0.6rem;
+  border-radius: var(--bm-radius-sm);
+  background: var(--bm-subtle);
+  font-size: 0.75rem;
+  word-break: break-all;
 }
 
 .bm-task-sub {

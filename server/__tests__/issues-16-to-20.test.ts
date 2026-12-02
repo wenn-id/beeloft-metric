@@ -156,6 +156,20 @@ describe('Issues #16-#20 Hardening & Analytics Accuracy', () => {
       expect(Number(sixthInvite.headers['retry-after'])).toBeGreaterThan(0);
 
       // 3. External approval task email notifications: 5 allowed, 6th -> 429 (self-assigned unaffected)
+      const ownerForReviewers = (await repo.getUserById(owner.userId))!;
+      for (let i = 0; i <= 6; i += 1) {
+        ownerForReviewers.workspace.teamMembers.push({
+          id: `mem-rl-rev-${i}`,
+          name: `Reviewer ${i}`,
+          email: `reviewer-${i}@example.com`,
+          role: 'CLIENT_REVIEWER',
+          kind: 'client',
+          assignedBrands: [owner.primaryBlogId],
+          status: 'ACTIVE'
+        });
+      }
+      await repo.saveUser(ownerForReviewers);
+
       for (let i = 0; i < 5; i += 1) {
         const res = await app.inject({
           method: 'POST',

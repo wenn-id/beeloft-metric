@@ -480,7 +480,7 @@ describe('Audit 5 Should-Fix Findings (#93-#97 / Audit5 #11-#15)', () => {
     // 1. Multi-page sync imports all 25 campaigns
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
-      if (url.includes('act_page_1?fields=currency')) {
+      if (url.includes('act_page_1?fields=')) {
         return new Response(JSON.stringify({ currency: 'IDR' }), { status: 200 });
       }
       if (url.includes('act_page_1/insights')) {
@@ -527,7 +527,7 @@ describe('Audit 5 Should-Fix Findings (#93-#97 / Audit5 #11-#15)', () => {
     // 2. Campaign endpoint HTTP 500 surfaces partial sync failure instead of hiding it
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
-      if (url.includes('act_page_1?fields=currency')) {
+      if (url.includes('act_page_1?fields=')) {
         return new Response(JSON.stringify({ currency: 'IDR' }), { status: 200 });
       }
       if (url.includes('act_page_1/insights')) {

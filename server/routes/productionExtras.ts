@@ -44,7 +44,11 @@ import {
   resolveBrandAccess
 } from '../security/brandAccess.js';
 import { checkMonthlyPostQuota } from '../services/plannerQuota.js';
-import { computePlannerPostRevision, postToRevisionInput } from '../services/plannerRevision.js';
+import {
+  computePlannerContentRevision,
+  computePlannerPostRevision,
+  postToRevisionInput
+} from '../services/plannerRevision.js';
 import { zonedLocalToUtcIso } from '../services/timezone.js';
 import { computeRealtimeAnalytics } from '../services/trackerScript.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
@@ -59,6 +63,7 @@ import type {
   LibraryPostTemplate,
   NetworkKey,
   PlatformRepository,
+  PostDeliveryResult,
   ReviewTask,
   RouteRegistry,
   StudioBlock,
@@ -1146,7 +1151,47 @@ export function registerProductionExtraRoutes(
         const { deletedAt: _ignored, ...activePost } = restored;
 
         const brand = fresh.workspace.brands.find((b) => b.blogId === activePost.blogId && !b.deleted);
-        if (!brand) {
+        const currentContentRevision = await computePlannerContentRevision(activePost);
+        // Consult both embedded deliveryResults AND any immutable revision receipts recorded
+        // while this post was in trash (e.g., if trashed mid-flight during manual/cron publish).
+        const knownPublishedForRevision = new Map<NetworkKey, PostDeliveryResult>();
+        for (const r of activePost.deliveryResults ?? []) {
+          if (r.status === 'PUBLISHED' && (!r.contentRevision || r.contentRevision === currentContentRevision)) {
+            knownPublishedForRevision.set(r.network, { ...r, contentRevision: currentContentRevision });
+          }
+        }
+        for (const revRec of fresh.workspace.plannerPosts) {
+          if (!revRec.id.startsWith(`${activePost.id}-rev-`)) continue;
+          for (const r of revRec.deliveryResults ?? []) {
+            if (r.status === 'PUBLISHED' && (!r.contentRevision || r.contentRevision === currentContentRevision)) {
+              knownPublishedForRevision.set(r.network, { ...r, contentRevision: currentContentRevision });
+            }
+          }
+        }
+        const allDestinationsAlreadyPublished =
+          activePost.networks.length > 0 &&
+          activePost.networks.every((net) => knownPublishedForRevision.has(net));
+        const someDestinationsAlreadyPublished = knownPublishedForRevision.size > 0;
+
+        if (allDestinationsAlreadyPublished || activePost.status === 'PUBLISHED') {
+          activePost.status = 'PUBLISHED';
+          if (knownPublishedForRevision.size > 0) {
+            const merged = new Map<NetworkKey, PostDeliveryResult>();
+            for (const r of activePost.deliveryResults ?? []) merged.set(r.network, r);
+            for (const [net, r] of knownPublishedForRevision.entries()) merged.set(net, r);
+            activePost.deliveryResults = Array.from(merged.values());
+          }
+          activePost.notes =
+            activePost.notes || 'Restored as PUBLISHED because accepted delivery receipts already exist for this revision.';
+        } else if (someDestinationsAlreadyPublished) {
+          activePost.status = 'DRAFT';
+          const merged = new Map<NetworkKey, PostDeliveryResult>();
+          for (const r of activePost.deliveryResults ?? []) merged.set(r.network, r);
+          for (const [net, r] of knownPublishedForRevision.entries()) merged.set(net, r);
+          activePost.deliveryResults = Array.from(merged.values());
+          activePost.notes =
+            'Restored as DRAFT because some destinations already have accepted delivery receipts.';
+        } else if (!brand) {
           activePost.status = 'DRAFT';
           activePost.heldByBrandDelete = true;
           activePost.notes = 'Restored as DRAFT while brand is deleted.';
@@ -1522,6 +1567,7 @@ export function registerProductionExtraRoutes(
     const body = (req.body ?? {}) as Partial<ReviewTask> & {
       assigneeSource?: 'roster' | 'external';
       allowExternalAssignee?: boolean;
+      submissionId?: string;
     };
     if (!body.postText?.trim()) {
       reply.code(400);
@@ -1533,6 +1579,22 @@ export function registerProductionExtraRoutes(
       return { error: access.error };
     }
 
+    const submissionId =
+      typeof body.submissionId === 'string' && body.submissionId.trim()
+        ? body.submissionId.trim().slice(0, 80)
+        : undefined;
+
+    // Fast-path idempotent check: if the browser retried after a lost 503 ack on a committed task,
+    // return the existing task immediately without duplicating tasks or email notifications!
+    if (submissionId) {
+      const existingPre = access.owner.workspace.reviewTasks.find(
+        (t) => t.submissionId === submissionId && t.blogId === access.brand.blogId
+      );
+      if (existingPre) {
+        return { data: existingPre, deduplicated: true, emailDelivered: false };
+      }
+    }
+
     const eligibleReviewers = listEligibleBrandReviewers(access.owner, access.brand.blogId, user.email);
     const eligibleSet = new Set(eligibleReviewers.map((r) => r.email.trim().toLowerCase()));
     const preferredNonSelf = eligibleReviewers.find(
@@ -1542,30 +1604,13 @@ export function registerProductionExtraRoutes(
     if (suppliedEmail) {
       const suppliedLower = suppliedEmail.toLowerCase();
       const inActiveBrandRoster = eligibleSet.has(suppliedLower);
-      if (body.assigneeSource === 'roster' && !inActiveBrandRoster) {
+      if (!inActiveBrandRoster) {
         reply.code(400);
         return {
           error:
-            'Selected reviewer is not on the active brand roster. Choose a reviewer for this brand or enter an explicit external email.',
+            'Reviewer must be an active member of this brand so they can open and approve the task. Invite them as a CLIENT_REVIEWER in Team & Organization first.',
           code: 'INVALID_BRAND_REVIEWER'
         };
-      }
-      if (!inActiveBrandRoster && !body.allowExternalAssignee) {
-        // Prevent silent cross-brand reviewer leaks when a collaborator belongs only to a DIFFERENT brand
-        const belongsToOtherBrand = (access.owner.workspace.teamMembers ?? []).some(
-          (m) =>
-            m.email.trim().toLowerCase() === suppliedLower &&
-            m.role !== 'OWNER' &&
-            !(Array.isArray(m.assignedBrands) && m.assignedBrands.includes(access.brand.blogId))
-        );
-        if (belongsToOtherBrand) {
-          reply.code(400);
-          return {
-            error:
-              'That reviewer belongs to another brand in this workspace. Select a reviewer for the active brand or explicitly confirm an external email.',
-            code: 'INVALID_BRAND_REVIEWER'
-          };
-        }
       }
     }
 
@@ -1591,6 +1636,15 @@ export function registerProductionExtraRoutes(
       repo,
       access.owner.userId,
       async (fresh) => {
+        if (submissionId) {
+          const existingTask = fresh.workspace.reviewTasks.find(
+            (t) => t.submissionId === submissionId && t.blogId === access.brand.blogId
+          );
+          if (existingTask) {
+            return { save: false, value: { status: 200 as const, task: existingTask, deduplicated: true } };
+          }
+        }
+
         const linkedPost = requestedPostId
           ? fresh.workspace.plannerPosts.find(
               (p) => p.id === requestedPostId && p.blogId === access.brand.blogId
@@ -1608,15 +1662,31 @@ export function registerProductionExtraRoutes(
         }
 
         const snapshotText = linkedPost ? linkedPost.text : body.postText!.trim();
-        const snapshotNetwork = linkedPost?.networks?.[0] || body.network || 'instagram';
+        const snapshotNetworks: NetworkKey[] = linkedPost?.networks?.length
+          ? [...linkedPost.networks]
+          : Array.isArray(body.networks) && body.networks.length
+            ? [...body.networks]
+            : [body.network || 'instagram'];
+        const snapshotNetwork = snapshotNetworks[0] || body.network || 'instagram';
+        const snapshotFirstComment = linkedPost
+          ? linkedPost.firstComment || ''
+          : typeof body.firstComment === 'string'
+            ? body.firstComment
+            : '';
+        const snapshotMedia = linkedPost
+          ? linkedPost.media.map((m) => ({ ...m }))
+          : Array.isArray(body.media)
+            ? body.media.map((m) => ({ ...m }))
+            : [];
         const snapshotScheduledAt = linkedPost?.scheduledAt || body.scheduledAt || defaultScheduled;
         const contentRevision = linkedPost
           ? await computePlannerPostRevision(postToRevisionInput(linkedPost))
           : await computePlannerPostRevision({
               text: snapshotText,
+              firstComment: snapshotFirstComment,
               scheduledAt: snapshotScheduledAt,
-              networks: [snapshotNetwork],
-              media: []
+              networks: snapshotNetworks,
+              media: snapshotMedia
             });
 
         const task: ReviewTask = {
@@ -1626,6 +1696,9 @@ export function registerProductionExtraRoutes(
           standalone: isStandalone,
           postText: snapshotText,
           network: snapshotNetwork,
+          networks: snapshotNetworks,
+          firstComment: snapshotFirstComment,
+          media: snapshotMedia,
           scheduledAt: snapshotScheduledAt,
           requesterEmail: user.email,
           assigneeEmail,
@@ -1633,11 +1706,12 @@ export function registerProductionExtraRoutes(
           status: 'PENDING',
           reviewerNote: '',
           createdAt: new Date().toISOString(),
+          ...(submissionId ? { submissionId } : {}),
           contentRevision,
           stale: false
         };
         fresh.workspace.reviewTasks.unshift(task);
-        return { save: true, value: { status: 200 as const, task } };
+        return { save: true, value: { status: 200 as const, task, deduplicated: false } };
       },
       { initialUser: access.owner }
     );
@@ -1650,6 +1724,9 @@ export function registerProductionExtraRoutes(
       return { error: created.value.error, code: created.value.code };
     }
     const task = created.value.task;
+    if (created.value.deduplicated) {
+      return { data: task, deduplicated: true, emailDelivered: false };
+    }
 
     let emailDelivered = false;
     let emailDetail: string | undefined;
@@ -1744,12 +1821,24 @@ export function registerProductionExtraRoutes(
           }
           if (post) {
             const currentRevision = await computePlannerPostRevision(postToRevisionInput(post));
-            // For legacy tasks without contentRevision, require strict snapshot equivalence (fail closed if mismatched or unprovable)
+            // For legacy tasks without contentRevision, require EXACT full destination set and snapshot
+            // equivalence (fail closed if an extra destination was added or any field cannot be proved).
+            const uniquePostNetworks = Array.from(new Set(post.networks)).sort();
+            const expectedLegacyNetworks =
+              Array.isArray(task.networks) && task.networks.length > 0
+                ? Array.from(new Set(task.networks)).sort()
+                : task.network
+                  ? [task.network]
+                  : [];
+            const destinationsExactMatch =
+              expectedLegacyNetworks.length > 0 &&
+              uniquePostNetworks.length === expectedLegacyNetworks.length &&
+              uniquePostNetworks.every((net, idx) => net === expectedLegacyNetworks[idx]);
             const legacyMismatch =
               !task.contentRevision &&
               (task.postText.trim() !== post.text.trim() ||
                 (Boolean(task.scheduledAt) && task.scheduledAt !== post.scheduledAt) ||
-                (Boolean(task.network) && !post.networks.includes(task.network)) ||
+                !destinationsExactMatch ||
                 (post.media?.length ?? 0) > 0 ||
                 Boolean(post.firstComment?.trim()));
             if (
@@ -1826,6 +1915,32 @@ export function registerProductionExtraRoutes(
           task.decidedAt = nowIso;
           task.decidedBy = user.email;
         } else {
+          // Reopening an APPROVED task to PENDING MUST atomically revert an unpublished SCHEDULED post
+          // back to DRAFT and clear its approval so it cannot remain in scheduled_posts!
+          if (task.status === 'APPROVED') {
+            if (post && post.status === 'PUBLISHED') {
+              return {
+                save: false,
+                value: {
+                  status: 409 as const,
+                  code: 'POST_ALREADY_PUBLISHED',
+                  error: 'Cannot reopen a review task after the post has already been published.'
+                }
+              };
+            }
+            if (post && post.status === 'SCHEDULED') {
+              post.status = 'DRAFT';
+              delete post.approvedRevision;
+              post.notes = 'Returned to DRAFT because the approval task was reopened to PENDING.';
+            }
+            if (trashedPost && trashedPost.status === 'SCHEDULED') {
+              trashedPost.status = 'DRAFT';
+              delete trashedPost.approvedRevision;
+              trashedPost.notes = 'Returned to DRAFT because the approval task was reopened while in trash.';
+            }
+            delete task.decidedAt;
+            delete task.decidedBy;
+          }
           task.status = 'PENDING';
         }
 

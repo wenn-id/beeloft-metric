@@ -52,9 +52,17 @@ import {
 } from '../services/analyticsMetrics.js';
 import { computeNextAutoListRunIso } from '../services/autolistSchedule.js';
 import { checkMonthlyPostQuota } from '../services/plannerQuota.js';
-import { computePlannerPostRevision, postToRevisionInput } from '../services/plannerRevision.js';
+import {
+  computePlannerContentRevision,
+  computePlannerPostRevision,
+  postToRevisionInput
+} from '../services/plannerRevision.js';
 import { buildMetricsCsv, buildReportPdfBytes } from '../services/reportExport.js';
-import { resolveZonedLocalDateTime, type DstGapPolicy } from '../services/timezone.js';
+import {
+  resolveZonedLocalDateTime,
+  zonedLocalToUtcIso,
+  type DstGapPolicy
+} from '../services/timezone.js';
 import {
   buildEmbedTrackerScript,
   recordBrandWebEvent,
@@ -2218,7 +2226,10 @@ export function registerProductionCoreRoutes(
     let publishDeliveryResults: PlannerPost['deliveryResults'];
     let dispatchedPublishSnapshot: PlannerPost | null = null;
     let prePublishBaseRevision: string | null = null;
+    let prePublishContentRevision: string | null = null;
     let dispatchedPublishRevision: string | null = null;
+    let dispatchedContentRevision: string | null = null;
+    let archivedPriorRevisionPost: PlannerPost | null = null;
     let claimToken: string | null = null;
 
     const effectiveNetworks =
@@ -2264,16 +2275,50 @@ export function registerProductionCoreRoutes(
       }
       try {
         prePublishBaseRevision = await computePlannerPostRevision(postToRevisionInput(existingPost));
+        prePublishContentRevision = await computePlannerContentRevision(existingPost);
+        const nextDraftText = typeof body.text === 'string' ? body.text.trim() : existingPost.text;
+        const nextDraftFirstComment =
+          typeof body.firstComment === 'string' ? body.firstComment : existingPost.firstComment;
+        const nextDraftMedia = effectiveMedia.map((m) => ({ ...m }));
+        dispatchedContentRevision = await computePlannerContentRevision({
+          text: nextDraftText,
+          firstComment: nextDraftFirstComment,
+          media: nextDraftMedia
+        });
+        const editedOnPublish = dispatchedContentRevision !== prePublishContentRevision;
+        // Never inherit prior PUBLISHED receipts onto newly edited copy! Preserve earlier
+        // dispatched receipts on their own immutable revision record instead.
+        if (editedOnPublish && existingPost.deliveryResults?.some((d) => d.status === 'PUBLISHED')) {
+          const oldShort = prePublishBaseRevision.slice(0, 8);
+          archivedPriorRevisionPost = {
+            ...existingPost,
+            id: `${existingPost.id}-rev-${oldShort}`,
+            networks: existingPost.deliveryResults
+              .filter((d) => d.status === 'PUBLISHED')
+              .map((d) => d.network),
+            media: existingPost.media.map((m) => ({ ...m })),
+            status: 'PUBLISHED',
+            notes: `Earlier published revision (${oldShort}) preserved separately before retry edit.`,
+            deliveryResults: existingPost.deliveryResults
+              .filter((d) => d.status === 'PUBLISHED')
+              .map((d) => ({
+                ...d,
+                contentRevision: d.contentRevision ?? prePublishContentRevision!
+              }))
+          };
+        }
         const draftPost: PlannerPost = {
           ...existingPost,
-          text: typeof body.text === 'string' ? body.text.trim() : existingPost.text,
+          text: nextDraftText,
           scheduledAt: normalizedScheduledAt ?? existingPost.scheduledAt,
-          firstComment: typeof body.firstComment === 'string' ? body.firstComment : existingPost.firstComment,
+          firstComment: nextDraftFirstComment,
           networks: [...effectiveNetworks],
-          media: effectiveMedia.map((m) => ({ ...m })),
-          deliveryResults: existingPost.deliveryResults
-            ? existingPost.deliveryResults.map((d) => ({ ...d }))
-            : undefined
+          media: nextDraftMedia,
+          deliveryResults: editedOnPublish
+            ? undefined
+            : existingPost.deliveryResults
+              ? existingPost.deliveryResults.map((d) => ({ ...d }))
+              : undefined
         };
         dispatchedPublishSnapshot = {
           ...draftPost,
@@ -2290,13 +2335,22 @@ export function registerProductionCoreRoutes(
           onDestinationResult: async (partialResults) => {
             await runAtomicUserMutation(repo, found.owner.userId, async (fresh) => {
               const target = fresh.workspace.plannerPosts.find((p) => p.id === id);
-              if (!target) return { save: false, value: false };
-              const liveRev = await computePlannerPostRevision(postToRevisionInput(target));
-              if (prePublishBaseRevision && liveRev !== prePublishBaseRevision) {
-                return { save: false, value: false };
+              if (target) {
+                const liveRev = await computePlannerPostRevision(postToRevisionInput(target));
+                if (prePublishBaseRevision && liveRev !== prePublishBaseRevision) {
+                  return { save: false, value: false };
+                }
+                target.deliveryResults = editedOnPublish
+                  ? partialResults.map((r) => ({ ...r }))
+                  : mergeDeliveryResults(target.deliveryResults, partialResults);
+                return { save: true, value: true };
               }
-              target.deliveryResults = mergeDeliveryResults(target.deliveryResults, partialResults);
-              return { save: true, value: true };
+              const trashed = fresh.workspace.deletedPosts.find((p) => p.id === id);
+              if (trashed) {
+                trashed.deliveryResults = mergeDeliveryResults(trashed.deliveryResults, partialResults);
+                return { save: true, value: true };
+              }
+              return { save: false, value: false };
             });
           }
         });
@@ -2312,19 +2366,100 @@ export function registerProductionCoreRoutes(
 
     let updated: {
       user: typeof found.owner;
-      value: { status: 200; post: PlannerPost; publishedRevisionPost?: PlannerPost } | { status: 403; error: string } | null;
+      value:
+        | {
+            status: 200;
+            post: PlannerPost;
+            publishedRevisionPost?: PlannerPost;
+            rescheduleAtIso?: string | null;
+          }
+        | { status: 403; error: string }
+        | null;
     } | null = null;
+    let finalRescheduleAtIso: string | null = null;
     try {
       updated = await runAtomicUserMutation(
         repo,
         found.owner.userId,
         async (fresh) => {
           const post = fresh.workspace.plannerPosts.find((p) => p.id === id);
-          if (!post) return { save: false, value: null };
+          if (!post) {
+            // If manual publish succeeded while the post was concurrently moved to trash,
+            // NEVER drop the accepted receipt! Record it on the trashed item + revision history.
+            if (publishedNow && publishStatus && dispatchedPublishSnapshot && dispatchedPublishRevision) {
+              const revShort = dispatchedPublishRevision.slice(0, 8);
+              const receiptPostId = `${id}-rev-${revShort}`;
+              const trashed = fresh.workspace.deletedPosts.find((p) => p.id === id);
+              if (trashed) {
+                trashed.deliveryResults = mergeDeliveryResults(
+                  trashed.deliveryResults,
+                  publishDeliveryResults ?? []
+                );
+                const trashedContentRev = await computePlannerContentRevision(trashed);
+                if (trashedContentRev === dispatchedContentRevision) {
+                  trashed.status = publishStatus;
+                  trashed.notes = publishNotes || trashed.notes;
+                }
+              }
+              const revPost: PlannerPost = {
+                ...dispatchedPublishSnapshot,
+                id: receiptPostId,
+                status: publishStatus,
+                notes: `Published revision (${revShort}) recorded after post was moved to trash: ${publishNotes || ''}`,
+                deliveryResults: mergeDeliveryResults(
+                  dispatchedPublishSnapshot.deliveryResults,
+                  publishDeliveryResults ?? []
+                )
+              };
+              const existingRevIdx = fresh.workspace.plannerPosts.findIndex((p) => p.id === receiptPostId);
+              if (existingRevIdx >= 0) fresh.workspace.plannerPosts[existingRevIdx] = revPost;
+              else fresh.workspace.plannerPosts.push(revPost);
+
+              const nowDate = new Date().toISOString().slice(0, 10);
+              for (const dest of publishDeliveryResults ?? []) {
+                if (dest.status !== 'PUBLISHED') continue;
+                const topId = `tp-${id}-${revShort}-${dest.network}`;
+                if (!fresh.workspace.topPosts.some((tp) => tp.id === topId)) {
+                  fresh.workspace.topPosts.unshift({
+                    id: topId,
+                    blogId: dispatchedPublishSnapshot.blogId,
+                    network: dest.network,
+                    title: dispatchedPublishSnapshot.text.slice(0, 90),
+                    publishedAt: (dest.attemptedAt || nowDate).slice(0, 10),
+                    format:
+                      dispatchedPublishSnapshot.media.length > 0
+                        ? dispatchedPublishSnapshot.media[0].type
+                        : 'Post',
+                    impressions: 0,
+                    reach: 0,
+                    engagementRate: 0,
+                    clicks: 0
+                  });
+                }
+              }
+              fresh.workspace.topPosts = fresh.workspace.topPosts.slice(0, 100);
+              return {
+                save: true,
+                value: {
+                  status: 200 as const,
+                  post: trashed ?? revPost,
+                  publishedRevisionPost: revPost
+                }
+              };
+            }
+            return { save: false, value: null };
+          }
           const prevRevision = await computePlannerPostRevision(postToRevisionInput(post));
+          const prevContentRevision = await computePlannerContentRevision(post);
+          const preEditSnapshot: PlannerPost = {
+            ...post,
+            networks: [...post.networks],
+            media: post.media.map((m) => ({ ...m })),
+            deliveryResults: post.deliveryResults ? post.deliveryResults.map((d) => ({ ...d })) : undefined
+          };
 
           // If manual publish ran while another editor concurrently edited the post, preserve
-          // the newer edited draft intact and store the published receipt on its own revision record!
+          // the newer edited draft/reschedule intact and store the published receipt on its own revision record!
           if (
             publishedNow &&
             publishStatus &&
@@ -2351,6 +2486,14 @@ export function registerProductionCoreRoutes(
             else fresh.workspace.plannerPosts.push(revPost);
 
             post.notes = `Earlier revision (${revShort}) was ${publishStatus.toLowerCase()} during edit; this newer draft remains ${post.status}.`;
+            let rescheduleAtIso: string | null = null;
+            if (post.status === 'SCHEDULED') {
+              const liveBrand = fresh.workspace.brands.find((b) => b.blogId === post.blogId && !b.deleted);
+              if (liveBrand) {
+                rescheduleAtIso =
+                  zonedLocalToUtcIso(post.scheduledAt, liveBrand.timezone || 'UTC') || post.scheduledAt;
+              }
+            }
             const nowDate = new Date().toISOString().slice(0, 10);
             for (const dest of publishDeliveryResults ?? []) {
               if (dest.status !== 'PUBLISHED') continue;
@@ -2371,7 +2514,10 @@ export function registerProductionCoreRoutes(
               }
             }
             fresh.workspace.topPosts = fresh.workspace.topPosts.slice(0, 100);
-            return { save: true, value: { status: 200 as const, post, publishedRevisionPost: revPost } };
+            return {
+              save: true,
+              value: { status: 200 as const, post, publishedRevisionPost: revPost, rescheduleAtIso }
+            };
           }
 
           const nextScheduledAt = normalizedScheduledAt ?? post.scheduledAt;
@@ -2399,7 +2545,44 @@ export function registerProductionCoreRoutes(
           if (Array.isArray(body.networks) && body.networks.length) post.networks = body.networks;
           if (Array.isArray(body.media)) post.media = body.media;
           const nextRevision = await computePlannerPostRevision(postToRevisionInput(post));
+          const nextContentRevision = await computePlannerContentRevision(post);
           const contentChanged = nextRevision !== prevRevision;
+          const outboundPayloadChanged = nextContentRevision !== prevContentRevision;
+
+          // If a partially published post's outbound copy/media/firstComment changed, move its
+          // earlier PUBLISHED receipts to a separate historical revision record and clear deliveryResults
+          // on the edited post so retries never claim PUBLISHED for copy that was never sent!
+          if (outboundPayloadChanged && preEditSnapshot.deliveryResults?.some((d) => d.status === 'PUBLISHED')) {
+            const oldShort = prevRevision.slice(0, 8);
+            const oldRevId = `${post.id}-rev-${oldShort}`;
+            const oldRevRecord: PlannerPost = {
+              ...preEditSnapshot,
+              id: oldRevId,
+              networks: preEditSnapshot.deliveryResults
+                .filter((d) => d.status === 'PUBLISHED')
+                .map((d) => d.network),
+              status: 'PUBLISHED',
+              notes: `Earlier published revision (${oldShort}) preserved separately after post edit.`,
+              deliveryResults: preEditSnapshot.deliveryResults
+                .filter((d) => d.status === 'PUBLISHED')
+                .map((d) => ({
+                  ...d,
+                  contentRevision: d.contentRevision ?? prevContentRevision
+                }))
+            };
+            const existingOldIdx = fresh.workspace.plannerPosts.findIndex((p) => p.id === oldRevId);
+            if (existingOldIdx >= 0) fresh.workspace.plannerPosts[existingOldIdx] = oldRevRecord;
+            else fresh.workspace.plannerPosts.push(oldRevRecord);
+            post.deliveryResults = undefined;
+          } else if (archivedPriorRevisionPost) {
+            const existingOldIdx = fresh.workspace.plannerPosts.findIndex(
+              (p) => p.id === archivedPriorRevisionPost!.id
+            );
+            if (existingOldIdx >= 0) fresh.workspace.plannerPosts[existingOldIdx] = archivedPriorRevisionPost;
+            else fresh.workspace.plannerPosts.push(archivedPriorRevisionPost);
+            post.deliveryResults = undefined;
+          }
+
           let hadApprovedTask = false;
           if (contentChanged) {
             for (const task of fresh.workspace.reviewTasks) {
@@ -2421,10 +2604,9 @@ export function registerProductionCoreRoutes(
           if (publishedNow && publishStatus) {
             post.status = publishStatus;
             post.notes = publishNotes || post.notes;
-            post.deliveryResults = mergeDeliveryResults(
-              post.deliveryResults,
-              publishDeliveryResults ?? []
-            );
+            post.deliveryResults = outboundPayloadChanged
+              ? (publishDeliveryResults ?? []).map((r) => ({ ...r }))
+              : mergeDeliveryResults(post.deliveryResults, publishDeliveryResults ?? []);
             const nowDate = new Date().toISOString().slice(0, 10);
             for (const dest of publishDeliveryResults ?? []) {
               if (dest.status !== 'PUBLISHED') continue;
@@ -2460,13 +2642,25 @@ export function registerProductionCoreRoutes(
         },
         { initialUser: publishedNow ? undefined : found.owner }
       );
+      if (updated?.value?.status === 200 && updated.value.rescheduleAtIso) {
+        finalRescheduleAtIso = updated.value.rescheduleAtIso;
+      }
     } finally {
       if (claimToken) {
-        await repo.finalizeScheduledPost(
-          existingPost.id,
-          claimToken,
-          publishStatus === 'PUBLISHED' ? 'PUBLISHED' : 'FAILED'
-        );
+        if (finalRescheduleAtIso) {
+          await repo.finalizeScheduledPost(
+            existingPost.id,
+            claimToken,
+            'SCHEDULED',
+            finalRescheduleAtIso
+          );
+        } else {
+          await repo.finalizeScheduledPost(
+            existingPost.id,
+            claimToken,
+            publishStatus === 'PUBLISHED' ? 'PUBLISHED' : 'FAILED'
+          );
+        }
       }
     }
     if (!updated?.value) {
@@ -3059,6 +3253,49 @@ export function registerProductionCoreRoutes(
       typeof body.dailyBudget === 'number' && body.dailyBudget > 0 ? body.dailyBudget : undefined;
 
     if (isImportedAdCampaign(cmp)) {
+      const opToken = randomToken('adop', 8);
+      const wantsStatus = nextStatus !== undefined;
+      const wantsBudget = nextDailyBudget !== undefined;
+
+      // Register in-flight operation token(s) atomically BEFORE contacting Meta so any
+      // overlapping same-field mutations (including ABA pause->resume races) are reliably detected.
+      if (wantsStatus || wantsBudget) {
+        await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
+          const target = fresh.workspace.adCampaigns.find((c) => c.id === id);
+          if (!target) return { save: false, value: false };
+          if (wantsStatus) {
+            const ops = Array.isArray(target.activeStatusOps) ? [...target.activeStatusOps] : [];
+            ops.push(opToken);
+            target.activeStatusOps = ops.slice(-16);
+            if (target.activeStatusOps.length > 1) target.statusOverlapDetected = true;
+          }
+          if (wantsBudget) {
+            const ops = Array.isArray(target.activeBudgetOps) ? [...target.activeBudgetOps] : [];
+            ops.push(opToken);
+            target.activeBudgetOps = ops.slice(-16);
+            if (target.activeBudgetOps.length > 1) target.budgetOverlapDetected = true;
+          }
+          return { save: true, value: true };
+        });
+      }
+
+      const releaseOpTokens = async () => {
+        if (!wantsStatus && !wantsBudget) return;
+        await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
+          const target = fresh.workspace.adCampaigns.find((c) => c.id === id);
+          if (!target) return { save: false, value: false };
+          if (wantsStatus && Array.isArray(target.activeStatusOps)) {
+            target.activeStatusOps = target.activeStatusOps.filter((t) => t !== opToken);
+            if (target.activeStatusOps.length === 0) target.statusOverlapDetected = false;
+          }
+          if (wantsBudget && Array.isArray(target.activeBudgetOps)) {
+            target.activeBudgetOps = target.activeBudgetOps.filter((t) => t !== opToken);
+            if (target.activeBudgetOps.length === 0) target.budgetOverlapDetected = false;
+          }
+          return { save: true, value: true };
+        }).catch(() => {});
+      };
+
       const remote = await updateRemoteAdCampaign({
         repo,
         env: req.env,
@@ -3068,6 +3305,7 @@ export function registerProductionCoreRoutes(
         nextDailyBudget
       });
       if (!remote.ok) {
+        await releaseOpTokens();
         reply.code(remote.status);
         return {
           error: remote.error,
@@ -3076,38 +3314,82 @@ export function registerProductionCoreRoutes(
         };
       }
 
-      // Check if an overlapping concurrent update changed the SAME field while Meta was responding;
-      // if so, reconcile authoritative winning state directly from provider.
+      // Check whether ANY overlapping same-field mutation ran while Meta was responding
+      // (catches ABA races such as ACTIVE -> PAUSED -> ACTIVE where acks arrive out of order).
       const latestOwner = await repo.getUserById(found.owner.userId);
       const latestCmp = latestOwner?.workspace.adCampaigns.find((c) => c.id === id);
-      const statusOverlapped =
-        Boolean(latestCmp) &&
-        remote.confirmedStatus !== undefined &&
-        latestCmp!.status !== preRequestStatus &&
-        latestCmp!.status !== remote.confirmedStatus;
-      const budgetOverlapped =
-        Boolean(latestCmp) &&
-        remote.confirmedDailyBudget !== undefined &&
-        latestCmp!.dailyBudget !== preRequestBudget &&
-        latestCmp!.dailyBudget !== remote.confirmedDailyBudget;
+      const statusOverlapped = Boolean(
+        wantsStatus &&
+          latestCmp &&
+          (latestCmp.statusOverlapDetected ||
+            (Array.isArray(latestCmp.activeStatusOps) &&
+              (latestCmp.activeStatusOps.length > 1 ||
+                latestCmp.activeStatusOps[latestCmp.activeStatusOps.length - 1] !== opToken)) ||
+            (latestCmp.status !== preRequestStatus && latestCmp.status !== remote.confirmedStatus))
+      );
+      const budgetOverlapped = Boolean(
+        wantsBudget &&
+          latestCmp &&
+          (latestCmp.budgetOverlapDetected ||
+            (Array.isArray(latestCmp.activeBudgetOps) &&
+              (latestCmp.activeBudgetOps.length > 1 ||
+                latestCmp.activeBudgetOps[latestCmp.activeBudgetOps.length - 1] !== opToken)) ||
+            (latestCmp.dailyBudget !== preRequestBudget &&
+              latestCmp.dailyBudget !== remote.confirmedDailyBudget))
+      );
 
       let applyStatus = remote.confirmedStatus;
       let applyBudget = remote.confirmedDailyBudget;
+      let reconciledDetail = remote.providerDetail;
       if (statusOverlapped || budgetOverlapped) {
         const live = await reconcileRemoteAdCampaignState({
           repo,
           env: req.env,
           blogId: cmp.blogId,
-          campaign: latestCmp ?? cmp
+          campaign: {
+            ...(latestCmp ?? cmp),
+            currency: remote.confirmedCurrency || latestCmp?.currency || cmp.currency
+          }
         });
-        if (live) {
-          if (statusOverlapped && live.status) applyStatus = live.status;
-          if (budgetOverlapped && live.dailyBudget !== undefined) applyBudget = live.dailyBudget;
+        if (!live) {
+          await releaseOpTokens();
+          reply.code(502);
+          return {
+            error:
+              'Overlapping Meta Ads updates were detected and authoritative provider state reconciliation failed. Local state was preserved without applying a stale acknowledgement.',
+            code: 'PROVIDER_RECONCILIATION_FAILED',
+            providerManageUrl: getProviderManageUrl(cmp.platform)
+          };
         }
+        if (statusOverlapped) {
+          if (!live.status) {
+            await releaseOpTokens();
+            reply.code(502);
+            return {
+              error: 'Meta Ads reconciliation response omitted campaign status.',
+              code: 'PROVIDER_RECONCILIATION_FAILED',
+              providerManageUrl: getProviderManageUrl(cmp.platform)
+            };
+          }
+          applyStatus = live.status;
+        }
+        if (budgetOverlapped) {
+          if (live.dailyBudget === undefined) {
+            await releaseOpTokens();
+            reply.code(502);
+            return {
+              error: 'Meta Ads reconciliation response omitted daily_budget.',
+              code: 'PROVIDER_BUDGET_UNCONFIRMED',
+              providerManageUrl: getProviderManageUrl(cmp.platform)
+            };
+          }
+          applyBudget = live.dailyBudget;
+        }
+        reconciledDetail = `Reconciled live Meta Ads state after overlapping update`;
       }
 
-      // Merge ONLY fields confirmed by THIS operation against a fresh workspace revision so
-      // concurrent orthogonal edits (e.g., pause vs budget update) never clobber each other!
+      // Merge ONLY fields confirmed by THIS operation (or authoritative reconciliation) against a
+      // fresh workspace revision, and clear this request's in-flight operation token.
       const saved = await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
         const target = fresh.workspace.adCampaigns.find((c) => c.id === id);
         if (!target) return { save: false, value: null };
@@ -3115,6 +3397,14 @@ export function registerProductionCoreRoutes(
         if (applyBudget !== undefined) target.dailyBudget = applyBudget;
         if (remote.confirmedCurrency) target.currency = remote.confirmedCurrency;
         if (remote.confirmedCurrencyOffset) target.currencyOffset = remote.confirmedCurrencyOffset;
+        if (wantsStatus && Array.isArray(target.activeStatusOps)) {
+          target.activeStatusOps = target.activeStatusOps.filter((t) => t !== opToken);
+          if (target.activeStatusOps.length === 0) target.statusOverlapDetected = false;
+        }
+        if (wantsBudget && Array.isArray(target.activeBudgetOps)) {
+          target.activeBudgetOps = target.activeBudgetOps.filter((t) => t !== opToken);
+          if (target.activeBudgetOps.length === 0) target.budgetOverlapDetected = false;
+        }
         target.source = 'imported';
         target.providerManageUrl = target.providerManageUrl || getProviderManageUrl(target.platform);
         return { save: true, value: target };
@@ -3123,7 +3413,7 @@ export function registerProductionCoreRoutes(
         reply.code(404);
         return { error: 'Campaign not found.' };
       }
-      return { data: saved.value, providerSynced: true, detail: remote.providerDetail };
+      return { data: saved.value, providerSynced: true, detail: reconciledDetail };
     }
 
     const savedLocal = await runAtomicUserMutation(

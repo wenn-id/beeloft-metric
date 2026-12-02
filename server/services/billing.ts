@@ -154,9 +154,8 @@ export async function createSubscriptionCheckout(params: {
       : 'https://app.sandbox.midtrans.com/snap/v1/transactions';
     const authHeader = btoa(`${params.env!.MIDTRANS_SERVER_KEY}:`);
 
-    let res: Response;
     try {
-      res = await fetchWithTimeout(snapEndpoint, {
+      const res = await fetchWithTimeout(snapEndpoint, {
         method: 'POST',
         headers: {
           Authorization: `Basic ${authHeader}`,
@@ -185,44 +184,51 @@ export async function createSubscriptionCheckout(params: {
           }
         })
       });
+
+      const rawText = await res.text().catch(() => '');
+      let data: { token?: string; redirect_url?: string; error_messages?: string[] } = {};
+      if (rawText) {
+        try {
+          data = JSON.parse(rawText) as typeof data;
+        } catch {
+          data = {};
+        }
+      }
+
+      if (!res.ok || !data.redirect_url) {
+        await releaseOnFailure();
+        return {
+          error:
+            data.error_messages?.join(', ') ||
+            `Midtrans returned HTTP ${res.status}${!rawText.trim().startsWith('{') && rawText.trim() ? `: ${rawText.trim().slice(0, 120)}` : ''}`
+        };
+      }
+
+      const order: PaymentOrderRow = {
+        orderId,
+        userId: params.user.userId,
+        plan: params.targetPlan,
+        amountIdr,
+        amountUsd,
+        provider: 'midtrans',
+        providerRef: data.token || null,
+        checkoutUrl: data.redirect_url,
+        status: 'PENDING',
+        couponCode: appliedCoupon,
+        createdAt: nowIso,
+        paidAt: null
+      };
+      await params.repo.savePaymentOrder(order);
+      return { order, activatedImmediately: false };
     } catch (err) {
       await releaseOnFailure();
       return {
-        error: err instanceof Error ? err.message : 'Unable to reach Midtrans checkout API.'
+        error: err instanceof Error ? err.message : 'Unable to complete Midtrans checkout request.'
       };
     }
-
-    const data = (await res.json()) as {
-      token?: string;
-      redirect_url?: string;
-      error_messages?: string[];
-    };
-    if (!res.ok || !data.redirect_url) {
-      await releaseOnFailure();
-      return {
-        error: data.error_messages?.join(', ') || `Midtrans returned HTTP ${res.status}`
-      };
-    }
-
-    const order: PaymentOrderRow = {
-      orderId,
-      userId: params.user.userId,
-      plan: params.targetPlan,
-      amountIdr,
-      amountUsd,
-      provider: 'midtrans',
-      providerRef: data.token || null,
-      checkoutUrl: data.redirect_url,
-      status: 'PENDING',
-      couponCode: appliedCoupon,
-      createdAt: nowIso,
-      paidAt: null
-    };
-    await params.repo.savePaymentOrder(order);
-    return { order, activatedImmediately: false };
   }
 
-  // Stripe Checkout
+  // Stripe Checkout (with durable Idempotency-Key so retries/uncertain responses remain deduplicated)
   const form = new URLSearchParams();
   form.set('mode', 'payment');
   form.set('client_reference_id', orderId);
@@ -235,45 +241,58 @@ export async function createSubscriptionCheckout(params: {
   form.set('line_items[0][quantity]', '1');
   form.set('metadata[order_id]', orderId);
 
-  let res: Response;
   try {
-    res = await fetchWithTimeout('https://api.stripe.com/v1/checkout/sessions', {
+    const res = await fetchWithTimeout('https://api.stripe.com/v1/checkout/sessions', {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${params.env!.STRIPE_SECRET_KEY}`,
-        'Content-Type': 'application/x-www-form-urlencoded'
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Idempotency-Key': orderId
       },
       body: form
     });
+
+    const rawText = await res.text().catch(() => '');
+    let data: { id?: string; url?: string; error?: { message?: string } } = {};
+    if (rawText) {
+      try {
+        data = JSON.parse(rawText) as typeof data;
+      } catch {
+        data = {};
+      }
+    }
+
+    if (!res.ok || !data.url) {
+      await releaseOnFailure();
+      return {
+        error:
+          data.error?.message ||
+          `Stripe returned HTTP ${res.status}${!rawText.trim().startsWith('{') && rawText.trim() ? `: ${rawText.trim().slice(0, 120)}` : ''}`
+      };
+    }
+
+    const order: PaymentOrderRow = {
+      orderId,
+      userId: params.user.userId,
+      plan: params.targetPlan,
+      amountIdr,
+      amountUsd,
+      provider: 'stripe',
+      providerRef: data.id || null,
+      checkoutUrl: data.url,
+      status: 'PENDING',
+      couponCode: appliedCoupon,
+      createdAt: nowIso,
+      paidAt: null
+    };
+    await params.repo.savePaymentOrder(order);
+    return { order, activatedImmediately: false };
   } catch (err) {
     await releaseOnFailure();
     return {
-      error: err instanceof Error ? err.message : 'Unable to reach Stripe checkout API.'
+      error: err instanceof Error ? err.message : 'Unable to complete Stripe checkout request.'
     };
   }
-
-  const data = (await res.json()) as { id?: string; url?: string; error?: { message?: string } };
-  if (!res.ok || !data.url) {
-    await releaseOnFailure();
-    return { error: data.error?.message || `Stripe returned HTTP ${res.status}` };
-  }
-
-  const order: PaymentOrderRow = {
-    orderId,
-    userId: params.user.userId,
-    plan: params.targetPlan,
-    amountIdr,
-    amountUsd,
-    provider: 'stripe',
-    providerRef: data.id || null,
-    checkoutUrl: data.url,
-    status: 'PENDING',
-    couponCode: appliedCoupon,
-    createdAt: nowIso,
-    paidAt: null
-  };
-  await params.repo.savePaymentOrder(order);
-  return { order, activatedImmediately: false };
 }
 
 export async function activatePaidPlan(

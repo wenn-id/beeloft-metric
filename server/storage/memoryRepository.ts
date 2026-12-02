@@ -817,7 +817,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
   async finalizeScheduledPost(
     postId: string,
     claimToken: string,
-    finalStatus: 'PUBLISHED' | 'FAILED'
+    finalStatus: 'PUBLISHED' | 'FAILED' | 'SCHEDULED',
+    rescheduleAtIso?: string
   ): Promise<void> {
     await this.ensureReady();
     const row = (this.data.scheduledPosts ?? []).find(
@@ -825,6 +826,10 @@ export class MemoryPlatformRepository implements PlatformRepository {
     );
     if (!row) return;
     row.status = finalStatus;
+    if (finalStatus === 'SCHEDULED' && rescheduleAtIso) {
+      row.scheduledAt = rescheduleAtIso;
+      row.claimedAt = null;
+    }
     row.claimToken = null;
     row.updatedAt = new Date().toISOString();
     await this.flush();
@@ -1658,10 +1663,24 @@ export class MemoryPlatformRepository implements PlatformRepository {
     };
   }
 
+  private retentionPruneState: { lastPruneAt: string | null; deferredTicks: number } = {
+    lastPruneAt: null,
+    deferredTicks: 0
+  };
+
+  async getRetentionPruneState(): Promise<{ lastPruneAt: string | null; deferredTicks: number }> {
+    return { ...this.retentionPruneState };
+  }
+
+  async recordRetentionPruneDeferred(): Promise<void> {
+    this.retentionPruneState.deferredTicks += 1;
+  }
+
   async pruneExpiredRecords(webEventRetentionDays = 90): Promise<PruneSummary> {
     await this.ensureReady();
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
+    this.retentionPruneState = { lastPruneAt: nowIso, deferredTicks: 0 };
     const oauthCutoffIso = new Date(nowMs - 3600 * 1000).toISOString();
     const webCutoffIso = new Date(nowMs - webEventRetentionDays * 86400 * 1000).toISOString();
 

@@ -1,4 +1,9 @@
-import { WorkspaceConflictError, type PlatformRepository, type UserAccountRow } from '../types.js';
+import {
+  WorkspaceConflictError,
+  type PlatformRepository,
+  type UserAccountRow,
+  type UserHydrationOptions
+} from '../types.js';
 
 export interface AtomicMutationResult<T = unknown> {
   save: boolean;
@@ -12,6 +17,7 @@ export async function runAtomicUserMutation<R extends AtomicMutationResult<unkno
   options?: {
     initialUser?: UserAccountRow;
     maxAttempts?: number;
+    hydration?: UserHydrationOptions;
   }
 ): Promise<{ user: UserAccountRow; value: R['value'] } | null> {
   const maxAttempts = Math.max(1, options?.maxAttempts ?? 5);
@@ -20,7 +26,7 @@ export async function runAtomicUserMutation<R extends AtomicMutationResult<unkno
     const fresh =
       attempt === 0 && options?.initialUser
         ? options.initialUser
-        : await repo.getUserById(userId);
+        : await repo.getUserById(userId, options?.hydration);
     if (!fresh) return null;
 
     const outcome = await mutator(fresh);

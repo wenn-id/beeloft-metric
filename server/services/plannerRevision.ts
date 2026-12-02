@@ -32,6 +32,23 @@ export async function computePlannerPostRevision(post: PlannerRevisionInput): Pr
   return sha256Hex(JSON.stringify(canonical));
 }
 
+export async function computePlannerContentRevision(
+  post: Pick<PlannerRevisionInput, 'text' | 'firstComment' | 'media'>
+): Promise<string> {
+  const canonical = {
+    text: String(post.text ?? '').trim(),
+    firstComment: String(post.firstComment ?? '').trim(),
+    media: Array.isArray(post.media)
+      ? post.media.map((m) => ({
+          id: m.id ? String(m.id) : '',
+          type: String(m.type ?? ''),
+          url: String(m.url ?? '').trim()
+        }))
+      : []
+  };
+  return sha256Hex(JSON.stringify(canonical));
+}
+
 export function postToRevisionInput(post: PlannerPost): PlannerRevisionInput {
   return {
     text: post.text,

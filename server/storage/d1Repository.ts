@@ -3740,10 +3740,22 @@ export class D1PlatformRepository implements PlatformRepository {
   async finalizeScheduledPost(
     postId: string,
     claimToken: string,
-    finalStatus: 'PUBLISHED' | 'FAILED'
+    finalStatus: 'PUBLISHED' | 'FAILED' | 'SCHEDULED',
+    rescheduleAtIso?: string
   ): Promise<void> {
     await this.ensureReady();
     const nowIso = new Date().toISOString();
+    if (finalStatus === 'SCHEDULED' && rescheduleAtIso) {
+      await this.db
+        .prepare(
+          `UPDATE scheduled_posts
+           SET status = 'SCHEDULED', scheduled_at = ?, claimed_at = NULL, claim_token = NULL, updated_at = ?
+           WHERE post_id = ? AND claim_token = ?`
+        )
+        .bind(rescheduleAtIso, nowIso, postId, claimToken)
+        .run();
+      return;
+    }
     await this.db
       .prepare(
         `UPDATE scheduled_posts
@@ -4764,6 +4776,38 @@ export class D1PlatformRepository implements PlatformRepository {
     };
   }
 
+  async getRetentionPruneState(): Promise<{ lastPruneAt: string | null; deferredTicks: number }> {
+    await this.ensureReady();
+    const row = await this.db
+      .prepare("SELECT value_json FROM platform_meta WHERE key = 'retention_prune_v1'")
+      .first<{ value_json: string }>();
+    if (!row?.value_json) {
+      return { lastPruneAt: null, deferredTicks: 0 };
+    }
+    try {
+      const parsed = JSON.parse(row.value_json) as { lastPruneAt?: string | null; deferredTicks?: number };
+      return {
+        lastPruneAt: typeof parsed.lastPruneAt === 'string' ? parsed.lastPruneAt : null,
+        deferredTicks: Math.max(0, Number(parsed.deferredTicks ?? 0))
+      };
+    } catch {
+      return { lastPruneAt: null, deferredTicks: 0 };
+    }
+  }
+
+  async recordRetentionPruneDeferred(): Promise<void> {
+    await this.ensureReady();
+    const current = await this.getRetentionPruneState();
+    const next = {
+      lastPruneAt: current.lastPruneAt,
+      deferredTicks: current.deferredTicks + 1
+    };
+    await this.db
+      .prepare("INSERT OR REPLACE INTO platform_meta (key, value_json) VALUES ('retention_prune_v1', ?)")
+      .bind(JSON.stringify(next))
+      .run();
+  }
+
   async pruneExpiredRecords(webEventRetentionDays = 90): Promise<PruneSummary> {
     await this.ensureReady();
     const nowMs = Date.now();
@@ -4771,27 +4815,21 @@ export class D1PlatformRepository implements PlatformRepository {
     const oauthCutoffIso = new Date(nowMs - 3600 * 1000).toISOString();
     const webCutoffIso = new Date(nowMs - webEventRetentionDays * 86400 * 1000).toISOString();
 
-    const [sCnt, prCnt, oaCnt, weCnt, rlCnt] = await Promise.all([
-      this.db.prepare('SELECT COUNT(*) as c FROM sessions WHERE expires_at <= ?').bind(nowIso).first<{ c: number }>(),
-      this.db
-        .prepare('SELECT COUNT(*) as c FROM password_resets WHERE used = 1 OR expires_at <= ?')
-        .bind(nowIso)
-        .first<{ c: number }>(),
-      this.db
-        .prepare('SELECT COUNT(*) as c FROM oauth_states WHERE created_at <= ?')
-        .bind(oauthCutoffIso)
-        .first<{ c: number }>(),
-      this.db
-        .prepare('SELECT COUNT(*) as c FROM web_events WHERE created_at <= ?')
-        .bind(webCutoffIso)
-        .first<{ c: number }>(),
-      this.db
-        .prepare('SELECT COUNT(*) as c FROM rate_limits WHERE reset_at <= ?')
-        .bind(nowMs)
-        .first<{ c: number }>()
-    ]);
+    // Count all 5 retention targets in ONE single SQL statement (saving 4 D1 queries per prune)
+    const counts = await this.db
+      .prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM sessions WHERE expires_at <= ?) AS s,
+           (SELECT COUNT(*) FROM password_resets WHERE used = 1 OR expires_at <= ?) AS pr,
+           (SELECT COUNT(*) FROM oauth_states WHERE created_at <= ?) AS oa,
+           (SELECT COUNT(*) FROM web_events WHERE created_at <= ?) AS we,
+           (SELECT COUNT(*) FROM rate_limits WHERE reset_at <= ?) AS rl`
+      )
+      .bind(nowIso, nowIso, oauthCutoffIso, webCutoffIso, nowMs)
+      .first<{ s: number; pr: number; oa: number; we: number; rl: number }>();
 
     const thirtyDaysAgoIso = new Date(nowMs - 30 * 86400 * 1000).toISOString();
+    const pruneStateJson = JSON.stringify({ lastPruneAt: nowIso, deferredTicks: 0 });
     await this.db.batch([
       this.db.prepare('DELETE FROM sessions WHERE expires_at <= ?').bind(nowIso),
       this.db.prepare('DELETE FROM password_resets WHERE used = 1 OR expires_at <= ?').bind(nowIso),
@@ -4808,15 +4846,18 @@ export class D1PlatformRepository implements PlatformRepository {
         .prepare(
           "DELETE FROM scheduled_posts WHERE status IN ('PUBLISHED', 'FAILED') AND updated_at <= ?"
         )
-        .bind(thirtyDaysAgoIso)
+        .bind(thirtyDaysAgoIso),
+      this.db
+        .prepare("INSERT OR REPLACE INTO platform_meta (key, value_json) VALUES ('retention_prune_v1', ?)")
+        .bind(pruneStateJson)
     ]);
 
     return {
-      deletedSessions: Number(sCnt?.c ?? 0),
-      deletedPasswordResets: Number(prCnt?.c ?? 0),
-      deletedOAuthStates: Number(oaCnt?.c ?? 0),
-      deletedWebEvents: Number(weCnt?.c ?? 0),
-      deletedRateLimits: Number(rlCnt?.c ?? 0)
+      deletedSessions: Number(counts?.s ?? 0),
+      deletedPasswordResets: Number(counts?.pr ?? 0),
+      deletedOAuthStates: Number(counts?.oa ?? 0),
+      deletedWebEvents: Number(counts?.we ?? 0),
+      deletedRateLimits: Number(counts?.rl ?? 0)
     };
   }
 }

@@ -324,8 +324,8 @@ describe('Audit 5 Must-Fix Findings (#83-#92 / Audit5 #1-#10)', () => {
     );
     expect(plannerSource).toContain("postForm.value.assigneeEmail = ''");
     expect(plannerSource).toContain("postForm.value.customAssigneeEmail = ''");
-    expect(plannerSource).toContain("assigneeSource: isCustomExternal ? 'external' : 'roster'");
-    expect(plannerSource).toContain('allowExternalAssignee: true');
+    expect(plannerSource).toContain("assigneeSource: 'roster'");
+    expect(plannerSource).toContain('/user-management');
 
     await app.close();
   });

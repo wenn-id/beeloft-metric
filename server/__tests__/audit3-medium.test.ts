@@ -197,6 +197,18 @@ describe('Audit 3 Medium Findings (#58-#66 / Audit #11-#19)', () => {
     expect(updatedOwner.workspace.plannerPosts.find((p) => p.id === postId)?.status).toBe('SCHEDULED');
 
     // 4. CLIENT_REVIEWER is STILL blocked from general workspace edits AND tasks assigned to someone else
+    const ownerForSecondRev = (await repo.getUserById(owner.userId))!;
+    ownerForSecondRev.workspace.teamMembers.push({
+      id: 'mem-other-reviewer',
+      name: 'Second Reviewer',
+      email: 'someone-else@beeloft.id',
+      role: 'CLIENT_REVIEWER',
+      kind: 'client',
+      assignedBrands: [owner.blogId],
+      status: 'ACTIVE'
+    });
+    await repo.saveUser(ownerForSecondRev);
+
     const otherTaskRes = await app.inject({
       method: 'POST',
       url: '/api/v2/tasks',
@@ -284,7 +296,19 @@ describe('Audit 3 Medium Findings (#58-#66 / Audit #11-#19)', () => {
     expect(inviteRes.statusCode).toBe(200);
     expect(inviteRes.json().emailDelivered).toBe(true);
 
-    // 3. Task approval notification uses org relay
+    // 3. Task approval notification uses org relay (to active brand roster reviewer)
+    const relayOwnerRow = (await repo.getUserById(owner.userId))!;
+    relayOwnerRow.workspace.teamMembers.push({
+      id: 'mem-relay-approver',
+      name: 'Agency Approver',
+      email: 'approver@agency-mail.example',
+      role: 'CLIENT_REVIEWER',
+      kind: 'client',
+      assignedBrands: [owner.blogId],
+      status: 'ACTIVE'
+    });
+    await repo.saveUser(relayOwnerRow);
+
     const taskRes = await app.inject({
       method: 'POST',
       url: '/api/v2/tasks',

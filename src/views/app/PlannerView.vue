@@ -534,21 +534,16 @@
               id="post-reviewer"
               v-model="postForm.assigneeEmail"
               class="bm-select"
+              required
             >
               <option v-for="rev in availableReviewers" :key="rev.email" :value="rev.email">
                 {{ rev.name }} ({{ rev.email }} · {{ rev.role }})
               </option>
-              <option value="__custom__">Enter another reviewer email...</option>
             </select>
-            <input
-              v-if="availableReviewers.length === 0 || postForm.assigneeEmail === '__custom__'"
-              id="post-reviewer-custom"
-              v-model="postForm.customAssigneeEmail"
-              type="email"
-              class="bm-input"
-              placeholder="client-reviewer@brand.com"
-              :required="postForm.requestReview && (availableReviewers.length === 0 || postForm.assigneeEmail === '__custom__')"
-            />
+            <p class="bm-field-hint">
+              Reviewers must be active members of this brand so they can open and approve tasks.
+              <router-link to="/user-management">Invite a reviewer in Team &amp; Users</router-link>.
+            </p>
           </div>
 
           <p v-if="composerCapabilityWarnings.length > 0" class="bm-error-text" role="status">
@@ -718,6 +713,7 @@ const deletedHasMore = ref(false);
 const pendingReviewDraft = ref<{
   id: string;
   blogId: number;
+  submissionId: string;
   text: string;
   networks: NetworkKey[];
   scheduledAt: string;
@@ -1018,9 +1014,11 @@ async function submitPost(dstGapPolicy?: 'reject' | 'shift-forward' | Event): Pr
       });
       createdPost = created.data;
       if (postForm.value.requestReview) {
+        const submissionId = `revsub-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
         pendingReviewDraft.value = {
           id: createdPost.id,
           blogId: store.activeBlogId,
+          submissionId,
           text: createdPost.text,
           networks: createdPost.networks,
           scheduledAt: createdPost.scheduledAt
@@ -1029,24 +1027,26 @@ async function submitPost(dstGapPolicy?: 'reject' | 'shift-forward' | Event): Pr
     }
 
     if (postForm.value.requestReview) {
-      const isCustomExternal =
-        availableReviewers.value.length === 0 || postForm.value.assigneeEmail === '__custom__';
-      const selectedReviewer = isCustomExternal
-        ? postForm.value.customAssigneeEmail.trim()
-        : postForm.value.assigneeEmail.trim();
+      const selectedReviewer = postForm.value.assigneeEmail.trim();
+      const submissionId =
+        pendingReviewDraft.value?.submissionId ||
+        `revsub-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       await apiRequest('/api/v2/tasks', {
         method: 'POST',
         body: JSON.stringify({
           blogId: store.activeBlogId,
           postId: createdPost.id,
+          submissionId,
           postText: createdPost.text,
           network: createdPost.networks[0],
+          networks: createdPost.networks,
+          firstComment: createdPost.firstComment || '',
+          media: createdPost.media || [],
           scheduledAt: createdPost.scheduledAt,
           ...(selectedReviewer
             ? {
                 assigneeEmail: selectedReviewer,
-                assigneeSource: isCustomExternal ? 'external' : 'roster',
-                ...(isCustomExternal ? { allowExternalAssignee: true } : {})
+                assigneeSource: 'roster'
               }
             : {})
         })

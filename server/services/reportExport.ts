@@ -1,14 +1,116 @@
 import type { Brand, DailyMetricPoint, ReportArchiveItem } from '../types.js';
 
-function escapePdfText(input: string): string {
-  // PDF Type1 Helvetica uses WinAnsi/ASCII; strip control chars and escape parens/backslash
-  const ascii = input
-    .replace(/\u2014/g, '-')
-    .replace(/[^\x20-\x7e]/g, ' ')
-    .replace(/\\/g, '\\\\')
-    .replace(/\(/g, '\\(')
-    .replace(/\)/g, '\\)');
-  return ascii.slice(0, 120);
+// Windows-1252 (PDF WinAnsiEncoding) mapping for Unicode code points outside 0x0020-0x007E / 0x00A0-0x00FF
+const WINANSI_EXTRA: Record<number, number> = {
+  0x20ac: 0x80, // Euro sign
+  0x201a: 0x82,
+  0x0192: 0x83,
+  0x201e: 0x84,
+  0x2026: 0x85,
+  0x2020: 0x86,
+  0x2021: 0x87,
+  0x02c6: 0x88,
+  0x2030: 0x89,
+  0x0160: 0x8a,
+  0x2039: 0x8b,
+  0x0152: 0x8c,
+  0x017d: 0x8e,
+  0x2018: 0x91,
+  0x2019: 0x92,
+  0x201c: 0x93,
+  0x201d: 0x94,
+  0x2022: 0x95,
+  0x2013: 0x96,
+  0x2014: 0x97,
+  0x02dc: 0x98,
+  0x2122: 0x99,
+  0x0161: 0x9a,
+  0x203a: 0x9b,
+  0x0153: 0x9c,
+  0x017e: 0x9e,
+  0x0178: 0x9f
+};
+
+function sanitizeControlChars(input: string): string {
+  return String(input ?? '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    .slice(0, 120);
+}
+
+function charToWinAnsiByte(code: number): number | null {
+  if (code >= 0x20 && code <= 0x7e) return code;
+  if (code >= 0xa0 && code <= 0xff) return code;
+  return WINANSI_EXTRA[code] ?? null;
+}
+
+function canEncodeWinAnsi(input: string): boolean {
+  for (let i = 0; i < input.length; i += 1) {
+    if (charToWinAnsiByte(input.charCodeAt(i)) === null) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function encodeWinAnsiLiteral(input: string): string {
+  let out = '';
+  for (let i = 0; i < input.length; i += 1) {
+    const byte = charToWinAnsiByte(input.charCodeAt(i));
+    if (byte === null) {
+      out += ' ';
+      continue;
+    }
+    if (byte === 0x5c) out += '\\\\';
+    else if (byte === 0x28) out += '\\(';
+    else if (byte === 0x29) out += '\\)';
+    else if (byte >= 0x20 && byte <= 0x7e) out += String.fromCharCode(byte);
+    else out += `\\${byte.toString(8).padStart(3, '0')}`;
+  }
+  return `(${out})`;
+}
+
+function encodeUtf16BeHex(input: string, includeBom = false): string {
+  let hex = includeBom ? 'FEFF' : '';
+  for (let i = 0; i < input.length; i += 1) {
+    hex += input.charCodeAt(i).toString(16).toUpperCase().padStart(4, '0');
+  }
+  return `<${hex}>`;
+}
+
+function hasHangul(input: string): boolean {
+  return /[\u1100-\u11FF\u3130-\u318F\uAC00-\uD7AF]/.test(input);
+}
+
+function buildToUnicodeCMap(codeUnits: Set<number>): string {
+  const sorted = Array.from(codeUnits).sort((a, b) => a - b);
+  const sections: string[] = [];
+  for (let i = 0; i < sorted.length; i += 100) {
+    const chunk = sorted.slice(i, i + 100);
+    const mappings = chunk
+      .map((cu) => {
+        const hex = cu.toString(16).toUpperCase().padStart(4, '0');
+        return `<${hex}> <${hex}>`;
+      })
+      .join('\n');
+    sections.push(`${chunk.length} beginbfchar\n${mappings}\nendbfchar`);
+  }
+  return [
+    '/CIDInit /ProcSet findresource begin',
+    '12 dict begin',
+    'begincmap',
+    '/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def',
+    '/CMapName /Adobe-Identity-UCS def',
+    '/CMapType 2 def',
+    '1 begincodespacerange',
+    '<0000> <FFFF>',
+    'endcodespacerange',
+    ...sections,
+    'endcmap',
+    'CMapName currentdict /CMap defineresource pop',
+    'end',
+    'end'
+  ].join('\n');
 }
 
 export function buildReportPdfBytes(params: {
@@ -26,6 +128,33 @@ export function buildReportPdfBytes(params: {
       ? brand.whiteLabel.footerNote
       : 'Generated live on beeloftmetric.biz.id';
 
+  const usedUnicodeUnits = new Set<number>();
+  let usesCjkFont = false;
+  let usesKoreanFont = false;
+
+  const drawTextLine = (opts: {
+    font: 'F1' | 'F2';
+    size: number;
+    x: number;
+    y: number;
+    text: string;
+  }): string => {
+    const clean = sanitizeControlChars(opts.text);
+    if (canEncodeWinAnsi(clean)) {
+      return `BT /${opts.font} ${opts.size} Tf ${opts.x} ${opts.y} Td ${encodeWinAnsiLiteral(clean)} Tj ET`;
+    }
+    for (let i = 0; i < clean.length; i += 1) {
+      usedUnicodeUnits.add(clean.charCodeAt(i));
+    }
+    const useKr = hasHangul(clean);
+    if (useKr) usesKoreanFont = true;
+    else usesCjkFont = true;
+    const cidFont = useKr ? 'F4' : 'F3';
+    const utf16Hex = encodeUtf16BeHex(clean, false);
+    const actualTextHex = encodeUtf16BeHex(clean, true);
+    return `/Span << /ActualText ${actualTextHex} >> BDC BT /${cidFont} ${opts.size} Tf ${opts.x} ${opts.y} Td ${utf16Hex} Tj ET EMC`;
+  };
+
   const lines: string[] = [];
 
   // Warm paper top banner (#fbe1d1 -> 0.984 0.882 0.820)
@@ -34,15 +163,31 @@ export function buildReportPdfBytes(params: {
 
   // Sienna header text (#541d0c -> 0.329 0.114 0.047)
   lines.push('0.329 0.114 0.047 rg');
-  lines.push('BT /F2 18 Tf 64 724 Td (' + escapePdfText(headerBrand) + ') Tj ET');
-  lines.push('BT /F1 10 Tf 64 708 Td (' + escapePdfText(`Format: ${report.format}  |  Window: ${report.dateFrom} to ${report.dateTo}`) + ') Tj ET');
+  lines.push(drawTextLine({ font: 'F2', size: 18, x: 64, y: 724, text: headerBrand }));
+  lines.push(
+    drawTextLine({
+      font: 'F1',
+      size: 10,
+      x: 64,
+      y: 708,
+      text: `Format: ${report.format}  |  Window: ${report.dateFrom} to ${report.dateTo}`
+    })
+  );
 
   // Ink black report title
   lines.push('0.094 0.086 0.082 rg');
-  lines.push('BT /F2 15 Tf 48 664 Td (' + escapePdfText(report.title) + ') Tj ET');
+  lines.push(drawTextLine({ font: 'F2', size: 15, x: 48, y: 664, text: report.title }));
 
   lines.push('0.353 0.333 0.314 rg');
-  lines.push('BT /F1 10 Tf 48 646 Td (' + escapePdfText(`Brand: ${brand?.name || 'Workspace'}  |  Generated: ${report.createdAt.slice(0, 19).replace('T', ' ')} UTC`) + ') Tj ET');
+  lines.push(
+    drawTextLine({
+      font: 'F1',
+      size: 10,
+      x: 48,
+      y: 646,
+      text: `Brand: ${brand?.name || 'Workspace'}  |  Generated: ${report.createdAt.slice(0, 19).replace('T', ' ')} UTC`
+    })
+  );
 
   // Divider line
   lines.push('0.898 0.875 0.839 RG 1 w');
@@ -52,12 +197,15 @@ export function buildReportPdfBytes(params: {
   lines.push('0.953 0.933 0.906 rg');
   lines.push('48 524 516 96 re f');
   lines.push('0.094 0.086 0.082 rg');
-  lines.push('BT /F2 12 Tf 64 598 Td (Executive Performance Summary) Tj ET');
+  lines.push(drawTextLine({ font: 'F2', size: 12, x: 64, y: 598, text: 'Executive Performance Summary' }));
 
   const kpis: Array<[string, string]> = [
     ['Total Impressions', report.summaryMetrics.impressions.toLocaleString('en-US')],
     ['Total Reach', report.summaryMetrics.reach.toLocaleString('en-US')],
-    ['Audience Net Change', `${report.summaryMetrics.followersDelta >= 0 ? '+' : ''}${report.summaryMetrics.followersDelta.toLocaleString('en-US')}`],
+    [
+      'Audience Net Change',
+      `${report.summaryMetrics.followersDelta >= 0 ? '+' : ''}${report.summaryMetrics.followersDelta.toLocaleString('en-US')}`
+    ],
     ['Published Posts', report.summaryMetrics.postsPublished.toLocaleString('en-US')]
   ];
 
@@ -67,29 +215,39 @@ export function buildReportPdfBytes(params: {
     const x = col === 0 ? 64 : 320;
     const y = row === 0 ? 572 : 538;
     lines.push('0.353 0.333 0.314 rg');
-    lines.push(`BT /F1 10 Tf ${x} ${y + 12} Td (${escapePdfText(label)}) Tj ET`);
+    lines.push(drawTextLine({ font: 'F1', size: 10, x, y: y + 12, text: label }));
     lines.push('0.094 0.086 0.082 rg');
-    lines.push(`BT /F2 13 Tf ${x} ${y - 4} Td (${escapePdfText(val)}) Tj ET`);
+    lines.push(drawTextLine({ font: 'F2', size: 13, x, y: y - 4, text: val }));
   });
 
   // Daily trend section
   const series = (params.recentSeries ?? []).slice(-12);
   lines.push('0.094 0.086 0.082 rg');
-  lines.push('BT /F2 12 Tf 48 492 Td (Recent Daily Telemetry Breakdown) Tj ET');
+  lines.push(drawTextLine({ font: 'F2', size: 12, x: 48, y: 492, text: 'Recent Daily Telemetry Breakdown' }));
   lines.push('0.898 0.875 0.839 RG 0.8 w');
   lines.push('48 484 m 564 484 l S');
 
   if (series.length === 0) {
     lines.push('0.353 0.333 0.314 rg');
-    lines.push('BT /F1 10 Tf 48 464 Td (No daily telemetry snapshots recorded in this period yet.) Tj ET');
+    lines.push(
+      drawTextLine({
+        font: 'F1',
+        size: 10,
+        x: 48,
+        y: 464,
+        text: 'No daily telemetry snapshots recorded in this period yet.'
+      })
+    );
   } else {
     lines.push('0.353 0.333 0.314 rg');
-    lines.push('BT /F2 9 Tf 48 468 Td (Date) Tj 120 0 Td (Impressions) Tj 110 0 Td (Reach) Tj 100 0 Td (Followers) Tj 100 0 Td (Clicks) Tj ET');
+    lines.push(
+      'BT /F2 9 Tf 48 468 Td (Date) Tj 120 0 Td (Impressions) Tj 110 0 Td (Reach) Tj 100 0 Td (Followers) Tj 100 0 Td (Clicks) Tj ET'
+    );
     let y = 450;
     for (const pt of series) {
       lines.push('0.094 0.086 0.082 rg');
       lines.push(
-        `BT /F1 9 Tf 48 ${y} Td (${escapePdfText(pt.date)}) Tj 120 0 Td (${escapePdfText(String(pt.impressions))}) Tj 110 0 Td (${escapePdfText(String(pt.reach))}) Tj 100 0 Td (${escapePdfText(String(pt.followers))}) Tj 100 0 Td (${escapePdfText(String(pt.clicks))}) Tj ET`
+        `BT /F1 9 Tf 48 ${y} Td ${encodeWinAnsiLiteral(sanitizeControlChars(pt.date))} Tj 120 0 Td ${encodeWinAnsiLiteral(String(pt.impressions))} Tj 110 0 Td ${encodeWinAnsiLiteral(String(pt.reach))} Tj 100 0 Td ${encodeWinAnsiLiteral(String(pt.followers))} Tj 100 0 Td ${encodeWinAnsiLiteral(String(pt.clicks))} Tj ET`
       );
       y -= 18;
     }
@@ -99,23 +257,74 @@ export function buildReportPdfBytes(params: {
   lines.push('0.898 0.875 0.839 RG 0.8 w');
   lines.push('48 68 m 564 68 l S');
   lines.push('0.353 0.333 0.314 rg');
-  lines.push('BT /F1 9 Tf 48 50 Td (' + escapePdfText(footerNote) + ') Tj ET');
-  lines.push('BT /F1 9 Tf 460 50 Td (' + escapePdfText(`Report ID: ${report.id}`) + ') Tj ET');
+  lines.push(drawTextLine({ font: 'F1', size: 9, x: 48, y: 50, text: footerNote }));
+  lines.push(drawTextLine({ font: 'F1', size: 9, x: 460, y: 50, text: `Report ID: ${report.id}` }));
 
   const streamContent = lines.join('\n') + '\n';
   const enc = new TextEncoder();
   const streamByteLen = enc.encode(streamContent).byteLength;
 
-  const objects: string[] = [
-    '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
-    '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
-    '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>\nendobj\n',
-    '4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
-    '5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n',
-    `6 0 obj\n<< /Length ${streamByteLen} >>\nstream\n${streamContent}endstream\nendobj\n`
-  ];
+  // Build PDF object table dynamically so Type0 CJK/Unicode CIDFonts + ToUnicode CMap
+  // are embedded cleanly whenever international characters appear.
+  const objects: string[] = [];
+  const addObj = (body: string): number => {
+    const id = objects.length + 1;
+    objects.push(`${id} 0 obj\n${body}\nendobj\n`);
+    return id;
+  };
 
-  const chunks: string[] = ['%PDF-1.4\n'];
+  // Reserve slots 1 (Catalog), 2 (Pages), 3 (Page)
+  objects.push('');
+  objects.push('');
+  objects.push('');
+
+  const f1Id = addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
+  const f2Id = addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>');
+  const fontResourceEntries = [`/F1 ${f1Id} 0 R`, `/F2 ${f2Id} 0 R`];
+
+  let toUnicodeId: number | null = null;
+  if ((usesCjkFont || usesKoreanFont) && usedUnicodeUnits.size > 0) {
+    const cmapContent = buildToUnicodeCMap(usedUnicodeUnits);
+    const cmapLen = enc.encode(cmapContent).byteLength;
+    toUnicodeId = addObj(`<< /Length ${cmapLen} >>\nstream\n${cmapContent}\nendstream`);
+  }
+
+  if (usesCjkFont) {
+    const fdId = addObj(
+      '<< /Type /FontDescriptor /FontName /HeiseiKakuGo-W5 /Flags 4 /FontBBox [-123 -257 1001 910] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 750 /StemV 80 >>'
+    );
+    const cidId = addObj(
+      `<< /Type /Font /Subtype /CIDFontType0 /BaseFont /HeiseiKakuGo-W5 /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 6 >> /FontDescriptor ${fdId} 0 R /DW 1000 /W [ 1 95 500 ] >>`
+    );
+    const f3Id = addObj(
+      `<< /Type /Font /Subtype /Type0 /BaseFont /HeiseiKakuGo-W5 /Encoding /UniJIS-UTF16-H /DescendantFonts [ ${cidId} 0 R ]${toUnicodeId ? ` /ToUnicode ${toUnicodeId} 0 R` : ''} >>`
+    );
+    fontResourceEntries.push(`/F3 ${f3Id} 0 R`);
+  }
+
+  if (usesKoreanFont) {
+    const fdKrId = addObj(
+      '<< /Type /FontDescriptor /FontName /HYGoThic-Medium /Flags 4 /FontBBox [-6 -145 1003 880] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 750 /StemV 80 >>'
+    );
+    const cidKrId = addObj(
+      `<< /Type /Font /Subtype /CIDFontType0 /BaseFont /HYGoThic-Medium /CIDSystemInfo << /Registry (Adobe) /Ordering (Korea1) /Supplement 2 >> /FontDescriptor ${fdKrId} 0 R /DW 1000 /W [ 1 95 500 ] >>`
+    );
+    const f4Id = addObj(
+      `<< /Type /Font /Subtype /Type0 /BaseFont /HYGoThic-Medium /Encoding /UniKS-UTF16-H /DescendantFonts [ ${cidKrId} 0 R ]${toUnicodeId ? ` /ToUnicode ${toUnicodeId} 0 R` : ''} >>`
+    );
+    fontResourceEntries.push(`/F4 ${f4Id} 0 R`);
+  }
+
+  const contentId = addObj(`<< /Length ${streamByteLen} >>\nstream\n${streamContent}endstream`);
+  const infoTitle = encodeUtf16BeHex(sanitizeControlChars(report.title), true);
+  const infoAuthor = encodeUtf16BeHex(sanitizeControlChars(headerBrand), true);
+  const infoId = addObj(`<< /Title ${infoTitle} /Author ${infoAuthor} /Creator (BeeloftMetric) >>`);
+
+  objects[0] = '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n';
+  objects[1] = '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n';
+  objects[2] = `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << ${fontResourceEntries.join(' ')} >> >> /Contents ${contentId} 0 R >>\nendobj\n`;
+
+  const chunks: string[] = ['%PDF-1.4\n%\xE2\xE3\xCF\xD3\n'];
   const offsets: number[] = [0];
   let byteOffset = enc.encode(chunks[0]).byteLength;
 
@@ -132,7 +341,7 @@ export function buildReportPdfBytes(params: {
     chunks.push(`${String(offsets[i]).padStart(10, '0')} 00000 n \n`);
   }
   chunks.push(
-    `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`
+    `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R /Info ${infoId} 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`
   );
 
   return enc.encode(chunks.join(''));

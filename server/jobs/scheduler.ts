@@ -30,6 +30,10 @@ export interface SchedulerRunOptions {
   pruneExpired?: boolean;
 }
 
+const DEFAULT_INVOCATION_STMT_BUDGET = 44;
+const RETENTION_PRUNE_MAX_INTERVAL_MS = 60 * 60 * 1000; // 1 hour max deadline between cleanups
+const RETENTION_PRUNE_MAX_DEFERRED_TICKS = 1; // At most 1 consecutive busy tick may defer retention cleanup
+
 export async function runScheduledJobs(
   repo: PlatformRepository,
   env?: EdgeEnv,
@@ -37,118 +41,192 @@ export async function runScheduledJobs(
 ): Promise<SchedulerRunSummary> {
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
+  const isGlobalCron = typeof options.onlyUserId !== 'number';
+  const stmtBudget = isGlobalCron ? DEFAULT_INVOCATION_STMT_BUDGET : 80;
+  let estStmts = 0;
 
   let publishedCount = 0;
   let failedCount = 0;
   let enqueuedAutoListPosts = 0;
   let expiredTrialsCount = 0;
+  let prunedRecords: PruneSummary | undefined;
   const touchedUserIds = new Set<number>();
+
+  // -1. Enforce guaranteed retention cleanup deadline even under continuous scheduler traffic
+  let pruneOverdue = false;
+  if (options.pruneExpired) {
+    const pruneState = await repo.getRetentionPruneState();
+    estStmts += 1;
+    const lastMs = pruneState.lastPruneAt ? Date.parse(pruneState.lastPruneAt) : Number.NaN;
+    pruneOverdue =
+      !pruneState.lastPruneAt ||
+      !Number.isFinite(lastMs) ||
+      nowMs - lastMs >= RETENTION_PRUNE_MAX_INTERVAL_MS ||
+      pruneState.deferredTicks >= RETENTION_PRUNE_MAX_DEFERRED_TICKS;
+    if (pruneOverdue && estStmts + 10 <= stmtBudget) {
+      prunedRecords = await repo.pruneExpiredRecords(90);
+      estStmts += 10;
+    }
+  }
 
   // 0. Advance bounded migration / index backfill / historical telemetry scrub cursors on each cron tick
   let maintenance: MaintenanceStepSummary | undefined;
-  if (typeof options.onlyUserId !== 'number') {
+  if (isGlobalCron && estStmts + 14 <= stmtBudget) {
+    const maxWsMut = prunedRecords ? 2 : 4;
     maintenance = await repo.runMaintenanceStep({
       userBatchSize: 20,
       eventBatchSize: 100,
       maxPages: 1,
-      maxWorkspaceMutations: 4,
+      maxWorkspaceMutations: maxWsMut,
       drainLimit: 10
     });
+    if (
+      maintenance.completed &&
+      maintenance.scheduledPostsIndexed === 0 &&
+      maintenance.autolistsIndexed === 0 &&
+      maintenance.scrubbedWebEvents === 0 &&
+      maintenance.scrubbedWorkspaces === 0
+    ) {
+      estStmts += 2;
+    } else {
+      estStmts +=
+        7 +
+        (maintenance.scheduledPostsIndexed > 0 ? 4 : 0) +
+        (maintenance.scrubbedWebEvents > 0 ? 5 : 0) +
+        maintenance.scrubbedWorkspaces * 3;
+    }
   }
 
   // 1. Query ONLY users whose trial or paid subscription term has expired (indexed lookup, no full-table scan)
-  const expiredIds = await repo.listExpiredPlanUserIds(nowIso, options.onlyUserId);
-  for (const userId of expiredIds) {
-    touchedUserIds.add(userId);
-    const updated = await runAtomicUserMutation(repo, userId, (fresh) => {
-      if (fresh.status !== 'ACTIVE') return { save: false, value: false };
-      const changed = evaluateUserTrialStatus(fresh, nowMs);
-      return { save: changed, value: changed };
-    });
-    if (updated?.value) {
-      expiredTrialsCount += 1;
+  if (estStmts + 12 <= stmtBudget) {
+    const expiredIds = await repo.listExpiredPlanUserIds(nowIso, options.onlyUserId);
+    estStmts += 1;
+    for (const userId of expiredIds) {
+      if (isGlobalCron && estStmts + 12 > stmtBudget) break;
+      touchedUserIds.add(userId);
+      const updated = await runAtomicUserMutation(
+        repo,
+        userId,
+        (fresh) => {
+          if (fresh.status !== 'ACTIVE') return { save: false, value: false };
+          const changed = evaluateUserTrialStatus(fresh, nowMs);
+          return { save: changed, value: changed };
+        },
+        { hydration: { chunks: 'none' } }
+      );
+      estStmts += updated?.value ? 12 : 2;
+      if (updated?.value) {
+        expiredTrialsCount += 1;
+      }
     }
   }
 
   // 1.5. Evaluate due active evergreen AutoLists and enqueue their next post into plannerPosts
-  const dueAutoLists = await repo.listDueAutoLists(nowIso, {
-    onlyUserId: options.onlyUserId,
-    limit: 50
-  });
-  for (const dueAl of dueAutoLists) {
-    touchedUserIds.add(dueAl.userId);
-    const enqueued = await runAtomicUserMutation(repo, dueAl.userId, (fresh) => {
-      if (fresh.status !== 'ACTIVE') return { save: false, value: false };
-      const al = fresh.workspace.autolists.find((item) => item.id === dueAl.autolistId);
-      if (!al || !al.active || !al.nextRunAt) return { save: false, value: false };
-      const entries = al.entries ?? [];
-      if (entries.length === 0) return { save: false, value: false };
-      const nextMs = Date.parse(al.nextRunAt);
-      if (!Number.isFinite(nextMs) || nextMs > nowMs) return { save: false, value: false };
-
-      const brand = fresh.workspace.brands.find((b) => b.blogId === al.blogId && !b.deleted);
-      if (!brand) return { save: false, value: false };
-
-      const quotaCheck = checkMonthlyPostQuota({
-        owner: fresh,
-        blogId: al.blogId,
-        scheduledAt: nowIso,
-        targetStatus: 'SCHEDULED'
-      });
-      if (!quotaCheck.allowed) {
-        al.nextRunAt = computeNextAutoListRunIso(al.scheduleRule, brand.timezone || 'UTC', nowMs, nextMs);
-        fresh.workspace.notifications.unshift({
-          id: `ntf-al-quota-${al.id}-${nowMs}`,
-          title: 'AutoList skipped: monthly quota reached',
-          body: `AutoList "${al.name}" skipped enqueue because ${quotaCheck.error}`,
-          category: 'unread',
-          createdAt: nowIso,
-          read: false
-        });
-        fresh.workspace.notifications = fresh.workspace.notifications.slice(0, 50);
-        return { save: true, value: false };
-      }
-
-      const cursor = Math.max(0, Number(al.cursor) || 0) % entries.length;
-      const entry = entries[cursor];
-      al.cursor = (cursor + 1) % entries.length;
-      al.postsCount = entries.length;
-      al.lastRunAt = nowIso;
-      al.nextRunAt = computeNextAutoListRunIso(al.scheduleRule, brand.timezone || 'UTC', nowMs, nextMs);
-
-      fresh.workspace.plannerPosts.push({
-        id: randomToken('alpost', 5),
-        blogId: al.blogId,
-        scheduledAt: nowIso,
-        text: entry.text,
-        firstComment: entry.firstComment || '',
-        media: entry.media ? [...entry.media] : [],
-        networks: al.networks.length ? [...al.networks] : ['instagram'],
-        status: 'SCHEDULED',
-        notes: `Enqueued by AutoList "${al.name}"`
-      });
-      return { save: true, value: true };
+  if (estStmts + 14 <= stmtBudget) {
+    const autoListLimit = isGlobalCron
+      ? Math.max(1, Math.min(20, Math.floor((stmtBudget - estStmts - 2) / 14)))
+      : 50;
+    const dueAutoLists = await repo.listDueAutoLists(nowIso, {
+      onlyUserId: options.onlyUserId,
+      limit: autoListLimit
     });
-    if (enqueued?.value) {
-      enqueuedAutoListPosts += 1;
+    estStmts += 1;
+    for (const dueAl of dueAutoLists) {
+      if (isGlobalCron && estStmts + 14 > stmtBudget) break;
+      touchedUserIds.add(dueAl.userId);
+      const enqueued = await runAtomicUserMutation(
+        repo,
+        dueAl.userId,
+        (fresh) => {
+          if (fresh.status !== 'ACTIVE') return { save: false, value: false };
+          const al = fresh.workspace.autolists.find((item) => item.id === dueAl.autolistId);
+          if (!al || !al.active || !al.nextRunAt) return { save: false, value: false };
+          const entries = al.entries ?? [];
+          if (entries.length === 0) return { save: false, value: false };
+          const nextMs = Date.parse(al.nextRunAt);
+          if (!Number.isFinite(nextMs) || nextMs > nowMs) return { save: false, value: false };
+
+          const brand = fresh.workspace.brands.find((b) => b.blogId === al.blogId && !b.deleted);
+          if (!brand) return { save: false, value: false };
+
+          const quotaCheck = checkMonthlyPostQuota({
+            owner: fresh,
+            blogId: al.blogId,
+            scheduledAt: nowIso,
+            targetStatus: 'SCHEDULED'
+          });
+          if (!quotaCheck.allowed) {
+            al.nextRunAt = computeNextAutoListRunIso(al.scheduleRule, brand.timezone || 'UTC', nowMs, nextMs);
+            fresh.workspace.notifications.unshift({
+              id: `ntf-al-quota-${al.id}-${nowMs}`,
+              title: 'AutoList skipped: monthly quota reached',
+              body: `AutoList "${al.name}" skipped enqueue because ${quotaCheck.error}`,
+              category: 'unread',
+              createdAt: nowIso,
+              read: false
+            });
+            fresh.workspace.notifications = fresh.workspace.notifications.slice(0, 50);
+            return { save: true, value: false };
+          }
+
+          const cursor = Math.max(0, Number(al.cursor) || 0) % entries.length;
+          const entry = entries[cursor];
+          al.cursor = (cursor + 1) % entries.length;
+          al.postsCount = entries.length;
+          al.lastRunAt = nowIso;
+          al.nextRunAt = computeNextAutoListRunIso(al.scheduleRule, brand.timezone || 'UTC', nowMs, nextMs);
+
+          fresh.workspace.plannerPosts.push({
+            id: randomToken('alpost', 5),
+            blogId: al.blogId,
+            scheduledAt: nowIso,
+            text: entry.text,
+            firstComment: entry.firstComment || '',
+            media: entry.media ? [...entry.media] : [],
+            networks: al.networks.length ? [...al.networks] : ['instagram'],
+            status: 'SCHEDULED',
+            notes: `Enqueued by AutoList "${al.name}"`
+          });
+          return { save: true, value: true };
+        },
+        { hydration: { chunks: ['plannerPosts'] } }
+      );
+      estStmts += enqueued?.value ? 14 : 3;
+      if (enqueued?.value) {
+        enqueuedAutoListPosts += 1;
+      }
     }
   }
 
-  // 2. Query ONLY due scheduled posts from lightweight index and claim each post atomically before dispatch
-  const duePosts = await repo.listDueScheduledPosts(nowIso, {
-    onlyUserId: options.onlyUserId,
-    staleSeconds: 120,
-    limit: 50
-  });
+  // 2. Query ONLY due scheduled posts within the remaining invocation D1 budget; remaining due items
+  //    stay safely in scheduled_posts and are picked up automatically on subsequent cron ticks.
+  const PER_POST_STMT_COST = 18;
+  const flowReserve = 4;
+  const maxDuePostsThisTick = isGlobalCron
+    ? Math.max(0, Math.floor((stmtBudget - estStmts - flowReserve - 1) / PER_POST_STMT_COST))
+    : 50;
+  const duePosts =
+    maxDuePostsThisTick > 0
+      ? await repo.listDueScheduledPosts(nowIso, {
+          onlyUserId: options.onlyUserId,
+          staleSeconds: 120,
+          limit: maxDuePostsThisTick
+        })
+      : [];
+  if (maxDuePostsThisTick > 0) estStmts += 1;
 
   for (const due of duePosts) {
+    if (isGlobalCron && estStmts + PER_POST_STMT_COST + flowReserve > stmtBudget) break;
     const claimToken = await repo.claimScheduledPost(due.postId, 120);
+    estStmts += 2;
     if (!claimToken) continue;
 
     touchedUserIds.add(due.userId);
     const user = await repo.getUserById(due.userId, { chunks: ['plannerPosts'] });
+    estStmts += 2;
     if (!user || user.status !== 'ACTIVE') {
       await repo.finalizeScheduledPost(due.postId, claimToken, 'FAILED');
+      estStmts += 1;
       continue;
     }
 
@@ -159,21 +237,28 @@ export async function runScheduledJobs(
         claimToken,
         post?.status === 'PUBLISHED' ? 'PUBLISHED' : 'FAILED'
       );
+      estStmts += 1;
       continue;
     }
 
     const brand = user.workspace.brands.find((b) => b.blogId === post.blogId && !b.deleted);
     if (!brand) {
       // Brand was deleted: never dispatch to external providers; move queued post to held DRAFT
-      await runAtomicUserMutation(repo, due.userId, (fresh) => {
-        const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
-        if (!targetPost || targetPost.status !== 'SCHEDULED') return { save: false, value: false };
-        targetPost.status = 'DRAFT';
-        targetPost.heldByBrandDelete = true;
-        targetPost.notes = 'Held: brand was deleted before scheduled dispatch.';
-        return { save: true, value: true };
-      });
+      await runAtomicUserMutation(
+        repo,
+        due.userId,
+        (fresh) => {
+          const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
+          if (!targetPost || targetPost.status !== 'SCHEDULED') return { save: false, value: false };
+          targetPost.status = 'DRAFT';
+          targetPost.heldByBrandDelete = true;
+          targetPost.notes = 'Held: brand was deleted before scheduled dispatch.';
+          return { save: true, value: true };
+        },
+        { hydration: { chunks: ['plannerPosts'] } }
+      );
       await repo.finalizeScheduledPost(due.postId, claimToken, 'FAILED');
+      estStmts += 14;
       continue;
     }
 
@@ -199,19 +284,34 @@ export async function runScheduledJobs(
       workspace: user.workspace,
       post: dispatchedSnapshot,
       onDestinationResult: async (partialResults) => {
-        await runAtomicUserMutation(repo, due.userId, async (fresh) => {
-          const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
-          if (!targetPost) return { save: false, value: false };
-          const liveRevision = await computePlannerPostRevision(postToRevisionInput(targetPost));
-          if (liveRevision !== dispatchedRevision) {
-            // Do not attach dispatched revision receipts onto a newer concurrent draft
+        await runAtomicUserMutation(
+          repo,
+          due.userId,
+          async (fresh) => {
+            const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
+            if (targetPost) {
+              const liveRevision = await computePlannerPostRevision(postToRevisionInput(targetPost));
+              if (liveRevision !== dispatchedRevision) {
+                // Do not attach dispatched revision receipts onto a newer concurrent draft
+                return { save: false, value: false };
+              }
+              targetPost.deliveryResults = mergeDeliveryResults(targetPost.deliveryResults, partialResults);
+              return { save: true, value: true };
+            }
+            // Post was trashed mid-flight: persist accepted receipts onto the archived record too!
+            const trashedPost = fresh.workspace.deletedPosts.find((p) => p.id === due.postId);
+            if (trashedPost) {
+              trashedPost.deliveryResults = mergeDeliveryResults(trashedPost.deliveryResults, partialResults);
+              return { save: true, value: true };
+            }
             return { save: false, value: false };
-          }
-          targetPost.deliveryResults = mergeDeliveryResults(targetPost.deliveryResults, partialResults);
-          return { save: true, value: true };
-        });
+          },
+          { hydration: { chunks: ['plannerPosts', 'deletedPosts'] } }
+        );
+        estStmts += 12;
       }
     });
+    estStmts += dispatchedSnapshot.networks.length;
 
     const finalStatus: 'PUBLISHED' | 'FAILED' = res.allSucceeded ? 'PUBLISHED' : 'FAILED';
     const notification = res.allSucceeded
@@ -233,96 +333,152 @@ export async function runScheduledJobs(
         };
 
     // Persist immediately per post so an interruption never loses completed delivery records,
-    // while strictly binding delivery status to the dispatched revision.
-    await runAtomicUserMutation(repo, due.userId, async (fresh) => {
-      const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
-      if (!targetPost) return { save: false, value: false };
-
-      const liveRevision = await computePlannerPostRevision(postToRevisionInput(targetPost));
-      const concurrentlyEdited = liveRevision !== dispatchedRevision;
-
-      if (concurrentlyEdited) {
-        // Preserve the newer edited draft intact (do NOT mark the edited caption PUBLISHED)
-        // and store a separate immutable historical record for the older dispatched revision!
+    // while strictly binding delivery status to the dispatched revision and preserving concurrent reschedules or trashed receipts.
+    const persisted = await runAtomicUserMutation(
+      repo,
+      due.userId,
+      async (fresh) => {
+        const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
         const revShort = dispatchedRevision.slice(0, 8);
-        const receiptPostId = `${targetPost.id}-rev-${revShort}`;
-        const existingReceipt = fresh.workspace.plannerPosts.find((p) => p.id === receiptPostId);
-        const mergedRevReceipts = mergeDeliveryResults(
-          existingReceipt?.deliveryResults ?? dispatchedSnapshot.deliveryResults,
-          res.deliveryResults
-        );
-        if (existingReceipt) {
-          existingReceipt.status = finalStatus;
-          existingReceipt.notes = res.summaryNote;
-          existingReceipt.deliveryResults = mergedRevReceipts;
+        const receiptPostId = `${due.postId}-rev-${revShort}`;
+        let concurrentlyEdited = false;
+        let rescheduleAtIso: string | null = null;
+
+        if (targetPost) {
+          const liveRevision = await computePlannerPostRevision(postToRevisionInput(targetPost));
+          concurrentlyEdited = liveRevision !== dispatchedRevision;
+
+          if (concurrentlyEdited) {
+            // Preserve the newer edited draft/reschedule intact (do NOT mark the edited caption PUBLISHED)
+            // and store a separate immutable historical record for the older dispatched revision!
+            const existingReceipt = fresh.workspace.plannerPosts.find((p) => p.id === receiptPostId);
+            const mergedRevReceipts = mergeDeliveryResults(
+              existingReceipt?.deliveryResults ?? dispatchedSnapshot.deliveryResults,
+              res.deliveryResults
+            );
+            if (existingReceipt) {
+              existingReceipt.status = finalStatus;
+              existingReceipt.notes = res.summaryNote;
+              existingReceipt.deliveryResults = mergedRevReceipts;
+            } else {
+              fresh.workspace.plannerPosts.push({
+                ...dispatchedSnapshot,
+                id: receiptPostId,
+                status: finalStatus,
+                notes: `Published earlier revision (${revShort}) while a newer draft edit was saved: ${res.summaryNote}`,
+                deliveryResults: mergedRevReceipts
+              });
+            }
+            targetPost.notes = `Earlier revision (${revShort}) was ${finalStatus.toLowerCase()} during edit; this newer draft remains ${targetPost.status}.`;
+            if (targetPost.status === 'SCHEDULED') {
+              const liveBrand = fresh.workspace.brands.find((b) => b.blogId === targetPost.blogId && !b.deleted);
+              if (liveBrand) {
+                rescheduleAtIso =
+                  zonedLocalToUtcIso(targetPost.scheduledAt, liveBrand.timezone || 'UTC') ||
+                  targetPost.scheduledAt;
+              }
+            }
+          } else {
+            targetPost.status = finalStatus;
+            targetPost.notes = res.summaryNote;
+            targetPost.deliveryResults = mergeDeliveryResults(targetPost.deliveryResults, res.deliveryResults);
+          }
         } else {
-          fresh.workspace.plannerPosts.push({
-            ...dispatchedSnapshot,
-            id: receiptPostId,
-            status: finalStatus,
-            notes: `Published earlier revision (${revShort}) while a newer draft edit was saved: ${res.summaryNote}`,
-            deliveryResults: mergedRevReceipts
-          });
+          // Post was moved to trash (or permanently removed) while provider call was in flight:
+          // persist accepted receipts onto deletedPosts AND an immutable revision record so restore never double-sends!
+          const trashedPost = fresh.workspace.deletedPosts.find((p) => p.id === due.postId);
+          if (trashedPost) {
+            trashedPost.deliveryResults = mergeDeliveryResults(trashedPost.deliveryResults, res.deliveryResults);
+            const trashedRev = await computePlannerPostRevision(postToRevisionInput(trashedPost));
+            if (trashedRev === dispatchedRevision) {
+              trashedPost.status = finalStatus;
+              trashedPost.notes = res.summaryNote;
+            }
+          }
+          const hasAnyPublished = res.deliveryResults.some((d) => d.status === 'PUBLISHED');
+          if (hasAnyPublished) {
+            const existingRevIdx = fresh.workspace.plannerPosts.findIndex((p) => p.id === receiptPostId);
+            const revRecord = {
+              ...dispatchedSnapshot,
+              id: receiptPostId,
+              status: finalStatus,
+              notes: `Published revision (${revShort}) recorded after post was moved to trash: ${res.summaryNote}`,
+              deliveryResults: mergeDeliveryResults(dispatchedSnapshot.deliveryResults, res.deliveryResults)
+            };
+            if (existingRevIdx >= 0) fresh.workspace.plannerPosts[existingRevIdx] = revRecord;
+            else fresh.workspace.plannerPosts.push(revRecord);
+          }
         }
-        targetPost.notes = `Earlier revision (${revShort}) was ${finalStatus.toLowerCase()} during edit; this newer draft remains ${targetPost.status}.`;
-      } else {
-        targetPost.status = finalStatus;
-        targetPost.notes = res.summaryNote;
-        targetPost.deliveryResults = mergeDeliveryResults(targetPost.deliveryResults, res.deliveryResults);
-      }
 
-      for (const dest of res.deliveryResults) {
-        if (dest.status !== 'PUBLISHED') continue;
-        const topId = concurrentlyEdited
-          ? `tp-${targetPost.id}-${dispatchedRevision.slice(0, 8)}-${dest.network}`
-          : `tp-${targetPost.id}-${dest.network}`;
-        if (!fresh.workspace.topPosts.some((tp) => tp.id === topId)) {
-          fresh.workspace.topPosts.unshift({
-            id: topId,
-            blogId: dispatchedSnapshot.blogId,
-            network: dest.network,
-            title: dispatchedSnapshot.text.slice(0, 90),
-            publishedAt: nowIso.slice(0, 10),
-            format: dispatchedSnapshot.media.length > 0 ? dispatchedSnapshot.media[0].type : 'Post',
-            impressions: 0,
-            reach: 0,
-            engagementRate: 0,
-            clicks: 0
-          });
+        for (const dest of res.deliveryResults) {
+          if (dest.status !== 'PUBLISHED') continue;
+          const topId =
+            concurrentlyEdited || !targetPost
+              ? `tp-${due.postId}-${revShort}-${dest.network}`
+              : `tp-${due.postId}-${dest.network}`;
+          if (!fresh.workspace.topPosts.some((tp) => tp.id === topId)) {
+            fresh.workspace.topPosts.unshift({
+              id: topId,
+              blogId: dispatchedSnapshot.blogId,
+              network: dest.network,
+              title: dispatchedSnapshot.text.slice(0, 90),
+              publishedAt: nowIso.slice(0, 10),
+              format: dispatchedSnapshot.media.length > 0 ? dispatchedSnapshot.media[0].type : 'Post',
+              impressions: 0,
+              reach: 0,
+              engagementRate: 0,
+              clicks: 0
+            });
+          }
         }
-      }
-      fresh.workspace.topPosts = fresh.workspace.topPosts.slice(0, 100);
+        fresh.workspace.topPosts = fresh.workspace.topPosts.slice(0, 100);
 
-      if (!fresh.workspace.notifications.some((n) => n.id === notification.id)) {
-        fresh.workspace.notifications.unshift(notification);
-      }
-      fresh.workspace.notifications = fresh.workspace.notifications.slice(0, 50);
-      return { save: true, value: true };
-    });
+        if (!fresh.workspace.notifications.some((n) => n.id === notification.id)) {
+          fresh.workspace.notifications.unshift(notification);
+        }
+        fresh.workspace.notifications = fresh.workspace.notifications.slice(0, 50);
+        return { save: true, value: { rescheduleAtIso } };
+      },
+      { hydration: { chunks: ['plannerPosts', 'deletedPosts'] } }
+    );
+    estStmts += 13;
 
-    await repo.finalizeScheduledPost(due.postId, claimToken, finalStatus);
+    const rescheduleAtIso = persisted?.value?.rescheduleAtIso ?? null;
+    if (rescheduleAtIso) {
+      await repo.finalizeScheduledPost(due.postId, claimToken, 'SCHEDULED', rescheduleAtIso);
+    } else {
+      await repo.finalizeScheduledPost(due.postId, claimToken, finalStatus);
+    }
+    estStmts += 1;
 
     if (res.allSucceeded) publishedCount += 1;
     else failedCount += 1;
   }
 
-  // 3. Process pending / retryable outbound Comment-to-DM automation deliveries from durable outbox
-  const flowSummary = await processPendingFlowDeliveries({
-    repo,
-    env,
-    onlyUserId: options.onlyUserId,
-    limit: 30,
-    nowMs
-  });
+  // 3. Process pending / retryable outbound Comment-to-DM automation deliveries within remaining budget
+  const flowLimit = isGlobalCron
+    ? Math.max(0, Math.min(10, Math.floor((stmtBudget - estStmts - 3) / 12)))
+    : 30;
+  const flowSummary =
+    !isGlobalCron || estStmts + 3 <= stmtBudget
+      ? await processPendingFlowDeliveries({
+          repo,
+          env,
+          onlyUserId: options.onlyUserId,
+          limit: Math.max(1, flowLimit),
+          nowMs
+        })
+      : { attempted: 0, delivered: 0, failed: 0, cancelled: 0, ambiguous: 0 };
+  estStmts += 3 + flowSummary.attempted * 10;
 
-  let prunedRecords: PruneSummary | undefined;
-  const busyUpgradeOrDispatch =
-    Boolean(maintenance?.pending) ||
-    publishedCount > 0 ||
-    failedCount > 0 ||
-    flowSummary.attempted > 0;
-  if (options.pruneExpired && !busyUpgradeOrDispatch) {
-    prunedRecords = await repo.pruneExpiredRecords(90);
+  if (options.pruneExpired && !prunedRecords) {
+    if (estStmts + 10 <= stmtBudget) {
+      prunedRecords = await repo.pruneExpiredRecords(90);
+      estStmts += 10;
+    } else {
+      await repo.recordRetentionPruneDeferred();
+      estStmts += 2;
+    }
   }
 
   return {

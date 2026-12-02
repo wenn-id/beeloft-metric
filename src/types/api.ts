@@ -174,6 +174,7 @@ export interface PostDeliveryResult {
   detail: string;
   attemptedAt: string;
   providerPostId?: string;
+  contentRevision?: string;
   acceptedParts?: string[];
   acceptedAttachmentIds?: string[];
   unsupportedParts?: string[];
@@ -359,6 +360,9 @@ export interface ReviewTask {
   postId: string;
   postText: string;
   network: NetworkKey;
+  networks?: NetworkKey[];
+  firstComment?: string;
+  media?: Array<{ id?: string; url: string; type: 'IMAGE' | 'VIDEO' }>;
   scheduledAt: string;
   requesterEmail: string;
   assigneeEmail: string;
@@ -366,6 +370,7 @@ export interface ReviewTask {
   status: 'PENDING' | 'APPROVED' | 'REJECTED';
   reviewerNote: string;
   createdAt: string;
+  submissionId?: string;
   contentRevision?: string;
   standalone?: boolean;
   stale?: boolean;
