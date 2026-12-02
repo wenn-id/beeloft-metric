@@ -1,10 +1,17 @@
 <template>
-  <div class="bm-ag-field-wrap" :class="{ 'bm-ag-field-wrap--compact': variant === 'closing' }">
+  <div
+    class="bm-ag-field-wrap"
+    :class="{
+      'bm-ag-field-wrap--compact': variant === 'closing',
+      'bm-ag-field-wrap--sticky': stickyBackdrop
+    }"
+  >
     <canvas ref="canvas" class="bm-hero-signal-field" aria-hidden="true" />
     <button
       v-if="showControls && !prefersReduced"
       type="button"
       class="bm-field-pause"
+      :class="{ 'bm-field-pause--faded': (scrollProgress || 0) > 0.32 }"
       :aria-pressed="paused"
       :aria-label="paused ? 'Resume background metric ring motion' : 'Pause background metric ring motion'"
       @click="togglePause"
@@ -51,11 +58,13 @@ const props = withDefaults(
     scrollProgress?: number;
     variant?: 'hero' | 'closing';
     showControls?: boolean;
+    stickyBackdrop?: boolean;
   }>(),
   {
     scrollProgress: 0,
     variant: 'hero',
-    showControls: true
+    showControls: true,
+    stickyBackdrop: false
   }
 );
 
@@ -156,14 +165,23 @@ const REST_ANGLE = 0.06;
 let pointerActive = false;
 let pointerAngle = REST_ANGLE;
 let activeAngle = REST_ANGLE;
+let centerOffsetX = 0;
+let centerOffsetY = 0;
+let targetOffsetX = 0;
+let targetOffsetY = 0;
 let pulseAt = -Infinity;
 let pulseOriginAngle = REST_ANGLE;
 
-function computeEllipse(scrollShift: number, bloom: number) {
+function computeEllipse(scrollShift: number, bloom: number, offsetX = 0, offsetY = 0) {
   const isClosing = props.variant === 'closing';
-  const expand = (0.91 + bloom * 0.09) * (1 + scrollShift * 0.13);
-  const cx = width * 0.5;
-  const cy = height * (isClosing ? 0.56 : 0.565) - scrollShift * 28;
+  const expand = (0.91 + bloom * 0.09) * (1 + scrollShift * (isClosing ? 0.13 : 0.26));
+  const cx = width * 0.5 + (isClosing ? 0 : offsetX);
+  const baseCy = isClosing
+    ? height * 0.56 - scrollShift * 28
+    : props.stickyBackdrop
+      ? height * 0.47 - scrollShift * 18
+      : height * 0.54 - scrollShift * 42;
+  const cy = baseCy + (isClosing ? 0 : offsetY);
   const maxRx = width < 640 ? width * 0.455 : Math.min(width * 0.44, 650);
   const rx = maxRx * expand;
   const maxRy = isClosing
@@ -185,10 +203,22 @@ function updatePointerAngle(clientX: number, clientY: number): boolean {
   ) {
     const px = clientX - rect.left;
     const py = clientY - rect.top;
-    const { cx, cy, rx, ry } = computeEllipse(props.scrollProgress || 0, 1);
-    const nx = (px - cx) / Math.max(1, rx);
-    const ny = (py - cy) / Math.max(1, ry);
-    if (Math.hypot(nx, ny) > 0.14) {
+    const scrollShift = props.scrollProgress || 0;
+
+    if (props.variant !== 'closing') {
+      const normX = Math.max(-1, Math.min(1, (px - width * 0.5) / Math.max(1, width * 0.5)));
+      const normY = Math.max(-1, Math.min(1, (py - height * 0.5) / Math.max(1, height * 0.5)));
+      const driftBoost = 1 + scrollShift * 0.38;
+      targetOffsetX = normX * Math.min(width * 0.24, 260) * driftBoost;
+      targetOffsetY = normY * Math.min(height * 0.2, 155) * driftBoost;
+    }
+
+    const { cx, cy, rx, ry } = computeEllipse(scrollShift, 1, centerOffsetX, centerOffsetY);
+    const originX = props.variant === 'closing' ? cx : width * 0.5 * 0.55 + cx * 0.45;
+    const originY = props.variant === 'closing' ? cy : height * 0.54 * 0.55 + cy * 0.45;
+    const nx = (px - originX) / Math.max(1, rx);
+    const ny = (py - originY) / Math.max(1, ry);
+    if (Math.hypot(nx, ny) > 0.1) {
       pointerAngle = Math.atan2(ny, nx);
     }
     return true;
@@ -199,6 +229,10 @@ function updatePointerAngle(clientX: number, clientY: number): boolean {
 function onWindowPointerMove(event: PointerEvent): void {
   if (prefersReduced.value || paused.value || event.pointerType === 'touch') return;
   pointerActive = updatePointerAngle(event.clientX, event.clientY);
+  if (!pointerActive) {
+    targetOffsetX = 0;
+    targetOffsetY = 0;
+  }
 }
 
 function onWindowPointerDown(event: PointerEvent): void {
@@ -243,9 +277,10 @@ function drawTrendCurve(
   chain: ProjectedBar[],
   isFront: boolean,
   bloom: number,
-  bgColor: string
+  bgColor: string,
+  fade: number
 ): void {
-  if (chain.length < 3 || bloom < 0.12) return;
+  if (chain.length < 3 || bloom < 0.12 || fade < 0.02) return;
 
   // Build smoothed upper envelope points riding gracefully across local wave crests
   const rawHeights = chain.map((item) => item.height);
@@ -289,7 +324,7 @@ function drawTrendCurve(
     });
   }
 
-  const lineReveal = smoothstep(0.18, 0.95, bloom);
+  const lineReveal = smoothstep(0.18, 0.95, bloom) * fade;
   const strokeAlphaBase = (isFront ? 0.9 : 0.74) * lineReveal;
 
   c.save();
@@ -372,17 +407,22 @@ function draw(now: number): void {
   const time = still ? 0.45 : elapsed;
   const scrollShift = props.scrollProgress || 0;
 
-  // Smooth orbital spotlight angle tracking cursor or resting on the signature right arc
+  // Smooth orbital spotlight angle + ring center drift tracking cursor gracefully even while scrolling
   const idleAngle = REST_ANGLE + Math.sin(time * 0.32) * 0.08;
   const targetAngle = pointerActive && !still ? pointerAngle : idleAngle;
   if (still) {
     activeAngle = REST_ANGLE;
+    centerOffsetX = 0;
+    centerOffsetY = 0;
   } else {
     const diff = normalizeAngle(targetAngle - activeAngle);
-    activeAngle = normalizeAngle(activeAngle + diff * (pointerActive ? 0.075 : 0.032));
+    activeAngle = normalizeAngle(activeAngle + diff * (pointerActive ? 0.08 : 0.032));
+    const centerEase = pointerActive ? 0.052 : 0.026;
+    centerOffsetX += (targetOffsetX - centerOffsetX) * centerEase;
+    centerOffsetY += (targetOffsetY - centerOffsetY) * centerEase;
   }
 
-  const { cx, cy, rx, ry } = computeEllipse(scrollShift, bloom);
+  const { cx, cy, rx, ry } = computeEllipse(scrollShift, bloom, centerOffsetX, centerOffsetY);
   const litHalfSpan = 1.46; // ~84 deg above & below active angle (mirrors reference right-arc sweep)
 
   const pulseAge = still ? 99 : (now - pulseAt) * 0.001;
@@ -393,9 +433,13 @@ function draw(now: number): void {
   const bgColor = props.dark ? '#0b0c10' : '#ffffff';
 
   const maxLitBarH = Math.min(height * (props.variant === 'closing' ? 0.2 : 0.255), width < 640 ? 96 : 168);
-  const scrollFade = Math.max(0.32, 1 - scrollShift * 0.58);
+  const scrollFade =
+    props.variant === 'closing'
+      ? 1
+      : (1 - scrollShift * 0.18) * (1 - smoothstep(0.68, 0.98, scrollShift));
 
   ctx.clearRect(0, 0, width, height);
+  if (scrollFade < 0.015) return;
 
   const projected: ProjectedBar[] = [];
 
@@ -526,13 +570,13 @@ function draw(now: number): void {
   // Pass 1: Background orbital bars + upper trend curve
   drawBarSet(backBars);
   for (const segment of splitContinuous(backLitChain)) {
-    drawTrendCurve(ctx, segment, false, bloom, bgColor);
+    drawTrendCurve(ctx, segment, false, bloom, bgColor, scrollFade);
   }
 
   // Pass 2: Foreground orbital bars + lower trend curve layered cleanly in front
   drawBarSet(frontBars);
   for (const segment of splitContinuous(frontLitChain)) {
-    drawTrendCurve(ctx, segment, true, bloom, bgColor);
+    drawTrendCurve(ctx, segment, true, bloom, bgColor, scrollFade);
   }
 }
 
@@ -617,6 +661,17 @@ onBeforeUnmount(() => {
   pointer-events: none;
 }
 
+.bm-ag-field-wrap--sticky {
+  position: sticky;
+  inset: auto;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100svh;
+  margin-bottom: -100svh;
+  z-index: 0;
+}
+
 .bm-hero-signal-field {
   position: absolute;
   inset: 0;
@@ -643,7 +698,12 @@ onBeforeUnmount(() => {
   font-family: var(--font-display);
   font-size: 12px;
   font-weight: 500;
-  transition: border-color 160ms ease, color 160ms ease, background-color 160ms ease;
+  transition: opacity 240ms ease, border-color 160ms ease, color 160ms ease, background-color 160ms ease;
+}
+
+.bm-field-pause--faded {
+  opacity: 0;
+  pointer-events: none;
 }
 
 .bm-field-pause:hover {
@@ -661,6 +721,10 @@ onBeforeUnmount(() => {
 
 .bm-field-pause__dot--paused {
   background: var(--bm-text-muted);
+}
+
+.bm-ag-field-wrap--sticky .bm-field-pause {
+  bottom: clamp(118px, 13.5vh, 134px);
 }
 
 .bm-ag-field-wrap--compact .bm-field-pause {

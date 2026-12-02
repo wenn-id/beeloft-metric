@@ -4,11 +4,18 @@
     <BrandHeaderPublic :show-announcement="true" />
 
     <main id="landing-main" tabindex="-1">
-      <!-- 1. Centered Weightless Hero (Typewriter Entrance -> Lockup & Pill CTAs Bloom) -->
-      <section ref="heroSection" class="bm-ag-hero" aria-labelledby="landing-title">
-        <HeroSignalField :dark="store.theme === 'dark'" :scroll-progress="heroScroll" variant="hero" />
+      <!-- Continuous Opening Canvas: Sticky Orbital Bar-Pulse behind Hero + Rising Video Stage -->
+      <div ref="openingBand" class="bm-ag-opening-band">
+        <HeroSignalField
+          :dark="store.theme === 'dark'"
+          :scroll-progress="heroScroll"
+          variant="hero"
+          :sticky-backdrop="true"
+        />
 
-        <div class="bm-ag-hero__content" :style="heroLiftStyle">
+        <!-- 1. Centered Weightless Hero (Typewriter Entrance -> Lockup & Pill CTAs Bloom) -->
+        <section ref="heroSection" class="bm-ag-hero" aria-labelledby="landing-title">
+          <div class="bm-ag-hero__content" :style="heroLiftStyle">
           <div class="bm-ag-hero__lockup" :class="{ 'bm-is-visible': heroTyped }">
             <svg width="26" height="26" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <defs>
@@ -234,6 +241,7 @@
           </div>
         </div>
       </section>
+      </div>
 
       <!-- 3. Undulating Floating Icon Wave + Scroll-Triggered Typewriter Statement -->
       <section class="bm-ag-wave-section" aria-labelledby="platform-statement">
@@ -249,6 +257,8 @@
               trigger="scroll"
               :char-delay-ms="18"
               :start-delay-ms="60"
+              :show-caret="true"
+              :persist-caret="true"
             />
           </h2>
         </div>
@@ -490,6 +500,7 @@ import type { AttributionEvent, DailyMetricPoint } from '@/types/api';
 
 const store = useAppStore();
 const landing = ref<HTMLElement | null>(null);
+const openingBand = ref<HTMLElement | null>(null);
 const heroSection = ref<HTMLElement | null>(null);
 const showcaseSection = ref<HTMLElement | null>(null);
 
@@ -507,17 +518,21 @@ const heroLiftStyle = computed(() => {
   if (reducedMotion) return {};
   const p = heroScroll.value;
   return {
-    transform: `translate3d(0, ${Math.round(-p * 32)}px, 0) scale(${(1 - p * 0.025).toFixed(4)})`,
-    opacity: String(Math.max(0.28, 1 - p * 0.85))
+    transform: `translate3d(0, ${Math.round(-p * 22)}px, 0)`,
+    opacity: String(Math.max(0.45, 1 - Math.max(0, p - 0.35) * 0.85))
   };
 });
 
 const stageStyle = computed(() => {
   if (reducedMotion) return {};
   const r = stageReveal.value;
-  const scale = 0.955 + r * 0.045;
-  const y = Math.round((1 - r) * 32);
+  const eased = 1 - Math.pow(1 - r, 2.2);
+  const compactViewport = typeof window !== 'undefined' && window.innerWidth < 768;
+  const minScale = compactViewport ? 0.92 : 0.74;
+  const scale = minScale + eased * (1 - minScale);
+  const y = Math.round((1 - eased) * 26);
   return {
+    transformOrigin: 'center top',
     transform: `translate3d(0, ${y}px, 0) scale(${scale.toFixed(4)})`
   };
 });
@@ -666,15 +681,15 @@ let rafScroll = 0;
 
 function updateScrollDynamics(): void {
   rafScroll = 0;
+  const vh = Math.max(1, window.innerHeight);
   if (heroSection.value) {
     const rect = heroSection.value.getBoundingClientRect();
     const h = Math.max(1, rect.height);
-    heroScroll.value = Math.min(1, Math.max(0, -rect.top / (h * 0.85)));
+    heroScroll.value = Math.min(1, Math.max(0, -rect.top / (h * 1.38)));
   }
   if (showcaseSection.value) {
     const rect = showcaseSection.value.getBoundingClientRect();
-    const vh = Math.max(1, window.innerHeight);
-    const progress = (vh - rect.top) / (vh * 0.72);
+    const progress = (vh * 1.02 - rect.top) / (vh * 0.88);
     stageReveal.value = Math.min(1, Math.max(0, progress));
   }
 }
@@ -688,6 +703,7 @@ onMounted(() => {
   setTimeout(loadTelemetry, 220);
   updateScrollDynamics();
   window.addEventListener('scroll', onScroll, { passive: true });
+  window.addEventListener('resize', onScroll, { passive: true });
 
   if (typeof IntersectionObserver === 'undefined') return;
 
@@ -713,6 +729,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('scroll', onScroll);
+  window.removeEventListener('resize', onScroll);
   if (rafScroll) cancelAnimationFrame(rafScroll);
   revealObserver?.disconnect();
 });
@@ -726,15 +743,22 @@ onBeforeUnmount(() => {
   padding-inline: clamp(18px, 3vw, 40px);
 }
 
+/* Continuous Opening Band: Sticky Orbital Canvas spans Hero + Cinema Stage entry */
+.bm-ag-opening-band {
+  position: relative;
+  background: var(--bm-bg);
+}
+
 /* 1. Centered Antigravity Hero */
 .bm-ag-hero {
   position: relative;
+  z-index: 1;
   min-height: calc(100svh - 104px);
   display: grid;
   place-items: center;
   padding: clamp(56px, 8vw, 110px) clamp(18px, 4vw, 40px) clamp(76px, 10vw, 118px);
-  background: var(--bm-bg);
-  overflow: clip;
+  background: transparent;
+  pointer-events: none;
 }
 
 .bm-ag-hero__content {
@@ -745,6 +769,7 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   align-items: center;
+  pointer-events: auto;
   will-change: transform, opacity;
 }
 
@@ -805,6 +830,7 @@ onBeforeUnmount(() => {
   left: 50%;
   transform: translateX(-50%);
   z-index: 3;
+  pointer-events: auto;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -846,11 +872,13 @@ onBeforeUnmount(() => {
 
 /* 2. Full-Width Obsidian Product Demo Video Stage */
 .bm-ag-stage-wrap {
+  position: relative;
+  z-index: 2;
   width: 100%;
-  max-width: 1380px;
+  max-width: min(1460px, 96vw);
   margin-inline: auto;
-  padding: 4px clamp(14px, 2.2vw, 32px) clamp(52px, 6vw, 88px);
-  scroll-margin-top: 88px;
+  padding: 12px clamp(12px, 1.8vw, 24px) clamp(56px, 6.5vw, 96px);
+  scroll-margin-top: 24px;
 }
 
 .bm-ag-cinema-stage {

@@ -12,7 +12,11 @@
         <span>{{ line }}</span>
         <br v-if="idx < visibleLines.length - 1" />
       </template>
-      <span v-if="showCaret && !done" class="bm-tw__caret"></span>
+      <span
+        v-if="showCaret && (!done || persistCaret)"
+        class="bm-tw__caret"
+        :class="{ 'bm-tw__caret--blink': done && persistCaret }"
+      ></span>
     </span>
   </span>
 </template>
@@ -27,12 +31,14 @@ const props = withDefaults(
     charDelayMs?: number;
     startDelayMs?: number;
     showCaret?: boolean;
+    persistCaret?: boolean;
   }>(),
   {
     trigger: 'mount',
     charDelayMs: 26,
     startDelayMs: 90,
-    showCaret: false
+    showCaret: false,
+    persistCaret: false
   }
 );
 
@@ -152,11 +158,27 @@ onBeforeUnmount(() => {
 
 .bm-tw__caret {
   display: inline-block;
-  width: 2px;
-  height: 0.85em;
-  margin-left: 3px;
-  vertical-align: -0.06em;
-  background: var(--bm-accent);
-  border-radius: 1px;
+  width: 2.5px;
+  height: 0.88em;
+  margin-left: 5px;
+  vertical-align: -0.09em;
+  background: linear-gradient(180deg, #4285f4 0%, #34a853 44%, #fbbc04 74%, #ea4335 100%);
+  border-radius: 2px;
+}
+
+.bm-tw__caret--blink {
+  animation: bm-caret-blink 1.15s ease-in-out infinite;
+}
+
+@keyframes bm-caret-blink {
+  0%, 45% { opacity: 1; }
+  55%, 92% { opacity: 0.14; }
+  100% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bm-tw__caret--blink {
+    animation: none;
+  }
 }
 </style>

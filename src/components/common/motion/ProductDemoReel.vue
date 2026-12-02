@@ -1,7 +1,15 @@
 <template>
   <div ref="stageRoot" class="bm-cinema" :class="{ 'bm-cinema--modal': isModal }">
     <!-- Pure black 16:9 cinema viewport -->
-    <div class="bm-cinema__viewport">
+    <div
+      ref="viewportEl"
+      class="bm-cinema__viewport"
+      :class="{ 'bm-cinema__viewport--interactive': !isModal }"
+      @pointerenter="onViewportPointerEnter"
+      @pointermove="onViewportPointerMove"
+      @pointerleave="onViewportPointerLeave"
+      @click="onViewportClick"
+    >
       <!-- Act 1 & ambient background canvas: glowing spectrum dome + orbital dust -->
       <canvas ref="introCanvas" class="bm-cinema__canvas" aria-hidden="true" />
 
@@ -331,13 +339,20 @@
         </div>
       </div>
 
-      <!-- Antigravity-signature floating white pill CTA on right-middle (non-modal stage only) -->
+      <!-- Antigravity-signature magnetic cursor-tracking white pill CTA (inline stage only) -->
       <button
         v-if="!isModal"
         type="button"
         class="bm-cinema__play-intro"
+        :class="{
+          'bm-cinema__play-intro--visible': showMagneticPill,
+          'bm-cinema__play-intro--magnetic': useMagneticPill
+        }"
+        :style="magneticPillStyle"
         aria-label="Play intro in theater view"
-        @click="openTheaterModal"
+        @focus="pillFocused = true"
+        @blur="pillFocused = false"
+        @click.stop="openTheaterModal"
       >
         <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
           <path d="M4.2 2.7L13.1 8L4.2 13.3V2.7Z" />
@@ -345,8 +360,43 @@
         <span>Play intro</span>
       </button>
 
-      <!-- Subtle accessible bottom HUD bar -->
-      <div class="bm-cinema__hud">
+      <!-- Minimal bottom-right corner controls on inline stage (replaces heavy HUD bar) -->
+      <div
+        v-if="!isModal"
+        class="bm-cinema__corner-dock"
+        :class="{ 'bm-cinema__corner-dock--dim': stageHovered && !overCornerDock }"
+        @pointerenter="overCornerDock = true"
+        @pointerleave="overCornerDock = false"
+        @click.stop
+      >
+        <button
+          v-if="showSandboxSwitch"
+          type="button"
+          class="bm-cinema__corner-pill"
+          @click="emit('open-sandbox')"
+        >
+          <span>Sandbox</span>
+          <span aria-hidden="true">↗</span>
+        </button>
+        <button
+          type="button"
+          class="bm-cinema__corner-circle"
+          :aria-pressed="!isPlaying"
+          :aria-label="isPlaying ? 'Pause product demo video' : 'Play product demo video'"
+          @click="togglePlay"
+        >
+          <svg v-if="isPlaying" width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <rect x="3" y="2.5" width="3.5" height="11" rx="1" />
+            <rect x="9.5" y="2.5" width="3.5" height="11" rx="1" />
+          </svg>
+          <svg v-else width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M4.6 2.7L13.4 8L4.6 13.3V2.7Z" />
+          </svg>
+        </button>
+      </div>
+
+      <!-- Full bottom HUD bar & timeline scrubber inside Theater Modal -->
+      <div v-if="isModal" class="bm-cinema__hud">
         <div class="bm-cinema__hud-left">
           <button
             type="button"
@@ -371,7 +421,7 @@
         </div>
 
         <!-- Clickable chapter pills in theater modal -->
-        <div v-if="isModal" class="bm-cinema__chapters" role="group" aria-label="Demo chapters">
+        <div class="bm-cinema__chapters" role="group" aria-label="Demo chapters">
           <button
             v-for="ch in chapters"
             :key="ch.id"
@@ -389,16 +439,6 @@
             {{ formatTime(playhead) }} / {{ formatTime(TOTAL_DURATION) }}
           </span>
           <button
-            v-if="!isModal && showSandboxSwitch"
-            type="button"
-            class="bm-cinema__hud-btn bm-cinema__hud-btn--sandbox"
-            @click="emit('open-sandbox')"
-          >
-            <span>Interactive sandbox</span>
-            <span aria-hidden="true">↗</span>
-          </button>
-          <button
-            v-if="isModal"
             type="button"
             class="bm-cinema__hud-btn"
             @click="seekTo(0); isPlaying = true"
@@ -406,7 +446,6 @@
             Restart
           </button>
           <button
-            v-if="isModal"
             type="button"
             class="bm-cinema__hud-btn bm-cinema__hud-btn--close"
             aria-label="Close intro theater"
@@ -417,8 +456,9 @@
         </div>
       </div>
 
-      <!-- Interactive hairline progress scrubber pinned to the bottom edge -->
+      <!-- Interactive hairline progress scrubber inside Theater Modal -->
       <button
+        v-if="isModal"
         type="button"
         class="bm-cinema__scrubber"
         :aria-label="`Seek demo timeline, currently ${formatTime(playhead)} of ${formatTime(TOTAL_DURATION)}`"
@@ -490,15 +530,91 @@ const chapters = [
 ] as const;
 
 const stageRoot = ref<HTMLElement | null>(null);
+const viewportEl = ref<HTMLElement | null>(null);
 const introCanvas = ref<HTMLCanvasElement | null>(null);
 
 const prefersReduced =
   typeof window !== 'undefined' &&
   window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+const hasFinePointer =
+  typeof window !== 'undefined' && window.matchMedia('(hover: hover) and (pointer: fine)').matches;
 
 const playhead = ref(prefersReduced && !props.isModal ? 7.6 : props.initialTime);
 const isPlaying = ref(props.isModal ? true : !prefersReduced);
 const theaterOpen = ref(false);
+
+const stageHovered = ref(false);
+const overCornerDock = ref(false);
+const pillFocused = ref(false);
+const pillX = ref(0);
+const pillY = ref(0);
+let targetPillX = 0;
+let targetPillY = 0;
+let pillInitialized = false;
+
+const useMagneticPill = computed(() => !props.isModal && hasFinePointer && !prefersReduced);
+const showMagneticPill = computed(() => {
+  if (props.isModal) return false;
+  if (!useMagneticPill.value) return true;
+  return (stageHovered.value && !overCornerDock.value) || pillFocused.value;
+});
+
+const magneticPillStyle = computed(() => {
+  if (!useMagneticPill.value || pillFocused.value) return {};
+  return {
+    left: '0px',
+    top: '0px',
+    right: 'auto',
+    bottom: 'auto',
+    transform: `translate3d(${pillX.value.toFixed(1)}px, ${pillY.value.toFixed(1)}px, 0) translate(-50%, -50%) scale(${showMagneticPill.value ? 1 : 0.88})`
+  };
+});
+
+function onViewportPointerEnter(event: PointerEvent): void {
+  if (!useMagneticPill.value || event.pointerType === 'touch' || !viewportEl.value) return;
+  const rect = viewportEl.value.getBoundingClientRect();
+  const x = event.clientX - rect.left;
+  const y = event.clientY - rect.top;
+  targetPillX = x;
+  targetPillY = y;
+  if (!pillInitialized) {
+    pillX.value = x;
+    pillY.value = y;
+    pillInitialized = true;
+  } else {
+    pillX.value = x;
+    pillY.value = y;
+  }
+  stageHovered.value = true;
+}
+
+function onViewportPointerMove(event: PointerEvent): void {
+  if (!useMagneticPill.value || event.pointerType === 'touch' || !viewportEl.value) return;
+  const rect = viewportEl.value.getBoundingClientRect();
+  targetPillX = event.clientX - rect.left;
+  targetPillY = event.clientY - rect.top;
+  if (!stageHovered.value) {
+    pillX.value = targetPillX;
+    pillY.value = targetPillY;
+    pillInitialized = true;
+    stageHovered.value = true;
+  }
+}
+
+function onViewportPointerLeave(event: PointerEvent): void {
+  if (!useMagneticPill.value || !viewportEl.value) return;
+  const rect = viewportEl.value.getBoundingClientRect();
+  targetPillX = event.clientX - rect.left;
+  targetPillY = event.clientY - rect.top;
+  stageHovered.value = false;
+  overCornerDock.value = false;
+}
+
+function onViewportClick(): void {
+  if (!props.isModal) {
+    openTheaterModal();
+  }
+}
 
 let rafId = 0;
 let lastTs = 0;
@@ -791,6 +907,11 @@ function tick(ts: number): void {
   const canAdvance = isPlaying.value && (props.isModal || (inViewport && !theaterOpen.value));
   if (canAdvance) {
     playhead.value = (playhead.value + dt) % TOTAL_DURATION;
+  }
+
+  if (useMagneticPill.value && pillInitialized) {
+    pillX.value += (targetPillX - pillX.value) * 0.16;
+    pillY.value += (targetPillY - pillY.value) * 0.16;
   }
 
   drawCinemaBackdrop(playhead.value);
@@ -1626,6 +1747,10 @@ onBeforeUnmount(() => {
   100% { transform: scale(1.7); opacity: 0; }
 }
 
+.bm-cinema__viewport--interactive {
+  cursor: pointer;
+}
+
 /* Antigravity-signature floating white pill CTA ("Play intro") */
 .bm-cinema__play-intro {
   position: absolute;
@@ -1648,13 +1773,91 @@ onBeforeUnmount(() => {
   letter-spacing: -0.01em;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
   cursor: pointer;
-  transition: transform 180ms ease, box-shadow 180ms ease, background-color 160ms ease;
+  opacity: 0;
+  pointer-events: none;
+  will-change: transform, opacity;
+  transition: opacity 220ms ease, box-shadow 180ms ease, background-color 160ms ease;
+}
+
+.bm-cinema__play-intro--visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.bm-cinema__play-intro--magnetic:not(:focus-visible) {
+  pointer-events: none;
 }
 
 .bm-cinema__play-intro:hover {
-  transform: translateY(-50%) scale(1.03);
   background: #f5f7fa;
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+}
+
+/* Minimal bottom-right corner controls on inline stage */
+.bm-cinema__corner-dock {
+  position: absolute;
+  right: clamp(14px, 2vw, 24px);
+  bottom: clamp(14px, 2vw, 22px);
+  z-index: 7;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  transition: opacity 220ms ease;
+}
+
+.bm-cinema__corner-dock--dim {
+  opacity: 0.42;
+}
+
+.bm-cinema__corner-dock:hover,
+.bm-cinema__corner-dock:focus-within {
+  opacity: 1;
+}
+
+.bm-cinema__corner-circle {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: #ffffff;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background-color 160ms ease, transform 180ms ease, border-color 160ms ease;
+}
+
+.bm-cinema__corner-circle:hover {
+  background: rgba(255, 255, 255, 0.24);
+  border-color: rgba(255, 255, 255, 0.34);
+  transform: scale(1.05);
+}
+
+.bm-cinema__corner-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 0 15px;
+  border-radius: 9999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(14, 16, 22, 0.68);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: #e6ebf5;
+  font-family: var(--font-display);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 160ms ease, border-color 160ms ease, color 160ms ease;
+}
+
+.bm-cinema__corner-pill:hover {
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.3);
+  color: #ffffff;
 }
 
 /* Subtle bottom HUD */

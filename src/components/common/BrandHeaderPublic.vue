@@ -1,5 +1,10 @@
 <template>
-  <div ref="headerWrap" class="bm-ag-nav-shell">
+  <div
+    ref="headerWrap"
+    class="bm-ag-nav-shell"
+    :class="{ 'bm-ag-nav-shell--hidden': navHidden }"
+    @focusin="navHidden = false"
+  >
     <div class="bm-scroll-progress" aria-hidden="true">
       <div class="bm-scroll-progress__bar" :style="{ transform: `scaleX(${scrollRatio})` }"></div>
     </div>
@@ -201,10 +206,15 @@ const mobileOpen = ref(false);
 const openDropdown = ref<'products' | 'usecases' | null>(null);
 const announcementDismissed = ref(false);
 const scrolled = ref(false);
+const navHidden = ref(false);
 const scrollRatio = ref(0);
+let lastScrollY = 0;
 
 function toggleDropdown(name: 'products' | 'usecases'): void {
   openDropdown.value = openDropdown.value === name ? null : name;
+  if (openDropdown.value) {
+    navHidden.value = false;
+  }
 }
 
 function closeAll(): void {
@@ -226,8 +236,19 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 function onScroll(): void {
-  const y = window.scrollY;
+  const y = Math.max(0, window.scrollY);
+  const delta = y - lastScrollY;
   scrolled.value = y > 12;
+
+  if (openDropdown.value || mobileOpen.value || y <= 32) {
+    navHidden.value = false;
+  } else if (delta > 5 && y > 56) {
+    navHidden.value = true;
+  } else if (delta < -6) {
+    navHidden.value = false;
+  }
+
+  lastScrollY = y;
   const maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
   scrollRatio.value = Math.min(1, Math.max(0, y / maxScroll));
 }
@@ -252,6 +273,13 @@ onBeforeUnmount(() => {
   top: 0;
   z-index: 50;
   background: var(--bm-bg);
+  transition: transform 340ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
+.bm-ag-nav-shell--hidden {
+  transform: translate3d(0, -100%, 0);
+  pointer-events: none;
 }
 
 .bm-scroll-progress {
@@ -624,6 +652,7 @@ onBeforeUnmount(() => {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .bm-ag-nav-shell,
   .bm-scroll-progress__bar,
   .bm-dd-menu,
   .bm-chevron,
