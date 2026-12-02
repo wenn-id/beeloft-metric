@@ -7,7 +7,8 @@ import {
   type PlatformRepository,
   type RouteReply,
   type RouteRequest,
-  type UserAccountRow
+  type UserAccountRow,
+  type UserHydrationOptions
 } from '../types.js';
 
 export const SESSION_COOKIE_NAME = '_bm_session';
@@ -279,7 +280,8 @@ async function enforceUserEntitlements(
 
 export async function resolveAuthenticatedUser(
   req: RouteRequest,
-  repo: PlatformRepository
+  repo: PlatformRepository,
+  options?: UserHydrationOptions
 ): Promise<UserAccountRow | null> {
   // 1. Check session cookie
   const rawCookie = getCookieValue(req, SESSION_COOKIE_NAME);
@@ -287,7 +289,7 @@ export async function resolveAuthenticatedUser(
     const tokenHash = await sha256Hex(rawCookie);
     const session = await repo.getSession(tokenHash);
     if (session) {
-      const user = await repo.getUserById(session.userId);
+      const user = await repo.getUserById(session.userId, options);
       if (user && user.status === 'ACTIVE') {
         return enforceUserEntitlements(repo, user);
       }
@@ -300,7 +302,7 @@ export async function resolveAuthenticatedUser(
   const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
   const apiToken = mcAuth || bearer;
   if (apiToken) {
-    const user = await repo.getUserByApiToken(apiToken);
+    const user = await repo.getUserByApiToken(apiToken, options);
     if (user && user.status === 'ACTIVE') {
       return enforceUserEntitlements(repo, user);
     }
@@ -312,9 +314,10 @@ export async function resolveAuthenticatedUser(
 export async function requireUser(
   req: RouteRequest,
   reply: RouteReply,
-  repo: PlatformRepository
+  repo: PlatformRepository,
+  options?: UserHydrationOptions
 ): Promise<UserAccountRow | null> {
-  const user = await resolveAuthenticatedUser(req, repo);
+  const user = await resolveAuthenticatedUser(req, repo, options);
   if (!user) {
     reply.code(401);
     return null;

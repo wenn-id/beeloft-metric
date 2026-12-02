@@ -367,6 +367,7 @@ export interface ReviewTask {
   reviewerNote: string;
   createdAt: string;
   contentRevision?: string;
+  standalone?: boolean;
   stale?: boolean;
   staleReason?: string;
   decidedAt?: string;

@@ -78,11 +78,18 @@ export function resolveProviderCredentials(
 
 export const DEFAULT_META_GRAPH_VERSION = 'v25.0';
 
-const ZERO_DECIMAL_CURRENCIES = new Set([
+// Authoritative Meta Marketing API offset=1 currencies (no subunit multiplication).
+// Reference: https://developers.facebook.com/documentation/ads-commerce/marketing-api/currencies
+// All other Meta-supported currencies (including USD, EUR, GBP, BHD, JOD) use offset=100.
+const META_OFFSET_ONE_CURRENCIES = new Set([
   'BIF',
   'CLP',
+  'COP',
+  'CRC',
   'DJF',
   'GNF',
+  'HUF',
+  'IDR',
   'ISK',
   'JPY',
   'KMF',
@@ -90,6 +97,7 @@ const ZERO_DECIMAL_CURRENCIES = new Set([
   'MGA',
   'PYG',
   'RWF',
+  'TWD',
   'UGX',
   'VND',
   'VUV',
@@ -97,8 +105,6 @@ const ZERO_DECIMAL_CURRENCIES = new Set([
   'XOF',
   'XPF'
 ]);
-
-const THREE_DECIMAL_CURRENCIES = new Set(['BHD', 'JOD', 'KWD', 'OMR', 'TND']);
 
 export function resolveMetaGraphVersion(env?: EdgeEnv): string {
   const raw = env?.META_GRAPH_API_VERSION?.trim();
@@ -115,11 +121,14 @@ export function metaGraphUrl(path: string, env?: EdgeEnv): string {
   return `${getMetaGraphBase(env)}/${clean}`;
 }
 
-export function getCurrencyMinorUnitDivisor(currency?: string | null): number {
+export function getMetaCurrencyOffset(currency?: string | null): number {
   const code = (currency || 'USD').trim().toUpperCase();
-  if (ZERO_DECIMAL_CURRENCIES.has(code)) return 1;
-  if (THREE_DECIMAL_CURRENCIES.has(code)) return 1000;
+  if (META_OFFSET_ONE_CURRENCIES.has(code)) return 1;
   return 100;
+}
+
+export function getCurrencyMinorUnitDivisor(currency?: string | null): number {
+  return getMetaCurrencyOffset(currency);
 }
 
 export function resolveInstagramGraphContext(

@@ -556,7 +556,7 @@ describe('Audit 4 Medium & Actionable Findings (#76-#82 / Audit #10-#16)', () =>
                 name: 'Shared Promo',
                 status: 'ACTIVE',
                 objective: 'SALES',
-                daily_budget: currentCurrency === 'JPY' ? '15000' : '15000000',
+                daily_budget: currentCurrency === 'JPY' ? '15000' : '150000',
                 insights: {
                   data: [{ impressions: '5000', clicks: '120', spend: currentCurrency === 'JPY' ? '12000' : '500000', account_currency: currentCurrency }]
                 }
@@ -573,7 +573,7 @@ describe('Audit 4 Medium & Actionable Findings (#76-#82 / Audit #10-#16)', () =>
     const cred1 = (await repo.getOAuthCredential(owner.blogId, 'metaAds'))!;
     const cred2 = (await repo.getOAuthCredential(brand2Id, 'metaAds'))!;
 
-    // Sync Brand 1 (IDR: 2 decimal minor units -> 15000000 / 100 = 150,000)
+    // Sync Brand 1 (IDR: Meta Marketing API offset is 1 -> 150000 = 150,000 IDR)
     currentCurrency = 'IDR';
     await syncSingleChannel({
       repo,
@@ -583,7 +583,7 @@ describe('Audit 4 Medium & Actionable Findings (#76-#82 / Audit #10-#16)', () =>
       cred: cred1
     });
 
-    // Sync Brand 2 (JPY: 0 decimal minor units -> 15000 / 1 = 15,000)
+    // Sync Brand 2 (JPY: Meta Marketing API offset is 1 -> 15000 = 15,000 JPY)
     currentCurrency = 'JPY';
     await syncSingleChannel({
       repo,
@@ -604,7 +604,7 @@ describe('Audit 4 Medium & Actionable Findings (#76-#82 / Audit #10-#16)', () =>
     expect(b2Camp).toBeDefined();
     expect(b1Camp?.id).not.toBe(b2Camp?.id);
     expect(b1Camp?.currency).toBe('IDR');
-    expect(b1Camp?.currencyOffset).toBe(100);
+    expect(b1Camp?.currencyOffset).toBe(1);
     expect(b1Camp?.dailyBudget).toBe(150000);
     expect(b2Camp?.currency).toBe('JPY');
     expect(b2Camp?.currencyOffset).toBe(1);

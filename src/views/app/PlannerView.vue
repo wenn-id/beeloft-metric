@@ -333,6 +333,32 @@
         />
 
         <div v-else class="bm-card bm-table-scroll">
+          <div class="bm-calendar-bar">
+            <span class="bm-page-sub tabular-nums">
+              Showing {{ deletedTotal === 0 ? 0 : deletedOffset + 1 }}-{{
+                Math.min(deletedOffset + deletedPosts.length, deletedTotal)
+              }}
+              of {{ deletedTotal }} deleted posts
+            </span>
+            <div class="bm-calendar-bar__actions">
+              <BmButton
+                variant="secondary"
+                size="sm"
+                :disabled="deletedOffset === 0"
+                @click="loadDeletedPage(Math.max(0, deletedOffset - deletedLimit))"
+              >
+                Previous
+              </BmButton>
+              <BmButton
+                variant="secondary"
+                size="sm"
+                :disabled="!deletedHasMore"
+                @click="loadDeletedPage(deletedOffset + deletedLimit)"
+              >
+                Next
+              </BmButton>
+            </div>
+          </div>
           <table class="bm-table">
             <thead>
               <tr>
@@ -685,6 +711,17 @@ const dstSuggestion = ref<{ localTime: string; utcIso: string } | null>(null);
 
 const posts = ref<PlannerPost[]>([]);
 const deletedPosts = ref<DeletedPlannerPost[]>([]);
+const deletedTotal = ref(0);
+const deletedOffset = ref(0);
+const deletedLimit = 50;
+const deletedHasMore = ref(false);
+const pendingReviewDraft = ref<{
+  id: string;
+  blogId: number;
+  text: string;
+  networks: NetworkKey[];
+  scheduledAt: string;
+} | null>(null);
 const libraryPosts = ref<LibraryPostTemplate[]>([]);
 const autolists = ref<AutoList[]>([]);
 const flows = ref<AutomationFlow[]>([]);
@@ -820,12 +857,35 @@ function postTone(st: PlannerPost['status']): 'accent' | 'success' | 'neutral' |
   return 'neutral';
 }
 
+async function loadDeletedPage(offset = 0): Promise<void> {
+  const res = await apiRequest<{
+    data: DeletedPlannerPost[];
+    total?: number;
+    hasMore?: boolean;
+  }>(`/api/v2/planner/deleted?blogId=${store.activeBlogId}&limit=${deletedLimit}&offset=${offset}`);
+  deletedPosts.value = res.data;
+  deletedOffset.value = offset;
+  deletedTotal.value = res.total ?? res.data.length;
+  deletedHasMore.value = Boolean(res.hasMore);
+}
+
+function resetBrandScopedReviewer(
+  reviewers: Array<{ email: string; name: string; role: string; isDefault: boolean }>
+): void {
+  availableReviewers.value = reviewers;
+  postForm.value.customAssigneeEmail = '';
+  postForm.value.assigneeEmail =
+    reviewers.find((r) => r.isDefault)?.email || reviewers[0]?.email || '';
+}
+
 async function loadPlanner(): Promise<void> {
   loading.value = true;
   try {
     const [postsRes, delRes, libRes, alRes, flRes, ftRes, revRes] = await Promise.all([
       apiRequest<{ data: PlannerPost[] }>(`/api/v2/planner/posts?blogId=${store.activeBlogId}`),
-      apiRequest<{ data: DeletedPlannerPost[] }>(`/api/v2/planner/deleted?blogId=${store.activeBlogId}`),
+      apiRequest<{ data: DeletedPlannerPost[]; total?: number; hasMore?: boolean }>(
+        `/api/v2/planner/deleted?blogId=${store.activeBlogId}&limit=${deletedLimit}&offset=0`
+      ),
       apiRequest<{ data: LibraryPostTemplate[] }>(`/api/v2/planner/library?blogId=${store.activeBlogId}`),
       apiRequest<{ data: AutoList[] }>(`/api/v2/planner/autolists?blogId=${store.activeBlogId}`),
       apiRequest<{ data: AutomationFlow[] }>(`/api/v2/flows?blogId=${store.activeBlogId}`),
@@ -836,14 +896,14 @@ async function loadPlanner(): Promise<void> {
     ]);
     posts.value = postsRes.data;
     deletedPosts.value = delRes.data;
+    deletedOffset.value = 0;
+    deletedTotal.value = delRes.total ?? delRes.data.length;
+    deletedHasMore.value = Boolean(delRes.hasMore);
     libraryPosts.value = libRes.data;
     autolists.value = alRes.data;
     flows.value = flRes.data;
     flowTemplates.value = ftRes.data;
-    availableReviewers.value = revRes.data;
-    if (!postForm.value.assigneeEmail && revRes.data.length > 0) {
-      postForm.value.assigneeEmail = revRes.data.find((r) => r.isDefault)?.email || revRes.data[0].email;
-    }
+    resetBrandScopedReviewer(revRes.data);
     await loadBestTimes();
   } finally {
     loading.value = false;
@@ -861,7 +921,13 @@ async function loadBestTimes(): Promise<void> {
 function openComposer(): void {
   formError.value = '';
   dstSuggestion.value = null;
+  pendingReviewDraft.value = null;
   postForm.value.scheduledAt = computeDefaultLocalSchedule();
+  // Ensure reviewer selection ALWAYS belongs to the active brand roster on open
+  const validEmails = new Set(availableReviewers.value.map((r) => r.email));
+  if (!validEmails.has(postForm.value.assigneeEmail)) {
+    resetBrandScopedReviewer(availableReviewers.value);
+  }
   composerOpen.value = true;
 }
 
@@ -911,38 +977,83 @@ async function submitPost(dstGapPolicy?: 'reject' | 'shift-forward' | Event): Pr
   formError.value = '';
   dstSuggestion.value = null;
   try {
-    const created = await apiRequest<{ data: PlannerPost }>('/api/v2/planner/posts', {
-      method: 'POST',
-      body: JSON.stringify({
-        blogId: store.activeBlogId,
-        scheduledAt: rawLocalSchedule,
-        ...(policy ? { dstGapPolicy: policy } : {}),
-        text: postForm.value.text,
-        firstComment: postForm.value.firstComment,
-        media: postForm.value.media,
-        networks: postForm.value.networks,
-        status: postForm.value.requestReview ? 'DRAFT' : 'SCHEDULED'
-      })
-    });
+    let createdPost: PlannerPost;
+    const reusePending =
+      postForm.value.requestReview &&
+      pendingReviewDraft.value &&
+      pendingReviewDraft.value.blogId === store.activeBlogId;
+
+    if (reusePending) {
+      // Previous draft save succeeded while task creation failed: reuse/update existing draft
+      // instead of creating duplicate drafts on retry.
+      const patched = await apiRequest<{ data: PlannerPost }>(
+        `/api/v2/planner/posts/${pendingReviewDraft.value!.id}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({
+            scheduledAt: rawLocalSchedule,
+            ...(policy ? { dstGapPolicy: policy } : {}),
+            text: postForm.value.text,
+            firstComment: postForm.value.firstComment,
+            media: postForm.value.media,
+            networks: postForm.value.networks,
+            status: 'DRAFT'
+          })
+        }
+      );
+      createdPost = patched.data;
+    } else {
+      const created = await apiRequest<{ data: PlannerPost }>('/api/v2/planner/posts', {
+        method: 'POST',
+        body: JSON.stringify({
+          blogId: store.activeBlogId,
+          scheduledAt: rawLocalSchedule,
+          ...(policy ? { dstGapPolicy: policy } : {}),
+          text: postForm.value.text,
+          firstComment: postForm.value.firstComment,
+          media: postForm.value.media,
+          networks: postForm.value.networks,
+          status: postForm.value.requestReview ? 'DRAFT' : 'SCHEDULED'
+        })
+      });
+      createdPost = created.data;
+      if (postForm.value.requestReview) {
+        pendingReviewDraft.value = {
+          id: createdPost.id,
+          blogId: store.activeBlogId,
+          text: createdPost.text,
+          networks: createdPost.networks,
+          scheduledAt: createdPost.scheduledAt
+        };
+      }
+    }
 
     if (postForm.value.requestReview) {
-      const selectedReviewer =
-        postForm.value.assigneeEmail === '__custom__'
-          ? postForm.value.customAssigneeEmail.trim()
-          : postForm.value.assigneeEmail.trim();
+      const isCustomExternal =
+        availableReviewers.value.length === 0 || postForm.value.assigneeEmail === '__custom__';
+      const selectedReviewer = isCustomExternal
+        ? postForm.value.customAssigneeEmail.trim()
+        : postForm.value.assigneeEmail.trim();
       await apiRequest('/api/v2/tasks', {
         method: 'POST',
         body: JSON.stringify({
           blogId: store.activeBlogId,
-          postId: created.data.id,
-          postText: created.data.text,
-          network: created.data.networks[0],
-          scheduledAt: created.data.scheduledAt,
-          ...(selectedReviewer ? { assigneeEmail: selectedReviewer } : {})
+          postId: createdPost.id,
+          postText: createdPost.text,
+          network: createdPost.networks[0],
+          scheduledAt: createdPost.scheduledAt,
+          ...(selectedReviewer
+            ? {
+                assigneeEmail: selectedReviewer,
+                assigneeSource: isCustomExternal ? 'external' : 'roster',
+                ...(isCustomExternal ? { allowExternalAssignee: true } : {})
+              }
+            : {})
         })
       });
     }
 
+    pendingReviewDraft.value = null;
     postForm.value.text = '';
     postForm.value.firstComment = '';
     postForm.value.media = [];
@@ -1130,7 +1241,17 @@ watch(activeTab, (tab) => {
   }
 });
 
-watch(() => store.activeBlogId, loadPlanner);
+watch(
+  () => store.activeBlogId,
+  () => {
+    // Immediately clear previous brand's reviewer selection and pending draft on brand switch
+    postForm.value.assigneeEmail = '';
+    postForm.value.customAssigneeEmail = '';
+    pendingReviewDraft.value = null;
+    availableReviewers.value = [];
+    loadPlanner();
+  }
+);
 onMounted(loadPlanner);
 </script>
 

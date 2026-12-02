@@ -207,9 +207,9 @@
                   <td>
                     <BmBadge :tone="g.status === 'ACTIVE' ? 'success' : 'warning'">{{ g.status }}</BmBadge>
                   </td>
-                  <td class="tabular-nums">${{ g.dailyBudget }}</td>
-                  <td class="tabular-nums">${{ g.spend }}</td>
-                  <td class="tabular-nums">${{ g.cpa }}</td>
+                  <td class="tabular-nums">{{ formatAdMoney(g.dailyBudget, defaultBrandCurrency) }}</td>
+                  <td class="tabular-nums">{{ formatAdMoney(g.spend, defaultBrandCurrency) }}</td>
+                  <td class="tabular-nums">{{ formatAdMoney(g.cpa, defaultBrandCurrency) }}</td>
                   <td>
                     <BmButton variant="secondary" size="sm" @click="toggleAdGroup(g)">
                       {{ g.status === 'ACTIVE' ? 'Pause' : 'Resume' }}
@@ -298,7 +298,7 @@
                 <tr v-for="kw in keywords" :key="kw.id">
                   <td><strong>{{ kw.keyword }}</strong></td>
                   <td><BmBadge tone="neutral">{{ kw.matchType }}</BmBadge></td>
-                  <td class="tabular-nums">${{ kw.cpc.toFixed(2) }}</td>
+                  <td class="tabular-nums">{{ formatAdMoney(kw.cpc, defaultBrandCurrency) }}</td>
                   <td class="tabular-nums">{{ kw.impressions.toLocaleString() }}</td>
                   <td class="tabular-nums">{{ kw.clicks.toLocaleString() }}</td>
                   <td class="tabular-nums">{{ kw.conversions }}</td>
@@ -363,7 +363,7 @@
               <input id="cmp-obj" v-model="cmpForm.objective" type="text" class="bm-input" placeholder="Conversions" required />
             </div>
             <div>
-              <label for="cmp-budget" class="bm-label">Daily budget (USD)</label>
+              <label for="cmp-budget" class="bm-label">Daily budget ({{ defaultBrandCurrency }})</label>
               <input id="cmp-budget" v-model.number="cmpForm.dailyBudget" type="number" min="1" class="bm-input" required />
             </div>
           </div>
@@ -390,7 +390,7 @@
               </select>
             </div>
             <div>
-              <label for="ag-budget" class="bm-label">Daily budget (USD)</label>
+              <label for="ag-budget" class="bm-label">Daily budget ({{ defaultBrandCurrency }})</label>
               <input id="ag-budget" v-model.number="groupForm.dailyBudget" type="number" min="1" class="bm-input" required />
             </div>
           </div>
@@ -417,7 +417,7 @@
               </select>
             </div>
             <div>
-              <label for="kw-cpc" class="bm-label">Target CPC (USD)</label>
+              <label for="kw-cpc" class="bm-label">Target CPC ({{ defaultBrandCurrency }})</label>
               <input id="kw-cpc" v-model.number="kwForm.cpc" type="number" step="0.01" min="0.05" class="bm-input" required />
             </div>
           </div>
@@ -718,7 +718,11 @@ async function submitCampaign(): Promise<void> {
   try {
     await apiRequest('/api/v2/advertising/campaigns', {
       method: 'POST',
-      body: JSON.stringify({ blogId: store.activeBlogId, ...cmpForm.value })
+      body: JSON.stringify({
+        blogId: store.activeBlogId,
+        ...cmpForm.value,
+        currency: defaultBrandCurrency.value
+      })
     });
     cmpForm.value.name = '';
     modalOpen.value = false;

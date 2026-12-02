@@ -341,6 +341,7 @@ export interface ReviewTask {
   reviewerNote: string;
   createdAt: string;
   contentRevision?: string;
+  standalone?: boolean;
   stale?: boolean;
   staleReason?: string;
   decidedAt?: string;
@@ -908,14 +909,24 @@ export interface RealtimeAggregation {
   countries: Array<{ country: string; code: string; visitors: number }>;
 }
 
+export type ChunkedCollectionKey =
+  | 'plannerPosts'
+  | 'deletedPosts'
+  | 'inboxThreads'
+  | 'threadMessages';
+
+export interface UserHydrationOptions {
+  chunks?: 'all' | 'none' | ChunkedCollectionKey[];
+}
+
 export interface PlatformRepository {
   readonly driver: 'd1' | 'local-file' | 'memory';
   ensureReady(): Promise<void>;
   countUsers(): Promise<number>;
   listUsers(): Promise<Array<Pick<UserAccountRow, 'userId' | 'email' | 'name' | 'plan' | 'status' | 'role' | 'createdAt'>>>;
-  getUserById(userId: number): Promise<UserAccountRow | null>;
-  getUserByEmail(email: string): Promise<UserAccountRow | null>;
-  getUserByApiToken(apiToken: string): Promise<UserAccountRow | null>;
+  getUserById(userId: number, options?: UserHydrationOptions): Promise<UserAccountRow | null>;
+  getUserByEmail(email: string, options?: UserHydrationOptions): Promise<UserAccountRow | null>;
+  getUserByApiToken(apiToken: string, options?: UserHydrationOptions): Promise<UserAccountRow | null>;
   getUserByVerificationToken(token: string): Promise<UserAccountRow | null>;
   allocateIds(): Promise<{ userId: number; blogId: number }>;
   allocateBlogId(): Promise<number>;
@@ -1049,6 +1060,8 @@ export interface PlatformRepository {
     userBatchSize?: number;
     eventBatchSize?: number;
     maxPages?: number;
+    maxWorkspaceMutations?: number;
+    drainLimit?: number;
   }): Promise<MaintenanceStepSummary>;
 
   recordInvoice(invoice: InvoiceItem): Promise<void>;

@@ -1,6 +1,7 @@
 import { randomToken } from '../security/crypto.js';
 import { computeNextAutoListRunIso } from '../services/autolistSchedule.js';
 import { checkMonthlyPostQuota } from '../services/plannerQuota.js';
+import { computePlannerPostRevision, postToRevisionInput } from '../services/plannerRevision.js';
 import {
   mergeDeliveryResults,
   processPendingFlowDeliveries,
@@ -49,7 +50,9 @@ export async function runScheduledJobs(
     maintenance = await repo.runMaintenanceStep({
       userBatchSize: 20,
       eventBatchSize: 100,
-      maxPages: 1
+      maxPages: 1,
+      maxWorkspaceMutations: 4,
+      drainLimit: 10
     });
   }
 
@@ -143,7 +146,7 @@ export async function runScheduledJobs(
     if (!claimToken) continue;
 
     touchedUserIds.add(due.userId);
-    const user = await repo.getUserById(due.userId);
+    const user = await repo.getUserById(due.userId, { chunks: ['plannerPosts'] });
     if (!user || user.status !== 'ACTIVE') {
       await repo.finalizeScheduledPost(due.postId, claimToken, 'FAILED');
       continue;
@@ -180,15 +183,30 @@ export async function runScheduledJobs(
       continue;
     }
 
+    // Snapshot the exact post content/media/destinations/schedule being dispatched so a concurrent
+    // editor modification while provider calls are in flight is NEVER overwritten as PUBLISHED.
+    const dispatchedSnapshot = {
+      ...post,
+      networks: [...post.networks],
+      media: post.media.map((m) => ({ ...m })),
+      deliveryResults: post.deliveryResults ? post.deliveryResults.map((d) => ({ ...d })) : undefined
+    };
+    const dispatchedRevision = await computePlannerPostRevision(postToRevisionInput(dispatchedSnapshot));
+
     const res = await publishPostToConnectedNetworks({
       repo,
       env,
       workspace: user.workspace,
-      post,
+      post: dispatchedSnapshot,
       onDestinationResult: async (partialResults) => {
-        await runAtomicUserMutation(repo, due.userId, (fresh) => {
+        await runAtomicUserMutation(repo, due.userId, async (fresh) => {
           const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
           if (!targetPost) return { save: false, value: false };
+          const liveRevision = await computePlannerPostRevision(postToRevisionInput(targetPost));
+          if (liveRevision !== dispatchedRevision) {
+            // Do not attach dispatched revision receipts onto a newer concurrent draft
+            return { save: false, value: false };
+          }
           targetPost.deliveryResults = mergeDeliveryResults(targetPost.deliveryResults, partialResults);
           return { save: true, value: true };
         });
@@ -200,7 +218,7 @@ export async function runScheduledJobs(
       ? {
           id: `ntf-pub-${post.id}-${Date.now()}`,
           title: 'Scheduled post published',
-          body: `"${post.text.slice(0, 64)}" (${res.summaryNote})`,
+          body: `"${dispatchedSnapshot.text.slice(0, 64)}" (${res.summaryNote})`,
           category: 'update' as const,
           createdAt: nowIso,
           read: false
@@ -208,32 +226,64 @@ export async function runScheduledJobs(
       : {
           id: `ntf-fail-${post.id}-${Date.now()}`,
           title: 'Scheduled post failed',
-          body: `"${post.text.slice(0, 64)}" failed: ${res.summaryNote}`,
+          body: `"${dispatchedSnapshot.text.slice(0, 64)}" failed: ${res.summaryNote}`,
           category: 'unread' as const,
           createdAt: nowIso,
           read: false
         };
 
-    // Persist immediately per post so an interruption never loses completed delivery records
-    await runAtomicUserMutation(repo, due.userId, (fresh) => {
+    // Persist immediately per post so an interruption never loses completed delivery records,
+    // while strictly binding delivery status to the dispatched revision.
+    await runAtomicUserMutation(repo, due.userId, async (fresh) => {
       const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
       if (!targetPost) return { save: false, value: false };
 
-      targetPost.status = finalStatus;
-      targetPost.notes = res.summaryNote;
-      targetPost.deliveryResults = mergeDeliveryResults(targetPost.deliveryResults, res.deliveryResults);
+      const liveRevision = await computePlannerPostRevision(postToRevisionInput(targetPost));
+      const concurrentlyEdited = liveRevision !== dispatchedRevision;
+
+      if (concurrentlyEdited) {
+        // Preserve the newer edited draft intact (do NOT mark the edited caption PUBLISHED)
+        // and store a separate immutable historical record for the older dispatched revision!
+        const revShort = dispatchedRevision.slice(0, 8);
+        const receiptPostId = `${targetPost.id}-rev-${revShort}`;
+        const existingReceipt = fresh.workspace.plannerPosts.find((p) => p.id === receiptPostId);
+        const mergedRevReceipts = mergeDeliveryResults(
+          existingReceipt?.deliveryResults ?? dispatchedSnapshot.deliveryResults,
+          res.deliveryResults
+        );
+        if (existingReceipt) {
+          existingReceipt.status = finalStatus;
+          existingReceipt.notes = res.summaryNote;
+          existingReceipt.deliveryResults = mergedRevReceipts;
+        } else {
+          fresh.workspace.plannerPosts.push({
+            ...dispatchedSnapshot,
+            id: receiptPostId,
+            status: finalStatus,
+            notes: `Published earlier revision (${revShort}) while a newer draft edit was saved: ${res.summaryNote}`,
+            deliveryResults: mergedRevReceipts
+          });
+        }
+        targetPost.notes = `Earlier revision (${revShort}) was ${finalStatus.toLowerCase()} during edit; this newer draft remains ${targetPost.status}.`;
+      } else {
+        targetPost.status = finalStatus;
+        targetPost.notes = res.summaryNote;
+        targetPost.deliveryResults = mergeDeliveryResults(targetPost.deliveryResults, res.deliveryResults);
+      }
 
       for (const dest of res.deliveryResults) {
         if (dest.status !== 'PUBLISHED') continue;
-        const topId = `tp-${targetPost.id}-${dest.network}`;
+        const topId = concurrentlyEdited
+          ? `tp-${targetPost.id}-${dispatchedRevision.slice(0, 8)}-${dest.network}`
+          : `tp-${targetPost.id}-${dest.network}`;
         if (!fresh.workspace.topPosts.some((tp) => tp.id === topId)) {
           fresh.workspace.topPosts.unshift({
             id: topId,
-            blogId: targetPost.blogId,
+            blogId: dispatchedSnapshot.blogId,
             network: dest.network,
-            title: targetPost.text.slice(0, 90),
+            title: dispatchedSnapshot.text.slice(0, 90),
             publishedAt: nowIso.slice(0, 10),
-            format: targetPost.media.length > 0 ? targetPost.media[0].type : 'Post',
+            format: dispatchedSnapshot.media.length > 0 ? dispatchedSnapshot.media[0].type : 'Post',
             impressions: 0,
             reach: 0,
             engagementRate: 0,
@@ -266,7 +316,12 @@ export async function runScheduledJobs(
   });
 
   let prunedRecords: PruneSummary | undefined;
-  if (options.pruneExpired) {
+  const busyUpgradeOrDispatch =
+    Boolean(maintenance?.pending) ||
+    publishedCount > 0 ||
+    failedCount > 0 ||
+    flowSummary.attempted > 0;
+  if (options.pruneExpired && !busyUpgradeOrDispatch) {
     prunedRecords = await repo.pruneExpiredRecords(90);
   }
 

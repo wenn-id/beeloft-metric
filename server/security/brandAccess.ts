@@ -1,4 +1,10 @@
-import type { Brand, PlatformRepository, TeamMember, UserAccountRow } from '../types.js';
+import type {
+  Brand,
+  PlatformRepository,
+  TeamMember,
+  UserAccountRow,
+  UserHydrationOptions
+} from '../types.js';
 
 export interface AccessibleBrandSummary {
   blogId: number;
@@ -91,7 +97,7 @@ export async function listAccessibleBrands(
   for (const mem of memberships) {
     if (seenBlogIds.has(mem.blogId)) continue;
     if (!ownerCache.has(mem.ownerUserId)) {
-      ownerCache.set(mem.ownerUserId, await repo.getUserById(mem.ownerUserId));
+      ownerCache.set(mem.ownerUserId, await repo.getUserById(mem.ownerUserId, { chunks: 'none' }));
     }
     const owner = ownerCache.get(mem.ownerUserId);
     if (!owner || owner.status !== 'ACTIVE') continue;
@@ -135,8 +141,15 @@ export async function resolveBrandAccess(
   repo: PlatformRepository,
   user: UserAccountRow,
   rawBlogId: unknown,
-  options?: { requireWrite?: boolean; requireAdmin?: boolean }
+  options?: {
+    requireWrite?: boolean;
+    requireAdmin?: boolean;
+    ownerChunks?: UserHydrationOptions['chunks'];
+  }
 ): Promise<BrandAccessContext | BrandAccessError> {
+  const ownerReadOpts: UserHydrationOptions | undefined = options?.ownerChunks
+    ? { chunks: options.ownerChunks }
+    : undefined;
   const hasExplicit =
     rawBlogId !== undefined && rawBlogId !== null && String(rawBlogId).trim() !== '';
 
@@ -156,7 +169,7 @@ export async function resolveBrandAccess(
       return { ok: false, status: 404, error: 'Brand not found.' };
     }
 
-    const owner = await repo.getUserById(membership.ownerUserId);
+    const owner = await repo.getUserById(membership.ownerUserId, ownerReadOpts);
     const sharedBrand =
       owner && owner.status === 'ACTIVE'
         ? owner.workspace.brands.find((b) => b.blogId === requestedId && !b.deleted)
@@ -192,7 +205,7 @@ export async function resolveBrandAccess(
 
   const memberships = await repo.listBrandMembershipsForUser(user.userId);
   for (const mem of memberships) {
-    const owner = await repo.getUserById(mem.ownerUserId);
+    const owner = await repo.getUserById(mem.ownerUserId, ownerReadOpts);
     const sharedBrand =
       owner && owner.status === 'ACTIVE'
         ? owner.workspace.brands.find((b) => b.blogId === mem.blogId && !b.deleted)

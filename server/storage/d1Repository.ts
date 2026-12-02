@@ -18,6 +18,7 @@ import {
   type AutoListScheduleIndexRow,
   type BrandIndexRow,
   type BrandMembershipRow,
+  type ChunkedCollectionKey,
   type D1DatabaseLike,
   type DailyMetricPoint,
   type DeletedBrandAdminEntry,
@@ -43,6 +44,7 @@ import {
   type SessionRow,
   type TeamMember,
   type UserAccountRow,
+  type UserHydrationOptions,
   type WebEventRow
 } from '../types.js';
 
@@ -52,8 +54,62 @@ const DEFAULT_INVITATION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const COLLECTION_CHUNK_TARGET_BYTES = 400_000;
 const MESSAGE_CHUNK_TARGET_BYTES = 350_000;
 const HYDRATE_CHUNK_PAGE_SIZE = 16;
+const MAX_SQL_IN_PARAMS = 80;
 const INLINE_INIT_USER_LIMIT = 10;
 const INLINE_INIT_EVENT_LIMIT = 50;
+const INLINE_INIT_MAX_WORKSPACE_MUTATIONS = 2;
+const INLINE_INIT_DRAIN_LIMIT = 5;
+
+const REQUIRED_SCHEMA_TABLES = [
+  'users',
+  'user_revisions',
+  'user_collection_chunks',
+  'user_thread_message_chunks',
+  'flow_delivery_receipts',
+  'pending_token_invalidations',
+  'invoices',
+  'scheduled_posts',
+  'autolist_schedules',
+  'brand_memberships',
+  'user_plan_expiries',
+  'pending_flow_deliveries'
+] as const;
+
+interface HydratedChunkState {
+  wasChunked: boolean;
+  hydratedCollections: Set<ChunkedCollectionKey>;
+  collections: {
+    plannerPosts: string[];
+    deletedPosts: string[];
+    inboxThreads: string[];
+  };
+  threadMessages?: Map<string, string[]>;
+}
+
+const HYDRATED_CHUNK_STATE = new WeakMap<UserAccountRow, HydratedChunkState>();
+
+function chunkArray<T>(items: T[], chunkSize = MAX_SQL_IN_PARAMS): T[][] {
+  if (items.length === 0) return [];
+  const size = Math.max(1, chunkSize);
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    out.push(items.slice(i, i + size));
+  }
+  return out;
+}
+
+function resolveRequestedCollections(options?: UserHydrationOptions): Set<ChunkedCollectionKey> {
+  const mode = options?.chunks ?? 'all';
+  if (mode === 'none') return new Set();
+  if (mode === 'all') {
+    return new Set(['plannerPosts', 'deletedPosts', 'inboxThreads', 'threadMessages']);
+  }
+  const set = new Set<ChunkedCollectionKey>(mode);
+  if (set.has('threadMessages')) {
+    set.add('inboxThreads');
+  }
+  return set;
+}
 
 interface BackfillCheckpoint {
   indexLastUserId: number;
@@ -799,15 +855,26 @@ export class D1PlatformRepository implements PlatformRepository {
       return;
     }
     const initPromise = (async () => {
-      await this.db.batch(SCHEMA_STATEMENTS.map((sql) => this.db.prepare(sql)));
+      const tableListSql = REQUIRED_SCHEMA_TABLES.map((name) => `'${name}'`).join(', ');
+      const schemaCheck = await this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'table' AND name IN (${tableListSql})`
+        )
+        .first<{ cnt: number }>();
+      if (Number(schemaCheck?.cnt ?? 0) < REQUIRED_SCHEMA_TABLES.length) {
+        await this.db.batch(SCHEMA_STATEMENTS.map((sql) => this.db.prepare(sql)));
+      }
       const cp = await this.loadBackfillCheckpoint();
       if (!cp.completed) {
-        // Keep cold request initialization strictly bounded (~10-14 D1 calls total, well under the 50-query Free limit).
-        // Multi-page upgrades and telemetry scrubs continue incrementally from persisted cursors on each Cron tick.
+        // Keep cold request initialization strictly within D1 Free 50-query budgets even when
+        // every legacy workspace has historical attribution URLs needing cleanup.
         await this.runMaintenanceStepInternal({
           userBatchSize: INLINE_INIT_USER_LIMIT,
           eventBatchSize: INLINE_INIT_EVENT_LIMIT,
-          maxPages: 1
+          maxPages: 1,
+          maxWorkspaceMutations: INLINE_INIT_MAX_WORKSPACE_MUTATIONS,
+          drainLimit: INLINE_INIT_DRAIN_LIMIT,
+          checkpoint: cp
         });
       }
     })();
@@ -820,142 +887,362 @@ export class D1PlatformRepository implements PlatformRepository {
     }
   }
 
-  private async hydrateUserChunks(user: UserAccountRow): Promise<UserAccountRow> {
+  private async hydrateUserChunks(
+    user: UserAccountRow,
+    options?: UserHydrationOptions
+  ): Promise<UserAccountRow> {
     const wsAny = user.workspace as unknown as Record<string, unknown>;
     const hasChunkFlag = Boolean(wsAny._chunkedCollections);
     delete wsAny._chunkedCollections;
 
+    const requested = resolveRequestedCollections(options);
+    if (requested.size === 0) {
+      if (hasChunkFlag) {
+        if (!Array.isArray(user.workspace.plannerPosts)) user.workspace.plannerPosts = [];
+        if (!Array.isArray(user.workspace.deletedPosts)) user.workspace.deletedPosts = [];
+        if (!Array.isArray(user.workspace.inboxThreads)) user.workspace.inboxThreads = [];
+        HYDRATED_CHUNK_STATE.set(user, {
+          wasChunked: true,
+          hydratedCollections: new Set(),
+          collections: { plannerPosts: [], deletedPosts: [], inboxThreads: [] },
+          threadMessages: undefined
+        });
+      } else {
+        HYDRATED_CHUNK_STATE.set(user, {
+          wasChunked: false,
+          hydratedCollections: new Set(['plannerPosts', 'deletedPosts', 'inboxThreads', 'threadMessages']),
+          collections: { plannerPosts: [], deletedPosts: [], inboxThreads: [] },
+          threadMessages: undefined
+        });
+      }
+      return user;
+    }
+
+    const collectionTargets = (['plannerPosts', 'deletedPosts', 'inboxThreads'] as const).filter((col) =>
+      requested.has(col)
+    );
     const byCollection = new Map<string, unknown[]>();
+    const rawCollectionChunks: HydratedChunkState['collections'] = {
+      plannerPosts: [],
+      deletedPosts: [],
+      inboxThreads: []
+    };
     let lastCollection = '';
     let lastChunkIndex = -1;
     let totalCollectionChunks = 0;
 
-    // Fetch collection chunks in bounded pages to avoid hitting D1's 50 MB single-result limit
-    while (true) {
-      const page = await this.db
-        .prepare(
-          `SELECT collection, chunk_index, payload_json
-           FROM user_collection_chunks
-           WHERE user_id = ?
-             AND (collection > ? OR (collection = ? AND chunk_index > ?))
-           ORDER BY collection ASC, chunk_index ASC
-           LIMIT ?`
-        )
-        .bind(user.userId, lastCollection, lastCollection, lastChunkIndex, HYDRATE_CHUNK_PAGE_SIZE)
-        .all<{ collection: string; chunk_index: number; payload_json: string }>();
+    if (collectionTargets.length > 0) {
+      const colFilterSql =
+        collectionTargets.length === 3
+          ? ''
+          : `AND collection IN (${collectionTargets.map((c) => `'${c}'`).join(', ')})`;
 
-      if (page.results.length === 0) break;
-      totalCollectionChunks += page.results.length;
+      // Fetch requested collection chunks in bounded pages to avoid hitting D1's 50 MB single-result limit
+      while (true) {
+        const page = await this.db
+          .prepare(
+            `SELECT collection, chunk_index, payload_json
+             FROM user_collection_chunks
+             WHERE user_id = ?
+               ${colFilterSql}
+               AND (collection > ? OR (collection = ? AND chunk_index > ?))
+             ORDER BY collection ASC, chunk_index ASC
+             LIMIT ?`
+          )
+          .bind(user.userId, lastCollection, lastCollection, lastChunkIndex, HYDRATE_CHUNK_PAGE_SIZE)
+          .all<{ collection: string; chunk_index: number; payload_json: string }>();
 
-      for (const row of page.results) {
-        lastCollection = String(row.collection);
-        lastChunkIndex = Number(row.chunk_index);
-        try {
-          const arr = JSON.parse(String(row.payload_json));
-          if (Array.isArray(arr)) {
-            const existing = byCollection.get(lastCollection) ?? [];
-            existing.push(...arr);
-            byCollection.set(lastCollection, existing);
+        if (page.results.length === 0) break;
+        totalCollectionChunks += page.results.length;
+
+        for (const row of page.results) {
+          lastCollection = String(row.collection);
+          lastChunkIndex = Number(row.chunk_index);
+          const rawJson = String(row.payload_json);
+          if (
+            lastCollection === 'plannerPosts' ||
+            lastCollection === 'deletedPosts' ||
+            lastCollection === 'inboxThreads'
+          ) {
+            rawCollectionChunks[lastCollection].push(rawJson);
           }
-        } catch {
-          // Ignore malformed chunk
+          try {
+            const arr = JSON.parse(rawJson);
+            if (Array.isArray(arr)) {
+              const existing = byCollection.get(lastCollection) ?? [];
+              existing.push(...arr);
+              byCollection.set(lastCollection, existing);
+            }
+          } catch {
+            // Ignore malformed chunk
+          }
         }
-      }
 
-      if (page.results.length < HYDRATE_CHUNK_PAGE_SIZE) break;
+        if (page.results.length < HYDRATE_CHUNK_PAGE_SIZE) break;
+      }
     }
 
-    if (totalCollectionChunks === 0) {
+    if (totalCollectionChunks === 0 && !hasChunkFlag) {
+      HYDRATED_CHUNK_STATE.set(user, {
+        wasChunked: false,
+        hydratedCollections: requested,
+        collections: rawCollectionChunks,
+        threadMessages: undefined
+      });
       return user;
     }
 
-    if (byCollection.has('plannerPosts')) {
-      user.workspace.plannerPosts = byCollection.get('plannerPosts') as UserAccountRow['workspace']['plannerPosts'];
-    } else if (hasChunkFlag && !Array.isArray(user.workspace.plannerPosts)) {
-      user.workspace.plannerPosts = [];
+    if (requested.has('plannerPosts')) {
+      if (byCollection.has('plannerPosts')) {
+        user.workspace.plannerPosts = byCollection.get('plannerPosts') as UserAccountRow['workspace']['plannerPosts'];
+      } else if (hasChunkFlag && !Array.isArray(user.workspace.plannerPosts)) {
+        user.workspace.plannerPosts = [];
+      }
     }
 
-    if (byCollection.has('deletedPosts')) {
-      user.workspace.deletedPosts = byCollection.get('deletedPosts') as UserAccountRow['workspace']['deletedPosts'];
-    } else if (hasChunkFlag && !Array.isArray(user.workspace.deletedPosts)) {
-      user.workspace.deletedPosts = [];
+    if (requested.has('deletedPosts')) {
+      if (byCollection.has('deletedPosts')) {
+        user.workspace.deletedPosts = byCollection.get('deletedPosts') as UserAccountRow['workspace']['deletedPosts'];
+      } else if (hasChunkFlag && !Array.isArray(user.workspace.deletedPosts)) {
+        user.workspace.deletedPosts = [];
+      }
     }
 
-    if (byCollection.has('inboxThreads')) {
-      user.workspace.inboxThreads = byCollection.get('inboxThreads') as UserAccountRow['workspace']['inboxThreads'];
-    } else if (hasChunkFlag && !Array.isArray(user.workspace.inboxThreads)) {
-      user.workspace.inboxThreads = [];
+    if (requested.has('inboxThreads')) {
+      if (byCollection.has('inboxThreads')) {
+        user.workspace.inboxThreads = byCollection.get('inboxThreads') as UserAccountRow['workspace']['inboxThreads'];
+      } else if (hasChunkFlag && !Array.isArray(user.workspace.inboxThreads)) {
+        user.workspace.inboxThreads = [];
+      }
     }
 
-    // Rehydrate ordered thread message pages without truncation
-    const needsThreadMessages = (user.workspace.inboxThreads ?? []).some((t) =>
-      Boolean((t as unknown as { _messagesChunked?: boolean })._messagesChunked)
-    );
-    if (needsThreadMessages) {
-      const messagesByThread = new Map<string, InboxMessage[]>();
-      let lastThreadId = '';
-      let lastMsgChunk = -1;
-      while (true) {
-        const msgPage = await this.db
-          .prepare(
-            `SELECT thread_id, chunk_index, payload_json
-             FROM user_thread_message_chunks
-             WHERE user_id = ?
-               AND (thread_id > ? OR (thread_id = ? AND chunk_index > ?))
-             ORDER BY thread_id ASC, chunk_index ASC
-             LIMIT ?`
-          )
-          .bind(user.userId, lastThreadId, lastThreadId, lastMsgChunk, HYDRATE_CHUNK_PAGE_SIZE)
-          .all<{ thread_id: string; chunk_index: number; payload_json: string }>();
+    // Rehydrate ordered thread message pages without truncation ONLY when requested
+    let rawThreadChunks: Map<string, string[]> | undefined;
+    if (requested.has('threadMessages')) {
+      rawThreadChunks = new Map<string, string[]>();
+      const needsThreadMessages = (user.workspace.inboxThreads ?? []).some((t) =>
+        Boolean((t as unknown as { _messagesChunked?: boolean })._messagesChunked)
+      );
+      if (needsThreadMessages) {
+        const messagesByThread = new Map<string, InboxMessage[]>();
+        let lastThreadId = '';
+        let lastMsgChunk = -1;
+        while (true) {
+          const msgPage = await this.db
+            .prepare(
+              `SELECT thread_id, chunk_index, payload_json
+               FROM user_thread_message_chunks
+               WHERE user_id = ?
+                 AND (thread_id > ? OR (thread_id = ? AND chunk_index > ?))
+               ORDER BY thread_id ASC, chunk_index ASC
+               LIMIT ?`
+            )
+            .bind(user.userId, lastThreadId, lastThreadId, lastMsgChunk, HYDRATE_CHUNK_PAGE_SIZE)
+            .all<{ thread_id: string; chunk_index: number; payload_json: string }>();
 
-        if (msgPage.results.length === 0) break;
+          if (msgPage.results.length === 0) break;
 
-        for (const row of msgPage.results) {
-          lastThreadId = String(row.thread_id);
-          lastMsgChunk = Number(row.chunk_index);
-          try {
-            const arr = JSON.parse(String(row.payload_json));
-            if (Array.isArray(arr)) {
-              const list = messagesByThread.get(lastThreadId) ?? [];
-              list.push(...(arr as InboxMessage[]));
-              messagesByThread.set(lastThreadId, list);
+          for (const row of msgPage.results) {
+            lastThreadId = String(row.thread_id);
+            lastMsgChunk = Number(row.chunk_index);
+            const rawJson = String(row.payload_json);
+            const rawList = rawThreadChunks.get(lastThreadId) ?? [];
+            rawList.push(rawJson);
+            rawThreadChunks.set(lastThreadId, rawList);
+            try {
+              const arr = JSON.parse(rawJson);
+              if (Array.isArray(arr)) {
+                const list = messagesByThread.get(lastThreadId) ?? [];
+                list.push(...(arr as InboxMessage[]));
+                messagesByThread.set(lastThreadId, list);
+              }
+            } catch {
+              // Ignore malformed message page
             }
-          } catch {
-            // Ignore malformed message page
+          }
+
+          if (msgPage.results.length < HYDRATE_CHUNK_PAGE_SIZE) break;
+        }
+
+        for (const thread of user.workspace.inboxThreads ?? []) {
+          const raw = thread as unknown as { _messagesChunked?: boolean };
+          if (raw._messagesChunked) {
+            thread.messages = messagesByThread.get(thread.id) ?? [];
+            delete raw._messagesChunked;
           }
         }
-
-        if (msgPage.results.length < HYDRATE_CHUNK_PAGE_SIZE) break;
-      }
-
-      for (const thread of user.workspace.inboxThreads ?? []) {
-        const raw = thread as unknown as { _messagesChunked?: boolean };
-        if (raw._messagesChunked) {
-          thread.messages = messagesByThread.get(thread.id) ?? [];
-          delete raw._messagesChunked;
-        }
       }
     }
 
+    HYDRATED_CHUNK_STATE.set(user, {
+      wasChunked: true,
+      hydratedCollections: requested,
+      collections: rawCollectionChunks,
+      threadMessages: rawThreadChunks
+    });
     return user;
+  }
+
+  private async patchWorkspaceJsonAtomic(
+    userId: number,
+    patcher: (workspace: UserAccountRow['workspace']) => boolean
+  ): Promise<boolean> {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const row = await this.db
+        .prepare(
+          `SELECT u.workspace_json, COALESCE(r.version, 0) AS row_version
+           FROM users u
+           LEFT JOIN user_revisions r ON r.user_id = u.user_id
+           WHERE u.user_id = ?`
+        )
+        .bind(userId)
+        .first<{ workspace_json: string; row_version: number }>();
+      if (!row?.workspace_json) return false;
+
+      let ws: UserAccountRow['workspace'];
+      try {
+        ws = JSON.parse(String(row.workspace_json)) as UserAccountRow['workspace'];
+      } catch {
+        return false;
+      }
+      if (!patcher(ws)) return false;
+
+      const expectedVersion = Number(row.row_version ?? 0);
+      const nextVersion = expectedVersion + 1;
+      const writeToken = randomToken('mrev', 12);
+      const now = new Date().toISOString();
+      const nextJson = JSON.stringify(ws);
+
+      const revStmt =
+        expectedVersion === 0
+          ? this.db
+              .prepare(
+                `INSERT OR IGNORE INTO user_revisions (user_id, version, write_token, updated_at)
+                 VALUES (?, 1, ?, ?)`
+              )
+              .bind(userId, writeToken, now)
+          : this.db
+              .prepare(
+                `UPDATE user_revisions
+                 SET version = ?, write_token = ?, updated_at = ?
+                 WHERE user_id = ? AND version = ?`
+              )
+              .bind(nextVersion, writeToken, now, userId, expectedVersion);
+
+      const res = await this.db.batch([
+        revStmt,
+        this.db
+          .prepare(
+            `UPDATE users
+             SET workspace_json = ?, updated_at = ?
+             WHERE user_id = ?
+               AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+          )
+          .bind(nextJson, now, userId, userId, writeToken),
+        this.db
+          .prepare('SELECT write_token FROM user_revisions WHERE user_id = ?')
+          .bind(userId)
+      ]);
+      const verify = (res[2] as { results?: Array<{ write_token?: string }> } | undefined)?.results?.[0];
+      if (verify?.write_token === writeToken) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async batchPatchWorkspaceJsonAtomic(
+    items: Array<{
+      userId: number;
+      expectedVersion: number;
+      nextWorkspaceJson: string;
+      retryPatcher: (workspace: UserAccountRow['workspace']) => boolean;
+    }>
+  ): Promise<number> {
+    if (items.length === 0) return 0;
+    let updatedCount = 0;
+    const now = new Date().toISOString();
+    const stmts: ReturnType<D1DatabaseLike['prepare']>[] = [];
+    const tokens: string[] = [];
+
+    for (const item of items) {
+      const writeToken = randomToken('mrev', 12);
+      tokens.push(writeToken);
+      const nextVersion = item.expectedVersion + 1;
+      const revStmt =
+        item.expectedVersion === 0
+          ? this.db
+              .prepare(
+                `INSERT OR IGNORE INTO user_revisions (user_id, version, write_token, updated_at)
+                 VALUES (?, 1, ?, ?)`
+              )
+              .bind(item.userId, writeToken, now)
+          : this.db
+              .prepare(
+                `UPDATE user_revisions
+                 SET version = ?, write_token = ?, updated_at = ?
+                 WHERE user_id = ? AND version = ?`
+              )
+              .bind(nextVersion, writeToken, now, item.userId, item.expectedVersion);
+
+      stmts.push(
+        revStmt,
+        this.db
+          .prepare(
+            `UPDATE users
+             SET workspace_json = ?, updated_at = ?
+             WHERE user_id = ?
+               AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+          )
+          .bind(item.nextWorkspaceJson, now, item.userId, item.userId, writeToken),
+        this.db
+          .prepare('SELECT write_token FROM user_revisions WHERE user_id = ?')
+          .bind(item.userId)
+      );
+    }
+
+    const batchResults = await this.db.batch(stmts);
+    const conflicts: typeof items = [];
+    for (let i = 0; i < items.length; i += 1) {
+      const verifyRes = batchResults[i * 3 + 2] as
+        | { results?: Array<{ write_token?: string }> }
+        | undefined;
+      if (verifyRes?.results?.[0]?.write_token === tokens[i]) {
+        updatedCount += 1;
+      } else {
+        conflicts.push(items[i]);
+      }
+    }
+
+    for (const conflict of conflicts) {
+      if (await this.patchWorkspaceJsonAtomic(conflict.userId, conflict.retryPatcher)) {
+        updatedCount += 1;
+      }
+    }
+    return updatedCount;
   }
 
   private async runBackfillDerivedIndexesInternal(options?: {
     batchSize?: number;
     maxPages?: number;
     resetCursor?: boolean;
+    maxWorkspaceMutations?: number;
+    checkpoint?: BackfillCheckpoint;
+    deferCheckpointSave?: boolean;
   }): Promise<{
     scheduledPosts: number;
     autolists: number;
     memberships: number;
     invoices: number;
     planExpiries: number;
+    workspaceMutations: number;
     completed: boolean;
   }> {
     const nowIso = new Date().toISOString();
     const batchSize = Math.max(1, Math.min(50, options?.batchSize ?? 25));
     const maxPages = options?.maxPages ?? Number.POSITIVE_INFINITY;
-    const cp = await this.loadBackfillCheckpoint();
+    const maxWorkspaceMutations = options?.maxWorkspaceMutations ?? Number.POSITIVE_INFINITY;
+    const cp = options?.checkpoint ?? (await this.loadBackfillCheckpoint());
     if (options?.resetCursor) {
       cp.indexLastUserId = 0;
       cp.indexCompleted = false;
@@ -969,15 +1256,19 @@ export class D1PlatformRepository implements PlatformRepository {
     let memberships = 0;
     let invoices = 0;
     let planExpiries = 0;
+    let workspaceMutations = 0;
     let pagesRun = 0;
+    let checkpointDirty = Boolean(options?.resetCursor);
 
     while (!cp.indexCompleted && pagesRun < maxPages) {
       const usersRes = await this.db
         .prepare(
-          `SELECT user_id, email, plan, status, role, workspace_json, created_at
-           FROM users
-           WHERE user_id > ?
-           ORDER BY user_id ASC
+          `SELECT u.user_id, u.email, u.plan, u.status, u.role, u.workspace_json, u.created_at,
+                  COALESCE(r.version, 0) AS row_version
+           FROM users u
+           LEFT JOIN user_revisions r ON r.user_id = u.user_id
+           WHERE u.user_id > ?
+           ORDER BY u.user_id ASC
            LIMIT ?`
         )
         .bind(cp.indexLastUserId, batchSize)
@@ -985,64 +1276,71 @@ export class D1PlatformRepository implements PlatformRepository {
 
       if (usersRes.results.length === 0) {
         cp.indexCompleted = true;
-        await this.saveBackfillCheckpoint(cp);
+        checkpointDirty = true;
         break;
       }
 
       const pageUserIds = usersRes.results.map((r) => Number(r.user_id));
-      const placeholders = pageUserIds.map(() => '?').join(', ');
 
-      // Bulk-load chunked plannerPosts for the entire page in 1 query (instead of N per-user queries)
-      const postChunksRes = await this.db
-        .prepare(
-          `SELECT user_id, payload_json
-           FROM user_collection_chunks
-           WHERE collection = 'plannerPosts' AND user_id IN (${placeholders})
-           ORDER BY user_id ASC, chunk_index ASC`
-        )
-        .bind(...pageUserIds)
-        .all<{ user_id: number; payload_json: string }>();
-
+      // Bulk-load chunked plannerPosts in chunks <= 80 bound params (D1 allows max 100 params/statement)
       const chunkedPostsByUser = new Map<number, UserAccountRow['workspace']['plannerPosts']>();
-      for (const ch of postChunksRes.results) {
-        const uid = Number(ch.user_id);
-        try {
-          const arr = JSON.parse(String(ch.payload_json));
-          if (Array.isArray(arr)) {
-            const list = chunkedPostsByUser.get(uid) ?? [];
-            list.push(...arr);
-            chunkedPostsByUser.set(uid, list);
+      for (const idChunk of chunkArray(pageUserIds, MAX_SQL_IN_PARAMS)) {
+        const ph = idChunk.map(() => '?').join(', ');
+        const postChunksRes = await this.db
+          .prepare(
+            `SELECT user_id, payload_json
+             FROM user_collection_chunks
+             WHERE collection = 'plannerPosts' AND user_id IN (${ph})
+             ORDER BY user_id ASC, chunk_index ASC`
+          )
+          .bind(...idChunk)
+          .all<{ user_id: number; payload_json: string }>();
+
+        for (const ch of postChunksRes.results) {
+          const uid = Number(ch.user_id);
+          try {
+            const arr = JSON.parse(String(ch.payload_json));
+            if (Array.isArray(arr)) {
+              const list = chunkedPostsByUser.get(uid) ?? [];
+              list.push(...arr);
+              chunkedPostsByUser.set(uid, list);
+            }
+          } catch {
+            // Ignore malformed chunk
           }
-        } catch {
-          // Ignore malformed chunk
         }
       }
 
-      // Bulk-load existing brand_memberships for the entire page in 1 query
-      const grantsRes = await this.db
-        .prepare(
-          `SELECT owner_user_id, user_id, blog_id
-           FROM brand_memberships
-           WHERE owner_user_id IN (${placeholders})`
-        )
-        .bind(...pageUserIds)
-        .all<{ owner_user_id: number; user_id: number; blog_id: number }>();
-
+      // Bulk-load existing brand_memberships in chunks <= 80 bound params
       const grantsByOwner = new Map<number, Array<{ user_id: number; blog_id: number }>>();
-      for (const g of grantsRes.results) {
-        const oid = Number(g.owner_user_id);
-        const list = grantsByOwner.get(oid) ?? [];
-        list.push({ user_id: Number(g.user_id), blog_id: Number(g.blog_id) });
-        grantsByOwner.set(oid, list);
+      for (const idChunk of chunkArray(pageUserIds, MAX_SQL_IN_PARAMS)) {
+        const ph = idChunk.map(() => '?').join(', ');
+        const grantsRes = await this.db
+          .prepare(
+            `SELECT owner_user_id, user_id, blog_id
+             FROM brand_memberships
+             WHERE owner_user_id IN (${ph})`
+          )
+          .bind(...idChunk)
+          .all<{ owner_user_id: number; user_id: number; blog_id: number }>();
+
+        for (const g of grantsRes.results) {
+          const oid = Number(g.owner_user_id);
+          const list = grantsByOwner.get(oid) ?? [];
+          list.push({ user_id: Number(g.user_id), blog_id: Number(g.blog_id) });
+          grantsByOwner.set(oid, list);
+        }
       }
 
-      // Parse workspaces once and collect any missing collaborator emails across the whole page
+      // Parse workspaces once (keeping raw workspace structure intact without inlining chunked posts)
       const parsedUsers: Array<{
         userId: number;
+        rowVersion: number;
         role: string;
         plan: string;
         status: string;
         workspace: UserAccountRow['workspace'];
+        effectivePlannerPosts: UserAccountRow['workspace']['plannerPosts'];
       }> = [];
       const missingCollabEmails = new Set<string>();
 
@@ -1055,9 +1353,12 @@ export class D1PlatformRepository implements PlatformRepository {
           continue;
         }
         const chunkedPosts = chunkedPostsByUser.get(userId);
-        if (chunkedPosts && chunkedPosts.length > 0) {
-          workspace.plannerPosts = chunkedPosts;
-        }
+        const effectivePlannerPosts =
+          chunkedPosts && chunkedPosts.length > 0
+            ? chunkedPosts
+            : Array.isArray(workspace.plannerPosts)
+              ? workspace.plannerPosts
+              : [];
         for (const member of Array.isArray(workspace.teamMembers) ? workspace.teamMembers : []) {
           if (
             member.status === 'ACTIVE' &&
@@ -1070,32 +1371,49 @@ export class D1PlatformRepository implements PlatformRepository {
         }
         parsedUsers.push({
           userId,
+          rowVersion: Number(row.row_version ?? 0),
           role: String(row.role || 'USER'),
           plan: String(row.plan || 'FREE'),
           status: String(row.status || 'ACTIVE'),
-          workspace
+          workspace,
+          effectivePlannerPosts
         });
       }
 
+      // Split roster email lookups into <= 80 bound parameters per query (D1 100-param limit)
       const emailToUserId = new Map<string, number>();
       if (missingCollabEmails.size > 0) {
         const emailList = Array.from(missingCollabEmails);
-        const emailPh = emailList.map(() => '?').join(', ');
-        const lookupRes = await this.db
-          .prepare(`SELECT user_id, email FROM users WHERE email IN (${emailPh})`)
-          .bind(...emailList)
-          .all<{ user_id: number; email: string }>();
-        for (const row of lookupRes.results) {
-          emailToUserId.set(String(row.email).trim().toLowerCase(), Number(row.user_id));
+        for (const emailChunk of chunkArray(emailList, MAX_SQL_IN_PARAMS)) {
+          const emailPh = emailChunk.map(() => '?').join(', ');
+          const lookupRes = await this.db
+            .prepare(`SELECT user_id, email FROM users WHERE email IN (${emailPh})`)
+            .bind(...emailChunk)
+            .all<{ user_id: number; email: string }>();
+          for (const row of lookupRes.results) {
+            emailToUserId.set(String(row.email).trim().toLowerCase(), Number(row.user_id));
+          }
         }
       }
 
-      const stmts: ReturnType<D1DatabaseLike['prepare']>[] = [];
+      const scheduledPostRows: Array<[string, number, number, string, string]> = [];
+      const deleteScheduledPostIds: string[] = [];
+      const autolistRows: Array<[string, number, number, string, string]> = [];
+      const planExpiryRows: Array<[number, string]> = [];
+      const membershipRows: Array<[number, number, number, string, string]> = [];
+      const staleGrantDeletes: Array<[number, number, number]> = [];
+      const rosterPatchBatch: Array<{
+        userId: number;
+        expectedVersion: number;
+        nextWorkspaceJson: string;
+        retryPatcher: (ws: UserAccountRow['workspace']) => boolean;
+      }> = [];
+
       let pageMaxUserId = cp.indexLastUserId;
+      let stoppedEarly = false;
 
       for (const item of parsedUsers) {
-        const { userId, role, plan, status, workspace } = item;
-        pageMaxUserId = Math.max(pageMaxUserId, userId);
+        const { userId, rowVersion, role, plan, status, workspace, effectivePlannerPosts } = item;
 
         const brands = Array.isArray(workspace.brands) ? workspace.brands : [];
         const brandTzMap = new Map<number, string>();
@@ -1105,30 +1423,42 @@ export class D1PlatformRepository implements PlatformRepository {
           if (!b.deleted) activeBrandIds.add(b.blogId);
         }
 
+        // Pre-compute roster patches to respect per-invocation workspace mutation budget
+        const teamMembers = Array.isArray(workspace.teamMembers) ? workspace.teamMembers : [];
+        const rosterIdPatches = new Map<string, number>();
+        for (const member of teamMembers) {
+          if (member.status !== 'ACTIVE' || member.role === 'OWNER') continue;
+          const hasId =
+            typeof member.collaboratorUserId === 'number' && Number.isFinite(member.collaboratorUserId);
+          if (!hasId && member.email) {
+            const resolvedId = emailToUserId.get(String(member.email).trim().toLowerCase());
+            if (resolvedId) {
+              rosterIdPatches.set(member.id, resolvedId);
+            }
+          }
+        }
+
+        if (
+          rosterIdPatches.size > 0 &&
+          workspaceMutations + rosterPatchBatch.length >= maxWorkspaceMutations
+        ) {
+          stoppedEarly = true;
+          break;
+        }
+
+        pageMaxUserId = Math.max(pageMaxUserId, userId);
+
         // 1. Backfill scheduled_posts ONLY for active (non-deleted) brands without touching active PUBLISHING rows
-        const plannerPosts = Array.isArray(workspace.plannerPosts) ? workspace.plannerPosts : [];
-        for (const post of plannerPosts) {
+        for (const post of effectivePlannerPosts) {
           if (post.status !== 'SCHEDULED') continue;
           if (!activeBrandIds.has(post.blogId)) {
-            stmts.push(
-              this.db
-                .prepare("DELETE FROM scheduled_posts WHERE post_id = ? AND status != 'PUBLISHING'")
-                .bind(post.id)
-            );
+            deleteScheduledPostIds.push(post.id);
             continue;
           }
           const normalizedIso =
             zonedLocalToUtcIso(post.scheduledAt, brandTzMap.get(post.blogId) || 'UTC') ||
             post.scheduledAt;
-          stmts.push(
-            this.db
-              .prepare(
-                `INSERT OR IGNORE INTO scheduled_posts (
-                   post_id, user_id, blog_id, scheduled_at, status, claimed_at, claim_token, updated_at
-                 ) VALUES (?, ?, ?, ?, 'SCHEDULED', NULL, NULL, ?)`
-              )
-              .bind(post.id, userId, post.blogId, normalizedIso, nowIso)
-          );
+          scheduledPostRows.push([post.id, userId, post.blogId, normalizedIso, nowIso]);
           scheduledPosts += 1;
         }
 
@@ -1138,15 +1468,7 @@ export class D1PlatformRepository implements PlatformRepository {
           if (!al.active || (al.entries?.length ?? 0) === 0 || !al.nextRunAt || !activeBrandIds.has(al.blogId)) {
             continue;
           }
-          stmts.push(
-            this.db
-              .prepare(
-                `INSERT OR IGNORE INTO autolist_schedules (
-                   autolist_id, user_id, blog_id, next_run_at, active, updated_at
-                 ) VALUES (?, ?, ?, ?, 1, ?)`
-              )
-              .bind(al.id, userId, al.blogId, al.nextRunAt, nowIso)
-          );
+          autolistRows.push([al.id, userId, al.blogId, al.nextRunAt, nowIso]);
           autolists += 1;
         }
 
@@ -1156,47 +1478,26 @@ export class D1PlatformRepository implements PlatformRepository {
             workspace.user?.trialActive && workspace.user?.trialEndsAt
               ? workspace.user.trialEndsAt
               : workspace.user?.validUntil || '2099-12-31T23:59:59.000Z';
-          stmts.push(
-            this.db
-              .prepare('INSERT OR IGNORE INTO user_plan_expiries (user_id, expires_at) VALUES (?, ?)')
-              .bind(userId, expiresAt)
-          );
+          planExpiryRows.push([userId, expiresAt]);
           planExpiries += 1;
         }
 
         // 4. Backfill brand_memberships, persist resolved collaboratorUserId onto legacy roster entries,
         //    and reconcile/prune stale grants that no longer have an active roster member
-        const teamMembers = Array.isArray(workspace.teamMembers) ? workspace.teamMembers : [];
         const authoritativeGrants = new Set<string>();
-        const rosterIdPatches = new Map<string, number>();
-
         for (const member of teamMembers) {
           if (member.status !== 'ACTIVE' || member.role === 'OWNER') continue;
           let collabUserId =
             typeof member.collaboratorUserId === 'number' && Number.isFinite(member.collaboratorUserId)
               ? member.collaboratorUserId
-              : undefined;
-          if (!collabUserId && member.email) {
-            const resolvedId = emailToUserId.get(String(member.email).trim().toLowerCase());
-            if (resolvedId) {
-              collabUserId = resolvedId;
-              rosterIdPatches.set(member.id, collabUserId);
-            }
-          }
+              : rosterIdPatches.get(member.id);
           if (!collabUserId || collabUserId === userId) continue;
 
           const assigned = Array.isArray(member.assignedBrands) ? member.assignedBrands : [];
           for (const blogId of assigned) {
             if (!activeBrandIds.has(blogId)) continue;
             authoritativeGrants.add(`${collabUserId}:${blogId}`);
-            stmts.push(
-              this.db
-                .prepare(
-                  `INSERT OR IGNORE INTO brand_memberships (user_id, owner_user_id, blog_id, role, created_at)
-                   VALUES (?, ?, ?, ?, ?)`
-                )
-                .bind(collabUserId, userId, blogId, member.role, nowIso)
-            );
+            membershipRows.push([collabUserId, userId, blogId, member.role, nowIso]);
             memberships += 1;
           }
         }
@@ -1204,42 +1505,125 @@ export class D1PlatformRepository implements PlatformRepository {
         for (const g of grantsByOwner.get(userId) ?? []) {
           const key = `${g.user_id}:${g.blog_id}`;
           if (!authoritativeGrants.has(key)) {
-            stmts.push(
-              this.db
-                .prepare('DELETE FROM brand_memberships WHERE owner_user_id = ? AND user_id = ? AND blog_id = ?')
-                .bind(userId, g.user_id, g.blog_id)
-            );
+            staleGrantDeletes.push([userId, g.user_id, g.blog_id]);
           }
         }
 
         if (rosterIdPatches.size > 0) {
-          await this.runInternalAtomicUserMutation(userId, (fresh) => {
-            let mutated = false;
-            for (const m of fresh.workspace.teamMembers) {
-              const patchedId = rosterIdPatches.get(m.id);
-              if (patchedId && m.collaboratorUserId !== patchedId) {
-                m.collaboratorUserId = patchedId;
-                mutated = true;
-              }
+          for (const m of workspace.teamMembers ?? []) {
+            const patchedId = rosterIdPatches.get(m.id);
+            if (patchedId && m.collaboratorUserId !== patchedId) {
+              m.collaboratorUserId = patchedId;
             }
-            return { save: mutated, value: mutated };
+          }
+          rosterPatchBatch.push({
+            userId,
+            expectedVersion: rowVersion,
+            nextWorkspaceJson: JSON.stringify(workspace),
+            retryPatcher: (ws) => {
+              let mutated = false;
+              for (const m of ws.teamMembers ?? []) {
+                const patchedId = rosterIdPatches.get(m.id);
+                if (patchedId && m.collaboratorUserId !== patchedId) {
+                  m.collaboratorUserId = patchedId;
+                  mutated = true;
+                }
+              }
+              return mutated;
+            }
           });
         }
       }
 
-      // Keep batch count small so D1 Free query allowance is respected
-      for (let i = 0; i < stmts.length; i += 100) {
-        await this.db.batch(stmts.slice(i, i + 100));
+      // Build compact multi-row SQL statements (each strictly <= 80 bound parameters)
+      const stmts: ReturnType<D1DatabaseLike['prepare']>[] = [];
+      for (const delChunk of chunkArray(deleteScheduledPostIds, MAX_SQL_IN_PARAMS)) {
+        const ph = delChunk.map(() => '?').join(', ');
+        stmts.push(
+          this.db
+            .prepare(`DELETE FROM scheduled_posts WHERE status != 'PUBLISHING' AND post_id IN (${ph})`)
+            .bind(...delChunk)
+        );
+      }
+      for (const spChunk of chunkArray(scheduledPostRows, 16)) {
+        const valuesSql = spChunk.map(() => "(?, ?, ?, ?, 'SCHEDULED', NULL, NULL, ?)").join(', ');
+        const binds: unknown[] = [];
+        for (const row of spChunk) binds.push(...row);
+        stmts.push(
+          this.db
+            .prepare(
+              `INSERT OR IGNORE INTO scheduled_posts (
+                 post_id, user_id, blog_id, scheduled_at, status, claimed_at, claim_token, updated_at
+               ) VALUES ${valuesSql}`
+            )
+            .bind(...binds)
+        );
+      }
+      for (const alChunk of chunkArray(autolistRows, 16)) {
+        const valuesSql = alChunk.map(() => '(?, ?, ?, ?, 1, ?)').join(', ');
+        const binds: unknown[] = [];
+        for (const row of alChunk) binds.push(...row);
+        stmts.push(
+          this.db
+            .prepare(
+              `INSERT OR IGNORE INTO autolist_schedules (
+                 autolist_id, user_id, blog_id, next_run_at, active, updated_at
+               ) VALUES ${valuesSql}`
+            )
+            .bind(...binds)
+        );
+      }
+      for (const expChunk of chunkArray(planExpiryRows, 40)) {
+        const valuesSql = expChunk.map(() => '(?, ?)').join(', ');
+        const binds: unknown[] = [];
+        for (const row of expChunk) binds.push(...row);
+        stmts.push(
+          this.db
+            .prepare(`INSERT OR IGNORE INTO user_plan_expiries (user_id, expires_at) VALUES ${valuesSql}`)
+            .bind(...binds)
+        );
+      }
+      for (const memChunk of chunkArray(membershipRows, 16)) {
+        const valuesSql = memChunk.map(() => '(?, ?, ?, ?, ?)').join(', ');
+        const binds: unknown[] = [];
+        for (const row of memChunk) binds.push(...row);
+        stmts.push(
+          this.db
+            .prepare(
+              `INSERT OR IGNORE INTO brand_memberships (user_id, owner_user_id, blog_id, role, created_at)
+               VALUES ${valuesSql}`
+            )
+            .bind(...binds)
+        );
+      }
+      for (const [oid, uid, bid] of staleGrantDeletes) {
+        stmts.push(
+          this.db
+            .prepare('DELETE FROM brand_memberships WHERE owner_user_id = ? AND user_id = ? AND blog_id = ?')
+            .bind(oid, uid, bid)
+        );
+      }
+
+      if (stmts.length > 0) {
+        for (let i = 0; i < stmts.length; i += 25) {
+          await this.db.batch(stmts.slice(i, i + 25));
+        }
+      }
+
+      if (rosterPatchBatch.length > 0) {
+        workspaceMutations += await this.batchPatchWorkspaceJsonAtomic(rosterPatchBatch);
       }
 
       cp.indexLastUserId = pageMaxUserId;
+      checkpointDirty = true;
       pagesRun += 1;
-      if (usersRes.results.length < batchSize) {
-        cp.indexCompleted = true;
-        await this.saveBackfillCheckpoint(cp);
+      if (stoppedEarly) {
         break;
       }
-      await this.saveBackfillCheckpoint(cp);
+      if (usersRes.results.length < batchSize) {
+        cp.indexCompleted = true;
+        break;
+      }
     }
 
     // 5. One-time migration of legacy platform_meta.invoices into normalized invoices table
@@ -1247,7 +1631,7 @@ export class D1PlatformRepository implements PlatformRepository {
       const metaRow = await this.db
         .prepare("SELECT value_json FROM platform_meta WHERE key = 'global'")
         .first<{ value_json: string }>();
-      const invStmts: ReturnType<D1DatabaseLike['prepare']>[] = [];
+      const invRows: Array<[string, string | null, number | null, string, string, string, number, string, string]> = [];
       let clearLegacyArray = false;
       let parsedMeta: Partial<PlatformGlobalMeta> | null = null;
       if (metaRow?.value_json) {
@@ -1259,26 +1643,17 @@ export class D1PlatformRepository implements PlatformRepository {
               if (!inv?.id) continue;
               const inferredOrderId =
                 inv.orderId ?? (inv.id.startsWith('INV-') ? inv.id.slice(4) : null);
-              invStmts.push(
-                this.db
-                  .prepare(
-                    `INSERT INTO invoices (
-                       id, order_id, user_id, date, customer_email, plan, amount_usd, status, created_at
-                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                     ON CONFLICT DO NOTHING`
-                  )
-                  .bind(
-                    inv.id,
-                    inferredOrderId,
-                    inv.userId ?? null,
-                    inv.date || nowIso.slice(0, 10),
-                    inv.customerEmail || '',
-                    inv.plan || 'STARTER',
-                    Number(inv.amountUsd || 0),
-                    inv.status === 'REFUNDED' ? 'REFUNDED' : 'PAID',
-                    inv.createdAt || (inv.date ? `${inv.date}T00:00:00.000Z` : nowIso)
-                  )
-              );
+              invRows.push([
+                inv.id,
+                inferredOrderId,
+                inv.userId ?? null,
+                inv.date || nowIso.slice(0, 10),
+                inv.customerEmail || '',
+                inv.plan || 'STARTER',
+                Number(inv.amountUsd || 0),
+                inv.status === 'REFUNDED' ? 'REFUNDED' : 'PAID',
+                inv.createdAt || (inv.date ? `${inv.date}T00:00:00.000Z` : nowIso)
+              ]);
               invoices += 1;
             }
           }
@@ -1286,8 +1661,24 @@ export class D1PlatformRepository implements PlatformRepository {
           // Ignore malformed meta JSON
         }
       }
-      for (let i = 0; i < invStmts.length; i += 100) {
-        await this.db.batch(invStmts.slice(i, i + 100));
+      const invStmts: ReturnType<D1DatabaseLike['prepare']>[] = [];
+      for (const invChunk of chunkArray(invRows, 8)) {
+        const valuesSql = invChunk.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
+        const binds: unknown[] = [];
+        for (const row of invChunk) binds.push(...row);
+        invStmts.push(
+          this.db
+            .prepare(
+              `INSERT INTO invoices (
+                 id, order_id, user_id, date, customer_email, plan, amount_usd, status, created_at
+               ) VALUES ${valuesSql}
+               ON CONFLICT DO NOTHING`
+            )
+            .bind(...binds)
+        );
+      }
+      for (let i = 0; i < invStmts.length; i += 25) {
+        await this.db.batch(invStmts.slice(i, i + 25));
       }
       if (clearLegacyArray && parsedMeta && metaRow?.value_json) {
         parsedMeta.invoices = [];
@@ -1297,6 +1688,10 @@ export class D1PlatformRepository implements PlatformRepository {
           .run();
       }
       cp.invoicesMigrated = true;
+      checkpointDirty = true;
+    }
+
+    if (checkpointDirty && !options?.deferCheckpointSave) {
       await this.saveBackfillCheckpoint(cp);
     }
 
@@ -1306,6 +1701,7 @@ export class D1PlatformRepository implements PlatformRepository {
       memberships,
       invoices,
       planExpiries,
+      workspaceMutations,
       completed: cp.indexCompleted && cp.invoicesMigrated
     };
   }
@@ -1405,6 +1801,10 @@ export class D1PlatformRepository implements PlatformRepository {
     eventBatchSize?: number;
     maxPages?: number;
     resetCursor?: boolean;
+    maxWorkspaceMutations?: number;
+    drainLimit?: number;
+    checkpoint?: BackfillCheckpoint;
+    deferCheckpointSave?: boolean;
   }): Promise<{
     scrubbedWebEvents: number;
     scrubbedWorkspaces: number;
@@ -1416,16 +1816,18 @@ export class D1PlatformRepository implements PlatformRepository {
     let scrubbedWebEvents = 0;
     let scrubbedWorkspaces = 0;
     let invalidatedTokens = 0;
+    const drainLimit = Math.max(1, options?.drainLimit ?? 200);
 
     // 0. Always finish any pending token invalidations left over from an earlier interrupted run
-    const preDrain = await this.drainPendingTokenInvalidations();
+    const preDrain = await this.drainPendingTokenInvalidations(drainLimit);
     invalidatedTokens += preDrain.invalidated;
     let pendingRemaining = preDrain.remaining;
 
     const eventBatchSize = Math.max(10, Math.min(200, options?.eventBatchSize ?? 100));
     const userBatchSize = Math.max(5, Math.min(50, options?.batchSize ?? 20));
     const maxPages = options?.maxPages ?? Number.POSITIVE_INFINITY;
-    const cp = await this.loadBackfillCheckpoint();
+    const maxWorkspaceMutations = options?.maxWorkspaceMutations ?? Number.POSITIVE_INFINITY;
+    const cp = options?.checkpoint ?? (await this.loadBackfillCheckpoint());
     if (options?.resetCursor) {
       cp.scrubLastEventId = '';
       cp.scrubEventsCompleted = false;
@@ -1469,7 +1871,7 @@ export class D1PlatformRepository implements PlatformRepository {
       }
 
       const pageTokens: Array<{ kind: 'verification' | 'reset' | 'invite'; token: string }> = [];
-      const eventUpdates: ReturnType<D1DatabaseLike['prepare']>[] = [];
+      const eventRedactions: Array<{ id: string; path: string; referrer: string | null }> = [];
       for (const row of eventsRes.results) {
         cp.scrubLastEventId = row.id;
         pageTokens.push(...extractExposedAuthTokensFromUrl(row.path));
@@ -1477,11 +1879,7 @@ export class D1PlatformRepository implements PlatformRepository {
         const cleanPath = sanitizeTelemetryPath(row.path);
         const cleanRef = sanitizeTelemetryReferrer(row.referrer);
         if (cleanPath !== row.path || cleanRef !== row.referrer) {
-          eventUpdates.push(
-            this.db
-              .prepare('UPDATE web_events SET path = ?, referrer = ? WHERE id = ?')
-              .bind(cleanPath, cleanRef, row.id)
-          );
+          eventRedactions.push({ id: row.id, path: cleanPath, referrer: cleanRef });
           scrubbedWebEvents += 1;
         }
       }
@@ -1490,13 +1888,36 @@ export class D1PlatformRepository implements PlatformRepository {
       if (pageTokens.length > 0) {
         enqueuedAnyTokens = true;
         await this.enqueuePendingTokenInvalidations(pageTokens);
-        const drained = await this.drainPendingTokenInvalidations();
+        const drained = await this.drainPendingTokenInvalidations(drainLimit);
         invalidatedTokens += drained.invalidated;
         pendingRemaining = drained.remaining;
       }
 
-      for (let i = 0; i < eventUpdates.length; i += 100) {
-        await this.db.batch(eventUpdates.slice(i, i + 100));
+      // Compact multi-row CASE updates: 16 rows per SQL statement (<= 80 bind params, under D1 100-param limit)
+      if (eventRedactions.length > 0) {
+        const eventStmts: ReturnType<D1DatabaseLike['prepare']>[] = [];
+        for (const chunk of chunkArray(eventRedactions, 16)) {
+          const pathWhen = chunk.map(() => 'WHEN ? THEN ?').join(' ');
+          const refWhen = chunk.map(() => 'WHEN ? THEN ?').join(' ');
+          const inPh = chunk.map(() => '?').join(', ');
+          const binds: unknown[] = [];
+          for (const item of chunk) binds.push(item.id, item.path);
+          for (const item of chunk) binds.push(item.id, item.referrer);
+          for (const item of chunk) binds.push(item.id);
+          eventStmts.push(
+            this.db
+              .prepare(
+                `UPDATE web_events
+                 SET path = CASE id ${pathWhen} ELSE path END,
+                     referrer = CASE id ${refWhen} ELSE referrer END
+                 WHERE id IN (${inPh})`
+              )
+              .bind(...binds)
+          );
+        }
+        for (let i = 0; i < eventStmts.length; i += 25) {
+          await this.db.batch(eventStmts.slice(i, i + 25));
+        }
       }
 
       eventPages += 1;
@@ -1507,19 +1928,20 @@ export class D1PlatformRepository implements PlatformRepository {
       }
     }
 
-    // 2. Page through users using durable cursor and apply workspace redactions through optimistic revision guard
+    // 2. Page through users using durable cursor and apply workspace redactions via lightweight CAS
     let userPages = 0;
     while (!cp.scrubWorkspacesCompleted && userPages < maxPages) {
       const usersRes = await this.db
         .prepare(
-          `SELECT user_id, workspace_json
-           FROM users
-           WHERE user_id > ?
-           ORDER BY user_id ASC
+          `SELECT u.user_id, u.workspace_json, COALESCE(r.version, 0) AS row_version
+           FROM users u
+           LEFT JOIN user_revisions r ON r.user_id = u.user_id
+           WHERE u.user_id > ?
+           ORDER BY u.user_id ASC
            LIMIT ?`
         )
         .bind(cp.scrubLastUserId, userBatchSize)
-        .all<{ user_id: number; workspace_json: string }>();
+        .all<{ user_id: number; workspace_json: string; row_version: number }>();
 
       if (usersRes.results.length === 0) {
         cp.scrubWorkspacesCompleted = true;
@@ -1527,16 +1949,28 @@ export class D1PlatformRepository implements PlatformRepository {
         break;
       }
 
+      const pageUserTokens: Array<{ kind: 'verification' | 'reset' | 'invite'; token: string }> = [];
+      const pendingWorkspacePatches: Array<{
+        userId: number;
+        expectedVersion: number;
+        nextWorkspaceJson: string;
+        retryPatcher: (ws: UserAccountRow['workspace']) => boolean;
+      }> = [];
+      let stoppedEarly = false;
+
       for (const row of usersRes.results) {
         const uid = Number(row.user_id);
-        cp.scrubLastUserId = uid;
         let ws: UserAccountRow['workspace'];
         try {
           ws = JSON.parse(String(row.workspace_json)) as UserAccountRow['workspace'];
         } catch {
+          cp.scrubLastUserId = uid;
           continue;
         }
-        if (!Array.isArray(ws.attributionEvents) || ws.attributionEvents.length === 0) continue;
+        if (!Array.isArray(ws.attributionEvents) || ws.attributionEvents.length === 0) {
+          cp.scrubLastUserId = uid;
+          continue;
+        }
 
         const userTokens: Array<{ kind: 'verification' | 'reset' | 'invite'; token: string }> = [];
         let needsRedaction = false;
@@ -1551,49 +1985,73 @@ export class D1PlatformRepository implements PlatformRepository {
           }
         }
 
+        if (needsRedaction && scrubbedWorkspaces + pendingWorkspacePatches.length >= maxWorkspaceMutations) {
+          stoppedEarly = true;
+          break;
+        }
+
+        cp.scrubLastUserId = uid;
         if (userTokens.length > 0) {
-          enqueuedAnyTokens = true;
-          await this.enqueuePendingTokenInvalidations(userTokens);
-          const drained = await this.drainPendingTokenInvalidations();
-          invalidatedTokens += drained.invalidated;
-          pendingRemaining = drained.remaining;
+          pageUserTokens.push(...userTokens);
         }
 
         if (needsRedaction) {
-          const updated = await this.runInternalAtomicUserMutation(uid, (fresh) => {
-            let changed = false;
-            for (const ev of fresh.workspace.attributionEvents ?? []) {
-              const cleanPath = sanitizeTelemetryPath(ev.path);
-              const cleanRef = sanitizeTelemetryReferrer(ev.referral);
-              if (cleanPath !== ev.path || cleanRef !== ev.referral) {
-                ev.path = cleanPath;
-                ev.referral = cleanRef;
-                changed = true;
-              }
-            }
-            return { save: changed, value: changed };
-          });
-          if (updated?.value) {
-            scrubbedWorkspaces += 1;
+          for (const ev of ws.attributionEvents) {
+            ev.path = sanitizeTelemetryPath(ev.path);
+            ev.referral = sanitizeTelemetryReferrer(ev.referral);
           }
+          pendingWorkspacePatches.push({
+            userId: uid,
+            expectedVersion: Number(row.row_version ?? 0),
+            nextWorkspaceJson: JSON.stringify(ws),
+            retryPatcher: (freshWs) => {
+              let changed = false;
+              for (const ev of freshWs.attributionEvents ?? []) {
+                const cleanPath = sanitizeTelemetryPath(ev.path);
+                const cleanRef = sanitizeTelemetryReferrer(ev.referral);
+                if (cleanPath !== ev.path || cleanRef !== ev.referral) {
+                  ev.path = cleanPath;
+                  ev.referral = cleanRef;
+                  changed = true;
+                }
+              }
+              return changed;
+            }
+          });
         }
+      }
+
+      // Persist & invalidate exposed tokens FIRST before redacting workspace URLs
+      if (pageUserTokens.length > 0) {
+        enqueuedAnyTokens = true;
+        await this.enqueuePendingTokenInvalidations(pageUserTokens);
+        const drained = await this.drainPendingTokenInvalidations(drainLimit);
+        invalidatedTokens += drained.invalidated;
+        pendingRemaining = drained.remaining;
+      }
+
+      if (pendingWorkspacePatches.length > 0) {
+        scrubbedWorkspaces += await this.batchPatchWorkspaceJsonAtomic(pendingWorkspacePatches);
       }
 
       userPages += 1;
       checkpointDirty = true;
+      if (stoppedEarly) {
+        break;
+      }
       if (usersRes.results.length < userBatchSize) {
         cp.scrubWorkspacesCompleted = true;
         break;
       }
     }
 
-    if (enqueuedAnyTokens || pendingRemaining > 0) {
-      const finalDrain = await this.drainPendingTokenInvalidations();
+    if (enqueuedAnyTokens && pendingRemaining > 0) {
+      const finalDrain = await this.drainPendingTokenInvalidations(drainLimit);
       invalidatedTokens += finalDrain.invalidated;
       pendingRemaining = finalDrain.remaining;
     }
 
-    if (checkpointDirty) {
+    if (checkpointDirty && !options?.deferCheckpointSave) {
       await this.saveBackfillCheckpoint(cp);
     }
 
@@ -1611,18 +2069,23 @@ export class D1PlatformRepository implements PlatformRepository {
     userBatchSize?: number;
     eventBatchSize?: number;
     maxPages?: number;
+    maxWorkspaceMutations?: number;
+    drainLimit?: number;
+    checkpoint?: BackfillCheckpoint;
   }): Promise<MaintenanceStepSummary> {
-    const cpBefore = await this.loadBackfillCheckpoint();
+    const cp = options?.checkpoint ?? (await this.loadBackfillCheckpoint());
     const userBatchSize = Math.max(1, Math.min(50, options?.userBatchSize ?? 20));
     const eventBatchSize = Math.max(10, Math.min(200, options?.eventBatchSize ?? 100));
     const maxPages = options?.maxPages ?? 1;
+    const totalWorkspaceBudget = options?.maxWorkspaceMutations ?? Number.POSITIVE_INFINITY;
+    const drainLimit = options?.drainLimit ?? 10;
 
-    if (cpBefore.completed) {
-      const drained = await this.drainPendingTokenInvalidations();
+    if (cp.completed) {
+      const drained = await this.drainPendingTokenInvalidations(drainLimit);
       if (drained.remaining > 0) {
-        cpBefore.completed = false;
-        cpBefore.completedAt = undefined;
-        await this.saveBackfillCheckpoint(cpBefore);
+        cp.completed = false;
+        cp.completedAt = undefined;
+        await this.saveBackfillCheckpoint(cp);
       }
       return {
         pending: drained.remaining > 0,
@@ -1636,26 +2099,43 @@ export class D1PlatformRepository implements PlatformRepository {
       };
     }
 
+    let remainingWorkspaceBudget = totalWorkspaceBudget;
     let scheduledPostsIndexed = 0;
     let autolistsIndexed = 0;
-    if (!cpBefore.indexCompleted || !cpBefore.invoicesMigrated) {
+    let ranIndexPass = false;
+    if (!cp.indexCompleted || !cp.invoicesMigrated) {
+      ranIndexPass = true;
       const idxRes = await this.runBackfillDerivedIndexesInternal({
         batchSize: userBatchSize,
-        maxPages
+        maxPages,
+        maxWorkspaceMutations: remainingWorkspaceBudget,
+        checkpoint: cp,
+        deferCheckpointSave: true
       });
       scheduledPostsIndexed = idxRes.scheduledPosts;
       autolistsIndexed = idxRes.autolists;
+      if (Number.isFinite(remainingWorkspaceBudget)) {
+        remainingWorkspaceBudget = Math.max(0, remainingWorkspaceBudget - idxRes.workspaceMutations);
+      }
     }
+
+    // Reserve D1 query headroom when indexing ran in the same invocation (which may also unlock due posts):
+    // run workspace redaction on the following bounded tick instead of stacking both on one 50-query tick.
+    const scrubWorkspaceBudget =
+      ranIndexPass && Number.isFinite(remainingWorkspaceBudget) ? 0 : remainingWorkspaceBudget;
 
     const scrubRes = await this.runScrubHistoricalTelemetryInternal({
       batchSize: userBatchSize,
       eventBatchSize,
-      maxPages
+      maxPages,
+      maxWorkspaceMutations: scrubWorkspaceBudget,
+      drainLimit,
+      checkpoint: cp,
+      deferCheckpointSave: true
     });
 
-    const cpAfter = await this.loadBackfillCheckpoint();
     const completed = await this.finalizeCheckpointCompletion(
-      cpAfter,
+      cp,
       scrubRes.pendingInvalidationsRemaining
     );
 
@@ -1675,6 +2155,8 @@ export class D1PlatformRepository implements PlatformRepository {
     userBatchSize?: number;
     eventBatchSize?: number;
     maxPages?: number;
+    maxWorkspaceMutations?: number;
+    drainLimit?: number;
   }): Promise<MaintenanceStepSummary> {
     await this.ensureReady();
     return this.runMaintenanceStepInternal(options);
@@ -1779,7 +2261,10 @@ export class D1PlatformRepository implements PlatformRepository {
     return runAtomicUserMutation(internalRepo, userId, mutator);
   }
 
-  private async getUserByIdInternal(userId: number): Promise<UserAccountRow | null> {
+  private async getUserByIdInternal(
+    userId: number,
+    options?: UserHydrationOptions
+  ): Promise<UserAccountRow | null> {
     const row = await this.db
       .prepare(
         `SELECT u.*, COALESCE(r.version, 0) AS row_version
@@ -1791,15 +2276,15 @@ export class D1PlatformRepository implements PlatformRepository {
       .first<Record<string, unknown>>();
     if (!row) return null;
     const mapped = await mapUserRow(row, this.encryptionKey, this.previousEncryptionKeys);
-    return this.hydrateUserChunks(mapped);
+    return this.hydrateUserChunks(mapped, options);
   }
 
-  async getUserById(userId: number): Promise<UserAccountRow | null> {
+  async getUserById(userId: number, options?: UserHydrationOptions): Promise<UserAccountRow | null> {
     await this.ensureReady();
-    return this.getUserByIdInternal(userId);
+    return this.getUserByIdInternal(userId, options);
   }
 
-  async getUserByEmail(email: string): Promise<UserAccountRow | null> {
+  async getUserByEmail(email: string, options?: UserHydrationOptions): Promise<UserAccountRow | null> {
     await this.ensureReady();
     const row = await this.db
       .prepare(
@@ -1812,10 +2297,13 @@ export class D1PlatformRepository implements PlatformRepository {
       .first<Record<string, unknown>>();
     if (!row) return null;
     const mapped = await mapUserRow(row, this.encryptionKey, this.previousEncryptionKeys);
-    return this.hydrateUserChunks(mapped);
+    return this.hydrateUserChunks(mapped, options);
   }
 
-  async getUserByApiToken(apiToken: string): Promise<UserAccountRow | null> {
+  async getUserByApiToken(
+    apiToken: string,
+    options?: UserHydrationOptions
+  ): Promise<UserAccountRow | null> {
     await this.ensureReady();
     const row = await this.db
       .prepare(
@@ -1828,7 +2316,7 @@ export class D1PlatformRepository implements PlatformRepository {
       .first<Record<string, unknown>>();
     if (!row) return null;
     const mapped = await mapUserRow(row, this.encryptionKey, this.previousEncryptionKeys);
-    return this.hydrateUserChunks(mapped);
+    return this.hydrateUserChunks(mapped, options);
   }
 
   async getUserByVerificationToken(token: string): Promise<UserAccountRow | null> {
@@ -1918,21 +2406,31 @@ export class D1PlatformRepository implements PlatformRepository {
     }
 
     const emailLower = user.email.trim().toLowerCase();
+    const prevChunkState = HYDRATED_CHUNK_STATE.get(user);
+    const fullChunkSync = !prevChunkState || !prevChunkState.wasChunked;
+    const managePlannerPosts = fullChunkSync || prevChunkState.hydratedCollections.has('plannerPosts');
+    const manageDeletedPosts = fullChunkSync || prevChunkState.hydratedCollections.has('deletedPosts');
+    const manageInboxThreads = fullChunkSync || prevChunkState.hydratedCollections.has('inboxThreads');
+    const manageThreadMessages = fullChunkSync || prevChunkState.hydratedCollections.has('threadMessages');
+
     // Offload unbounded growing collections (plannerPosts, deletedPosts, inboxThreads headers,
-    // and ordered per-thread message pages) into bounded child rows so users.workspace_json and
-    // every chunk row stay safely below Cloudflare D1's 2,000,000-byte single-row limit with zero data loss.
-    const plannerChunks = packCollectionChunks(user.workspace.plannerPosts ?? []);
-    const deletedPostChunks = packCollectionChunks(user.workspace.deletedPosts ?? []);
-    const threadHeaders = (user.workspace.inboxThreads ?? []).map((thread) => ({
-      ...thread,
-      messages: [] as InboxMessage[],
-      _messagesChunked: true
-    }));
-    const inboxChunks = packCollectionChunks(threadHeaders);
-    const threadMessagePages = (user.workspace.inboxThreads ?? []).map((thread) => ({
-      threadId: thread.id,
-      pages: packMessagePages(thread.messages ?? [])
-    }));
+    // and ordered per-thread message pages) into bounded child rows, packing only hydrated collections.
+    const plannerChunks = managePlannerPosts ? packCollectionChunks(user.workspace.plannerPosts ?? []) : [];
+    const deletedPostChunks = manageDeletedPosts ? packCollectionChunks(user.workspace.deletedPosts ?? []) : [];
+    const threadHeaders = manageInboxThreads
+      ? (user.workspace.inboxThreads ?? []).map((thread) => ({
+          ...thread,
+          messages: [] as InboxMessage[],
+          _messagesChunked: true
+        }))
+      : [];
+    const inboxChunks = manageInboxThreads ? packCollectionChunks(threadHeaders) : [];
+    const threadMessagePages = manageThreadMessages
+      ? (user.workspace.inboxThreads ?? []).map((thread) => ({
+          threadId: thread.id,
+          pages: packMessagePages(thread.messages ?? [])
+        }))
+      : [];
     const workspaceForUserRow = {
       ...user.workspace,
       plannerPosts: [],
@@ -1962,37 +2460,41 @@ export class D1PlatformRepository implements PlatformRepository {
             )
             .bind(nextVersion, writeToken, now, user.userId, expectedVersion);
 
-    const stmts = [
-      revStmt,
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO users (
-            user_id, email, name, password_hash, password_salt, api_token, totp_secret, totp_enabled,
-            plan, status, email_verified, verification_token, role, workspace_json, created_at, updated_at
+    const stmts: ReturnType<D1DatabaseLike['prepare']>[] = [revStmt];
+    if (expectedVersion === 0) {
+      stmts.push(
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO users (
+              user_id, email, name, password_hash, password_salt, api_token, totp_secret, totp_enabled,
+              plan, status, email_verified, verification_token, role, workspace_json, created_at, updated_at
+            )
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
           )
-          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-          WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
-        )
-        .bind(
-          user.userId,
-          emailLower,
-          user.name,
-          user.passwordHash,
-          user.passwordSalt,
-          user.apiToken,
-          storedTotpSecret,
-          user.totpEnabled ? 1 : 0,
-          user.plan,
-          user.status,
-          user.emailVerified ? 1 : 0,
-          user.verificationToken,
-          user.role,
-          workspaceJson,
-          user.createdAt,
-          now,
-          user.userId,
-          writeToken
-        ),
+          .bind(
+            user.userId,
+            emailLower,
+            user.name,
+            user.passwordHash,
+            user.passwordSalt,
+            user.apiToken,
+            storedTotpSecret,
+            user.totpEnabled ? 1 : 0,
+            user.plan,
+            user.status,
+            user.emailVerified ? 1 : 0,
+            user.verificationToken,
+            user.role,
+            workspaceJson,
+            user.createdAt,
+            now,
+            user.userId,
+            writeToken
+          )
+      );
+    }
+    stmts.push(
       this.db
         .prepare(
           `UPDATE users SET
@@ -2046,15 +2548,20 @@ export class D1PlatformRepository implements PlatformRepository {
              AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
         )
         .bind(user.userId, user.userId, writeToken)
-    ];
+    );
 
     for (const brand of user.workspace.brands) {
       stmts.push(
         this.db
           .prepare(
-            `INSERT OR IGNORE INTO brands_index (blog_id, user_id, tracking_key, domain, updated_at)
+            `INSERT INTO brands_index (blog_id, user_id, tracking_key, domain, updated_at)
              SELECT ?, ?, ?, ?, ?
-             WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+             WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)
+             ON CONFLICT(blog_id) DO UPDATE SET
+               tracking_key = excluded.tracking_key,
+               domain = excluded.domain,
+               updated_at = excluded.updated_at
+             WHERE brands_index.user_id = excluded.user_id`
           )
           .bind(
             brand.blogId,
@@ -2062,22 +2569,6 @@ export class D1PlatformRepository implements PlatformRepository {
             brand.trackingKey,
             brand.websiteDomain || null,
             now,
-            user.userId,
-            writeToken
-          ),
-        this.db
-          .prepare(
-            `UPDATE brands_index
-             SET tracking_key = ?, domain = ?, updated_at = ?
-             WHERE blog_id = ? AND user_id = ?
-               AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
-          )
-          .bind(
-            brand.trackingKey,
-            brand.websiteDomain || null,
-            now,
-            brand.blogId,
-            user.userId,
             user.userId,
             writeToken
           )
@@ -2120,22 +2611,37 @@ export class D1PlatformRepository implements PlatformRepository {
       }
     }
 
-    // Sync chunked plannerPosts, deletedPosts, inboxThreads headers, and ordered thread message pages
-    // atomically under the same write_token guard.
-    const writeCollectionChunks = (
-      collection: 'plannerPosts' | 'deletedPosts' | 'inboxThreads',
-      chunks: string[]
-    ) => {
+    // Sync ONLY changed chunks of hydrated collections atomically under the same write_token guard.
+    // Profile or brand edits that do not modify inbox/planner history emit zero chunk deletes/inserts.
+    if (fullChunkSync) {
       stmts.push(
         this.db
           .prepare(
             `DELETE FROM user_collection_chunks
-             WHERE user_id = ? AND collection = ? AND chunk_index >= ?
+             WHERE user_id = ?
                AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
           )
-          .bind(user.userId, collection, chunks.length, user.userId, writeToken)
+          .bind(user.userId, user.userId, writeToken)
       );
+    }
+    const writeCollectionChunksDelta = (
+      collection: 'plannerPosts' | 'deletedPosts' | 'inboxThreads',
+      chunks: string[]
+    ) => {
+      const prevChunks = fullChunkSync ? null : prevChunkState?.collections[collection] ?? [];
+      if (prevChunks !== null && chunks.length < prevChunks.length) {
+        stmts.push(
+          this.db
+            .prepare(
+              `DELETE FROM user_collection_chunks
+               WHERE user_id = ? AND collection = ? AND chunk_index >= ?
+                 AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+            )
+            .bind(user.userId, collection, chunks.length, user.userId, writeToken)
+        );
+      }
       for (let idx = 0; idx < chunks.length; idx += 1) {
+        if (prevChunks !== null && prevChunks[idx] === chunks[idx]) continue;
         stmts.push(
           this.db
             .prepare(
@@ -2149,43 +2655,112 @@ export class D1PlatformRepository implements PlatformRepository {
         );
       }
     };
-    writeCollectionChunks('plannerPosts', plannerChunks);
-    writeCollectionChunks('deletedPosts', deletedPostChunks);
-    writeCollectionChunks('inboxThreads', inboxChunks);
+    if (managePlannerPosts) writeCollectionChunksDelta('plannerPosts', plannerChunks);
+    if (manageDeletedPosts) writeCollectionChunksDelta('deletedPosts', deletedPostChunks);
+    if (manageInboxThreads) writeCollectionChunksDelta('inboxThreads', inboxChunks);
 
-    stmts.push(
-      this.db
-        .prepare(
-          `DELETE FROM user_thread_message_chunks
-           WHERE user_id = ?
-             AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
-        )
-        .bind(user.userId, user.userId, writeToken)
-    );
-    for (const entry of threadMessagePages) {
-      for (let idx = 0; idx < entry.pages.length; idx += 1) {
-        const page = entry.pages[idx];
+    const nextThreadMessagesSnapshot = new Map<string, string[]>();
+    if (manageThreadMessages) {
+      if (fullChunkSync) {
         stmts.push(
           this.db
             .prepare(
-              `INSERT OR REPLACE INTO user_thread_message_chunks (
-                 user_id, thread_id, chunk_index, first_message_id, last_message_id, payload_json, updated_at
-               )
-               SELECT ?, ?, ?, ?, ?, ?, ?
-               WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+              `DELETE FROM user_thread_message_chunks
+               WHERE user_id = ?
+                 AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
             )
-            .bind(
-              user.userId,
-              entry.threadId,
-              idx,
-              page.firstMessageId,
-              page.lastMessageId,
-              page.payloadJson,
-              now,
-              user.userId,
-              writeToken
-            )
+            .bind(user.userId, user.userId, writeToken)
         );
+        for (const entry of threadMessagePages) {
+          nextThreadMessagesSnapshot.set(
+            entry.threadId,
+            entry.pages.map((p) => p.payloadJson)
+          );
+          for (let idx = 0; idx < entry.pages.length; idx += 1) {
+            const page = entry.pages[idx];
+            stmts.push(
+              this.db
+                .prepare(
+                  `INSERT OR REPLACE INTO user_thread_message_chunks (
+                     user_id, thread_id, chunk_index, first_message_id, last_message_id, payload_json, updated_at
+                   )
+                   SELECT ?, ?, ?, ?, ?, ?, ?
+                   WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+                )
+                .bind(
+                  user.userId,
+                  entry.threadId,
+                  idx,
+                  page.firstMessageId,
+                  page.lastMessageId,
+                  page.payloadJson,
+                  now,
+                  user.userId,
+                  writeToken
+                )
+            );
+          }
+        }
+      } else {
+        const prevThreads = prevChunkState?.threadMessages ?? new Map<string, string[]>();
+        const currentThreadIds = new Set<string>();
+        for (const entry of threadMessagePages) {
+          currentThreadIds.add(entry.threadId);
+          const nextPayloads = entry.pages.map((p) => p.payloadJson);
+          if (nextPayloads.length > 0) {
+            nextThreadMessagesSnapshot.set(entry.threadId, nextPayloads);
+          }
+          const prevPages = prevThreads.get(entry.threadId) ?? [];
+          if (nextPayloads.length < prevPages.length) {
+            stmts.push(
+              this.db
+                .prepare(
+                  `DELETE FROM user_thread_message_chunks
+                   WHERE user_id = ? AND thread_id = ? AND chunk_index >= ?
+                     AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+                )
+                .bind(user.userId, entry.threadId, nextPayloads.length, user.userId, writeToken)
+            );
+          }
+          for (let idx = 0; idx < entry.pages.length; idx += 1) {
+            if (prevPages[idx] === nextPayloads[idx]) continue;
+            const page = entry.pages[idx];
+            stmts.push(
+              this.db
+                .prepare(
+                  `INSERT OR REPLACE INTO user_thread_message_chunks (
+                     user_id, thread_id, chunk_index, first_message_id, last_message_id, payload_json, updated_at
+                   )
+                   SELECT ?, ?, ?, ?, ?, ?, ?
+                   WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+                )
+                .bind(
+                  user.userId,
+                  entry.threadId,
+                  idx,
+                  page.firstMessageId,
+                  page.lastMessageId,
+                  page.payloadJson,
+                  now,
+                  user.userId,
+                  writeToken
+                )
+            );
+          }
+        }
+        for (const prevThreadId of prevThreads.keys()) {
+          if (!currentThreadIds.has(prevThreadId)) {
+            stmts.push(
+              this.db
+                .prepare(
+                  `DELETE FROM user_thread_message_chunks
+                   WHERE user_id = ? AND thread_id = ?
+                     AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+                )
+                .bind(user.userId, prevThreadId, user.userId, writeToken)
+            );
+          }
+        }
       }
     }
 
@@ -2222,43 +2797,45 @@ export class D1PlatformRepository implements PlatformRepository {
       );
     }
 
-    // Sync lightweight scheduled_posts index ONLY for active brands (never overwrite active PUBLISHING claims)
-    stmts.push(
-      this.db
-        .prepare(
-          `DELETE FROM scheduled_posts
-           WHERE user_id = ? AND status != 'PUBLISHING'
-             AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
-        )
-        .bind(user.userId, user.userId, writeToken)
-    );
-
-    for (const post of user.workspace.plannerPosts) {
-      if (post.status !== 'SCHEDULED' || !activeBrandIds.has(post.blogId)) continue;
-      const normalizedIso =
-        zonedLocalToUtcIso(post.scheduledAt, brandTzMap.get(post.blogId) || 'UTC') ||
-        post.scheduledAt;
+    // Sync lightweight scheduled_posts index ONLY when plannerPosts were hydrated on this object
+    if (managePlannerPosts) {
       stmts.push(
         this.db
           .prepare(
-            `INSERT OR REPLACE INTO scheduled_posts (
-               post_id, user_id, blog_id, scheduled_at, status, claimed_at, claim_token, updated_at
-             )
-             SELECT ?, ?, ?, ?, 'SCHEDULED', NULL, NULL, ?
-             WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)
-               AND NOT EXISTS (SELECT 1 FROM scheduled_posts WHERE post_id = ? AND status = 'PUBLISHING')`
+            `DELETE FROM scheduled_posts
+             WHERE user_id = ? AND status != 'PUBLISHING'
+               AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
           )
-          .bind(
-            post.id,
-            user.userId,
-            post.blogId,
-            normalizedIso,
-            now,
-            user.userId,
-            writeToken,
-            post.id
-          )
+          .bind(user.userId, user.userId, writeToken)
       );
+
+      for (const post of user.workspace.plannerPosts) {
+        if (post.status !== 'SCHEDULED' || !activeBrandIds.has(post.blogId)) continue;
+        const normalizedIso =
+          zonedLocalToUtcIso(post.scheduledAt, brandTzMap.get(post.blogId) || 'UTC') ||
+          post.scheduledAt;
+        stmts.push(
+          this.db
+            .prepare(
+              `INSERT OR REPLACE INTO scheduled_posts (
+                 post_id, user_id, blog_id, scheduled_at, status, claimed_at, claim_token, updated_at
+               )
+               SELECT ?, ?, ?, ?, 'SCHEDULED', NULL, NULL, ?
+               WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)
+                 AND NOT EXISTS (SELECT 1 FROM scheduled_posts WHERE post_id = ? AND status = 'PUBLISHING')`
+            )
+            .bind(
+              post.id,
+              user.userId,
+              post.blogId,
+              normalizedIso,
+              now,
+              user.userId,
+              writeToken,
+              post.id
+            )
+        );
+      }
     }
 
     // Sync user_plan_expiries index so cron only loads accounts with due expirations
@@ -2304,6 +2881,18 @@ export class D1PlatformRepository implements PlatformRepository {
     }
 
     user.version = Number(committed.version ?? nextVersion);
+    HYDRATED_CHUNK_STATE.set(user, {
+      wasChunked: true,
+      hydratedCollections: fullChunkSync
+        ? new Set(['plannerPosts', 'deletedPosts', 'inboxThreads', 'threadMessages'])
+        : new Set(prevChunkState.hydratedCollections),
+      collections: {
+        plannerPosts: managePlannerPosts ? plannerChunks : prevChunkState?.collections.plannerPosts ?? [],
+        deletedPosts: manageDeletedPosts ? deletedPostChunks : prevChunkState?.collections.deletedPosts ?? [],
+        inboxThreads: manageInboxThreads ? inboxChunks : prevChunkState?.collections.inboxThreads ?? []
+      },
+      threadMessages: manageThreadMessages ? nextThreadMessagesSnapshot : prevChunkState?.threadMessages
+    });
   }
 
   async createSession(session: SessionRow): Promise<void> {
@@ -2792,14 +3381,28 @@ export class D1PlatformRepository implements PlatformRepository {
   async listRecentBrandEvents(blogIds: number[], limit = 15): Promise<WebEventRow[]> {
     await this.ensureReady();
     if (blogIds.length === 0) return [];
-    const placeholders = blogIds.map(() => '?').join(', ');
-    const res = await this.db
-      .prepare(
-        `SELECT * FROM web_events WHERE blog_id IN (${placeholders}) ORDER BY created_at DESC LIMIT ?`
-      )
-      .bind(...blogIds, limit)
-      .all<Record<string, unknown>>();
-    return res.results.map(mapWebEventRow);
+    if (blogIds.length <= MAX_SQL_IN_PARAMS) {
+      const placeholders = blogIds.map(() => '?').join(', ');
+      const res = await this.db
+        .prepare(
+          `SELECT * FROM web_events WHERE blog_id IN (${placeholders}) ORDER BY created_at DESC LIMIT ?`
+        )
+        .bind(...blogIds, limit)
+        .all<Record<string, unknown>>();
+      return res.results.map(mapWebEventRow);
+    }
+    const merged: WebEventRow[] = [];
+    for (const chunk of chunkArray(blogIds, MAX_SQL_IN_PARAMS)) {
+      const placeholders = chunk.map(() => '?').join(', ');
+      const res = await this.db
+        .prepare(
+          `SELECT * FROM web_events WHERE blog_id IN (${placeholders}) ORDER BY created_at DESC LIMIT ?`
+        )
+        .bind(...chunk, limit)
+        .all<Record<string, unknown>>();
+      merged.push(...res.results.map(mapWebEventRow));
+    }
+    return merged.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit);
   }
 
   async countUniqueVisitorsSince(blogId: number, sinceIso: string): Promise<number> {
@@ -2816,14 +3419,28 @@ export class D1PlatformRepository implements PlatformRepository {
   async listVisitorEvents(blogIds: number[], visitorId: string, limit = 50): Promise<WebEventRow[]> {
     await this.ensureReady();
     if (blogIds.length === 0) return [];
-    const placeholders = blogIds.map(() => '?').join(', ');
-    const res = await this.db
-      .prepare(
-        `SELECT * FROM web_events WHERE visitor_id = ? AND blog_id IN (${placeholders}) ORDER BY created_at DESC LIMIT ?`
-      )
-      .bind(visitorId, ...blogIds, limit)
-      .all<Record<string, unknown>>();
-    return res.results.map(mapWebEventRow);
+    if (blogIds.length <= MAX_SQL_IN_PARAMS) {
+      const placeholders = blogIds.map(() => '?').join(', ');
+      const res = await this.db
+        .prepare(
+          `SELECT * FROM web_events WHERE visitor_id = ? AND blog_id IN (${placeholders}) ORDER BY created_at DESC LIMIT ?`
+        )
+        .bind(visitorId, ...blogIds, limit)
+        .all<Record<string, unknown>>();
+      return res.results.map(mapWebEventRow);
+    }
+    const merged: WebEventRow[] = [];
+    for (const chunk of chunkArray(blogIds, MAX_SQL_IN_PARAMS)) {
+      const placeholders = chunk.map(() => '?').join(', ');
+      const res = await this.db
+        .prepare(
+          `SELECT * FROM web_events WHERE visitor_id = ? AND blog_id IN (${placeholders}) ORDER BY created_at DESC LIMIT ?`
+        )
+        .bind(visitorId, ...chunk, limit)
+        .all<Record<string, unknown>>();
+      merged.push(...res.results.map(mapWebEventRow));
+    }
+    return merged.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit);
   }
 
   async saveOAuthState(row: OAuthStateRow): Promise<void> {
@@ -3313,6 +3930,30 @@ export class D1PlatformRepository implements PlatformRepository {
   ): Promise<PendingFlowDeliveryRow[]> {
     await this.ensureReady();
     const limit = Math.max(1, Math.min(100, options?.limit ?? 30));
+
+    if (options?.deliveryKeys && options.deliveryKeys.length > MAX_SQL_IN_PARAMS) {
+      const merged: PendingFlowDeliveryRow[] = [];
+      for (const keyChunk of chunkArray(options.deliveryKeys, MAX_SQL_IN_PARAMS)) {
+        let chunkSql = `SELECT * FROM pending_flow_deliveries
+                        WHERE status IN ('PENDING', 'FAILED') AND next_retry_at <= ?`;
+        const chunkBinds: unknown[] = [nowIso];
+        if (typeof options?.onlyUserId === 'number') {
+          chunkSql += ' AND user_id = ?';
+          chunkBinds.push(options.onlyUserId);
+        }
+        const ph = keyChunk.map(() => '?').join(', ');
+        chunkSql += ` AND delivery_key IN (${ph}) ORDER BY next_retry_at ASC, created_at ASC LIMIT ?`;
+        chunkBinds.push(...keyChunk, limit);
+        const chunkRes = await this.db
+          .prepare(chunkSql)
+          .bind(...chunkBinds)
+          .all<Record<string, unknown>>();
+        merged.push(...chunkRes.results.map((r) => this.mapFlowDeliveryRow(r)));
+      }
+      return merged
+        .sort((a, b) => a.nextRetryAt.localeCompare(b.nextRetryAt) || a.createdAt.localeCompare(b.createdAt))
+        .slice(0, limit);
+    }
 
     // Only select definitively retryable PENDING/FAILED rows; expired SENDING rows are
     // reconciled via reconcileStaleFlowDeliveries so an in-flight send is never blindly duplicated.

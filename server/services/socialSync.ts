@@ -2,7 +2,7 @@ import { fetchWithTimeout, sanitizePublicHttpsUrl } from '../security/authGuard.
 import { randomToken } from '../security/crypto.js';
 import {
   ensureFreshOAuthCredential,
-  getCurrencyMinorUnitDivisor,
+  getMetaCurrencyOffset,
   metaGraphUrl,
   resolveInstagramGraphContext,
   resolveProviderCredentials,
@@ -240,7 +240,7 @@ export async function syncSingleChannel(params: {
         const reach = Number(row.reach || 0);
         const clicks = Number(row.clicks || 0);
         totalImpr += impr;
-        upsertDailyPoint(workspace, brand.blogId, 'metaAds', row.date_start.slice(0, 10), {
+        upsertDailyPoint(workspace, brand.blogId, 'metaAds', (row.date_start || nowIso).slice(0, 10), {
           impressions: impr,
           reach,
           clicks,
@@ -248,13 +248,27 @@ export async function syncSingleChannel(params: {
         });
       }
 
-      const campRes = await fetchWithTimeout(
-        metaGraphUrl(
-          `${encodeURIComponent(cred.accountId)}/campaigns?fields=id,name,status,objective,daily_budget,insights.date_preset(last_30d){impressions,clicks,spend,account_currency}&limit=20&access_token=${encodeURIComponent(cred.accessToken)}`,
-          params.env
-        )
+      const MAX_META_CAMPAIGN_PAGES = 10;
+      let nextCampUrl: string | null = metaGraphUrl(
+        `${encodeURIComponent(cred.accountId)}/campaigns?fields=id,name,status,objective,daily_budget,insights.date_preset(last_30d){impressions,clicks,spend,account_currency}&limit=50&access_token=${encodeURIComponent(cred.accessToken)}`,
+        params.env
       );
-      if (campRes.ok) {
+      let campaignsSynced = 0;
+      let campaignPages = 0;
+      let hasMoreCampaigns = false;
+      let campaignsError: string | null = null;
+
+      while (nextCampUrl && campaignPages < MAX_META_CAMPAIGN_PAGES) {
+        const campRes = await fetchWithTimeout(nextCampUrl).catch((err) => {
+          campaignsError = err instanceof Error ? err.message : 'Campaign fetch failed';
+          return null;
+        });
+        if (!campRes) break;
+        if (!campRes.ok) {
+          const errBody = (await campRes.json().catch(() => ({}))) as { error?: { message?: string } };
+          campaignsError = errBody.error?.message || `HTTP ${campRes.status}`;
+          break;
+        }
         const cj = (await campRes.json()) as {
           data?: Array<{
             id: string;
@@ -271,7 +285,12 @@ export async function syncSingleChannel(params: {
               }>;
             };
           }>;
+          paging?: {
+            next?: string;
+            cursors?: { after?: string };
+          };
         };
+
         for (const c of cj.data ?? []) {
           const stats = c.insights?.data?.[0];
           const currency = (
@@ -282,7 +301,7 @@ export async function syncSingleChannel(params: {
           )
             .trim()
             .toUpperCase();
-          const currencyOffset = getCurrencyMinorUnitDivisor(currency);
+          const currencyOffset = getMetaCurrencyOffset(currency);
           const spend = Number(stats?.spend || 0);
           const clicks = Number(stats?.clicks || 0);
           const impressions = Number(stats?.impressions || 0);
@@ -321,9 +340,34 @@ export async function syncSingleChannel(params: {
           };
           if (idx >= 0) workspace.adCampaigns[idx] = record;
           else workspace.adCampaigns.unshift(record);
+          campaignsSynced += 1;
+        }
+
+        campaignPages += 1;
+        const nextUrlCandidate = cj.paging?.next?.trim() || null;
+        const nextAfterCursor = cj.paging?.cursors?.after?.trim() || null;
+        if (nextUrlCandidate) {
+          nextCampUrl = nextUrlCandidate;
+        } else if (nextAfterCursor && (cj.data?.length ?? 0) > 0) {
+          nextCampUrl = metaGraphUrl(
+            `${encodeURIComponent(cred.accountId)}/campaigns?fields=id,name,status,objective,daily_budget,insights.date_preset(last_30d){impressions,clicks,spend,account_currency}&limit=50&after=${encodeURIComponent(nextAfterCursor)}&access_token=${encodeURIComponent(cred.accessToken)}`,
+            params.env
+          );
+        } else {
+          nextCampUrl = null;
+        }
+        if (nextCampUrl && campaignPages >= MAX_META_CAMPAIGN_PAGES) {
+          hasMoreCampaigns = true;
         }
       }
-      return `${totalImpr.toLocaleString()} ad impressions (30d)`;
+
+      if (campaignsError) {
+        return `${totalImpr.toLocaleString()} ad impressions (30d), ${campaignsSynced} campaigns synced (partial: campaign sync failed with ${campaignsError})`;
+      }
+      if (hasMoreCampaigns) {
+        return `${totalImpr.toLocaleString()} ad impressions (30d), ${campaignsSynced} campaigns synced (more pages remaining)`;
+      }
+      return `${totalImpr.toLocaleString()} ad impressions (30d), ${campaignsSynced} campaigns synced`;
     }
 
     if (network === 'youtube') {
@@ -987,6 +1031,65 @@ export function getProviderManageUrl(platform: 'metaAds' | 'googleAds' | 'tiktok
   return 'https://ads.tiktok.com/';
 }
 
+export async function reconcileRemoteAdCampaignState(params: {
+  repo: PlatformRepository;
+  env?: EdgeEnv;
+  blogId: number;
+  campaign: {
+    id: string;
+    platform: 'metaAds' | 'googleAds' | 'tiktokAds';
+    externalId?: string;
+    currency?: string;
+  };
+}): Promise<{ status?: 'ACTIVE' | 'PAUSED'; dailyBudget?: number; currency?: string; currencyOffset?: number } | null> {
+  if (params.campaign.platform !== 'metaAds') return null;
+  const remoteId =
+    params.campaign.externalId ||
+    params.campaign.id.replace(/^meta-\d+-/i, '').replace(/^meta-/i, '');
+  if (!remoteId) return null;
+  const storedCred = await params.repo.getOAuthCredential(params.blogId, 'metaAds');
+  if (!storedCred?.accessToken || storedCred.accessToken.startsWith('public:') || storedCred.accessToken.startsWith('apikey:')) {
+    return null;
+  }
+  const cred = await ensureFreshOAuthCredential({ repo: params.repo, env: params.env, cred: storedCred });
+  let resolvedCurrency = params.campaign.currency?.trim().toUpperCase() || '';
+  if (!resolvedCurrency && cred.accountId) {
+    const accRes = await fetchWithTimeout(
+      metaGraphUrl(`${encodeURIComponent(cred.accountId)}?fields=currency&access_token=${encodeURIComponent(cred.accessToken)}`, params.env)
+    ).catch(() => null);
+    if (accRes?.ok) {
+      const acc = (await accRes.json().catch(() => ({}))) as { currency?: string };
+      if (acc.currency?.trim()) resolvedCurrency = acc.currency.trim().toUpperCase();
+    }
+  }
+  const offset = getMetaCurrencyOffset(resolvedCurrency || 'USD');
+  const campaignUrl = metaGraphUrl(encodeURIComponent(remoteId), params.env);
+  const res = await fetchWithTimeout(
+    `${campaignUrl}?fields=id,status,effective_status,daily_budget&access_token=${encodeURIComponent(cred.accessToken)}`
+  ).catch(() => null);
+  if (!res?.ok) return null;
+  const live = (await res.json().catch(() => ({}))) as {
+    status?: string;
+    effective_status?: string;
+    daily_budget?: string | number;
+  };
+  const liveStatusRaw = (live.status || live.effective_status || '').toUpperCase();
+  const status = liveStatusRaw === 'ACTIVE' || liveStatusRaw === 'PAUSED' ? liveStatusRaw : undefined;
+  const liveBudgetRaw = Number(live.daily_budget);
+  const dailyBudget =
+    Number.isFinite(liveBudgetRaw) && liveBudgetRaw > 0
+      ? offset === 1
+        ? Math.round(liveBudgetRaw)
+        : Number((liveBudgetRaw / offset).toFixed(2))
+      : undefined;
+  return {
+    status,
+    dailyBudget,
+    currency: resolvedCurrency || undefined,
+    currencyOffset: offset
+  };
+}
+
 export async function updateRemoteAdCampaign(params: {
   repo: PlatformRepository;
   env?: EdgeEnv;
@@ -1003,7 +1106,14 @@ export async function updateRemoteAdCampaign(params: {
   nextStatus?: 'ACTIVE' | 'PAUSED';
   nextDailyBudget?: number;
 }): Promise<
-  | { ok: true; confirmedStatus: 'ACTIVE' | 'PAUSED'; confirmedDailyBudget: number; providerDetail: string }
+  | {
+      ok: true;
+      confirmedStatus?: 'ACTIVE' | 'PAUSED';
+      confirmedDailyBudget?: number;
+      confirmedCurrency?: string;
+      confirmedCurrencyOffset?: number;
+      providerDetail: string;
+    }
   | { ok: false; status: 400 | 409 | 502; code: string; error: string; providerManageUrl: string }
 > {
   const manageUrl = getProviderManageUrl(params.campaign.platform);
@@ -1055,16 +1165,25 @@ export async function updateRemoteAdCampaign(params: {
   const payload: Record<string, unknown> = {
     access_token: cred.accessToken
   };
-  const targetStatus = params.nextStatus ?? params.campaign.status;
-  const targetBudget =
-    typeof params.nextDailyBudget === 'number' && params.nextDailyBudget > 0
-      ? params.nextDailyBudget
-      : params.campaign.dailyBudget;
-  const offset = params.campaign.currencyOffset || getCurrencyMinorUnitDivisor(params.campaign.currency);
+  const hasStatusUpdate = params.nextStatus === 'ACTIVE' || params.nextStatus === 'PAUSED';
+  const hasBudgetUpdate = typeof params.nextDailyBudget === 'number' && params.nextDailyBudget > 0;
 
-  if (params.nextStatus) payload.status = params.nextStatus;
-  if (typeof params.nextDailyBudget === 'number' && params.nextDailyBudget > 0) {
-    payload.daily_budget = Math.round(params.nextDailyBudget * offset);
+  // Always derive currency offset from Meta's authoritative table (never trust a stale stored offset).
+  let resolvedCurrency = params.campaign.currency?.trim().toUpperCase() || '';
+  if (hasBudgetUpdate && !resolvedCurrency && cred.accountId) {
+    const accRes = await fetchWithTimeout(
+      metaGraphUrl(`${encodeURIComponent(cred.accountId)}?fields=currency&access_token=${encodeURIComponent(cred.accessToken)}`, params.env)
+    ).catch(() => null);
+    if (accRes?.ok) {
+      const acc = (await accRes.json().catch(() => ({}))) as { currency?: string };
+      if (acc.currency?.trim()) resolvedCurrency = acc.currency.trim().toUpperCase();
+    }
+  }
+  const offset = getMetaCurrencyOffset(resolvedCurrency || 'USD');
+
+  if (hasStatusUpdate) payload.status = params.nextStatus;
+  if (hasBudgetUpdate) {
+    payload.daily_budget = Math.round(params.nextDailyBudget! * offset);
   }
 
   const campaignUrl = metaGraphUrl(encodeURIComponent(remoteId), params.env);
@@ -1092,10 +1211,14 @@ export async function updateRemoteAdCampaign(params: {
     }
 
     if (body.success === true) {
+      // Return ONLY the fields actually confirmed by this operation so concurrent updates to
+      // orthogonal fields (e.g., pause vs dailyBudget) never clobber each other!
       return {
         ok: true,
-        confirmedStatus: targetStatus,
-        confirmedDailyBudget: targetBudget,
+        ...(hasStatusUpdate ? { confirmedStatus: params.nextStatus } : {}),
+        ...(hasBudgetUpdate ? { confirmedDailyBudget: params.nextDailyBudget } : {}),
+        ...(resolvedCurrency ? { confirmedCurrency: resolvedCurrency } : {}),
+        confirmedCurrencyOffset: offset,
         providerDetail: `Confirmed by Meta Graph API for campaign ${remoteId}`
       };
     }
@@ -1119,11 +1242,15 @@ export async function updateRemoteAdCampaign(params: {
             ? offset === 1
               ? Math.round(liveBudgetRaw)
               : Number((liveBudgetRaw / offset).toFixed(2))
-            : targetBudget;
+            : undefined;
         return {
           ok: true,
-          confirmedStatus: liveStatusRaw,
-          confirmedDailyBudget: reconciledBudget,
+          ...(hasStatusUpdate ? { confirmedStatus: liveStatusRaw } : {}),
+          ...(hasBudgetUpdate && reconciledBudget !== undefined
+            ? { confirmedDailyBudget: reconciledBudget }
+            : {}),
+          ...(resolvedCurrency ? { confirmedCurrency: resolvedCurrency } : {}),
+          confirmedCurrencyOffset: offset,
           providerDetail: `Reconciled live Meta Ads state (${liveStatusRaw}) after ambiguous write response`
         };
       }
