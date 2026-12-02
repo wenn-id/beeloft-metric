@@ -3,7 +3,9 @@ import { randomToken, sha256Base64Url } from '../security/crypto.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { syncSingleChannel } from './socialSync.js';
 import {
+  metaGraphUrl,
   recordInitialMetricSnapshot,
+  resolveMetaGraphVersion,
   resolveProviderCredentials
 } from './socialTransport.js';
 import type {
@@ -121,7 +123,7 @@ export async function buildOAuthAuthorizeUrl(params: {
       network === 'metaAds'
         ? 'ads_read,ads_management,pages_show_list'
         : 'pages_show_list,pages_read_engagement,pages_manage_posts,instagram_basic,instagram_content_publish,instagram_manage_insights,instagram_manage_messages';
-    const u = new URL('https://www.facebook.com/v24.0/dialog/oauth');
+    const u = new URL(`https://www.facebook.com/${resolveMetaGraphVersion(env)}/dialog/oauth`);
     u.searchParams.set('client_id', meta.clientId);
     u.searchParams.set('redirect_uri', callbackUri);
     u.searchParams.set('state', state);
@@ -347,7 +349,7 @@ export async function exchangeOAuthCallback(params: {
       params.network === 'metaAds'
     ) {
       const meta = resolveProviderCredentials('meta', env, globalMeta);
-      const tokenUrl = new URL('https://graph.facebook.com/v20.0/oauth/access_token');
+      const tokenUrl = new URL(metaGraphUrl('oauth/access_token', env));
       tokenUrl.searchParams.set('client_id', meta.clientId);
       tokenUrl.searchParams.set('client_secret', meta.clientSecret);
       tokenUrl.searchParams.set('redirect_uri', callbackUri);
@@ -362,7 +364,10 @@ export async function exchangeOAuthCallback(params: {
 
       if (params.network === 'metaAds') {
         const adRes = await fetchWithTimeout(
-          `https://graph.facebook.com/v20.0/me/adaccounts?fields=id,name,account_id&access_token=${encodeURIComponent(accessToken)}`
+          metaGraphUrl(
+            `me/adaccounts?fields=id,name,account_id,currency&access_token=${encodeURIComponent(accessToken)}`,
+            env
+          )
         );
         if (adRes.ok) {
           const adJson = (await adRes.json()) as { data?: Array<{ id: string; name?: string; account_id?: string }> };
@@ -374,7 +379,10 @@ export async function exchangeOAuthCallback(params: {
         }
       } else {
         const meRes = await fetchWithTimeout(
-          `https://graph.facebook.com/v20.0/me/accounts?fields=id,name,fan_count,access_token,instagram_business_account{id,username,followers_count}&access_token=${encodeURIComponent(accessToken)}`
+          metaGraphUrl(
+            `me/accounts?fields=id,name,fan_count,access_token,instagram_business_account{id,username,followers_count}&access_token=${encodeURIComponent(accessToken)}`,
+            env
+          )
         );
         if (meRes.ok) {
           const meJson = (await meRes.json()) as {
@@ -852,7 +860,10 @@ export async function verifyAndConnectRealChannel(params: {
       }
       if (rawAccountId) {
         const r = await fetchWithTimeout(
-          `https://graph.facebook.com/v20.0/${encodeURIComponent(rawAccountId)}?fields=id,username,followers_count&access_token=${encodeURIComponent(rawToken)}`
+          metaGraphUrl(
+            `${encodeURIComponent(rawAccountId)}?fields=id,username,followers_count&access_token=${encodeURIComponent(rawToken)}`,
+            env
+          )
         );
         const j = (await r.json().catch(() => ({}))) as { id?: string; username?: string; followers_count?: number; error?: { message?: string } };
         if (!r.ok || !j.id) {
@@ -863,7 +874,10 @@ export async function verifyAndConnectRealChannel(params: {
         initialFollowers = Number(j.followers_count || 0);
       } else {
         const r = await fetchWithTimeout(
-          `https://graph.facebook.com/v20.0/me/accounts?fields=id,name,access_token,instagram_business_account{id,username,followers_count}&access_token=${encodeURIComponent(rawToken)}`
+          metaGraphUrl(
+            `me/accounts?fields=id,name,access_token,instagram_business_account{id,username,followers_count}&access_token=${encodeURIComponent(rawToken)}`,
+            env
+          )
         );
         const j = (await r.json().catch(() => ({}))) as {
           data?: Array<{
@@ -895,7 +909,10 @@ export async function verifyAndConnectRealChannel(params: {
       }
       if (rawAccountId) {
         const r = await fetchWithTimeout(
-          `https://graph.facebook.com/v20.0/${encodeURIComponent(rawAccountId)}?fields=id,name,fan_count&access_token=${encodeURIComponent(rawToken)}`
+          metaGraphUrl(
+            `${encodeURIComponent(rawAccountId)}?fields=id,name,fan_count&access_token=${encodeURIComponent(rawToken)}`,
+            env
+          )
         );
         const j = (await r.json().catch(() => ({}))) as { id?: string; name?: string; fan_count?: number; error?: { message?: string } };
         if (!r.ok || !j.id) {
@@ -906,7 +923,10 @@ export async function verifyAndConnectRealChannel(params: {
         initialFollowers = Number(j.fan_count || 0);
       } else {
         const r = await fetchWithTimeout(
-          `https://graph.facebook.com/v20.0/me/accounts?fields=id,name,fan_count,access_token&access_token=${encodeURIComponent(rawToken)}`
+          metaGraphUrl(
+            `me/accounts?fields=id,name,fan_count,access_token&access_token=${encodeURIComponent(rawToken)}`,
+            env
+          )
         );
         const j = (await r.json().catch(() => ({}))) as {
           data?: Array<{ id: string; name: string; fan_count?: number; access_token?: string }>;
@@ -929,8 +949,14 @@ export async function verifyAndConnectRealChannel(params: {
         return { ok: false, error: 'Real Meta Ads connection requires Meta OAuth2 or a Meta Marketing API Access Token (ads_read).' };
       }
       const url = rawAccountId
-        ? `https://graph.facebook.com/v20.0/${encodeURIComponent(rawAccountId.startsWith('act_') ? rawAccountId : `act_${rawAccountId}`)}?fields=id,name,account_id&access_token=${encodeURIComponent(rawToken)}`
-        : `https://graph.facebook.com/v20.0/me/adaccounts?fields=id,name,account_id&access_token=${encodeURIComponent(rawToken)}`;
+        ? metaGraphUrl(
+            `${encodeURIComponent(rawAccountId.startsWith('act_') ? rawAccountId : `act_${rawAccountId}`)}?fields=id,name,account_id,currency&access_token=${encodeURIComponent(rawToken)}`,
+            env
+          )
+        : metaGraphUrl(
+            `me/adaccounts?fields=id,name,account_id,currency&access_token=${encodeURIComponent(rawToken)}`,
+            env
+          );
       const r = await fetchWithTimeout(url);
       const j = (await r.json().catch(() => ({}))) as {
         id?: string;

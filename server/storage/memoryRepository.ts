@@ -11,8 +11,11 @@ import {
   type BrandIndexRow,
   type BrandMembershipRow,
   type DailyMetricPoint,
+  type DeletedBrandAdminEntry,
+  type FlowDeliveryReceiptRow,
   type InvitationRow,
   type InvoiceItem,
+  type MaintenanceStepSummary,
   type MediaAssetRow,
   type NetworkKey,
   type OAuthCredentialRow,
@@ -55,6 +58,7 @@ export interface PlatformSnapshot {
   processedWebhookEvents?: Array<{ eventKey: string; network: NetworkKey; blogId: number; receivedAt: string }>;
   webhookEventCompletions?: Array<{ eventKey: string; completedAt: string }>;
   pendingFlowDeliveries?: PendingFlowDeliveryRow[];
+  flowDeliveryReceipts?: FlowDeliveryReceiptRow[];
   brandMemberships?: BrandMembershipRow[];
   invoices?: InvoiceItem[];
   globalMeta: PlatformGlobalMeta;
@@ -931,33 +935,24 @@ export class MemoryPlatformRepository implements PlatformRepository {
     options?: { deliveryKeys?: string[]; onlyUserId?: number; limit?: number; staleSeconds?: number }
   ): Promise<PendingFlowDeliveryRow[]> {
     await this.ensureReady();
-    const staleSeconds = options?.staleSeconds ?? 90;
-    const staleIso = new Date(Date.parse(nowIso) - staleSeconds * 1000).toISOString();
     const limit = Math.max(1, Math.min(100, options?.limit ?? 30));
     const keySet = options?.deliveryKeys?.length ? new Set(options.deliveryKeys) : null;
     return (this.data.pendingFlowDeliveries ?? [])
       .filter((d) => {
         if (typeof options?.onlyUserId === 'number' && d.userId !== options.onlyUserId) return false;
         if (keySet && !keySet.has(d.deliveryKey)) return false;
-        if (d.status === 'PENDING' || d.status === 'FAILED') return d.nextRetryAt <= nowIso;
-        if (d.status === 'SENDING') return Boolean(d.claimedAt && d.claimedAt <= staleIso);
-        return false;
+        return (d.status === 'PENDING' || d.status === 'FAILED') && d.nextRetryAt <= nowIso;
       })
       .slice(0, limit)
       .map((d) => ({ ...d }));
   }
 
-  async claimFlowDelivery(deliveryKey: string, staleSeconds = 90): Promise<boolean> {
+  async claimFlowDelivery(deliveryKey: string, _staleSeconds = 90): Promise<boolean> {
     await this.ensureReady();
     const hit = (this.data.pendingFlowDeliveries ?? []).find((d) => d.deliveryKey === deliveryKey);
     if (!hit) return false;
+    if (hit.status !== 'PENDING' && hit.status !== 'FAILED') return false;
     const nowIso = new Date().toISOString();
-    const staleIso = new Date(Date.now() - staleSeconds * 1000).toISOString();
-    const canClaim =
-      hit.status === 'PENDING' ||
-      hit.status === 'FAILED' ||
-      (hit.status === 'SENDING' && Boolean(hit.claimedAt && hit.claimedAt <= staleIso));
-    if (!canClaim) return false;
     hit.status = 'SENDING';
     hit.claimedAt = nowIso;
     hit.updatedAt = nowIso;
@@ -976,6 +971,151 @@ export class MemoryPlatformRepository implements PlatformRepository {
     await this.flush();
   }
 
+  async recordFlowDeliverySent(params: {
+    deliveryKey: string;
+    providerMessageId?: string;
+    deliveryDetail: string;
+    sentAt: string;
+  }): Promise<void> {
+    await this.ensureReady();
+    if (!this.data.flowDeliveryReceipts) this.data.flowDeliveryReceipts = [];
+    const existing = this.data.flowDeliveryReceipts.find((r) => r.deliveryKey === params.deliveryKey);
+    if (existing) {
+      existing.providerMessageId = params.providerMessageId ?? existing.providerMessageId;
+      existing.deliveryDetail = params.deliveryDetail.slice(0, 500);
+      existing.sentAt = params.sentAt;
+    } else {
+      this.data.flowDeliveryReceipts.push({
+        deliveryKey: params.deliveryKey,
+        providerMessageId: params.providerMessageId ?? null,
+        deliveryDetail: params.deliveryDetail.slice(0, 500),
+        inboxRecorded: false,
+        sentAt: params.sentAt
+      });
+    }
+    const hit = (this.data.pendingFlowDeliveries ?? []).find((d) => d.deliveryKey === params.deliveryKey);
+    if (hit) {
+      hit.status = 'SENT';
+      hit.claimedAt = null;
+      hit.lastError = null;
+      hit.updatedAt = params.sentAt;
+    }
+    await this.flush();
+  }
+
+  async markFlowDeliveryInboxRecorded(deliveryKey: string): Promise<void> {
+    await this.ensureReady();
+    const hit = (this.data.flowDeliveryReceipts ?? []).find((r) => r.deliveryKey === deliveryKey);
+    if (hit) {
+      hit.inboxRecorded = true;
+      await this.flush();
+    }
+  }
+
+  async listUnrecordedFlowReceipts(options?: {
+    onlyUserId?: number;
+    limit?: number;
+  }): Promise<Array<{ delivery: PendingFlowDeliveryRow; receipt: FlowDeliveryReceiptRow }>> {
+    await this.ensureReady();
+    const limit = Math.max(1, Math.min(100, options?.limit ?? 30));
+    const deliveriesByKey = new Map(
+      (this.data.pendingFlowDeliveries ?? []).map((d) => [d.deliveryKey, d])
+    );
+    const out: Array<{ delivery: PendingFlowDeliveryRow; receipt: FlowDeliveryReceiptRow }> = [];
+    for (const r of this.data.flowDeliveryReceipts ?? []) {
+      if (r.inboxRecorded) continue;
+      const d = deliveriesByKey.get(r.deliveryKey);
+      if (!d) continue;
+      if (typeof options?.onlyUserId === 'number' && d.userId !== options.onlyUserId) continue;
+      out.push({ delivery: { ...d }, receipt: { ...r } });
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
+  async reconcileStaleFlowDeliveries(
+    staleIso: string,
+    options?: { onlyUserId?: number; limit?: number }
+  ): Promise<{ markedAmbiguous: PendingFlowDeliveryRow[]; recoveredSent: number }> {
+    await this.ensureReady();
+    const limit = Math.max(1, Math.min(100, options?.limit ?? 30));
+    const receiptKeys = new Set((this.data.flowDeliveryReceipts ?? []).map((r) => r.deliveryKey));
+    const nowIso = new Date().toISOString();
+    const ambiguousReason =
+      'Previous outbound send expired in-flight before confirmation; held in AMBIGUOUS state for reconciliation instead of resending.';
+    const markedAmbiguous: PendingFlowDeliveryRow[] = [];
+    let recoveredSent = 0;
+    let count = 0;
+
+    for (const d of this.data.pendingFlowDeliveries ?? []) {
+      if (count >= limit) break;
+      if (typeof options?.onlyUserId === 'number' && d.userId !== options.onlyUserId) continue;
+      if (d.status !== 'SENDING' || !d.claimedAt || d.claimedAt > staleIso) continue;
+      count += 1;
+      if (receiptKeys.has(d.deliveryKey)) {
+        d.status = 'SENT';
+        d.claimedAt = null;
+        d.lastError = null;
+        d.updatedAt = nowIso;
+        recoveredSent += 1;
+      } else {
+        d.status = 'AMBIGUOUS';
+        d.claimedAt = null;
+        d.lastError = ambiguousReason;
+        d.updatedAt = nowIso;
+        markedAmbiguous.push({ ...d });
+      }
+    }
+    if (count > 0) await this.flush();
+    return { markedAmbiguous, recoveredSent };
+  }
+
+  async markFlowDeliveryAmbiguous(deliveryKey: string, reason: string): Promise<void> {
+    await this.ensureReady();
+    const hit = (this.data.pendingFlowDeliveries ?? []).find((d) => d.deliveryKey === deliveryKey);
+    if (!hit || hit.status === 'SENT') return;
+    hit.status = 'AMBIGUOUS';
+    hit.claimedAt = null;
+    hit.lastError = reason.slice(0, 500);
+    hit.updatedAt = new Date().toISOString();
+    await this.flush();
+  }
+
+  async cancelFlowDelivery(deliveryKey: string, reason: string): Promise<void> {
+    await this.ensureReady();
+    const hit = (this.data.pendingFlowDeliveries ?? []).find((d) => d.deliveryKey === deliveryKey);
+    if (!hit || hit.status === 'SENT' || hit.status === 'CANCELLED') return;
+    hit.status = 'CANCELLED';
+    hit.claimedAt = null;
+    hit.lastError = reason.slice(0, 500);
+    hit.updatedAt = new Date().toISOString();
+    await this.flush();
+  }
+
+  async cancelPendingFlowDeliveries(filter: {
+    userId: number;
+    blogId?: number;
+    flowId?: string;
+    reason: string;
+  }): Promise<number> {
+    await this.ensureReady();
+    const nowIso = new Date().toISOString();
+    let count = 0;
+    for (const d of this.data.pendingFlowDeliveries ?? []) {
+      if (d.userId !== filter.userId) continue;
+      if (d.status !== 'PENDING' && d.status !== 'FAILED') continue;
+      if (typeof filter.blogId === 'number' && d.blogId !== filter.blogId) continue;
+      if (filter.flowId && d.flowId !== filter.flowId) continue;
+      d.status = 'CANCELLED';
+      d.claimedAt = null;
+      d.lastError = filter.reason.slice(0, 500);
+      d.updatedAt = nowIso;
+      count += 1;
+    }
+    if (count > 0) await this.flush();
+    return count;
+  }
+
   async failFlowDelivery(
     deliveryKey: string,
     error: string,
@@ -984,7 +1124,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
   ): Promise<void> {
     await this.ensureReady();
     const hit = (this.data.pendingFlowDeliveries ?? []).find((d) => d.deliveryKey === deliveryKey);
-    if (!hit || hit.status === 'SENT') return;
+    if (!hit || hit.status === 'SENT' || hit.status === 'CANCELLED' || hit.status === 'AMBIGUOUS') return;
     hit.status = exhausted ? 'EXHAUSTED' : 'FAILED';
     hit.attempts += 1;
     hit.lastError = error.slice(0, 500);
@@ -992,6 +1132,39 @@ export class MemoryPlatformRepository implements PlatformRepository {
     hit.claimedAt = null;
     hit.updatedAt = new Date().toISOString();
     await this.flush();
+  }
+
+  async listAllDeletedBrands(): Promise<DeletedBrandAdminEntry[]> {
+    await this.ensureReady();
+    const out: DeletedBrandAdminEntry[] = [];
+    for (const u of this.data.users) {
+      for (const b of u.workspace.brands) {
+        if (b.deleted) {
+          out.push({
+            ...JSON.parse(JSON.stringify(b)),
+            ownerUserId: u.userId,
+            ownerEmail: u.email,
+            ownerName: u.name
+          });
+        }
+      }
+    }
+    return out;
+  }
+
+  async runMaintenanceStep(): Promise<MaintenanceStepSummary> {
+    const idx = await this.backfillDerivedIndexes();
+    const scrub = await this.scrubHistoricalTelemetry();
+    return {
+      pending: false,
+      completed: true,
+      scheduledPostsIndexed: idx.scheduledPosts,
+      autolistsIndexed: idx.autolists,
+      scrubbedWebEvents: scrub.scrubbedWebEvents,
+      scrubbedWorkspaces: scrub.scrubbedWorkspaces,
+      invalidatedTokens: scrub.invalidatedTokens,
+      pendingInvalidationsRemaining: 0
+    };
   }
 
   async grantBrandMemberships(rows: BrandMembershipRow[]): Promise<void> {

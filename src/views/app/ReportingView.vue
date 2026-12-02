@@ -10,13 +10,13 @@
           </p>
         </div>
         <div class="bm-head-actions">
-          <BmButton v-if="activeTab === 'studio'" variant="primary" @click="createStudioReport">
+          <BmButton v-if="activeTab === 'studio' && studioEnabled" variant="primary" @click="createStudioReport">
             + New studio deck
           </BmButton>
           <BmButton v-else-if="activeTab === 'campaigns-dashboard'" variant="primary" @click="campModalOpen = true">
             + Track campaign tag
           </BmButton>
-          <BmButton v-else variant="primary" @click="generateOpen = true">+ Generate report</BmButton>
+          <BmButton v-else-if="activeTab !== 'studio'" variant="primary" @click="generateOpen = true">+ Generate report</BmButton>
         </div>
       </header>
 
@@ -118,7 +118,14 @@
       <!-- Tab 3: Reporting Studio (metrifacts) -->
       <template v-else-if="activeTab === 'studio'">
         <BmStateView
-          v-if="studioReports.length === 0"
+          v-if="!studioEnabled"
+          kind="empty"
+          badge-text="Disabled"
+          title="Reporting Studio is currently disabled"
+          description="Your workspace administrator has turned off Reporting Studio via Backoffice feature flags."
+        />
+        <BmStateView
+          v-else-if="studioReports.length === 0"
           kind="empty"
           badge-text="Studio empty"
           title="No Studio decks created yet"
@@ -378,6 +385,8 @@ const activeTab = ref(tabFromPath(route.path));
 const loading = ref(true);
 const saving = ref(false);
 const studioSaved = ref('');
+const studioError = ref('');
+const studioEnabled = computed(() => store.features.ENABLE_STUDIO !== false);
 
 const systemTemplates = ref<ReportTemplate[]>([]);
 const customTemplates = ref<ReportTemplate[]>([]);
@@ -416,9 +425,11 @@ async function loadReports(): Promise<void> {
       apiRequest<{ data: ReportTemplate[] }>('/api/v2/reports/templates/system'),
       apiRequest<{ data: ReportTemplate[] }>('/api/v2/reports/templates/custom'),
       apiRequest<{ data: ReportArchiveItem[] }>(`/api/v2/reports/history?blogId=${store.activeBlogId}`),
-      apiRequest<{ data: StudioReport[] }>(
-        `/api/v2/reporting/studio/reports?blogId=${store.activeBlogId}`
-      ),
+      studioEnabled.value
+        ? apiRequest<{ data: StudioReport[] }>(
+            `/api/v2/reporting/studio/reports?blogId=${store.activeBlogId}`
+          ).catch(() => ({ data: [] }))
+        : Promise.resolve({ data: [] as StudioReport[] }),
       apiRequest<{ data: CampaignDashboardItem[] }>(
         `/api/v2/reporting/campaigns-dashboard?blogId=${store.activeBlogId}`
       )
@@ -468,15 +479,24 @@ async function submitCustomTemplate(): Promise<void> {
 }
 
 async function createStudioReport(): Promise<void> {
-  const res = await apiRequest<{ data: StudioReport }>('/api/v2/reporting/studio/reports', {
-    method: 'POST',
-    body: JSON.stringify({
-      blogId: store.activeBlogId,
-      title: `${store.activeBrand?.name || 'Brand'} Studio Deck`
-    })
-  });
-  await loadReports();
-  selectedStudioId.value = res.data.id;
+  if (!studioEnabled.value) {
+    studioError.value = 'Reporting Studio is disabled by your workspace administrator.';
+    return;
+  }
+  studioError.value = '';
+  try {
+    const res = await apiRequest<{ data: StudioReport }>('/api/v2/reporting/studio/reports', {
+      method: 'POST',
+      body: JSON.stringify({
+        blogId: store.activeBlogId,
+        title: `${store.activeBrand?.name || 'Brand'} Studio Deck`
+      })
+    });
+    await loadReports();
+    selectedStudioId.value = res.data.id;
+  } catch (err) {
+    studioError.value = err instanceof Error ? err.message : 'Unable to create Studio deck.';
+  }
 }
 
 function addBlock(type: StudioBlock['type']): void {

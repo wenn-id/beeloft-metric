@@ -253,6 +253,8 @@ export interface AdCampaign {
   externalId?: string;
   source?: 'imported' | 'local';
   providerManageUrl?: string;
+  currency?: string;
+  currencyOffset?: number;
 }
 
 export interface AttributionEvent {
@@ -364,6 +366,11 @@ export interface ReviewTask {
   status: 'PENDING' | 'APPROVED' | 'REJECTED';
   reviewerNote: string;
   createdAt: string;
+  contentRevision?: string;
+  stale?: boolean;
+  staleReason?: string;
+  decidedAt?: string;
+  decidedBy?: string;
 }
 
 export interface AdGroup {
@@ -527,7 +534,13 @@ export interface BackofficeOverview {
     plan: string;
     status: string;
   }>;
-  deletedBrands: Array<{ blogId: number; name: string }>;
+  deletedBrands: Array<{
+    blogId: number;
+    name: string;
+    ownerUserId?: number;
+    ownerEmail?: string;
+    ownerName?: string;
+  }>;
   coupons: Array<{
     id: string;
     code: string;

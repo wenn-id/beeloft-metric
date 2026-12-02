@@ -282,7 +282,7 @@ describe('Audit 3 High Findings (#48-#57 / Audit #1-#10)', () => {
     });
     expect(failPause.statusCode).toBe(502);
     expect(metaRequests).toHaveLength(1);
-    expect(metaRequests[0].url).toContain('graph.facebook.com/v20.0/998877');
+    expect(metaRequests[0].url).toContain('graph.facebook.com/v25.0/998877');
     expect(metaRequests[0].body.status).toBe('PAUSED');
     const stillActive = (await repo.getUserById(owner.userId))!.workspace.adCampaigns.find(
       (c) => c.id === 'meta-998877'

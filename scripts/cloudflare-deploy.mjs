@@ -92,7 +92,7 @@ if (!/^\s*\[\[r2_buckets\]\]/m.test(toml)) {
         console.log('   Bound existing R2 bucket beeloft-metric-media.');
       }
     } catch {
-      console.log('   R2 subscription not active on Cloudflare account yet; media uploads <= 1.5 MB will use D1 fallback.');
+      console.log('   R2 subscription not active on Cloudflare account yet; media uploads <= 1 MB will use D1 fallback.');
     }
   }
 }

@@ -153,7 +153,10 @@
             </p>
             <div v-else class="bm-bo-grid">
               <article v-for="db in overview.deletedBrands" :key="db.blogId" class="bm-card bm-bo-card">
-                <strong>{{ db.name }} (ID: {{ db.blogId }})</strong>
+                <div>
+                  <strong>{{ db.name }} (ID: {{ db.blogId }})</strong>
+                  <p v-if="db.ownerEmail" class="bm-page-sub">Owner: {{ db.ownerEmail }}</p>
+                </div>
                 <BmButton variant="primary" size="sm" @click="restoreBrand(db.blogId)">Restore brand</BmButton>
               </article>
             </div>

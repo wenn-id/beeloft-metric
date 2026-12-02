@@ -14,7 +14,7 @@ npm run cf:deploy
 Apa yang dilakukan `npm run cf:deploy` secara otomatis:
 1. Memastikan sesi login Cloudflare Wrangler aktif.
 2. Membuat database **Cloudflare D1** bernama `beeloft-metric-db` dan menuliskan `database_id` ke `wrangler.toml`.
-3. Menjalankan skema tabel produksi (`migrations/0001_production_schema.sql` hingga `migrations/0007_audit3_hardening.sql`) ke D1 remote.
+3. Menjalankan skema tabel produksi (`migrations/0001_production_schema.sql` hingga `migrations/0008_audit4_hardening.sql`) ke D1 remote.
 4. Membuat bucket **Cloudflare R2** `beeloft-metric-media` (jika R2 sudah diaktifkan di akun Cloudflare Anda; jika belum, upload gambar ukuran `<= 1 MB` / `<= 1.4 MB` base64 tetap berjalan otomatis memakai tabel D1 agar aman di bawah batas baris 2 MB D1).
 5. Mem-build bundle produksi frontend ke `dist/` dan men-deploy Worker beserta custom domain `beeloftmetric.biz.id` serta `www.beeloftmetric.biz.id` dan jadwal Cron tiap 5 menit (`*/5 * * * *`).
 

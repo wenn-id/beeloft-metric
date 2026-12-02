@@ -76,7 +76,56 @@ export function resolveProviderCredentials(
   return { clientId: '', clientSecret: '', source: 'none' };
 }
 
-export function resolveInstagramGraphContext(cred: OAuthCredentialRow): {
+export const DEFAULT_META_GRAPH_VERSION = 'v25.0';
+
+const ZERO_DECIMAL_CURRENCIES = new Set([
+  'BIF',
+  'CLP',
+  'DJF',
+  'GNF',
+  'ISK',
+  'JPY',
+  'KMF',
+  'KRW',
+  'MGA',
+  'PYG',
+  'RWF',
+  'UGX',
+  'VND',
+  'VUV',
+  'XAF',
+  'XOF',
+  'XPF'
+]);
+
+const THREE_DECIMAL_CURRENCIES = new Set(['BHD', 'JOD', 'KWD', 'OMR', 'TND']);
+
+export function resolveMetaGraphVersion(env?: EdgeEnv): string {
+  const raw = env?.META_GRAPH_API_VERSION?.trim();
+  if (raw && /^v\d+\.\d+$/.test(raw)) return raw;
+  return DEFAULT_META_GRAPH_VERSION;
+}
+
+export function getMetaGraphBase(env?: EdgeEnv): string {
+  return `https://graph.facebook.com/${resolveMetaGraphVersion(env)}`;
+}
+
+export function metaGraphUrl(path: string, env?: EdgeEnv): string {
+  const clean = path.replace(/^\/+/, '');
+  return `${getMetaGraphBase(env)}/${clean}`;
+}
+
+export function getCurrencyMinorUnitDivisor(currency?: string | null): number {
+  const code = (currency || 'USD').trim().toUpperCase();
+  if (ZERO_DECIMAL_CURRENCIES.has(code)) return 1;
+  if (THREE_DECIMAL_CURRENCIES.has(code)) return 1000;
+  return 100;
+}
+
+export function resolveInstagramGraphContext(
+  cred: OAuthCredentialRow,
+  env?: EdgeEnv
+): {
   isDirectIg: boolean;
   rawToken: string;
   graphBase: string;
@@ -84,9 +133,7 @@ export function resolveInstagramGraphContext(cred: OAuthCredentialRow): {
 } {
   const isDirectIg = cred.accessToken.startsWith('igdirect:');
   const rawToken = isDirectIg ? cred.accessToken.slice('igdirect:'.length) : cred.accessToken;
-  const graphBase = isDirectIg
-    ? 'https://graph.instagram.com/v21.0'
-    : 'https://graph.facebook.com/v20.0';
+  const graphBase = isDirectIg ? 'https://graph.instagram.com/v21.0' : getMetaGraphBase(env);
   const targetNode = isDirectIg ? 'me' : encodeURIComponent(cred.accountId || '');
   return { isDirectIg, rawToken, graphBase, targetNode };
 }

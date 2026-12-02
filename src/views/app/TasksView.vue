@@ -49,11 +49,14 @@
           <p class="bm-task-sub">
             From: {{ t.requesterEmail }} | Reviewer: {{ t.assigneeEmail }}
           </p>
+          <p v-if="t.stale" class="bm-error-text" role="status">
+            Outdated review: {{ t.staleReason || 'Post was edited after this review was requested. Submit a new review request before approving.' }}
+          </p>
           <p v-if="t.reviewerNote" class="bm-task-note">
             Reviewer note: {{ t.reviewerNote }}
           </p>
 
-          <div class="bm-task-actions">
+          <div v-if="t.status === 'PENDING'" class="bm-task-actions">
             <input
               v-model="notesMap[t.id]"
               type="text"
@@ -62,7 +65,12 @@
               :aria-label="`Reviewer note for task ${t.id}`"
             />
             <div class="bm-task-btns">
-              <BmButton variant="primary" size="sm" @click="updateTask(t.id, 'APPROVED')">
+              <BmButton
+                variant="primary"
+                size="sm"
+                :disabled="Boolean(t.stale)"
+                @click="updateTask(t.id, 'APPROVED')"
+              >
                 Approve
               </BmButton>
               <BmButton variant="danger" size="sm" @click="updateTask(t.id, 'REJECTED')">
@@ -70,6 +78,23 @@
               </BmButton>
             </div>
           </div>
+          <div v-else-if="t.status === 'APPROVED'" class="bm-task-actions">
+            <input
+              v-model="notesMap[t.id]"
+              type="text"
+              class="bm-input"
+              placeholder="Optional reason for revoking approval"
+              :aria-label="`Revocation note for task ${t.id}`"
+            />
+            <div class="bm-task-btns">
+              <BmButton variant="danger" size="sm" @click="updateTask(t.id, 'REJECTED')">
+                Revoke approval (return to draft)
+              </BmButton>
+            </div>
+          </div>
+          <p v-else class="bm-task-sub">
+            Final decision recorded{{ t.decidedBy ? ` by ${t.decidedBy}` : '' }}.
+          </p>
         </article>
       </div>
     </div>

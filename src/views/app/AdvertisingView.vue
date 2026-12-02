@@ -85,7 +85,7 @@
         <dl class="bm-scorecard" aria-label="Advertising performance">
           <div class="bm-kpi-card">
             <dt class="bm-kpi-card__label">Total Spend</dt>
-            <dd class="bm-kpi-card__value tabular-nums">${{ totals.spend.toLocaleString() }}</dd>
+            <dd class="bm-kpi-card__value tabular-nums">{{ totalSpendDisplay }}</dd>
           </div>
           <div class="bm-kpi-card">
             <dt class="bm-kpi-card__label">Impressions</dt>
@@ -93,7 +93,7 @@
           </div>
           <div class="bm-kpi-card">
             <dt class="bm-kpi-card__label">Average CPC</dt>
-            <dd class="bm-kpi-card__value tabular-nums">${{ avgCpc }}</dd>
+            <dd class="bm-kpi-card__value tabular-nums">{{ avgCpcDisplay }}</dd>
           </div>
           <div class="bm-kpi-card">
             <dt class="bm-kpi-card__label">Blended ROAS</dt>
@@ -144,8 +144,8 @@
                       {{ c.status }}
                     </BmBadge>
                   </td>
-                  <td class="tabular-nums">${{ c.dailyBudget }}</td>
-                  <td class="tabular-nums">${{ c.spend }}</td>
+                  <td class="tabular-nums">{{ formatAdMoney(c.dailyBudget, c.currency) }}</td>
+                  <td class="tabular-nums">{{ formatAdMoney(c.spend, c.currency) }}</td>
                   <td class="tabular-nums">{{ c.clicks.toLocaleString() }}</td>
                   <td class="tabular-nums">{{ c.conversions }}</td>
                   <td class="tabular-nums">
@@ -560,9 +560,48 @@ const totals = computed(() => {
   );
 });
 
-const avgCpc = computed(() =>
-  totals.value.clicks > 0 ? (totals.value.spend / totals.value.clicks).toFixed(2) : '0.00'
-);
+const defaultBrandCurrency = computed(() => (store.activeBrand?.currency || 'USD').toUpperCase());
+
+function formatAdMoney(amount: number, currency?: string): string {
+  const code = (currency || defaultBrandCurrency.value || 'USD').trim().toUpperCase();
+  const safeAmount = Number.isFinite(amount) ? amount : 0;
+  try {
+    return new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency: code,
+      maximumFractionDigits: code === 'JPY' || code === 'KRW' || code === 'VND' || code === 'IDR' ? 0 : 2
+    }).format(safeAmount);
+  } catch {
+    return `${code} ${safeAmount.toLocaleString()}`;
+  }
+}
+
+const campaignCurrencies = computed(() => {
+  const set = new Set(
+    campaigns.value.map((c) => (c.currency || defaultBrandCurrency.value || 'USD').toUpperCase())
+  );
+  return Array.from(set);
+});
+
+const totalSpendDisplay = computed(() => {
+  if (campaignCurrencies.value.length <= 1) {
+    return formatAdMoney(totals.value.spend, campaignCurrencies.value[0]);
+  }
+  const byCurrency = new Map<string, number>();
+  for (const c of campaigns.value) {
+    const cur = (c.currency || defaultBrandCurrency.value || 'USD').toUpperCase();
+    byCurrency.set(cur, (byCurrency.get(cur) ?? 0) + c.spend);
+  }
+  return Array.from(byCurrency.entries())
+    .map(([cur, val]) => formatAdMoney(val, cur))
+    .join(' + ');
+});
+
+const avgCpcDisplay = computed(() => {
+  if (campaignCurrencies.value.length > 1) return 'Mixed';
+  const cpc = totals.value.clicks > 0 ? totals.value.spend / totals.value.clicks : 0;
+  return formatAdMoney(cpc, campaignCurrencies.value[0]);
+});
 
 const blendedRoas = computed(() =>
   totals.value.spend > 0 ? (totals.value.revenue / totals.value.spend).toFixed(2) : '0.00'

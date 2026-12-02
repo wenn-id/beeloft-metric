@@ -20,8 +20,12 @@ import {
   type BrandMembershipRow,
   type D1DatabaseLike,
   type DailyMetricPoint,
+  type DeletedBrandAdminEntry,
+  type FlowDeliveryReceiptRow,
+  type InboxMessage,
   type InvitationRow,
   type InvoiceItem,
+  type MaintenanceStepSummary,
   type MediaAssetRow,
   type NetworkKey,
   type OAuthAppProviderKey,
@@ -43,19 +47,37 @@ import {
 } from '../types.js';
 
 const READY_PROMISES = new WeakMap<D1DatabaseLike, Promise<void>>();
-const BACKFILL_META_KEY = 'index_backfill_v3';
+const BACKFILL_META_KEY = 'index_backfill_v4';
 const DEFAULT_INVITATION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const COLLECTION_CHUNK_TARGET_BYTES = 400_000;
-const SINGLE_ITEM_MAX_BYTES = 1_400_000;
-const INLINE_INIT_USER_LIMIT = 20;
-const INLINE_INIT_EVENT_LIMIT = 100;
+const MESSAGE_CHUNK_TARGET_BYTES = 350_000;
+const HYDRATE_CHUNK_PAGE_SIZE = 16;
+const INLINE_INIT_USER_LIMIT = 10;
+const INLINE_INIT_EVENT_LIMIT = 50;
 
 interface BackfillCheckpoint {
-  lastUserId: number;
-  lastEventId: string;
+  indexLastUserId: number;
+  indexCompleted: boolean;
   invoicesMigrated: boolean;
+  scrubLastEventId: string;
+  scrubEventsCompleted: boolean;
+  scrubLastUserId: number;
+  scrubWorkspacesCompleted: boolean;
   completed: boolean;
   completedAt?: string;
+}
+
+function defaultBackfillCheckpoint(): BackfillCheckpoint {
+  return {
+    indexLastUserId: 0,
+    indexCompleted: false,
+    invoicesMigrated: false,
+    scrubLastEventId: '',
+    scrubEventsCompleted: false,
+    scrubLastUserId: 0,
+    scrubWorkspacesCompleted: false,
+    completed: false
+  };
 }
 
 function packCollectionChunks<T>(items: T[], maxBytes = COLLECTION_CHUNK_TARGET_BYTES): string[] {
@@ -66,27 +88,8 @@ function packCollectionChunks<T>(items: T[], maxBytes = COLLECTION_CHUNK_TARGET_
   let bucketBytes = 2; // "[]"
 
   for (const rawItem of items) {
-    let serialized = JSON.stringify(rawItem);
-    let itemBytes = encoder.encode(serialized).byteLength;
-
-    // Guard against a single pathologically huge thread crossing D1's 2 MB single-row limit
-    if (
-      itemBytes > SINGLE_ITEM_MAX_BYTES &&
-      rawItem &&
-      typeof rawItem === 'object' &&
-      Array.isArray((rawItem as { messages?: unknown[] }).messages)
-    ) {
-      const cloned = {
-        ...(rawItem as unknown as Record<string, unknown>),
-        messages: [...((rawItem as unknown as { messages: unknown[] }).messages)]
-      };
-      while (cloned.messages.length > 1) {
-        cloned.messages.shift();
-        serialized = JSON.stringify(cloned);
-        itemBytes = encoder.encode(serialized).byteLength;
-        if (itemBytes <= SINGLE_ITEM_MAX_BYTES) break;
-      }
-    }
+    const serialized = JSON.stringify(rawItem);
+    const itemBytes = encoder.encode(serialized).byteLength;
 
     const extra = bucket.length > 0 ? itemBytes + 1 : itemBytes;
     if (bucket.length > 0 && bucketBytes + extra > maxBytes) {
@@ -102,6 +105,51 @@ function packCollectionChunks<T>(items: T[], maxBytes = COLLECTION_CHUNK_TARGET_
     chunks.push(`[${bucket.join(',')}]`);
   }
   return chunks;
+}
+
+function packMessagePages(
+  messages: InboxMessage[],
+  maxBytes = MESSAGE_CHUNK_TARGET_BYTES
+): Array<{ payloadJson: string; firstMessageId: string | null; lastMessageId: string | null }> {
+  if (!Array.isArray(messages) || messages.length === 0) return [];
+  const encoder = new TextEncoder();
+  const pages: Array<{ payloadJson: string; firstMessageId: string | null; lastMessageId: string | null }> = [];
+  let bucket: string[] = [];
+  let bucketBytes = 2;
+  let firstId: string | null = null;
+  let lastId: string | null = null;
+
+  for (const msg of messages) {
+    const serialized = JSON.stringify(msg);
+    const msgBytes = encoder.encode(serialized).byteLength;
+    const extra = bucket.length > 0 ? msgBytes + 1 : msgBytes;
+
+    if (bucket.length > 0 && bucketBytes + extra > maxBytes) {
+      pages.push({
+        payloadJson: `[${bucket.join(',')}]`,
+        firstMessageId: firstId,
+        lastMessageId: lastId
+      });
+      bucket = [serialized];
+      bucketBytes = 2 + msgBytes;
+      firstId = msg.id ?? null;
+      lastId = msg.id ?? null;
+    } else {
+      if (bucket.length === 0) firstId = msg.id ?? null;
+      bucket.push(serialized);
+      bucketBytes += extra;
+      lastId = msg.id ?? null;
+    }
+  }
+
+  if (bucket.length > 0) {
+    pages.push({
+      payloadJson: `[${bucket.join(',')}]`,
+      firstMessageId: firstId,
+      lastMessageId: lastId
+    });
+  }
+  return pages;
 }
 
 const SCHEMA_STATEMENTS = [
@@ -373,7 +421,26 @@ const SCHEMA_STATEMENTS = [
     updated_at TEXT NOT NULL,
     PRIMARY KEY (user_id, collection, chunk_index)
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_user_collection_chunks_lookup ON user_collection_chunks(user_id, collection, chunk_index)`
+  `CREATE INDEX IF NOT EXISTS idx_user_collection_chunks_lookup ON user_collection_chunks(user_id, collection, chunk_index)`,
+  `CREATE TABLE IF NOT EXISTS user_thread_message_chunks (
+    user_id INTEGER NOT NULL,
+    thread_id TEXT NOT NULL,
+    chunk_index INTEGER NOT NULL,
+    first_message_id TEXT,
+    last_message_id TEXT,
+    payload_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, thread_id, chunk_index)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_user_thread_msg_chunks_lookup ON user_thread_message_chunks(user_id, thread_id, chunk_index)`,
+  `CREATE TABLE IF NOT EXISTS flow_delivery_receipts (
+    delivery_key TEXT PRIMARY KEY,
+    provider_message_id TEXT,
+    delivery_detail TEXT NOT NULL,
+    inbox_recorded INTEGER NOT NULL DEFAULT 0,
+    sent_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_flow_delivery_receipts_unrecorded ON flow_delivery_receipts(inbox_recorded, sent_at)`
 ];
 
 function defaultGlobalMeta(): PlatformGlobalMeta {
@@ -521,38 +588,63 @@ export class D1PlatformRepository implements PlatformRepository {
       for (const row of creds.results) {
         lastCredBlogId = Number(row.blog_id);
         lastCredNetwork = String(row.network);
-        const rawAccess = String(row.access_token || '');
-        const rawRefresh = row.refresh_token ? String(row.refresh_token) : null;
+        let curAccess = String(row.access_token || '');
+        let curRefresh = row.refresh_token ? String(row.refresh_token) : null;
 
-        const accessDec = rawAccess
-          ? await decryptAtRestWithStatus(rawAccess, targetKey, candidateFallbacks)
-          : { plaintext: '', usedPrimaryKey: true };
-        const refreshDec = rawRefresh
-          ? await decryptAtRestWithStatus(rawRefresh, targetKey, candidateFallbacks)
-          : { plaintext: '', usedPrimaryKey: true };
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          const accessDec = curAccess
+            ? await decryptAtRestWithStatus(curAccess, targetKey, candidateFallbacks)
+            : { plaintext: '', usedPrimaryKey: true };
+          const refreshDec = curRefresh
+            ? await decryptAtRestWithStatus(curRefresh, targetKey, candidateFallbacks)
+            : { plaintext: '', usedPrimaryKey: true };
 
-        const accessNeedsWrite = Boolean(rawAccess) && (!isEncryptedValue(rawAccess) || !accessDec.usedPrimaryKey);
-        const refreshNeedsWrite = Boolean(rawRefresh) && (!isEncryptedValue(rawRefresh) || !refreshDec.usedPrimaryKey);
-        if (!accessNeedsWrite && !refreshNeedsWrite) continue;
+          const accessNeedsWrite = Boolean(curAccess) && (!isEncryptedValue(curAccess) || !accessDec.usedPrimaryKey);
+          const refreshNeedsWrite = Boolean(curRefresh) && (!isEncryptedValue(curRefresh) || !refreshDec.usedPrimaryKey);
+          if (!accessNeedsWrite && !refreshNeedsWrite) break;
 
-        const encAccess = accessNeedsWrite
-          ? await encryptAtRest(accessDec.plaintext, targetKey, { requireKey: true })
-          : rawAccess;
-        const encRefresh = refreshNeedsWrite
-          ? await encryptAtRest(refreshDec.plaintext, targetKey, { requireKey: true })
-          : rawRefresh;
+          const encAccess = accessNeedsWrite
+            ? await encryptAtRest(accessDec.plaintext, targetKey, { requireKey: true })
+            : curAccess;
+          const encRefresh = refreshNeedsWrite
+            ? await encryptAtRest(refreshDec.plaintext, targetKey, { requireKey: true })
+            : curRefresh;
 
-        await this.db
-          .prepare('UPDATE oauth_credentials SET access_token = ?, refresh_token = ? WHERE blog_id = ? AND network = ?')
-          .bind(encAccess, encRefresh, lastCredBlogId, lastCredNetwork)
-          .run();
-        oauthCredentialsUpdated += 1;
+          // Compare-and-swap against the exact ciphertext read so a concurrent token refresh is never clobbered
+          const casRes = await this.db.batch([
+            this.db
+              .prepare(
+                `UPDATE oauth_credentials
+                 SET access_token = ?, refresh_token = ?
+                 WHERE blog_id = ? AND network = ?
+                   AND access_token = ?
+                   AND ((refresh_token IS NULL AND ? IS NULL) OR refresh_token = ?)`
+              )
+              .bind(encAccess, encRefresh, lastCredBlogId, lastCredNetwork, curAccess, curRefresh, curRefresh),
+            this.db
+              .prepare('SELECT access_token, refresh_token FROM oauth_credentials WHERE blog_id = ? AND network = ?')
+              .bind(lastCredBlogId, lastCredNetwork)
+          ]);
+          const postRow = (
+            casRes[1] as { results?: Array<{ access_token?: string; refresh_token?: string | null }> } | undefined
+          )?.results?.[0];
+          if (!postRow) break; // Credential was deleted concurrently
+          const latestAccess = String(postRow.access_token || '');
+          const latestRefresh = postRow.refresh_token ? String(postRow.refresh_token) : null;
+          if (latestAccess === encAccess && latestRefresh === encRefresh) {
+            oauthCredentialsUpdated += 1;
+            break;
+          }
+          // Concurrent update detected: reload the newer row values and retry rotation
+          curAccess = latestAccess;
+          curRefresh = latestRefresh;
+        }
       }
 
       if (creds.results.length < batchSize) break;
     }
 
-    // 2. Resumable paged rotation of users.totp_secret
+    // 2. Resumable paged rotation of users.totp_secret with compare-and-swap
     let lastUserId = 0;
     while (true) {
       const users = await this.db
@@ -569,43 +661,69 @@ export class D1PlatformRepository implements PlatformRepository {
 
       for (const u of users.results) {
         lastUserId = Number(u.user_id);
-        const dec = await decryptAtRestWithStatus(u.totp_secret, targetKey, candidateFallbacks);
-        if (isEncryptedValue(u.totp_secret) && dec.usedPrimaryKey) continue;
-        const enc = await encryptAtRest(dec.plaintext, targetKey, { requireKey: true });
-        await this.db
-          .prepare('UPDATE users SET totp_secret = ? WHERE user_id = ?')
-          .bind(enc, lastUserId)
-          .run();
-        totpSecretsUpdated += 1;
+        let curTotp: string | null = u.totp_secret;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          if (!curTotp) break;
+          const dec = await decryptAtRestWithStatus(curTotp, targetKey, candidateFallbacks);
+          if (isEncryptedValue(curTotp) && dec.usedPrimaryKey) break;
+          const enc = await encryptAtRest(dec.plaintext, targetKey, { requireKey: true });
+          const casRes = await this.db.batch([
+            this.db
+              .prepare('UPDATE users SET totp_secret = ? WHERE user_id = ? AND totp_secret = ?')
+              .bind(enc, lastUserId, curTotp),
+            this.db.prepare('SELECT totp_secret FROM users WHERE user_id = ?').bind(lastUserId)
+          ]);
+          const postRow = (casRes[1] as { results?: Array<{ totp_secret?: string | null }> } | undefined)?.results?.[0];
+          if (!postRow || !postRow.totp_secret) break;
+          const latestTotp = String(postRow.totp_secret);
+          if (latestTotp === enc) {
+            totpSecretsUpdated += 1;
+            break;
+          }
+          curTotp = latestTotp;
+        }
       }
 
       if (users.results.length < batchSize) break;
     }
 
-    // 3. Resumable rotation of platform_meta.oauthAppConfig
-    const metaRow = await this.db
-      .prepare("SELECT value_json FROM platform_meta WHERE key = 'global'")
-      .first<{ value_json: string }>();
-    if (metaRow?.value_json) {
-      const parsed = JSON.parse(metaRow.value_json) as PlatformGlobalMeta;
-      if (parsed.oauthAppConfig) {
-        let dirty = false;
-        for (const provider of Object.keys(parsed.oauthAppConfig) as OAuthAppProviderKey[]) {
-          const pair = parsed.oauthAppConfig[provider];
-          if (!pair?.clientSecret) continue;
-          const dec = await decryptAtRestWithStatus(pair.clientSecret, targetKey, candidateFallbacks);
-          if (isEncryptedValue(pair.clientSecret) && dec.usedPrimaryKey) continue;
-          pair.clientSecret = await encryptAtRest(dec.plaintext, targetKey, { requireKey: true });
-          oauthAppsUpdated += 1;
-          dirty = true;
-        }
-        if (dirty) {
-          await this.db
-            .prepare("INSERT OR REPLACE INTO platform_meta (key, value_json) VALUES ('global', ?)")
-            .bind(JSON.stringify(parsed))
-            .run();
-        }
+    // 3. Resumable rotation of platform_meta.oauthAppConfig with compare-and-swap
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const metaRow = await this.db
+        .prepare("SELECT value_json FROM platform_meta WHERE key = 'global'")
+        .first<{ value_json: string }>();
+      if (!metaRow?.value_json) break;
+
+      const originalJson = metaRow.value_json;
+      const parsed = JSON.parse(originalJson) as PlatformGlobalMeta;
+      if (!parsed.oauthAppConfig) break;
+
+      let dirty = false;
+      let rotatedCount = 0;
+      for (const provider of Object.keys(parsed.oauthAppConfig) as OAuthAppProviderKey[]) {
+        const pair = parsed.oauthAppConfig[provider];
+        if (!pair?.clientSecret) continue;
+        const dec = await decryptAtRestWithStatus(pair.clientSecret, targetKey, candidateFallbacks);
+        if (isEncryptedValue(pair.clientSecret) && dec.usedPrimaryKey) continue;
+        pair.clientSecret = await encryptAtRest(dec.plaintext, targetKey, { requireKey: true });
+        rotatedCount += 1;
+        dirty = true;
       }
+      if (!dirty) break;
+
+      const nextJson = JSON.stringify(parsed);
+      const casRes = await this.db.batch([
+        this.db
+          .prepare("UPDATE platform_meta SET value_json = ? WHERE key = 'global' AND value_json = ?")
+          .bind(nextJson, originalJson),
+        this.db.prepare("SELECT value_json FROM platform_meta WHERE key = 'global'")
+      ]);
+      const postMeta = (casRes[1] as { results?: Array<{ value_json?: string }> } | undefined)?.results?.[0];
+      if (postMeta?.value_json === nextJson) {
+        oauthAppsUpdated += rotatedCount;
+        break;
+      }
+      // Concurrent global metadata edit occurred: loop to reload fresh metadata and merge cleanly
     }
 
     // Switch active encryption key while keeping fallback keys available until operator removes them
@@ -627,19 +745,26 @@ export class D1PlatformRepository implements PlatformRepository {
       .bind(BACKFILL_META_KEY)
       .first<{ value_json: string }>();
     if (!marker?.value_json) {
-      return { lastUserId: 0, lastEventId: '', invoicesMigrated: false, completed: false };
+      return defaultBackfillCheckpoint();
     }
     try {
-      const parsed = JSON.parse(marker.value_json) as Partial<BackfillCheckpoint>;
+      const parsed = JSON.parse(marker.value_json) as Partial<BackfillCheckpoint> & {
+        lastUserId?: number;
+        lastEventId?: string;
+      };
       return {
-        lastUserId: Number(parsed.lastUserId || 0),
-        lastEventId: String(parsed.lastEventId || ''),
+        indexLastUserId: Number(parsed.indexLastUserId ?? parsed.lastUserId ?? 0),
+        indexCompleted: Boolean(parsed.indexCompleted),
         invoicesMigrated: Boolean(parsed.invoicesMigrated),
-        completed: Boolean(parsed.completed || parsed.completedAt),
+        scrubLastEventId: String(parsed.scrubLastEventId ?? parsed.lastEventId ?? ''),
+        scrubEventsCompleted: Boolean(parsed.scrubEventsCompleted),
+        scrubLastUserId: Number(parsed.scrubLastUserId ?? 0),
+        scrubWorkspacesCompleted: Boolean(parsed.scrubWorkspacesCompleted),
+        completed: Boolean(parsed.completed),
         completedAt: parsed.completedAt
       };
     } catch {
-      return { lastUserId: 0, lastEventId: '', invoicesMigrated: false, completed: false };
+      return defaultBackfillCheckpoint();
     }
   }
 
@@ -648,6 +773,23 @@ export class D1PlatformRepository implements PlatformRepository {
       .prepare('INSERT OR REPLACE INTO platform_meta (key, value_json) VALUES (?, ?)')
       .bind(BACKFILL_META_KEY, JSON.stringify(cp))
       .run();
+  }
+
+  private async finalizeCheckpointCompletion(cp: BackfillCheckpoint, pendingRemaining: number): Promise<boolean> {
+    const allDone =
+      cp.indexCompleted &&
+      cp.invoicesMigrated &&
+      cp.scrubEventsCompleted &&
+      cp.scrubWorkspacesCompleted &&
+      pendingRemaining === 0;
+    cp.completed = allDone;
+    if (allDone && !cp.completedAt) {
+      cp.completedAt = new Date().toISOString();
+    } else if (!allDone) {
+      cp.completedAt = undefined;
+    }
+    await this.saveBackfillCheckpoint(cp);
+    return allDone;
   }
 
   async ensureReady(): Promise<void> {
@@ -660,23 +802,13 @@ export class D1PlatformRepository implements PlatformRepository {
       await this.db.batch(SCHEMA_STATEMENTS.map((sql) => this.db.prepare(sql)));
       const cp = await this.loadBackfillCheckpoint();
       if (!cp.completed) {
-        // Run ONLY a bounded single page during request initialization to stay safely below D1 50 MB / query limits.
-        // Large databases (> INLINE_INIT_USER_LIMIT users) checkpoint progress and finish incrementally via backfillDerivedIndexes() / Cron.
-        const page = await this.runBackfillDerivedIndexesInternal({
-          batchSize: INLINE_INIT_USER_LIMIT,
-          maxPages: 1
-        });
-        await this.runScrubHistoricalTelemetryInternal({
-          batchSize: INLINE_INIT_USER_LIMIT,
+        // Keep cold request initialization strictly bounded (~10-14 D1 calls total, well under the 50-query Free limit).
+        // Multi-page upgrades and telemetry scrubs continue incrementally from persisted cursors on each Cron tick.
+        await this.runMaintenanceStepInternal({
+          userBatchSize: INLINE_INIT_USER_LIMIT,
           eventBatchSize: INLINE_INIT_EVENT_LIMIT,
           maxPages: 1
         });
-        if (page.completed) {
-          const updatedCp = await this.loadBackfillCheckpoint();
-          updatedCp.completed = true;
-          updatedCp.completedAt = new Date().toISOString();
-          await this.saveBackfillCheckpoint(updatedCp);
-        }
       }
     })();
     READY_PROMISES.set(this.db, initPromise);
@@ -689,36 +821,52 @@ export class D1PlatformRepository implements PlatformRepository {
   }
 
   private async hydrateUserChunks(user: UserAccountRow): Promise<UserAccountRow> {
-    const chunksRes = await this.db
-      .prepare(
-        `SELECT collection, chunk_index, payload_json
-         FROM user_collection_chunks
-         WHERE user_id = ?
-         ORDER BY collection ASC, chunk_index ASC`
-      )
-      .bind(user.userId)
-      .all<{ collection: string; chunk_index: number; payload_json: string }>();
-
     const wsAny = user.workspace as unknown as Record<string, unknown>;
     const hasChunkFlag = Boolean(wsAny._chunkedCollections);
     delete wsAny._chunkedCollections;
 
-    if (chunksRes.results.length === 0) {
-      return user;
+    const byCollection = new Map<string, unknown[]>();
+    let lastCollection = '';
+    let lastChunkIndex = -1;
+    let totalCollectionChunks = 0;
+
+    // Fetch collection chunks in bounded pages to avoid hitting D1's 50 MB single-result limit
+    while (true) {
+      const page = await this.db
+        .prepare(
+          `SELECT collection, chunk_index, payload_json
+           FROM user_collection_chunks
+           WHERE user_id = ?
+             AND (collection > ? OR (collection = ? AND chunk_index > ?))
+           ORDER BY collection ASC, chunk_index ASC
+           LIMIT ?`
+        )
+        .bind(user.userId, lastCollection, lastCollection, lastChunkIndex, HYDRATE_CHUNK_PAGE_SIZE)
+        .all<{ collection: string; chunk_index: number; payload_json: string }>();
+
+      if (page.results.length === 0) break;
+      totalCollectionChunks += page.results.length;
+
+      for (const row of page.results) {
+        lastCollection = String(row.collection);
+        lastChunkIndex = Number(row.chunk_index);
+        try {
+          const arr = JSON.parse(String(row.payload_json));
+          if (Array.isArray(arr)) {
+            const existing = byCollection.get(lastCollection) ?? [];
+            existing.push(...arr);
+            byCollection.set(lastCollection, existing);
+          }
+        } catch {
+          // Ignore malformed chunk
+        }
+      }
+
+      if (page.results.length < HYDRATE_CHUNK_PAGE_SIZE) break;
     }
 
-    const byCollection = new Map<string, unknown[]>();
-    for (const row of chunksRes.results) {
-      try {
-        const arr = JSON.parse(String(row.payload_json));
-        if (Array.isArray(arr)) {
-          const existing = byCollection.get(row.collection) ?? [];
-          existing.push(...arr);
-          byCollection.set(row.collection, existing);
-        }
-      } catch {
-        // Ignore malformed chunk
-      }
+    if (totalCollectionChunks === 0) {
+      return user;
     }
 
     if (byCollection.has('plannerPosts')) {
@@ -727,10 +875,66 @@ export class D1PlatformRepository implements PlatformRepository {
       user.workspace.plannerPosts = [];
     }
 
+    if (byCollection.has('deletedPosts')) {
+      user.workspace.deletedPosts = byCollection.get('deletedPosts') as UserAccountRow['workspace']['deletedPosts'];
+    } else if (hasChunkFlag && !Array.isArray(user.workspace.deletedPosts)) {
+      user.workspace.deletedPosts = [];
+    }
+
     if (byCollection.has('inboxThreads')) {
       user.workspace.inboxThreads = byCollection.get('inboxThreads') as UserAccountRow['workspace']['inboxThreads'];
     } else if (hasChunkFlag && !Array.isArray(user.workspace.inboxThreads)) {
       user.workspace.inboxThreads = [];
+    }
+
+    // Rehydrate ordered thread message pages without truncation
+    const needsThreadMessages = (user.workspace.inboxThreads ?? []).some((t) =>
+      Boolean((t as unknown as { _messagesChunked?: boolean })._messagesChunked)
+    );
+    if (needsThreadMessages) {
+      const messagesByThread = new Map<string, InboxMessage[]>();
+      let lastThreadId = '';
+      let lastMsgChunk = -1;
+      while (true) {
+        const msgPage = await this.db
+          .prepare(
+            `SELECT thread_id, chunk_index, payload_json
+             FROM user_thread_message_chunks
+             WHERE user_id = ?
+               AND (thread_id > ? OR (thread_id = ? AND chunk_index > ?))
+             ORDER BY thread_id ASC, chunk_index ASC
+             LIMIT ?`
+          )
+          .bind(user.userId, lastThreadId, lastThreadId, lastMsgChunk, HYDRATE_CHUNK_PAGE_SIZE)
+          .all<{ thread_id: string; chunk_index: number; payload_json: string }>();
+
+        if (msgPage.results.length === 0) break;
+
+        for (const row of msgPage.results) {
+          lastThreadId = String(row.thread_id);
+          lastMsgChunk = Number(row.chunk_index);
+          try {
+            const arr = JSON.parse(String(row.payload_json));
+            if (Array.isArray(arr)) {
+              const list = messagesByThread.get(lastThreadId) ?? [];
+              list.push(...(arr as InboxMessage[]));
+              messagesByThread.set(lastThreadId, list);
+            }
+          } catch {
+            // Ignore malformed message page
+          }
+        }
+
+        if (msgPage.results.length < HYDRATE_CHUNK_PAGE_SIZE) break;
+      }
+
+      for (const thread of user.workspace.inboxThreads ?? []) {
+        const raw = thread as unknown as { _messagesChunked?: boolean };
+        if (raw._messagesChunked) {
+          thread.messages = messagesByThread.get(thread.id) ?? [];
+          delete raw._messagesChunked;
+        }
+      }
     }
 
     return user;
@@ -751,9 +955,14 @@ export class D1PlatformRepository implements PlatformRepository {
     const nowIso = new Date().toISOString();
     const batchSize = Math.max(1, Math.min(50, options?.batchSize ?? 25));
     const maxPages = options?.maxPages ?? Number.POSITIVE_INFINITY;
-    const cp = options?.resetCursor
-      ? { lastUserId: 0, lastEventId: '', invoicesMigrated: false, completed: false }
-      : await this.loadBackfillCheckpoint();
+    const cp = await this.loadBackfillCheckpoint();
+    if (options?.resetCursor) {
+      cp.indexLastUserId = 0;
+      cp.indexCompleted = false;
+      cp.invoicesMigrated = false;
+      cp.completed = false;
+      cp.completedAt = undefined;
+    }
 
     let scheduledPosts = 0;
     let autolists = 0;
@@ -761,9 +970,8 @@ export class D1PlatformRepository implements PlatformRepository {
     let invoices = 0;
     let planExpiries = 0;
     let pagesRun = 0;
-    let reachedEnd = false;
 
-    while (pagesRun < maxPages) {
+    while (!cp.indexCompleted && pagesRun < maxPages) {
       const usersRes = await this.db
         .prepare(
           `SELECT user_id, email, plan, status, role, workspace_json, created_at
@@ -772,52 +980,122 @@ export class D1PlatformRepository implements PlatformRepository {
            ORDER BY user_id ASC
            LIMIT ?`
         )
-        .bind(cp.lastUserId, batchSize)
+        .bind(cp.indexLastUserId, batchSize)
         .all<Record<string, unknown>>();
 
       if (usersRes.results.length === 0) {
-        reachedEnd = true;
+        cp.indexCompleted = true;
+        await this.saveBackfillCheckpoint(cp);
         break;
       }
 
-      const stmts: ReturnType<D1DatabaseLike['prepare']>[] = [];
-      let pageMaxUserId = cp.lastUserId;
+      const pageUserIds = usersRes.results.map((r) => Number(r.user_id));
+      const placeholders = pageUserIds.map(() => '?').join(', ');
+
+      // Bulk-load chunked plannerPosts for the entire page in 1 query (instead of N per-user queries)
+      const postChunksRes = await this.db
+        .prepare(
+          `SELECT user_id, payload_json
+           FROM user_collection_chunks
+           WHERE collection = 'plannerPosts' AND user_id IN (${placeholders})
+           ORDER BY user_id ASC, chunk_index ASC`
+        )
+        .bind(...pageUserIds)
+        .all<{ user_id: number; payload_json: string }>();
+
+      const chunkedPostsByUser = new Map<number, UserAccountRow['workspace']['plannerPosts']>();
+      for (const ch of postChunksRes.results) {
+        const uid = Number(ch.user_id);
+        try {
+          const arr = JSON.parse(String(ch.payload_json));
+          if (Array.isArray(arr)) {
+            const list = chunkedPostsByUser.get(uid) ?? [];
+            list.push(...arr);
+            chunkedPostsByUser.set(uid, list);
+          }
+        } catch {
+          // Ignore malformed chunk
+        }
+      }
+
+      // Bulk-load existing brand_memberships for the entire page in 1 query
+      const grantsRes = await this.db
+        .prepare(
+          `SELECT owner_user_id, user_id, blog_id
+           FROM brand_memberships
+           WHERE owner_user_id IN (${placeholders})`
+        )
+        .bind(...pageUserIds)
+        .all<{ owner_user_id: number; user_id: number; blog_id: number }>();
+
+      const grantsByOwner = new Map<number, Array<{ user_id: number; blog_id: number }>>();
+      for (const g of grantsRes.results) {
+        const oid = Number(g.owner_user_id);
+        const list = grantsByOwner.get(oid) ?? [];
+        list.push({ user_id: Number(g.user_id), blog_id: Number(g.blog_id) });
+        grantsByOwner.set(oid, list);
+      }
+
+      // Parse workspaces once and collect any missing collaborator emails across the whole page
+      const parsedUsers: Array<{
+        userId: number;
+        role: string;
+        plan: string;
+        status: string;
+        workspace: UserAccountRow['workspace'];
+      }> = [];
+      const missingCollabEmails = new Set<string>();
 
       for (const row of usersRes.results) {
         const userId = Number(row.user_id);
-        pageMaxUserId = Math.max(pageMaxUserId, userId);
-
         let workspace: UserAccountRow['workspace'];
         try {
           workspace = JSON.parse(String(row.workspace_json || '{}')) as UserAccountRow['workspace'];
         } catch {
           continue;
         }
-        // Also hydrate chunked plannerPosts if stored in user_collection_chunks
-        const postChunks = await this.db
-          .prepare(
-            `SELECT payload_json FROM user_collection_chunks
-             WHERE user_id = ? AND collection = 'plannerPosts'
-             ORDER BY chunk_index ASC`
-          )
-          .bind(userId)
-          .all<{ payload_json: string }>();
-        if (postChunks.results.length > 0) {
-          const mergedPosts: UserAccountRow['workspace']['plannerPosts'] = [];
-          for (const ch of postChunks.results) {
-            try {
-              const arr = JSON.parse(String(ch.payload_json));
-              if (Array.isArray(arr)) mergedPosts.push(...arr);
-            } catch {
-              // ignore malformed chunk
-            }
-          }
-          workspace.plannerPosts = mergedPosts;
+        const chunkedPosts = chunkedPostsByUser.get(userId);
+        if (chunkedPosts && chunkedPosts.length > 0) {
+          workspace.plannerPosts = chunkedPosts;
         }
+        for (const member of Array.isArray(workspace.teamMembers) ? workspace.teamMembers : []) {
+          if (
+            member.status === 'ACTIVE' &&
+            member.role !== 'OWNER' &&
+            !(typeof member.collaboratorUserId === 'number' && Number.isFinite(member.collaboratorUserId)) &&
+            member.email
+          ) {
+            missingCollabEmails.add(String(member.email).trim().toLowerCase());
+          }
+        }
+        parsedUsers.push({
+          userId,
+          role: String(row.role || 'USER'),
+          plan: String(row.plan || 'FREE'),
+          status: String(row.status || 'ACTIVE'),
+          workspace
+        });
+      }
 
-        const role = String(row.role || 'USER');
-        const plan = String(row.plan || 'FREE');
-        const status = String(row.status || 'ACTIVE');
+      const emailToUserId = new Map<string, number>();
+      if (missingCollabEmails.size > 0) {
+        const emailList = Array.from(missingCollabEmails);
+        const emailPh = emailList.map(() => '?').join(', ');
+        const lookupRes = await this.db
+          .prepare(`SELECT user_id, email FROM users WHERE email IN (${emailPh})`)
+          .bind(...emailList)
+          .all<{ user_id: number; email: string }>();
+        for (const row of lookupRes.results) {
+          emailToUserId.set(String(row.email).trim().toLowerCase(), Number(row.user_id));
+        }
+      }
+
+      const stmts: ReturnType<D1DatabaseLike['prepare']>[] = [];
+      let pageMaxUserId = cp.indexLastUserId;
+
+      for (const item of parsedUsers) {
+        const { userId, role, plan, status, workspace } = item;
+        pageMaxUserId = Math.max(pageMaxUserId, userId);
 
         const brands = Array.isArray(workspace.brands) ? workspace.brands : [];
         const brandTzMap = new Map<number, string>();
@@ -899,12 +1177,9 @@ export class D1PlatformRepository implements PlatformRepository {
               ? member.collaboratorUserId
               : undefined;
           if (!collabUserId && member.email) {
-            const lookup = await this.db
-              .prepare('SELECT user_id FROM users WHERE email = ?')
-              .bind(String(member.email).trim().toLowerCase())
-              .first<{ user_id: number }>();
-            if (lookup?.user_id) {
-              collabUserId = Number(lookup.user_id);
+            const resolvedId = emailToUserId.get(String(member.email).trim().toLowerCase());
+            if (resolvedId) {
+              collabUserId = resolvedId;
               rosterIdPatches.set(member.id, collabUserId);
             }
           }
@@ -926,23 +1201,17 @@ export class D1PlatformRepository implements PlatformRepository {
           }
         }
 
-        // Reconcile existing brand_memberships rows for this owner against authoritative active roster
-        const existingOwnerGrants = await this.db
-          .prepare('SELECT user_id, blog_id FROM brand_memberships WHERE owner_user_id = ?')
-          .bind(userId)
-          .all<{ user_id: number; blog_id: number }>();
-        for (const g of existingOwnerGrants.results) {
-          const key = `${Number(g.user_id)}:${Number(g.blog_id)}`;
+        for (const g of grantsByOwner.get(userId) ?? []) {
+          const key = `${g.user_id}:${g.blog_id}`;
           if (!authoritativeGrants.has(key)) {
             stmts.push(
               this.db
                 .prepare('DELETE FROM brand_memberships WHERE owner_user_id = ? AND user_id = ? AND blog_id = ?')
-                .bind(userId, Number(g.user_id), Number(g.blog_id))
+                .bind(userId, g.user_id, g.blog_id)
             );
           }
         }
 
-        // Persist resolved collaboratorUserId back into legacy roster entries using optimistic concurrency guard
         if (rosterIdPatches.size > 0) {
           await this.runInternalAtomicUserMutation(userId, (fresh) => {
             let mutated = false;
@@ -958,14 +1227,15 @@ export class D1PlatformRepository implements PlatformRepository {
         }
       }
 
-      for (let i = 0; i < stmts.length; i += 60) {
-        await this.db.batch(stmts.slice(i, i + 60));
+      // Keep batch count small so D1 Free query allowance is respected
+      for (let i = 0; i < stmts.length; i += 100) {
+        await this.db.batch(stmts.slice(i, i + 100));
       }
 
-      cp.lastUserId = pageMaxUserId;
+      cp.indexLastUserId = pageMaxUserId;
       pagesRun += 1;
       if (usersRes.results.length < batchSize) {
-        reachedEnd = true;
+        cp.indexCompleted = true;
         await this.saveBackfillCheckpoint(cp);
         break;
       }
@@ -1016,14 +1286,14 @@ export class D1PlatformRepository implements PlatformRepository {
           // Ignore malformed meta JSON
         }
       }
-      for (let i = 0; i < invStmts.length; i += 60) {
-        await this.db.batch(invStmts.slice(i, i + 60));
+      for (let i = 0; i < invStmts.length; i += 100) {
+        await this.db.batch(invStmts.slice(i, i + 100));
       }
-      if (clearLegacyArray && parsedMeta) {
+      if (clearLegacyArray && parsedMeta && metaRow?.value_json) {
         parsedMeta.invoices = [];
         await this.db
-          .prepare("INSERT OR REPLACE INTO platform_meta (key, value_json) VALUES ('global', ?)")
-          .bind(JSON.stringify(parsedMeta))
+          .prepare("UPDATE platform_meta SET value_json = ? WHERE key = 'global' AND value_json = ?")
+          .bind(JSON.stringify(parsedMeta), metaRow.value_json)
           .run();
       }
       cp.invoicesMigrated = true;
@@ -1036,7 +1306,7 @@ export class D1PlatformRepository implements PlatformRepository {
       memberships,
       invoices,
       planExpiries,
-      completed: reachedEnd && cp.invoicesMigrated
+      completed: cp.indexCompleted && cp.invoicesMigrated
     };
   }
 
@@ -1074,6 +1344,10 @@ export class D1PlatformRepository implements PlatformRepository {
       .prepare('SELECT dedup_key, kind, token FROM pending_token_invalidations ORDER BY created_at ASC LIMIT ?')
       .bind(limit)
       .all<{ dedup_key: string; kind: string; token: string }>();
+
+    if (rows.results.length === 0) {
+      return { invalidated: 0, remaining: 0 };
+    }
 
     for (const row of rows.results) {
       if (row.kind === 'verification') {
@@ -1130,11 +1404,14 @@ export class D1PlatformRepository implements PlatformRepository {
     batchSize?: number;
     eventBatchSize?: number;
     maxPages?: number;
+    resetCursor?: boolean;
   }): Promise<{
     scrubbedWebEvents: number;
     scrubbedWorkspaces: number;
     invalidatedTokens: number;
     pendingInvalidationsRemaining: number;
+    eventsCompleted: boolean;
+    workspacesCompleted: boolean;
   }> {
     let scrubbedWebEvents = 0;
     let scrubbedWorkspaces = 0;
@@ -1143,15 +1420,27 @@ export class D1PlatformRepository implements PlatformRepository {
     // 0. Always finish any pending token invalidations left over from an earlier interrupted run
     const preDrain = await this.drainPendingTokenInvalidations();
     invalidatedTokens += preDrain.invalidated;
+    let pendingRemaining = preDrain.remaining;
 
     const eventBatchSize = Math.max(10, Math.min(200, options?.eventBatchSize ?? 100));
     const userBatchSize = Math.max(5, Math.min(50, options?.batchSize ?? 20));
     const maxPages = options?.maxPages ?? Number.POSITIVE_INFINITY;
+    const cp = await this.loadBackfillCheckpoint();
+    if (options?.resetCursor) {
+      cp.scrubLastEventId = '';
+      cp.scrubEventsCompleted = false;
+      cp.scrubLastUserId = 0;
+      cp.scrubWorkspacesCompleted = false;
+      cp.completed = false;
+      cp.completedAt = undefined;
+    }
 
-    // 1. Page through suspicious web_events: DURABLY record exposed tokens BEFORE redacting URLs
-    let lastEventId = '';
+    let checkpointDirty = Boolean(options?.resetCursor);
+    let enqueuedAnyTokens = false;
+
+    // 1. Page through suspicious web_events using durable cursor; record exposed tokens BEFORE redacting URLs
     let eventPages = 0;
-    while (eventPages < maxPages) {
+    while (!cp.scrubEventsCompleted && eventPages < maxPages) {
       const eventsRes = await this.db
         .prepare(
           `SELECT id, path, referrer FROM web_events
@@ -1170,15 +1459,19 @@ export class D1PlatformRepository implements PlatformRepository {
            ORDER BY id ASC
            LIMIT ?`
         )
-        .bind(lastEventId, eventBatchSize)
+        .bind(cp.scrubLastEventId, eventBatchSize)
         .all<{ id: string; path: string; referrer: string | null }>();
 
-      if (eventsRes.results.length === 0) break;
+      if (eventsRes.results.length === 0) {
+        cp.scrubEventsCompleted = true;
+        checkpointDirty = true;
+        break;
+      }
 
       const pageTokens: Array<{ kind: 'verification' | 'reset' | 'invite'; token: string }> = [];
       const eventUpdates: ReturnType<D1DatabaseLike['prepare']>[] = [];
       for (const row of eventsRes.results) {
-        lastEventId = row.id;
+        cp.scrubLastEventId = row.id;
         pageTokens.push(...extractExposedAuthTokensFromUrl(row.path));
         pageTokens.push(...extractExposedAuthTokensFromUrl(row.referrer));
         const cleanPath = sanitizeTelemetryPath(row.path);
@@ -1195,23 +1488,28 @@ export class D1PlatformRepository implements PlatformRepository {
 
       // Persist & invalidate exposed tokens FIRST before redacting the source URL rows
       if (pageTokens.length > 0) {
+        enqueuedAnyTokens = true;
         await this.enqueuePendingTokenInvalidations(pageTokens);
         const drained = await this.drainPendingTokenInvalidations();
         invalidatedTokens += drained.invalidated;
+        pendingRemaining = drained.remaining;
       }
 
-      for (let i = 0; i < eventUpdates.length; i += 60) {
-        await this.db.batch(eventUpdates.slice(i, i + 60));
+      for (let i = 0; i < eventUpdates.length; i += 100) {
+        await this.db.batch(eventUpdates.slice(i, i + 100));
       }
 
       eventPages += 1;
-      if (eventsRes.results.length < eventBatchSize) break;
+      checkpointDirty = true;
+      if (eventsRes.results.length < eventBatchSize) {
+        cp.scrubEventsCompleted = true;
+        break;
+      }
     }
 
-    // 2. Page through users and apply workspace redactions through optimistic revision guard (runAtomicUserMutation)
-    let lastUserId = 0;
+    // 2. Page through users using durable cursor and apply workspace redactions through optimistic revision guard
     let userPages = 0;
-    while (userPages < maxPages) {
+    while (!cp.scrubWorkspacesCompleted && userPages < maxPages) {
       const usersRes = await this.db
         .prepare(
           `SELECT user_id, workspace_json
@@ -1220,14 +1518,18 @@ export class D1PlatformRepository implements PlatformRepository {
            ORDER BY user_id ASC
            LIMIT ?`
         )
-        .bind(lastUserId, userBatchSize)
+        .bind(cp.scrubLastUserId, userBatchSize)
         .all<{ user_id: number; workspace_json: string }>();
 
-      if (usersRes.results.length === 0) break;
+      if (usersRes.results.length === 0) {
+        cp.scrubWorkspacesCompleted = true;
+        checkpointDirty = true;
+        break;
+      }
 
       for (const row of usersRes.results) {
         const uid = Number(row.user_id);
-        lastUserId = uid;
+        cp.scrubLastUserId = uid;
         let ws: UserAccountRow['workspace'];
         try {
           ws = JSON.parse(String(row.workspace_json)) as UserAccountRow['workspace'];
@@ -1250,9 +1552,11 @@ export class D1PlatformRepository implements PlatformRepository {
         }
 
         if (userTokens.length > 0) {
+          enqueuedAnyTokens = true;
           await this.enqueuePendingTokenInvalidations(userTokens);
           const drained = await this.drainPendingTokenInvalidations();
           invalidatedTokens += drained.invalidated;
+          pendingRemaining = drained.remaining;
         }
 
         if (needsRedaction) {
@@ -1276,18 +1580,104 @@ export class D1PlatformRepository implements PlatformRepository {
       }
 
       userPages += 1;
-      if (usersRes.results.length < userBatchSize) break;
+      checkpointDirty = true;
+      if (usersRes.results.length < userBatchSize) {
+        cp.scrubWorkspacesCompleted = true;
+        break;
+      }
     }
 
-    const finalDrain = await this.drainPendingTokenInvalidations();
-    invalidatedTokens += finalDrain.invalidated;
+    if (enqueuedAnyTokens || pendingRemaining > 0) {
+      const finalDrain = await this.drainPendingTokenInvalidations();
+      invalidatedTokens += finalDrain.invalidated;
+      pendingRemaining = finalDrain.remaining;
+    }
+
+    if (checkpointDirty) {
+      await this.saveBackfillCheckpoint(cp);
+    }
 
     return {
       scrubbedWebEvents,
       scrubbedWorkspaces,
       invalidatedTokens,
-      pendingInvalidationsRemaining: finalDrain.remaining
+      pendingInvalidationsRemaining: pendingRemaining,
+      eventsCompleted: cp.scrubEventsCompleted,
+      workspacesCompleted: cp.scrubWorkspacesCompleted
     };
+  }
+
+  private async runMaintenanceStepInternal(options?: {
+    userBatchSize?: number;
+    eventBatchSize?: number;
+    maxPages?: number;
+  }): Promise<MaintenanceStepSummary> {
+    const cpBefore = await this.loadBackfillCheckpoint();
+    const userBatchSize = Math.max(1, Math.min(50, options?.userBatchSize ?? 20));
+    const eventBatchSize = Math.max(10, Math.min(200, options?.eventBatchSize ?? 100));
+    const maxPages = options?.maxPages ?? 1;
+
+    if (cpBefore.completed) {
+      const drained = await this.drainPendingTokenInvalidations();
+      if (drained.remaining > 0) {
+        cpBefore.completed = false;
+        cpBefore.completedAt = undefined;
+        await this.saveBackfillCheckpoint(cpBefore);
+      }
+      return {
+        pending: drained.remaining > 0,
+        completed: drained.remaining === 0,
+        scheduledPostsIndexed: 0,
+        autolistsIndexed: 0,
+        scrubbedWebEvents: 0,
+        scrubbedWorkspaces: 0,
+        invalidatedTokens: drained.invalidated,
+        pendingInvalidationsRemaining: drained.remaining
+      };
+    }
+
+    let scheduledPostsIndexed = 0;
+    let autolistsIndexed = 0;
+    if (!cpBefore.indexCompleted || !cpBefore.invoicesMigrated) {
+      const idxRes = await this.runBackfillDerivedIndexesInternal({
+        batchSize: userBatchSize,
+        maxPages
+      });
+      scheduledPostsIndexed = idxRes.scheduledPosts;
+      autolistsIndexed = idxRes.autolists;
+    }
+
+    const scrubRes = await this.runScrubHistoricalTelemetryInternal({
+      batchSize: userBatchSize,
+      eventBatchSize,
+      maxPages
+    });
+
+    const cpAfter = await this.loadBackfillCheckpoint();
+    const completed = await this.finalizeCheckpointCompletion(
+      cpAfter,
+      scrubRes.pendingInvalidationsRemaining
+    );
+
+    return {
+      pending: !completed,
+      completed,
+      scheduledPostsIndexed,
+      autolistsIndexed,
+      scrubbedWebEvents: scrubRes.scrubbedWebEvents,
+      scrubbedWorkspaces: scrubRes.scrubbedWorkspaces,
+      invalidatedTokens: scrubRes.invalidatedTokens,
+      pendingInvalidationsRemaining: scrubRes.pendingInvalidationsRemaining
+    };
+  }
+
+  async runMaintenanceStep(options?: {
+    userBatchSize?: number;
+    eventBatchSize?: number;
+    maxPages?: number;
+  }): Promise<MaintenanceStepSummary> {
+    await this.ensureReady();
+    return this.runMaintenanceStepInternal(options);
   }
 
   async backfillDerivedIndexes(options?: { batchSize?: number }) {
@@ -1297,17 +1687,63 @@ export class D1PlatformRepository implements PlatformRepository {
       resetCursor: true
     });
     const cp = await this.loadBackfillCheckpoint();
-    cp.completed = result.completed;
-    if (result.completed) {
-      cp.completedAt = new Date().toISOString();
-    }
-    await this.saveBackfillCheckpoint(cp);
+    const remRow = await this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM pending_token_invalidations')
+      .first<{ cnt: number }>();
+    await this.finalizeCheckpointCompletion(cp, Number(remRow?.cnt ?? 0));
     return result;
   }
 
   async scrubHistoricalTelemetry(options?: { batchSize?: number }) {
     await this.ensureReady();
-    return this.runScrubHistoricalTelemetryInternal({ batchSize: options?.batchSize });
+    const res = await this.runScrubHistoricalTelemetryInternal({
+      batchSize: options?.batchSize,
+      resetCursor: true
+    });
+    const cp = await this.loadBackfillCheckpoint();
+    await this.finalizeCheckpointCompletion(cp, res.pendingInvalidationsRemaining);
+    return res;
+  }
+
+  async listAllDeletedBrands(): Promise<DeletedBrandAdminEntry[]> {
+    await this.ensureReady();
+    const deleted: DeletedBrandAdminEntry[] = [];
+    let lastUserId = 0;
+    const pageSize = 50;
+    while (true) {
+      const res = await this.db
+        .prepare(
+          `SELECT user_id, email, name, workspace_json
+           FROM users
+           WHERE user_id > ?
+           ORDER BY user_id ASC
+           LIMIT ?`
+        )
+        .bind(lastUserId, pageSize)
+        .all<{ user_id: number; email: string; name: string; workspace_json: string }>();
+      if (res.results.length === 0) break;
+      for (const row of res.results) {
+        lastUserId = Number(row.user_id);
+        let ws: UserAccountRow['workspace'];
+        try {
+          ws = JSON.parse(String(row.workspace_json)) as UserAccountRow['workspace'];
+        } catch {
+          continue;
+        }
+        for (const brand of ws.brands ?? []) {
+          if (brand.deleted) {
+            deleted.push({
+              ...brand,
+              ownerUserId: lastUserId,
+              ownerEmail: String(row.email),
+              ownerName: String(row.name)
+            });
+          }
+        }
+      }
+      if (res.results.length < pageSize) break;
+    }
+    return deleted;
   }
 
   async countUsers(): Promise<number> {
@@ -1482,13 +1918,25 @@ export class D1PlatformRepository implements PlatformRepository {
     }
 
     const emailLower = user.email.trim().toLowerCase();
-    // Offload unbounded growing collections (plannerPosts, inboxThreads) into bounded chunk rows
-    // so users.workspace_json stays safely below Cloudflare D1's 2,000,000-byte single-row limit.
+    // Offload unbounded growing collections (plannerPosts, deletedPosts, inboxThreads headers,
+    // and ordered per-thread message pages) into bounded child rows so users.workspace_json and
+    // every chunk row stay safely below Cloudflare D1's 2,000,000-byte single-row limit with zero data loss.
     const plannerChunks = packCollectionChunks(user.workspace.plannerPosts ?? []);
-    const inboxChunks = packCollectionChunks(user.workspace.inboxThreads ?? []);
+    const deletedPostChunks = packCollectionChunks(user.workspace.deletedPosts ?? []);
+    const threadHeaders = (user.workspace.inboxThreads ?? []).map((thread) => ({
+      ...thread,
+      messages: [] as InboxMessage[],
+      _messagesChunked: true
+    }));
+    const inboxChunks = packCollectionChunks(threadHeaders);
+    const threadMessagePages = (user.workspace.inboxThreads ?? []).map((thread) => ({
+      threadId: thread.id,
+      pages: packMessagePages(thread.messages ?? [])
+    }));
     const workspaceForUserRow = {
       ...user.workspace,
       plannerPosts: [],
+      deletedPosts: [],
       inboxThreads: [],
       _chunkedCollections: true
     };
@@ -1672,8 +2120,12 @@ export class D1PlatformRepository implements PlatformRepository {
       }
     }
 
-    // Sync chunked plannerPosts and inboxThreads child rows atomically under the same write_token guard
-    const writeCollectionChunks = (collection: 'plannerPosts' | 'inboxThreads', chunks: string[]) => {
+    // Sync chunked plannerPosts, deletedPosts, inboxThreads headers, and ordered thread message pages
+    // atomically under the same write_token guard.
+    const writeCollectionChunks = (
+      collection: 'plannerPosts' | 'deletedPosts' | 'inboxThreads',
+      chunks: string[]
+    ) => {
       stmts.push(
         this.db
           .prepare(
@@ -1698,7 +2150,44 @@ export class D1PlatformRepository implements PlatformRepository {
       }
     };
     writeCollectionChunks('plannerPosts', plannerChunks);
+    writeCollectionChunks('deletedPosts', deletedPostChunks);
     writeCollectionChunks('inboxThreads', inboxChunks);
+
+    stmts.push(
+      this.db
+        .prepare(
+          `DELETE FROM user_thread_message_chunks
+           WHERE user_id = ?
+             AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+        )
+        .bind(user.userId, user.userId, writeToken)
+    );
+    for (const entry of threadMessagePages) {
+      for (let idx = 0; idx < entry.pages.length; idx += 1) {
+        const page = entry.pages[idx];
+        stmts.push(
+          this.db
+            .prepare(
+              `INSERT OR REPLACE INTO user_thread_message_chunks (
+                 user_id, thread_id, chunk_index, first_message_id, last_message_id, payload_json, updated_at
+               )
+               SELECT ?, ?, ?, ?, ?, ?, ?
+               WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+            )
+            .bind(
+              user.userId,
+              entry.threadId,
+              idx,
+              page.firstMessageId,
+              page.lastMessageId,
+              page.payloadJson,
+              now,
+              user.userId,
+              writeToken
+            )
+        );
+      }
+    }
 
     const activeBrandIds = new Set<number>();
     const brandTzMap = new Map<number, string>();
@@ -2795,39 +3284,8 @@ export class D1PlatformRepository implements PlatformRepository {
     return rows.length;
   }
 
-  async listDueFlowDeliveries(
-    nowIso: string,
-    options?: { deliveryKeys?: string[]; onlyUserId?: number; limit?: number; staleSeconds?: number }
-  ): Promise<PendingFlowDeliveryRow[]> {
-    await this.ensureReady();
-    const staleSeconds = options?.staleSeconds ?? 90;
-    const staleIso = new Date(Date.parse(nowIso) - staleSeconds * 1000).toISOString();
-    const limit = Math.max(1, Math.min(100, options?.limit ?? 30));
-
-    let sql = `SELECT * FROM pending_flow_deliveries
-               WHERE (
-                 (status IN ('PENDING', 'FAILED') AND next_retry_at <= ?)
-                 OR (status = 'SENDING' AND claimed_at <= ?)
-               )`;
-    const binds: unknown[] = [nowIso, staleIso];
-
-    if (typeof options?.onlyUserId === 'number') {
-      sql += ' AND user_id = ?';
-      binds.push(options.onlyUserId);
-    }
-    if (options?.deliveryKeys && options.deliveryKeys.length > 0) {
-      const ph = options.deliveryKeys.map(() => '?').join(', ');
-      sql += ` AND delivery_key IN (${ph})`;
-      binds.push(...options.deliveryKeys);
-    }
-    sql += ' ORDER BY next_retry_at ASC, created_at ASC LIMIT ?';
-    binds.push(limit);
-
-    const res = await this.db
-      .prepare(sql)
-      .bind(...binds)
-      .all<Record<string, unknown>>();
-    return res.results.map((r) => ({
+  private mapFlowDeliveryRow(r: Record<string, unknown>): PendingFlowDeliveryRow {
+    return {
       deliveryKey: String(r.delivery_key),
       userId: Number(r.user_id),
       blogId: Number(r.blog_id),
@@ -2846,14 +3304,44 @@ export class D1PlatformRepository implements PlatformRepository {
       claimedAt: r.claimed_at ? String(r.claimed_at) : null,
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at)
-    }));
+    };
   }
 
-  async claimFlowDelivery(deliveryKey: string, staleSeconds = 90): Promise<boolean> {
+  async listDueFlowDeliveries(
+    nowIso: string,
+    options?: { deliveryKeys?: string[]; onlyUserId?: number; limit?: number; staleSeconds?: number }
+  ): Promise<PendingFlowDeliveryRow[]> {
     await this.ensureReady();
-    const nowMs = Date.now();
-    const nowIso = new Date(nowMs).toISOString();
-    const staleIso = new Date(nowMs - staleSeconds * 1000).toISOString();
+    const limit = Math.max(1, Math.min(100, options?.limit ?? 30));
+
+    // Only select definitively retryable PENDING/FAILED rows; expired SENDING rows are
+    // reconciled via reconcileStaleFlowDeliveries so an in-flight send is never blindly duplicated.
+    let sql = `SELECT * FROM pending_flow_deliveries
+               WHERE status IN ('PENDING', 'FAILED') AND next_retry_at <= ?`;
+    const binds: unknown[] = [nowIso];
+
+    if (typeof options?.onlyUserId === 'number') {
+      sql += ' AND user_id = ?';
+      binds.push(options.onlyUserId);
+    }
+    if (options?.deliveryKeys && options.deliveryKeys.length > 0) {
+      const ph = options.deliveryKeys.map(() => '?').join(', ');
+      sql += ` AND delivery_key IN (${ph})`;
+      binds.push(...options.deliveryKeys);
+    }
+    sql += ' ORDER BY next_retry_at ASC, created_at ASC LIMIT ?';
+    binds.push(limit);
+
+    const res = await this.db
+      .prepare(sql)
+      .bind(...binds)
+      .all<Record<string, unknown>>();
+    return res.results.map((r) => this.mapFlowDeliveryRow(r));
+  }
+
+  async claimFlowDelivery(deliveryKey: string, _staleSeconds = 90): Promise<boolean> {
+    await this.ensureReady();
+    const nowIso = new Date().toISOString();
     const claimMarker = `${nowIso}:${randomToken('fd', 4)}`;
     const results = await this.db.batch([
       this.db
@@ -2861,9 +3349,9 @@ export class D1PlatformRepository implements PlatformRepository {
           `UPDATE pending_flow_deliveries
            SET status = 'SENDING', claimed_at = ?, updated_at = ?
            WHERE delivery_key = ?
-             AND (status IN ('PENDING', 'FAILED') OR (status = 'SENDING' AND claimed_at <= ?))`
+             AND status IN ('PENDING', 'FAILED')`
         )
-        .bind(claimMarker, nowIso, deliveryKey, staleIso),
+        .bind(claimMarker, nowIso, deliveryKey),
       this.db
         .prepare('SELECT status, claimed_at FROM pending_flow_deliveries WHERE delivery_key = ?')
         .bind(deliveryKey)
@@ -2886,6 +3374,220 @@ export class D1PlatformRepository implements PlatformRepository {
       .run();
   }
 
+  async recordFlowDeliverySent(params: {
+    deliveryKey: string;
+    providerMessageId?: string;
+    deliveryDetail: string;
+    sentAt: string;
+  }): Promise<void> {
+    await this.ensureReady();
+    await this.db.batch([
+      this.db
+        .prepare(
+          `INSERT INTO flow_delivery_receipts (
+             delivery_key, provider_message_id, delivery_detail, inbox_recorded, sent_at
+           ) VALUES (?, ?, ?, 0, ?)
+           ON CONFLICT(delivery_key) DO UPDATE SET
+             provider_message_id = COALESCE(excluded.provider_message_id, flow_delivery_receipts.provider_message_id),
+             delivery_detail = excluded.delivery_detail,
+             sent_at = excluded.sent_at`
+        )
+        .bind(
+          params.deliveryKey,
+          params.providerMessageId ?? null,
+          params.deliveryDetail.slice(0, 500),
+          params.sentAt
+        ),
+      this.db
+        .prepare(
+          `UPDATE pending_flow_deliveries
+           SET status = 'SENT', claimed_at = NULL, last_error = NULL, updated_at = ?
+           WHERE delivery_key = ?`
+        )
+        .bind(params.sentAt, params.deliveryKey)
+    ]);
+  }
+
+  async markFlowDeliveryInboxRecorded(deliveryKey: string): Promise<void> {
+    await this.ensureReady();
+    await this.db
+      .prepare('UPDATE flow_delivery_receipts SET inbox_recorded = 1 WHERE delivery_key = ?')
+      .bind(deliveryKey)
+      .run();
+  }
+
+  async listUnrecordedFlowReceipts(options?: {
+    onlyUserId?: number;
+    limit?: number;
+  }): Promise<Array<{ delivery: PendingFlowDeliveryRow; receipt: FlowDeliveryReceiptRow }>> {
+    await this.ensureReady();
+    const limit = Math.max(1, Math.min(100, options?.limit ?? 30));
+    let sql = `SELECT d.*, r.provider_message_id AS r_provider_message_id,
+                      r.delivery_detail AS r_delivery_detail,
+                      r.inbox_recorded AS r_inbox_recorded,
+                      r.sent_at AS r_sent_at
+               FROM flow_delivery_receipts r
+               JOIN pending_flow_deliveries d ON d.delivery_key = r.delivery_key
+               WHERE r.inbox_recorded = 0`;
+    const binds: unknown[] = [];
+    if (typeof options?.onlyUserId === 'number') {
+      sql += ' AND d.user_id = ?';
+      binds.push(options.onlyUserId);
+    }
+    sql += ' ORDER BY r.sent_at ASC LIMIT ?';
+    binds.push(limit);
+
+    const res = await this.db
+      .prepare(sql)
+      .bind(...binds)
+      .all<Record<string, unknown>>();
+    return res.results.map((r) => ({
+      delivery: this.mapFlowDeliveryRow(r),
+      receipt: {
+        deliveryKey: String(r.delivery_key),
+        providerMessageId: r.r_provider_message_id ? String(r.r_provider_message_id) : null,
+        deliveryDetail: String(r.r_delivery_detail ?? ''),
+        inboxRecorded: Boolean(r.r_inbox_recorded),
+        sentAt: String(r.r_sent_at)
+      }
+    }));
+  }
+
+  async reconcileStaleFlowDeliveries(
+    staleIso: string,
+    options?: { onlyUserId?: number; limit?: number }
+  ): Promise<{ markedAmbiguous: PendingFlowDeliveryRow[]; recoveredSent: number }> {
+    await this.ensureReady();
+    const limit = Math.max(1, Math.min(100, options?.limit ?? 30));
+    let sql = `SELECT d.*, r.delivery_key AS receipt_key
+               FROM pending_flow_deliveries d
+               LEFT JOIN flow_delivery_receipts r ON r.delivery_key = d.delivery_key
+               WHERE d.status = 'SENDING' AND d.claimed_at IS NOT NULL AND d.claimed_at <= ?`;
+    const binds: unknown[] = [staleIso];
+    if (typeof options?.onlyUserId === 'number') {
+      sql += ' AND d.user_id = ?';
+      binds.push(options.onlyUserId);
+    }
+    sql += ' ORDER BY d.claimed_at ASC LIMIT ?';
+    binds.push(limit);
+
+    const res = await this.db
+      .prepare(sql)
+      .bind(...binds)
+      .all<Record<string, unknown>>();
+    if (res.results.length === 0) {
+      return { markedAmbiguous: [], recoveredSent: 0 };
+    }
+
+    const nowIso = new Date().toISOString();
+    const ambiguousReason =
+      'Previous outbound send expired in-flight before confirmation; held in AMBIGUOUS state for reconciliation instead of resending.';
+    const stmts: ReturnType<D1DatabaseLike['prepare']>[] = [];
+    const markedAmbiguous: PendingFlowDeliveryRow[] = [];
+    let recoveredSent = 0;
+
+    for (const row of res.results) {
+      const mapped = this.mapFlowDeliveryRow(row);
+      if (row.receipt_key) {
+        stmts.push(
+          this.db
+            .prepare(
+              `UPDATE pending_flow_deliveries
+               SET status = 'SENT', claimed_at = NULL, last_error = NULL, updated_at = ?
+               WHERE delivery_key = ? AND status = 'SENDING'`
+            )
+            .bind(nowIso, mapped.deliveryKey)
+        );
+        recoveredSent += 1;
+      } else {
+        stmts.push(
+          this.db
+            .prepare(
+              `UPDATE pending_flow_deliveries
+               SET status = 'AMBIGUOUS', claimed_at = NULL, last_error = ?, updated_at = ?
+               WHERE delivery_key = ? AND status = 'SENDING'`
+            )
+            .bind(ambiguousReason, nowIso, mapped.deliveryKey)
+        );
+        markedAmbiguous.push({
+          ...mapped,
+          status: 'AMBIGUOUS',
+          claimedAt: null,
+          lastError: ambiguousReason,
+          updatedAt: nowIso
+        });
+      }
+    }
+
+    for (let i = 0; i < stmts.length; i += 100) {
+      await this.db.batch(stmts.slice(i, i + 100));
+    }
+    return { markedAmbiguous, recoveredSent };
+  }
+
+  async markFlowDeliveryAmbiguous(deliveryKey: string, reason: string): Promise<void> {
+    await this.ensureReady();
+    const nowIso = new Date().toISOString();
+    await this.db
+      .prepare(
+        `UPDATE pending_flow_deliveries
+         SET status = 'AMBIGUOUS', claimed_at = NULL, last_error = ?, updated_at = ?
+         WHERE delivery_key = ? AND status != 'SENT'`
+      )
+      .bind(reason.slice(0, 500), nowIso, deliveryKey)
+      .run();
+  }
+
+  async cancelFlowDelivery(deliveryKey: string, reason: string): Promise<void> {
+    await this.ensureReady();
+    const nowIso = new Date().toISOString();
+    await this.db
+      .prepare(
+        `UPDATE pending_flow_deliveries
+         SET status = 'CANCELLED', claimed_at = NULL, last_error = ?, updated_at = ?
+         WHERE delivery_key = ? AND status NOT IN ('SENT', 'CANCELLED')`
+      )
+      .bind(reason.slice(0, 500), nowIso, deliveryKey)
+      .run();
+  }
+
+  async cancelPendingFlowDeliveries(filter: {
+    userId: number;
+    blogId?: number;
+    flowId?: string;
+    reason: string;
+  }): Promise<number> {
+    await this.ensureReady();
+    const nowIso = new Date().toISOString();
+    let countSql = `SELECT COUNT(*) AS cnt FROM pending_flow_deliveries
+                    WHERE user_id = ? AND status IN ('PENDING', 'FAILED')`;
+    let updateSql = `UPDATE pending_flow_deliveries
+                     SET status = 'CANCELLED', claimed_at = NULL, last_error = ?, updated_at = ?
+                     WHERE user_id = ? AND status IN ('PENDING', 'FAILED')`;
+    const countBinds: unknown[] = [filter.userId];
+    const updateBinds: unknown[] = [filter.reason.slice(0, 500), nowIso, filter.userId];
+
+    if (typeof filter.blogId === 'number') {
+      countSql += ' AND blog_id = ?';
+      updateSql += ' AND blog_id = ?';
+      countBinds.push(filter.blogId);
+      updateBinds.push(filter.blogId);
+    }
+    if (filter.flowId) {
+      countSql += ' AND flow_id = ?';
+      updateSql += ' AND flow_id = ?';
+      countBinds.push(filter.flowId);
+      updateBinds.push(filter.flowId);
+    }
+
+    const res = await this.db.batch([
+      this.db.prepare(countSql).bind(...countBinds),
+      this.db.prepare(updateSql).bind(...updateBinds)
+    ]);
+    const cntRow = (res[0] as { results?: Array<{ cnt?: number }> } | undefined)?.results?.[0];
+    return Number(cntRow?.cnt ?? 0);
+  }
+
   async failFlowDelivery(
     deliveryKey: string,
     error: string,
@@ -2898,7 +3600,7 @@ export class D1PlatformRepository implements PlatformRepository {
       .prepare(
         `UPDATE pending_flow_deliveries
          SET status = ?, attempts = attempts + 1, last_error = ?, next_retry_at = ?, claimed_at = NULL, updated_at = ?
-         WHERE delivery_key = ? AND status != 'SENT'`
+         WHERE delivery_key = ? AND status NOT IN ('SENT', 'CANCELLED', 'AMBIGUOUS')`
       )
       .bind(exhausted ? 'EXHAUSTED' : 'FAILED', error.slice(0, 500), nextRetryAt, nowIso, deliveryKey)
       .run();

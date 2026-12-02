@@ -2,6 +2,8 @@ import { fetchWithTimeout, sanitizePublicHttpsUrl } from '../security/authGuard.
 import { randomToken } from '../security/crypto.js';
 import {
   ensureFreshOAuthCredential,
+  getCurrencyMinorUnitDivisor,
+  metaGraphUrl,
   resolveInstagramGraphContext,
   resolveProviderCredentials,
   upsertDailyPoint,
@@ -38,7 +40,7 @@ export async function syncSingleChannel(params: {
 
   try {
     if (network === 'instagram' && (cred.accessToken.startsWith('igdirect:') || cred.accountId)) {
-      const { rawToken, graphBase, targetNode } = resolveInstagramGraphContext(cred);
+      const { rawToken, graphBase, targetNode } = resolveInstagramGraphContext(cred, params.env);
 
       const profRes = await fetchWithTimeout(
         `${graphBase}/${targetNode}?fields=followers_count,username&access_token=${encodeURIComponent(rawToken)}`
@@ -131,14 +133,20 @@ export async function syncSingleChannel(params: {
 
     if (network === 'facebook' && cred.accountId) {
       const profRes = await fetchWithTimeout(
-        `https://graph.facebook.com/v20.0/${encodeURIComponent(cred.accountId)}?fields=fan_count,name&access_token=${encodeURIComponent(cred.accessToken)}`
+        metaGraphUrl(
+          `${encodeURIComponent(cred.accountId)}?fields=fan_count,name&access_token=${encodeURIComponent(cred.accessToken)}`,
+          params.env
+        )
       );
       if (!profRes.ok) return null;
       const pj = (await profRes.json()) as { fan_count?: number; name?: string };
       const followers = Number(pj.fan_count || 0);
 
       const insRes = await fetchWithTimeout(
-        `https://graph.facebook.com/v20.0/${encodeURIComponent(cred.accountId)}/insights?metric=page_impressions,page_impressions_unique,page_post_engagements&period=day&access_token=${encodeURIComponent(cred.accessToken)}`
+        metaGraphUrl(
+          `${encodeURIComponent(cred.accountId)}/insights?metric=page_media_view,page_impressions_unique,page_post_engagements&period=day&access_token=${encodeURIComponent(cred.accessToken)}`,
+          params.env
+        )
       );
       if (insRes.ok) {
         const ij = (await insRes.json()) as {
@@ -149,7 +157,9 @@ export async function syncSingleChannel(params: {
           for (const v of metric.values ?? []) {
             const d = (v.end_time || today).slice(0, 10);
             const cur = daily.get(d) ?? { impressions: 0, reach: 0, interactions: 0 };
-            if (metric.name === 'page_impressions') cur.impressions = Number(v.value || 0);
+            if (metric.name === 'page_impressions' || metric.name === 'page_media_view') {
+              cur.impressions = Number(v.value || 0);
+            }
             if (metric.name === 'page_impressions_unique') cur.reach = Number(v.value || 0);
             if (metric.name === 'page_post_engagements') cur.interactions = Number(v.value || 0);
             daily.set(d, cur);
@@ -163,7 +173,10 @@ export async function syncSingleChannel(params: {
       }
 
       const postsRes = await fetchWithTimeout(
-        `https://graph.facebook.com/v20.0/${encodeURIComponent(cred.accountId)}/posts?fields=id,message,created_time,shares&limit=10&access_token=${encodeURIComponent(cred.accessToken)}`
+        metaGraphUrl(
+          `${encodeURIComponent(cred.accountId)}/posts?fields=id,message,created_time,shares&limit=10&access_token=${encodeURIComponent(cred.accessToken)}`,
+          params.env
+        )
       );
       if (postsRes.ok) {
         const poJson = (await postsRes.json()) as {
@@ -187,15 +200,42 @@ export async function syncSingleChannel(params: {
     }
 
     if (network === 'metaAds' && cred.accountId) {
+      let accountCurrency = '';
+      const accMetaRes = await fetchWithTimeout(
+        metaGraphUrl(
+          `${encodeURIComponent(cred.accountId)}?fields=id,name,currency&access_token=${encodeURIComponent(cred.accessToken)}`,
+          params.env
+        )
+      ).catch(() => null);
+      if (accMetaRes?.ok) {
+        const accMeta = (await accMetaRes.json().catch(() => ({}))) as { currency?: string };
+        if (typeof accMeta.currency === 'string' && accMeta.currency.trim()) {
+          accountCurrency = accMeta.currency.trim().toUpperCase();
+        }
+      }
+
       const insRes = await fetchWithTimeout(
-        `https://graph.facebook.com/v20.0/${encodeURIComponent(cred.accountId)}/insights?fields=impressions,reach,clicks,spend&time_increment=1&date_preset=last_30d&access_token=${encodeURIComponent(cred.accessToken)}`
+        metaGraphUrl(
+          `${encodeURIComponent(cred.accountId)}/insights?fields=impressions,reach,clicks,spend,account_currency&time_increment=1&date_preset=last_30d&access_token=${encodeURIComponent(cred.accessToken)}`,
+          params.env
+        )
       );
       if (!insRes.ok) return null;
       const ij = (await insRes.json()) as {
-        data?: Array<{ date_start: string; impressions?: string; reach?: string; clicks?: string; spend?: string }>;
+        data?: Array<{
+          date_start: string;
+          impressions?: string;
+          reach?: string;
+          clicks?: string;
+          spend?: string;
+          account_currency?: string;
+        }>;
       };
       let totalImpr = 0;
       for (const row of ij.data ?? []) {
+        if (!accountCurrency && row.account_currency) {
+          accountCurrency = row.account_currency.trim().toUpperCase();
+        }
         const impr = Number(row.impressions || 0);
         const reach = Number(row.reach || 0);
         const clicks = Number(row.clicks || 0);
@@ -209,7 +249,10 @@ export async function syncSingleChannel(params: {
       }
 
       const campRes = await fetchWithTimeout(
-        `https://graph.facebook.com/v20.0/${encodeURIComponent(cred.accountId)}/campaigns?fields=id,name,status,objective,daily_budget,insights.date_preset(last_30d){impressions,clicks,spend}&limit=20&access_token=${encodeURIComponent(cred.accessToken)}`
+        metaGraphUrl(
+          `${encodeURIComponent(cred.accountId)}/campaigns?fields=id,name,status,objective,daily_budget,insights.date_preset(last_30d){impressions,clicks,spend,account_currency}&limit=20&access_token=${encodeURIComponent(cred.accessToken)}`,
+          params.env
+        )
       );
       if (campRes.ok) {
         const cj = (await campRes.json()) as {
@@ -219,26 +262,57 @@ export async function syncSingleChannel(params: {
             status?: string;
             objective?: string;
             daily_budget?: string;
-            insights?: { data?: Array<{ impressions?: string; clicks?: string; spend?: string }> };
+            insights?: {
+              data?: Array<{
+                impressions?: string;
+                clicks?: string;
+                spend?: string;
+                account_currency?: string;
+              }>;
+            };
           }>;
         };
         for (const c of cj.data ?? []) {
           const stats = c.insights?.data?.[0];
+          const currency = (
+            stats?.account_currency ||
+            accountCurrency ||
+            brand.currency ||
+            'USD'
+          )
+            .trim()
+            .toUpperCase();
+          const currencyOffset = getCurrencyMinorUnitDivisor(currency);
           const spend = Number(stats?.spend || 0);
           const clicks = Number(stats?.clicks || 0);
           const impressions = Number(stats?.impressions || 0);
-          const idx = workspace.adCampaigns.findIndex((a) => a.id === `meta-${c.id}`);
+          const rawBudget = Number(c.daily_budget || 0);
+          const dailyBudget =
+            currencyOffset === 1
+              ? Math.round(rawBudget)
+              : Number((rawBudget / currencyOffset).toFixed(2));
+          // Scope campaign identity strictly to (blogId, platform, externalId) so two brands sharing
+          // one Meta Ad Account never overwrite or steal each other's imported campaign rows.
+          const scopedId = `meta-${brand.blogId}-${c.id}`;
+          const idx = workspace.adCampaigns.findIndex(
+            (a) =>
+              a.blogId === brand.blogId &&
+              a.platform === 'metaAds' &&
+              (a.externalId === c.id || a.id === scopedId || a.id === `meta-${c.id}`)
+          );
           const record = {
-            id: `meta-${c.id}`,
+            id: idx >= 0 ? workspace.adCampaigns[idx].id : scopedId,
             externalId: c.id,
             source: 'imported' as const,
             providerManageUrl: 'https://adsmanager.facebook.com/adsmanager/manage/campaigns',
+            currency,
+            currencyOffset,
             blogId: brand.blogId,
             platform: 'metaAds' as const,
             name: c.name,
             objective: c.objective || 'AWARENESS',
             status: (c.status === 'ACTIVE' ? 'ACTIVE' : 'PAUSED') as 'ACTIVE' | 'PAUSED',
-            dailyBudget: Math.round(Number(c.daily_budget || 0) / 100),
+            dailyBudget,
             spend,
             impressions,
             clicks,
@@ -923,6 +997,8 @@ export async function updateRemoteAdCampaign(params: {
     externalId?: string;
     status: 'ACTIVE' | 'PAUSED';
     dailyBudget: number;
+    currency?: string;
+    currencyOffset?: number;
   };
   nextStatus?: 'ACTIVE' | 'PAUSED';
   nextDailyBudget?: number;
@@ -942,7 +1018,9 @@ export async function updateRemoteAdCampaign(params: {
     };
   }
 
-  const remoteId = params.campaign.externalId || params.campaign.id.replace(/^meta-/i, '');
+  const remoteId =
+    params.campaign.externalId ||
+    params.campaign.id.replace(/^meta-\d+-/i, '').replace(/^meta-/i, '');
   if (!remoteId) {
     return {
       ok: false,
@@ -982,21 +1060,21 @@ export async function updateRemoteAdCampaign(params: {
     typeof params.nextDailyBudget === 'number' && params.nextDailyBudget > 0
       ? params.nextDailyBudget
       : params.campaign.dailyBudget;
+  const offset = params.campaign.currencyOffset || getCurrencyMinorUnitDivisor(params.campaign.currency);
 
   if (params.nextStatus) payload.status = params.nextStatus;
   if (typeof params.nextDailyBudget === 'number' && params.nextDailyBudget > 0) {
-    payload.daily_budget = Math.round(params.nextDailyBudget * 100);
+    payload.daily_budget = Math.round(params.nextDailyBudget * offset);
   }
 
+  const campaignUrl = metaGraphUrl(encodeURIComponent(remoteId), params.env);
+
   try {
-    const res = await fetchWithTimeout(
-      `https://graph.facebook.com/v20.0/${encodeURIComponent(remoteId)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      }
-    );
+    const res = await fetchWithTimeout(campaignUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
     const body = (await res.json().catch(() => ({}))) as {
       success?: boolean;
       error?: { message?: string };
@@ -1012,11 +1090,52 @@ export async function updateRemoteAdCampaign(params: {
         providerManageUrl: manageUrl
       };
     }
+
+    if (body.success === true) {
+      return {
+        ok: true,
+        confirmedStatus: targetStatus,
+        confirmedDailyBudget: targetBudget,
+        providerDetail: `Confirmed by Meta Graph API for campaign ${remoteId}`
+      };
+    }
+
+    // Ambiguous 2xx response without explicit success: true -> reconcile live state directly from provider
+    const reconcileRes = await fetchWithTimeout(
+      `${campaignUrl}?fields=id,status,effective_status,daily_budget&access_token=${encodeURIComponent(cred.accessToken)}`
+    ).catch(() => null);
+    if (reconcileRes?.ok) {
+      const live = (await reconcileRes.json().catch(() => ({}))) as {
+        id?: string;
+        status?: string;
+        effective_status?: string;
+        daily_budget?: string | number;
+      };
+      const liveStatusRaw = (live.status || live.effective_status || '').toUpperCase();
+      if (liveStatusRaw === 'ACTIVE' || liveStatusRaw === 'PAUSED') {
+        const liveBudgetRaw = Number(live.daily_budget);
+        const reconciledBudget =
+          Number.isFinite(liveBudgetRaw) && liveBudgetRaw > 0
+            ? offset === 1
+              ? Math.round(liveBudgetRaw)
+              : Number((liveBudgetRaw / offset).toFixed(2))
+            : targetBudget;
+        return {
+          ok: true,
+          confirmedStatus: liveStatusRaw,
+          confirmedDailyBudget: reconciledBudget,
+          providerDetail: `Reconciled live Meta Ads state (${liveStatusRaw}) after ambiguous write response`
+        };
+      }
+    }
+
     return {
-      ok: true,
-      confirmedStatus: targetStatus,
-      confirmedDailyBudget: targetBudget,
-      providerDetail: `Confirmed by Meta Graph API for campaign ${remoteId}`
+      ok: false,
+      status: 502,
+      code: 'PROVIDER_AMBIGUOUS_RESPONSE',
+      error:
+        'Meta Ads returned an ambiguous response without explicit confirmation and live state reconciliation failed. Local status was NOT changed.',
+      providerManageUrl: manageUrl
     };
   } catch (err) {
     return {

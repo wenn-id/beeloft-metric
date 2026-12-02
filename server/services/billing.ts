@@ -285,11 +285,33 @@ export async function activatePaidPlan(
   orderId?: string
 ): Promise<void> {
   const spec = PLAN_QUOTAS[plan];
-  const paidAtIso = new Date().toISOString();
-  const validUntilIso = new Date(Date.now() + 31 * 86400000).toISOString();
+  const nowMs = Date.now();
+  const paidAtIso = new Date(nowMs).toISOString();
+  const periodMs = 31 * 86400000;
 
   const updated = await runAtomicUserMutation(repo, userId, (user) => {
+    const creditedIds = Array.isArray(user.workspace.user.creditedOrderIds)
+      ? user.workspace.user.creditedOrderIds
+      : [];
+    // Idempotency guard: if a webhook retries after saveUser succeeded before order completion,
+    // never double-credit the same orderId.
+    if (orderId && creditedIds.includes(orderId)) {
+      return { save: false, value: user.email };
+    }
+
     const isAdmin = user.role === 'ADMIN';
+    const existingValidMs = user.workspace.user.validUntil
+      ? Date.parse(user.workspace.user.validUntil)
+      : Number.NaN;
+    const hasActivePaidTerm =
+      !isAdmin &&
+      user.plan !== 'FREE' &&
+      !user.workspace.user.trialActive &&
+      Number.isFinite(existingValidMs) &&
+      existingValidMs > nowMs;
+    const baseMs = hasActivePaidTerm ? existingValidMs : nowMs;
+    const validUntilIso = new Date(baseMs + periodMs).toISOString();
+
     user.plan = isAdmin ? 'ENTERPRISE_CUSTOM' : plan;
     user.workspace.user.plan = user.plan;
     user.workspace.user.trialActive = false;
@@ -297,6 +319,9 @@ export async function activatePaidPlan(
     user.workspace.user.trialDaysRemaining = 0;
     user.workspace.user.brandLimit = isAdmin ? UNLIMITED_BRAND_LIMIT : spec.brandLimit;
     user.workspace.user.validUntil = isAdmin ? '2099-12-31T23:59:59.000Z' : validUntilIso;
+    if (orderId) {
+      user.workspace.user.creditedOrderIds = [...creditedIds, orderId].slice(-200);
+    }
     return { save: true, value: user.email };
   });
 

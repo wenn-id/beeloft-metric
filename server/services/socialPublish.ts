@@ -1,7 +1,11 @@
 import { fetchWithTimeout } from '../security/authGuard.js';
 import { hmacSha256Hex, randomToken, timingSafeEqualStr } from '../security/crypto.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
-import { ensureFreshOAuthCredential, resolveInstagramGraphContext } from './socialTransport.js';
+import {
+  ensureFreshOAuthCredential,
+  metaGraphUrl,
+  resolveInstagramGraphContext
+} from './socialTransport.js';
 import type {
   BeeloftDatabase,
   EdgeEnv,
@@ -394,14 +398,17 @@ export async function publishPostToConnectedNetworks(params: {
           });
           results.push(`facebook: ${detail}`);
         } else {
-          const res = await fetchWithTimeout(`https://graph.facebook.com/v20.0/${encodeURIComponent(cred.accountId)}/feed`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              message: params.post.text,
-              access_token: cred.accessToken
-            })
-          });
+          const res = await fetchWithTimeout(
+            metaGraphUrl(`${encodeURIComponent(cred.accountId)}/feed`, params.env),
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                message: params.post.text,
+                access_token: cred.accessToken
+              })
+            }
+          );
           const body = (await res.json().catch(() => ({}))) as { id?: string; post_id?: string };
           if (!res.ok) {
             anyFailure = true;
@@ -451,7 +458,7 @@ export async function publishPostToConnectedNetworks(params: {
           });
           results.push(`instagram: ${detail}`);
         } else {
-          const { rawToken, graphBase, targetNode } = resolveInstagramGraphContext(cred);
+          const { rawToken, graphBase, targetNode } = resolveInstagramGraphContext(cred, params.env);
           let creationId: string | null = null;
           let igError: string | null = null;
 
@@ -668,6 +675,7 @@ export interface OutboundReplyResult {
   status: 'SENT' | 'FAILED';
   providerMessageId?: string;
   detail: string;
+  ambiguous?: boolean;
 }
 
 function buildMetaMessagingRecipient(params: {
@@ -701,6 +709,7 @@ export async function dispatchOutboundSocialReply(params: {
   recipientId?: string | null;
   commentId?: string | null;
   text: string;
+  idempotencyKey?: string;
 }): Promise<OutboundReplyResult> {
   const storedCred = await params.repo.getOAuthCredential(params.blogId, params.network);
   if (
@@ -722,16 +731,20 @@ export async function dispatchOutboundSocialReply(params: {
 
   const effectiveMode =
     params.mode ?? (params.channelType === 'DM' ? 'dm' : 'comment_reply');
+  const jsonHeaders: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(params.idempotencyKey ? { 'Idempotency-Key': params.idempotencyKey } : {})
+  };
 
   try {
     if (params.network === 'instagram') {
-      const { rawToken, graphBase, targetNode } = resolveInstagramGraphContext(cred);
+      const { rawToken, graphBase, targetNode } = resolveInstagramGraphContext(cred, params.env);
       if (effectiveMode === 'comment_reply' && params.commentId) {
         const res = await fetchWithTimeout(
           `${graphBase}/${encodeURIComponent(params.commentId)}/replies`,
           {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: jsonHeaders,
             body: JSON.stringify({ message: params.text, access_token: rawToken })
           }
         );
@@ -751,10 +764,13 @@ export async function dispatchOutboundSocialReply(params: {
       }
       const res = await fetchWithTimeout(`${graphBase}/${targetNode}/messages`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: jsonHeaders,
         body: JSON.stringify({
           recipient: target.recipient,
-          message: { text: params.text },
+          message: {
+            text: params.text,
+            ...(params.idempotencyKey ? { metadata: params.idempotencyKey } : {})
+          },
           access_token: rawToken
         })
       });
@@ -779,10 +795,10 @@ export async function dispatchOutboundSocialReply(params: {
     if (params.network === 'facebook') {
       if (effectiveMode === 'comment_reply' && params.commentId) {
         const res = await fetchWithTimeout(
-          `https://graph.facebook.com/v20.0/${encodeURIComponent(params.commentId)}/comments`,
+          metaGraphUrl(`${encodeURIComponent(params.commentId)}/comments`, params.env),
           {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: jsonHeaders,
             body: JSON.stringify({ message: params.text, access_token: cred.accessToken })
           }
         );
@@ -807,13 +823,16 @@ export async function dispatchOutboundSocialReply(params: {
         return { status: 'FAILED', detail: target.error };
       }
       const res = await fetchWithTimeout(
-        `https://graph.facebook.com/v20.0/${encodeURIComponent(cred.accountId)}/messages`,
+        metaGraphUrl(`${encodeURIComponent(cred.accountId)}/messages`, params.env),
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: jsonHeaders,
           body: JSON.stringify({
             recipient: target.recipient,
-            message: { text: params.text },
+            message: {
+              text: params.text,
+              ...(params.idempotencyKey ? { metadata: params.idempotencyKey } : {})
+            },
             access_token: cred.accessToken
           })
         }
@@ -839,7 +858,7 @@ export async function dispatchOutboundSocialReply(params: {
     if (params.network === 'threads' && params.commentId) {
       const cRes = await fetchWithTimeout(
         `https://graph.threads.net/v1.0/me/threads?media_type=TEXT&text=${encodeURIComponent(params.text)}&reply_to_id=${encodeURIComponent(params.commentId)}&access_token=${encodeURIComponent(cred.accessToken)}`,
-        { method: 'POST' }
+        { method: 'POST', headers: params.idempotencyKey ? { 'Idempotency-Key': params.idempotencyKey } : undefined }
       );
       const cj = (await cRes.json().catch(() => ({}))) as { id?: string };
       if (!cRes.ok || !cj.id) {
@@ -847,7 +866,7 @@ export async function dispatchOutboundSocialReply(params: {
       }
       const pRes = await fetchWithTimeout(
         `https://graph.threads.net/v1.0/me/threads_publish?creation_id=${encodeURIComponent(cj.id)}&access_token=${encodeURIComponent(cred.accessToken)}`,
-        { method: 'POST' }
+        { method: 'POST', headers: params.idempotencyKey ? { 'Idempotency-Key': params.idempotencyKey } : undefined }
       );
       const pj = (await pRes.json().catch(() => ({}))) as { id?: string };
       if (!pRes.ok) {
@@ -861,11 +880,66 @@ export async function dispatchOutboundSocialReply(params: {
       detail: `Outbound reply API is not supported for ${params.network}`
     };
   } catch (err) {
+    const errMsg = err instanceof Error ? err.message : 'Outbound provider network error';
+    const isAmbiguousTransport =
+      err instanceof Error &&
+      (err.name === 'AbortError' || /timeout|timed out|aborted/i.test(err.message));
     return {
       status: 'FAILED',
-      detail: err instanceof Error ? err.message : 'Outbound provider network error'
+      detail: errMsg,
+      ambiguous: isAmbiguousTransport
     };
   }
+}
+
+async function appendFlowDeliveryReceiptToWorkspace(params: {
+  repo: PlatformRepository;
+  delivery: PendingFlowDeliveryRow;
+  providerMessageId?: string | null;
+  deliveryDetail: string;
+  sentAt: string;
+}): Promise<void> {
+  const { delivery, providerMessageId, deliveryDetail, sentAt } = params;
+  const msgId = `fmsg-${delivery.deliveryKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48)}`;
+  const execId = `fex-${delivery.deliveryKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48)}`;
+  await runAtomicUserMutation(params.repo, delivery.userId, (fresh) => {
+    const fl = fresh.workspace.flows.find((item) => item.id === delivery.flowId);
+    const thread = fresh.workspace.inboxThreads.find((t) => t.id === delivery.threadId);
+    let mutated = false;
+    if (fl && !fl.executions.some((e) => e.id === execId)) {
+      fl.executionsCount += 1;
+      fl.executions.unshift({
+        id: execId,
+        triggeredBy: `${delivery.contactHandle}: "${delivery.triggerText.slice(0, 60)}"`,
+        actionTaken: `Sent DM "${fl.dmText.slice(0, 50)}" (${deliveryDetail})`,
+        status: 'SUCCESS',
+        timestamp: sentAt
+      });
+      fl.executions = fl.executions.slice(0, 50);
+      mutated = true;
+    }
+    if (
+      thread &&
+      !thread.messages.some(
+        (m) => m.id === msgId || (providerMessageId && m.externalMessageId === providerMessageId)
+      )
+    ) {
+      thread.messages.push({
+        id: msgId,
+        sender: 'operator',
+        authorName: 'Automation Flow',
+        text: delivery.dmPayload,
+        sentAt,
+        deliveryStatus: 'SENT',
+        externalMessageId: providerMessageId ?? undefined,
+        deliveryDetail
+      });
+      thread.updatedAt = sentAt;
+      mutated = true;
+    }
+    return { save: mutated, value: true };
+  });
+  await params.repo.markFlowDeliveryInboxRecorded(delivery.deliveryKey);
 }
 
 export async function processPendingFlowDeliveries(params: {
@@ -875,9 +949,47 @@ export async function processPendingFlowDeliveries(params: {
   onlyUserId?: number;
   limit?: number;
   nowMs?: number;
-}): Promise<{ attempted: number; delivered: number; failed: number }> {
+}): Promise<{ attempted: number; delivered: number; failed: number; cancelled: number; ambiguous: number }> {
   const nowMs = params.nowMs ?? Date.now();
   const nowIso = new Date(nowMs).toISOString();
+  const staleIso = new Date(nowMs - 90 * 1000).toISOString();
+
+  // 1. Reconcile expired SENDING claims without blindly re-sending an uncertain in-flight request
+  const reconciled = await params.repo.reconcileStaleFlowDeliveries(staleIso, {
+    onlyUserId: params.onlyUserId,
+    limit: params.limit ?? 30
+  });
+  for (const amb of reconciled.markedAmbiguous) {
+    await runAtomicUserMutation(params.repo, amb.userId, (fresh) => {
+      const fl = fresh.workspace.flows.find((item) => item.id === amb.flowId);
+      if (!fl) return { save: false, value: false };
+      fl.executions.unshift({
+        id: randomToken('fex', 4),
+        triggeredBy: `${amb.contactHandle}: "${amb.triggerText.slice(0, 60)}"`,
+        actionTaken: `Held in AMBIGUOUS state after in-flight interruption (no automatic duplicate send): ${amb.lastError || ''}`,
+        status: 'FAILED',
+        timestamp: nowIso
+      });
+      fl.executions = fl.executions.slice(0, 50);
+      return { save: true, value: true };
+    });
+  }
+
+  // 2. Finish recording inbox history for any durable receipts that succeeded before a process crash
+  const unrecorded = await params.repo.listUnrecordedFlowReceipts({
+    onlyUserId: params.onlyUserId,
+    limit: params.limit ?? 30
+  });
+  for (const item of unrecorded) {
+    await appendFlowDeliveryReceiptToWorkspace({
+      repo: params.repo,
+      delivery: item.delivery,
+      providerMessageId: item.receipt.providerMessageId,
+      deliveryDetail: item.receipt.deliveryDetail,
+      sentAt: item.receipt.sentAt
+    });
+  }
+
   const due = await params.repo.listDueFlowDeliveries(nowIso, {
     deliveryKeys: params.deliveryKeys,
     onlyUserId: params.onlyUserId,
@@ -887,10 +999,36 @@ export async function processPendingFlowDeliveries(params: {
   let attempted = 0;
   let delivered = 0;
   let failed = 0;
+  let cancelled = 0;
+  let ambiguous = reconciled.markedAmbiguous.length;
 
   for (const row of due) {
     const claimed = await params.repo.claimFlowDelivery(row.deliveryKey, 90);
     if (!claimed) continue;
+
+    // Recheck live brand & flow eligibility right after claiming (cancels queued DMs if brand deleted or flow paused)
+    const owner = await params.repo.getUserById(row.userId);
+    const activeBrand =
+      owner && owner.status === 'ACTIVE'
+        ? owner.workspace.brands.find((b) => b.blogId === row.blogId && !b.deleted)
+        : null;
+    const activeFlow = activeBrand
+      ? owner!.workspace.flows.find(
+          (f) => f.id === row.flowId && f.blogId === row.blogId && f.status === 'ACTIVE'
+        )
+      : null;
+
+    if (!owner || owner.status !== 'ACTIVE' || !activeBrand || !activeFlow) {
+      const cancelReason = !owner || owner.status !== 'ACTIVE'
+        ? 'Account inactive; cancelled queued automated DM.'
+        : !activeBrand
+          ? 'Brand deleted; cancelled queued automated DM.'
+          : 'Automation flow paused or removed; cancelled queued automated DM.';
+      await params.repo.cancelFlowDelivery(row.deliveryKey, cancelReason);
+      cancelled += 1;
+      continue;
+    }
+
     attempted += 1;
 
     let delivery: OutboundReplyResult;
@@ -904,47 +1042,52 @@ export async function processPendingFlowDeliveries(params: {
         mode: 'dm',
         recipientId: row.senderId,
         commentId: row.commentId,
-        text: row.dmPayload
+        text: row.dmPayload,
+        idempotencyKey: row.deliveryKey
       });
     } catch (err) {
       delivery = {
         status: 'FAILED',
-        detail: err instanceof Error ? err.message : 'Outbound automation failed'
+        detail: err instanceof Error ? err.message : 'Outbound automation failed',
+        ambiguous: true
       };
     }
 
     const attemptIso = new Date().toISOString();
     if (delivery.status === 'SENT') {
-      await params.repo.completeFlowDelivery(row.deliveryKey);
+      // Persist durable receipt + SENT status FIRST before updating workspace inbox history
+      await params.repo.recordFlowDeliverySent({
+        deliveryKey: row.deliveryKey,
+        providerMessageId: delivery.providerMessageId,
+        deliveryDetail: delivery.detail,
+        sentAt: attemptIso
+      });
       delivered += 1;
+      await appendFlowDeliveryReceiptToWorkspace({
+        repo: params.repo,
+        delivery: row,
+        providerMessageId: delivery.providerMessageId,
+        deliveryDetail: delivery.detail,
+        sentAt: attemptIso
+      });
+    } else if (delivery.ambiguous) {
+      ambiguous += 1;
+      await params.repo.markFlowDeliveryAmbiguous(
+        row.deliveryKey,
+        `Uncertain provider response (${delivery.detail}); held in AMBIGUOUS state to avoid duplicate DM.`
+      );
       await runAtomicUserMutation(params.repo, row.userId, (fresh) => {
         const fl = fresh.workspace.flows.find((item) => item.id === row.flowId);
-        const thread = fresh.workspace.inboxThreads.find((t) => t.id === row.threadId);
-        if (fl) {
-          fl.executionsCount += 1;
-          fl.executions.unshift({
-            id: randomToken('fex', 4),
-            triggeredBy: `${row.contactHandle}: "${row.triggerText.slice(0, 60)}"`,
-            actionTaken: `Sent DM "${fl.dmText.slice(0, 50)}" (${delivery.detail})`,
-            status: 'SUCCESS',
-            timestamp: attemptIso
-          });
-          fl.executions = fl.executions.slice(0, 50);
-        }
-        if (thread) {
-          thread.messages.push({
-            id: randomToken('msg', 4),
-            sender: 'operator',
-            authorName: 'Automation Flow',
-            text: row.dmPayload,
-            sentAt: attemptIso,
-            deliveryStatus: 'SENT',
-            externalMessageId: delivery.providerMessageId,
-            deliveryDetail: delivery.detail
-          });
-          thread.updatedAt = attemptIso;
-        }
-        return { save: Boolean(fl || thread), value: true };
+        if (!fl) return { save: false, value: false };
+        fl.executions.unshift({
+          id: randomToken('fex', 4),
+          triggeredBy: `${row.contactHandle}: "${row.triggerText.slice(0, 60)}"`,
+          actionTaken: `DM delivery outcome uncertain (held AMBIGUOUS for reconciliation): ${delivery.detail}`,
+          status: 'FAILED',
+          timestamp: attemptIso
+        });
+        fl.executions = fl.executions.slice(0, 50);
+        return { save: true, value: true };
       });
     } else {
       failed += 1;
@@ -972,7 +1115,7 @@ export async function processPendingFlowDeliveries(params: {
     }
   }
 
-  return { attempted, delivered, failed };
+  return { attempted, delivered, failed, cancelled, ambiguous };
 }
 
 export async function verifyWebhookSignature(

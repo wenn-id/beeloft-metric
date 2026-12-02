@@ -23,6 +23,7 @@ import {
   handleMidtransWebhook,
   handleStripeWebhook
 } from '../services/billing.js';
+import { isFeatureEnabledForAccount } from '../services/featureFlags.js';
 import { sendTransactionalEmail } from '../services/mailer.js';
 import { readMediaObject, uploadMediaObject } from '../services/media.js';
 import {
@@ -43,6 +44,8 @@ import {
   resolveBrandAccess
 } from '../security/brandAccess.js';
 import { checkMonthlyPostQuota } from '../services/plannerQuota.js';
+import { computePlannerPostRevision, postToRevisionInput } from '../services/plannerRevision.js';
+import { zonedLocalToUtcIso } from '../services/timezone.js';
 import { computeRealtimeAnalytics } from '../services/trackerScript.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { applyAdminEntitlements, createBrandRecord, PLAN_QUOTAS, UNLIMITED_BRAND_LIMIT } from '../workspaceTemplate.js';
@@ -185,11 +188,17 @@ export function registerProductionExtraRoutes(
       reply.code(updated.value.status);
       return { error: updated.value.error };
     }
+    const cancelledFlowDeliveries = await repo.cancelPendingFlowDeliveries({
+      userId: user.userId,
+      blogId,
+      reason: 'Brand was deleted before queued automated DM delivery.'
+    });
     return {
       ok: true,
       blogId,
       heldScheduledPosts: updated.value.heldPosts,
-      pausedAutoLists: updated.value.pausedAutoLists
+      pausedAutoLists: updated.value.pausedAutoLists,
+      cancelledFlowDeliveries
     };
   });
 
@@ -1079,13 +1088,29 @@ export function registerProductionExtraRoutes(
   app.get('/api/v2/planner/deleted', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
-    const q = (req.query ?? {}) as { blogId?: string };
+    const q = (req.query ?? {}) as { blogId?: string; limit?: string; offset?: string };
     const access = await resolveBrandAccess(repo, user, q.blogId);
     if (!access.ok) {
       reply.code(access.status);
       return { error: access.error };
     }
-    return { data: access.owner.workspace.deletedPosts.filter((p) => p.blogId === access.brand.blogId) };
+    const allDeleted = access.owner.workspace.deletedPosts.filter(
+      (p) => p.blogId === access.brand.blogId
+    );
+    const hasPagination = q.limit !== undefined || q.offset !== undefined;
+    if (!hasPagination) {
+      return { data: allDeleted, total: allDeleted.length };
+    }
+    const limit = Math.max(1, Math.min(200, Number(q.limit) || 50));
+    const offset = Math.max(0, Number(q.offset) || 0);
+    const pageItems = allDeleted.slice(offset, offset + limit);
+    return {
+      data: pageItems,
+      total: allDeleted.length,
+      limit,
+      offset,
+      hasMore: offset + pageItems.length < allDeleted.length
+    };
   });
 
   app.post('/api/v2/planner/deleted/:id/restore', async (req, reply) => {
@@ -1105,13 +1130,66 @@ export function registerProductionExtraRoutes(
       reply.code(found.status);
       return { error: found.status === 404 ? 'Deleted post not found.' : found.error };
     }
-    const idx = found.owner.workspace.deletedPosts.findIndex((p) => p.id === id);
-    const [restored] = found.owner.workspace.deletedPosts.splice(idx, 1);
-    const { deletedAt: _ignored, ...activePost } = restored;
-    activePost.status = 'SCHEDULED';
-    found.owner.workspace.plannerPosts.push(activePost);
-    await repo.saveUser(found.owner);
-    return { data: activePost };
+
+    const nowMs = Date.now();
+    const updated = await runAtomicUserMutation(
+      repo,
+      found.owner.userId,
+      (fresh) => {
+        const idx = fresh.workspace.deletedPosts.findIndex((p) => p.id === id);
+        if (idx === -1) return { save: false, value: null };
+        const [restored] = fresh.workspace.deletedPosts.splice(idx, 1);
+        const { deletedAt: _ignored, ...activePost } = restored;
+
+        const brand = fresh.workspace.brands.find((b) => b.blogId === activePost.blogId && !b.deleted);
+        if (!brand) {
+          activePost.status = 'DRAFT';
+          activePost.heldByBrandDelete = true;
+          activePost.notes = 'Restored as DRAFT while brand is deleted.';
+        } else if (activePost.status === 'DRAFT' || activePost.heldByBrandDelete || activePost.status === 'FAILED') {
+          activePost.status = 'DRAFT';
+        } else if (activePost.status === 'SCHEDULED') {
+          const normalizedUtc =
+            zonedLocalToUtcIso(activePost.scheduledAt, brand.timezone || 'UTC') || activePost.scheduledAt;
+          const scheduledMs = Date.parse(normalizedUtc);
+          if (!Number.isFinite(scheduledMs) || scheduledMs <= nowMs) {
+            // Never allow an overdue trashed post to enter the scheduler without explicit re-scheduling
+            activePost.status = 'DRAFT';
+            activePost.notes =
+              'Restored from trash as DRAFT because scheduled time has passed; review and reschedule before publishing.';
+          } else {
+            const quotaCheck = checkMonthlyPostQuota({
+              owner: fresh,
+              blogId: activePost.blogId,
+              scheduledAt: activePost.scheduledAt,
+              targetStatus: 'SCHEDULED',
+              excludePostId: activePost.id
+            });
+            if (!quotaCheck.allowed) {
+              // Put item back into deletedPosts since mutation is aborted
+              fresh.workspace.deletedPosts.splice(idx, 0, restored);
+              return { save: false, value: { status: 403 as const, error: quotaCheck.error } };
+            }
+          }
+        } else if (activePost.status !== 'PUBLISHED') {
+          activePost.status = 'DRAFT';
+        }
+
+        fresh.workspace.plannerPosts.push(activePost);
+        return { save: true, value: { status: 200 as const, post: activePost } };
+      },
+      { initialUser: found.owner }
+    );
+
+    if (!updated?.value) {
+      reply.code(404);
+      return { error: 'Deleted post not found.' };
+    }
+    if (updated.value.status === 403) {
+      reply.code(403);
+      return { error: updated.value.error };
+    }
+    return { data: updated.value.post };
   });
 
   app.get('/api/v2/flows', async (req, reply) => {
@@ -1135,6 +1213,11 @@ export function registerProductionExtraRoutes(
   app.post('/api/v2/flows', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
+    const meta = await repo.getGlobalMeta();
+    if (!isFeatureEnabledForAccount(user, meta, 'ENABLE_FLOWS')) {
+      reply.code(403);
+      return { error: 'Automation Flows are currently disabled by workspace administrator.', code: 'FEATURE_DISABLED' };
+    }
     const body = (req.body ?? {}) as Partial<AutomationFlow>;
     if (!body.name?.trim() || !body.dmText?.trim()) {
       reply.code(400);
@@ -1195,10 +1278,38 @@ export function registerProductionExtraRoutes(
       reply.code(found.status);
       return { error: found.status === 404 ? 'Flow not found.' : found.error };
     }
-    const flow = found.item;
-    flow.status = body.status ?? (flow.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE');
-    await repo.saveUser(found.owner);
-    return { data: flow };
+    const nextStatus = body.status ?? (found.item.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE');
+    if (nextStatus === 'ACTIVE') {
+      const meta = await repo.getGlobalMeta();
+      if (!isFeatureEnabledForAccount(user, meta, 'ENABLE_FLOWS')) {
+        reply.code(403);
+        return { error: 'Automation Flows are currently disabled by workspace administrator.', code: 'FEATURE_DISABLED' };
+      }
+    }
+    const updated = await runAtomicUserMutation(
+      repo,
+      found.owner.userId,
+      (fresh) => {
+        const fl = fresh.workspace.flows.find((f) => f.id === id);
+        if (!fl) return { save: false, value: null };
+        fl.status = nextStatus;
+        return { save: true, value: fl };
+      },
+      { initialUser: found.owner }
+    );
+    if (!updated?.value) {
+      reply.code(404);
+      return { error: 'Flow not found.' };
+    }
+    if (updated.value.status === 'PAUSED') {
+      await repo.cancelPendingFlowDeliveries({
+        userId: found.owner.userId,
+        blogId: updated.value.blogId,
+        flowId: updated.value.id,
+        reason: 'Automation flow was paused before queued DM delivery.'
+      });
+    }
+    return { data: updated.value };
   });
 
   app.get('/api/v2/flows/:id/executions/timeline', async (req, reply) => {
@@ -1234,6 +1345,11 @@ export function registerProductionExtraRoutes(
     }
 
     const authUser = await resolveAuthenticatedUser(req, repo);
+    const meta = await repo.getGlobalMeta();
+    if (!isFeatureEnabledForAccount(authUser, meta, 'ENABLE_AI_TEXT')) {
+      reply.code(403);
+      return { error: 'AI copy generation is currently disabled by workspace administrator.', code: 'FEATURE_DISABLED' };
+    }
     const rl = await enforceRateLimit({
       repo,
       reply,
@@ -1310,6 +1426,71 @@ export function registerProductionExtraRoutes(
     return { data: mapped };
   });
 
+  function listEligibleBrandReviewers(
+    owner: UserAccountRow,
+    blogId: number,
+    requesterEmail: string
+  ): Array<{ email: string; name: string; role: TeamMember['role']; isDefault: boolean }> {
+    const reqLower = requesterEmail.trim().toLowerCase();
+    const seen = new Set<string>();
+    const candidates: Array<{ email: string; name: string; role: TeamMember['role']; priority: number }> = [];
+
+    for (const member of owner.workspace.teamMembers ?? []) {
+      if (member.status !== 'ACTIVE' || !member.email) continue;
+      const emailLower = member.email.trim().toLowerCase();
+      if (seen.has(emailLower)) continue;
+      const assigned = Array.isArray(member.assignedBrands) ? member.assignedBrands : [];
+      const hasBrand = member.role === 'OWNER' || assigned.includes(blogId);
+      if (!hasBrand) continue;
+      seen.add(emailLower);
+
+      const isSelf = emailLower === reqLower;
+      let priority = 50;
+      if (!isSelf && member.role === 'CLIENT_REVIEWER') priority = 10;
+      else if (!isSelf && (member.role === 'OWNER' || member.role === 'ADMIN')) priority = 20;
+      else if (!isSelf && member.role === 'EDITOR') priority = 30;
+      else if (isSelf) priority = 90;
+
+      candidates.push({
+        email: member.email.trim(),
+        name: member.name || member.email.trim(),
+        role: member.role,
+        priority
+      });
+    }
+
+    const ownerLower = owner.email.trim().toLowerCase();
+    if (!seen.has(ownerLower)) {
+      candidates.push({
+        email: owner.email.trim(),
+        name: owner.name || owner.email.trim(),
+        role: 'OWNER',
+        priority: ownerLower === reqLower ? 90 : 20
+      });
+    }
+
+    candidates.sort((a, b) => a.priority - b.priority || a.email.localeCompare(b.email));
+    return candidates.map((c, idx) => ({
+      email: c.email,
+      name: c.name,
+      role: c.role,
+      isDefault: idx === 0
+    }));
+  }
+
+  app.get('/api/v2/tasks/reviewers', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const q = (req.query ?? {}) as { blogId?: string };
+    const access = await resolveBrandAccess(repo, user, q.blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const reviewers = listEligibleBrandReviewers(access.owner, access.brand.blogId, user.email);
+    return { data: reviewers };
+  });
+
   app.post('/api/v2/tasks', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
@@ -1324,7 +1505,11 @@ export function registerProductionExtraRoutes(
       return { error: access.error };
     }
 
-    const assigneeEmail = body.assigneeEmail?.trim() || user.email;
+    const eligibleReviewers = listEligibleBrandReviewers(access.owner, access.brand.blogId, user.email);
+    const preferredNonSelf = eligibleReviewers.find(
+      (r) => r.email.trim().toLowerCase() !== user.email.trim().toLowerCase()
+    );
+    const assigneeEmail = body.assigneeEmail?.trim() || preferredNonSelf?.email || user.email;
     const sendsExternalMail = Boolean(assigneeEmail && assigneeEmail.toLowerCase() !== user.email.toLowerCase());
     if (sendsExternalMail) {
       const rl = await enforceRateLimit({
@@ -1339,28 +1524,58 @@ export function registerProductionExtraRoutes(
     }
 
     const defaultScheduled = new Date(Date.now() + 24 * 3600 * 1000).toISOString().slice(0, 16);
-    const task: ReviewTask = {
-      id: randomToken('tsk', 4),
-      blogId: access.brand.blogId,
-      postId: body.postId || randomToken('pln', 4),
-      postText: body.postText.trim(),
-      network: body.network || 'instagram',
-      scheduledAt: body.scheduledAt || defaultScheduled,
-      requesterEmail: user.email,
-      assigneeEmail,
-      direction: 'sent',
-      status: 'PENDING',
-      reviewerNote: '',
-      createdAt: new Date().toISOString()
-    };
-    access.owner.workspace.reviewTasks.unshift(task);
-    await repo.saveUser(access.owner);
+    const targetPostId = body.postId || randomToken('pln', 4);
+    const created = await runAtomicUserMutation(
+      repo,
+      access.owner.userId,
+      async (fresh) => {
+        const linkedPost = fresh.workspace.plannerPosts.find(
+          (p) => p.id === targetPostId && p.blogId === access.brand.blogId
+        );
+        const snapshotText = linkedPost ? linkedPost.text : body.postText!.trim();
+        const snapshotNetwork = linkedPost?.networks?.[0] || body.network || 'instagram';
+        const snapshotScheduledAt = linkedPost?.scheduledAt || body.scheduledAt || defaultScheduled;
+        const contentRevision = linkedPost
+          ? await computePlannerPostRevision(postToRevisionInput(linkedPost))
+          : await computePlannerPostRevision({
+              text: snapshotText,
+              scheduledAt: snapshotScheduledAt,
+              networks: [snapshotNetwork],
+              media: []
+            });
+
+        const task: ReviewTask = {
+          id: randomToken('tsk', 4),
+          blogId: access.brand.blogId,
+          postId: targetPostId,
+          postText: snapshotText,
+          network: snapshotNetwork,
+          scheduledAt: snapshotScheduledAt,
+          requesterEmail: user.email,
+          assigneeEmail,
+          direction: 'sent',
+          status: 'PENDING',
+          reviewerNote: '',
+          createdAt: new Date().toISOString(),
+          contentRevision,
+          stale: false
+        };
+        fresh.workspace.reviewTasks.unshift(task);
+        return { save: true, value: task };
+      },
+      { initialUser: access.owner }
+    );
+    if (!created) {
+      reply.code(404);
+      return { error: 'Workspace not found.' };
+    }
+    const task = created.value;
 
     let emailDelivered = false;
     let emailDetail: string | undefined;
     if (sendsExternalMail) {
       const reviewUrl = `${getRequestOrigin(req)}/my-tasks/received`;
-      const mailTransport = getOwnerMailTransport(access.owner);
+      const mailTransport = getOwnerMailTransport(created.user);
       const delivery = await sendTransactionalEmail(req.env, {
         to: task.assigneeEmail,
         ...mailTransport,
@@ -1380,9 +1595,9 @@ export function registerProductionExtraRoutes(
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as { status?: 'PENDING' | 'APPROVED' | 'REJECTED'; reviewerNote?: string };
-    if (!body.status) {
+    if (!body.status || !['PENDING', 'APPROVED', 'REJECTED'].includes(body.status)) {
       reply.code(400);
-      return { error: 'Task status is required.' };
+      return { error: 'Valid task status is required.' };
     }
     const found = await findWorkspaceOwnerForItem(
       repo,
@@ -1408,27 +1623,96 @@ export function registerProductionExtraRoutes(
       return { error: 'Only workspace editors or the assigned reviewer can approve or reject this task.' };
     }
 
+    const nowIso = new Date().toISOString();
     const updated = await runAtomicUserMutation(
       repo,
       found.owner.userId,
-      (fresh) => {
+      async (fresh) => {
         const task = fresh.workspace.reviewTasks.find((t) => t.id === id);
         if (!task) return { save: false, value: null };
-        const post = fresh.workspace.plannerPosts.find((p) => p.id === task.postId);
-        if (post && body.status === 'APPROVED' && post.status === 'DRAFT') {
-          const quotaCheck = checkMonthlyPostQuota({
-            owner: fresh,
-            blogId: post.blogId,
-            scheduledAt: post.scheduledAt,
-            targetStatus: 'SCHEDULED',
-            excludePostId: post.id
-          });
-          if (!quotaCheck.allowed) {
-            return { save: false, value: { status: 403 as const, error: quotaCheck.error } };
-          }
-          post.status = 'SCHEDULED';
+
+        if (task.status === 'REJECTED') {
+          return {
+            save: false,
+            value: {
+              status: 409 as const,
+              code: 'TASK_FINALIZED',
+              error: 'Rejected review tasks are final. Submit a fresh review request after revising the draft.'
+            }
+          };
         }
-        task.status = body.status!;
+
+        const post = fresh.workspace.plannerPosts.find((p) => p.id === task.postId);
+
+        if (body.status === 'APPROVED') {
+          if (post) {
+            const currentRevision = await computePlannerPostRevision(postToRevisionInput(post));
+            if (task.stale || (task.contentRevision && task.contentRevision !== currentRevision)) {
+              task.stale = true;
+              task.staleReason =
+                'Post content, media, destinations, or schedule changed after review was requested.';
+              return {
+                save: true,
+                value: {
+                  status: 409 as const,
+                  code: 'STALE_REVIEW_REVISION',
+                  error:
+                    'Cannot approve outdated review task because the post was edited after review was requested. Submit a fresh review request.'
+                }
+              };
+            }
+            if (post.status === 'DRAFT') {
+              const quotaCheck = checkMonthlyPostQuota({
+                owner: fresh,
+                blogId: post.blogId,
+                scheduledAt: post.scheduledAt,
+                targetStatus: 'SCHEDULED',
+                excludePostId: post.id
+              });
+              if (!quotaCheck.allowed) {
+                return { save: false, value: { status: 403 as const, code: 'QUOTA_EXCEEDED', error: quotaCheck.error } };
+              }
+              post.status = 'SCHEDULED';
+            }
+            post.approvedRevision = currentRevision;
+          } else if (task.stale) {
+            return {
+              save: false,
+              value: {
+                status: 409 as const,
+                code: 'STALE_REVIEW_REVISION',
+                error: 'Cannot approve an outdated review task.'
+              }
+            };
+          }
+          task.status = 'APPROVED';
+          task.decidedAt = nowIso;
+          task.decidedBy = user.email;
+        } else if (body.status === 'REJECTED') {
+          if (post && post.status === 'PUBLISHED') {
+            return {
+              save: false,
+              value: {
+                status: 409 as const,
+                code: 'POST_ALREADY_PUBLISHED',
+                error: 'Cannot reject a review task after the post has already been published.'
+              }
+            };
+          }
+          if (post && post.status === 'SCHEDULED') {
+            // Reversing an approval or rejecting an unpublished scheduled post returns it to DRAFT
+            // and removes it from the scheduler queue atomically on save.
+            post.status = 'DRAFT';
+            delete post.approvedRevision;
+            post.notes = 'Returned to DRAFT because the approval task was rejected.';
+          }
+          task.status = 'REJECTED';
+          task.decidedAt = nowIso;
+          task.decidedBy = user.email;
+        } else {
+          task.status = 'PENDING';
+        }
+
         if (typeof body.reviewerNote === 'string') task.reviewerNote = body.reviewerNote.trim();
         return { save: true, value: { status: 200 as const, task } };
       },
@@ -1438,9 +1722,9 @@ export function registerProductionExtraRoutes(
       reply.code(404);
       return { error: 'Review task not found or status invalid.' };
     }
-    if (updated.value.status === 403) {
-      reply.code(403);
-      return { error: updated.value.error };
+    if (updated.value.status !== 200) {
+      reply.code(updated.value.status);
+      return { error: updated.value.error, code: updated.value.code };
     }
     return { data: updated.value.task };
   });
@@ -1636,6 +1920,11 @@ export function registerProductionExtraRoutes(
   app.get('/api/v2/reporting/studio/plan-limits', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
+    const meta = await repo.getGlobalMeta();
+    if (!isFeatureEnabledForAccount(user, meta, 'ENABLE_STUDIO')) {
+      reply.code(403);
+      return { error: 'Reporting Studio is currently disabled by workspace administrator.', code: 'FEATURE_DISABLED' };
+    }
     return {
       data: {
         maxStudioReports: user.role === 'ADMIN' ? UNLIMITED_BRAND_LIMIT : 50,
@@ -1647,6 +1936,11 @@ export function registerProductionExtraRoutes(
   app.get('/api/v2/reporting/studio/reports', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
+    const meta = await repo.getGlobalMeta();
+    if (!isFeatureEnabledForAccount(user, meta, 'ENABLE_STUDIO')) {
+      reply.code(403);
+      return { error: 'Reporting Studio is currently disabled by workspace administrator.', code: 'FEATURE_DISABLED' };
+    }
     const q = (req.query ?? {}) as { blogId?: string };
     const access = await resolveBrandAccess(repo, user, q.blogId);
     if (!access.ok) {
@@ -1660,6 +1954,11 @@ export function registerProductionExtraRoutes(
     const { id } = req.params as { id: string };
     // First check authenticated user (own brands + shared collaborator brands)
     const authUser = await resolveAuthenticatedUser(req, repo);
+    const meta = await repo.getGlobalMeta();
+    if (!isFeatureEnabledForAccount(authUser, meta, 'ENABLE_STUDIO')) {
+      reply.code(403);
+      return { error: 'Reporting Studio is currently disabled by workspace administrator.', code: 'FEATURE_DISABLED' };
+    }
     if (authUser) {
       const found = await findWorkspaceOwnerForItem(repo, authUser, (owner) => {
         const hit = owner.workspace.studioReports.find((r) => r.id === id);
@@ -1681,6 +1980,11 @@ export function registerProductionExtraRoutes(
   app.post('/api/v2/reporting/studio/reports', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
+    const meta = await repo.getGlobalMeta();
+    if (!isFeatureEnabledForAccount(user, meta, 'ENABLE_STUDIO')) {
+      reply.code(403);
+      return { error: 'Reporting Studio is currently disabled by workspace administrator.', code: 'FEATURE_DISABLED' };
+    }
     const body = (req.body ?? {}) as { blogId?: number; title?: string };
     if (!body.title?.trim()) {
       reply.code(400);
@@ -1707,6 +2011,11 @@ export function registerProductionExtraRoutes(
   app.put('/api/v2/reporting/studio/versions/:id/blocks', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
+    const meta = await repo.getGlobalMeta();
+    if (!isFeatureEnabledForAccount(user, meta, 'ENABLE_STUDIO')) {
+      reply.code(403);
+      return { error: 'Reporting Studio is currently disabled by workspace administrator.', code: 'FEATURE_DISABLED' };
+    }
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as { blocks?: StudioBlock[]; title?: string; publicEnabled?: boolean };
     const found = await findWorkspaceOwnerForItem(
@@ -1734,6 +2043,11 @@ export function registerProductionExtraRoutes(
   app.post('/api/v2/reporting/studio/reports/:id/anonymous-link', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
+    const meta = await repo.getGlobalMeta();
+    if (!isFeatureEnabledForAccount(user, meta, 'ENABLE_STUDIO')) {
+      reply.code(403);
+      return { error: 'Reporting Studio is currently disabled by workspace administrator.', code: 'FEATURE_DISABLED' };
+    }
     const { id } = req.params as { id: string };
     const found = await findWorkspaceOwnerForItem(
       repo,
@@ -2428,17 +2742,18 @@ export function registerProductionExtraRoutes(
       return { error: 'Administrator privileges required to access Backoffice.' };
     }
 
-    const [meta, usersList, invoicePage] = await Promise.all([
+    const [meta, usersList, invoicePage, deletedBrands] = await Promise.all([
       repo.getGlobalMeta(),
       repo.listUsers(),
-      repo.listInvoicesPage({ limit: 50, offset: 0 })
+      repo.listInvoicesPage({ limit: 50, offset: 0 }),
+      repo.listAllDeletedBrands()
     ]);
     const nodeVer = (globalThis as { process?: { version?: string } }).process?.version;
 
     return {
       data: {
         usersList,
-        deletedBrands: user.workspace.brands.filter((b) => b.deleted),
+        deletedBrands,
         coupons: meta.coupons,
         invoices: invoicePage.items,
         invoicesPagination: {
@@ -2803,38 +3118,51 @@ export function registerProductionExtraRoutes(
     }
     const { blogId } = req.params as { blogId: string };
     const targetBlogId = Number(blogId);
-    const restored = await runAtomicUserMutation(
-      repo,
-      user.userId,
-      (fresh) => {
-        const brand = fresh.workspace.brands.find((b) => b.blogId === targetBlogId && b.deleted);
-        if (!brand) return { save: false, value: null };
-        brand.deleted = false;
-        let heldPostsRemainingInDraft = 0;
-        for (const post of fresh.workspace.plannerPosts) {
-          if (post.blogId === targetBlogId && post.heldByBrandDelete) {
-            post.heldByBrandDelete = false;
-            post.status = 'DRAFT';
-            post.notes = 'Brand restored; review and re-schedule before publishing.';
-            heldPostsRemainingInDraft += 1;
-          }
+    if (!Number.isFinite(targetBlogId) || targetBlogId <= 0) {
+      reply.code(400);
+      return { error: 'Valid blogId is required.' };
+    }
+
+    // Administrator-authorized lookup across ALL customer workspaces (not just the operator's own account)
+    let ownerUserId = (await repo.getBrandOwner(targetBlogId))?.userId;
+    if (!ownerUserId) {
+      const allDeleted = await repo.listAllDeletedBrands();
+      ownerUserId = allDeleted.find((b) => b.blogId === targetBlogId)?.ownerUserId;
+    }
+    if (!ownerUserId) {
+      reply.code(404);
+      return { error: 'Deleted brand not found.' };
+    }
+
+    const restored = await runAtomicUserMutation(repo, ownerUserId, (fresh) => {
+      const brand = fresh.workspace.brands.find((b) => b.blogId === targetBlogId && b.deleted);
+      if (!brand) return { save: false, value: null };
+      brand.deleted = false;
+      let heldPostsRemainingInDraft = 0;
+      for (const post of fresh.workspace.plannerPosts) {
+        if (post.blogId === targetBlogId && post.heldByBrandDelete) {
+          post.heldByBrandDelete = false;
+          post.status = 'DRAFT';
+          post.notes = 'Brand restored; review and re-schedule before publishing.';
+          heldPostsRemainingInDraft += 1;
         }
-        for (const al of fresh.workspace.autolists) {
-          if (al.blogId === targetBlogId && al.pausedByBrandDelete) {
-            al.pausedByBrandDelete = false;
-            al.active = false;
-          }
+      }
+      for (const al of fresh.workspace.autolists) {
+        if (al.blogId === targetBlogId && al.pausedByBrandDelete) {
+          al.pausedByBrandDelete = false;
+          al.active = false;
         }
-        return { save: true, value: { brand, heldPostsRemainingInDraft } };
-      },
-      { initialUser: user }
-    );
+      }
+      return { save: true, value: { brand, heldPostsRemainingInDraft, ownerUserId: fresh.userId, ownerEmail: fresh.email } };
+    });
     if (!restored?.value) {
       reply.code(404);
       return { error: 'Deleted brand not found.' };
     }
     return {
       data: restored.value.brand,
+      ownerUserId: restored.value.ownerUserId,
+      ownerEmail: restored.value.ownerEmail,
       heldPostsRemainingInDraft: restored.value.heldPostsRemainingInDraft
     };
   });

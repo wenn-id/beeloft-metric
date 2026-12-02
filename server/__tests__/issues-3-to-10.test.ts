@@ -799,9 +799,9 @@ describe('Audit Remediation Issues #3 through #10 (Real SQLite D1 + API + Servic
     });
     expect(fbRes.allSucceeded).toBe(true);
     expect(capturedCalls).toHaveLength(2);
-    expect(capturedCalls[0].url).toBe('https://graph.facebook.com/v20.0/17841400999/media');
+    expect(capturedCalls[0].url).toBe('https://graph.facebook.com/v25.0/17841400999/media');
     expect(capturedCalls[0].body.access_token).toBe('EAA_FACEBOOK_TOKEN_ABC');
-    expect(capturedCalls[1].url).toBe('https://graph.facebook.com/v20.0/17841400999/media_publish');
+    expect(capturedCalls[1].url).toBe('https://graph.facebook.com/v25.0/17841400999/media_publish');
     expect(capturedCalls[1].body.access_token).toBe('EAA_FACEBOOK_TOKEN_ABC');
 
     await app.close();

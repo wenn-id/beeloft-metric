@@ -501,6 +501,30 @@
             <span>Submit approval task to My Tasks reviewer queue</span>
           </label>
 
+          <div v-if="postForm.requestReview">
+            <label for="post-reviewer" class="bm-label">Assigned reviewer</label>
+            <select
+              v-if="availableReviewers.length > 0"
+              id="post-reviewer"
+              v-model="postForm.assigneeEmail"
+              class="bm-select"
+            >
+              <option v-for="rev in availableReviewers" :key="rev.email" :value="rev.email">
+                {{ rev.name }} ({{ rev.email }} · {{ rev.role }})
+              </option>
+              <option value="__custom__">Enter another reviewer email...</option>
+            </select>
+            <input
+              v-if="availableReviewers.length === 0 || postForm.assigneeEmail === '__custom__'"
+              id="post-reviewer-custom"
+              v-model="postForm.customAssigneeEmail"
+              type="email"
+              class="bm-input"
+              placeholder="client-reviewer@brand.com"
+              :required="postForm.requestReview && (availableReviewers.length === 0 || postForm.assigneeEmail === '__custom__')"
+            />
+          </div>
+
           <p v-if="composerCapabilityWarnings.length > 0" class="bm-error-text" role="status">
             {{ composerCapabilityWarnings.join(' ') }}
           </p>
@@ -690,13 +714,16 @@ function formatScheduleForDisplay(iso: string): string {
 }
 
 const composerNetworks: NetworkKey[] = ['instagram', 'tiktok', 'youtube', 'linkedin', 'twitter', 'facebook'];
+const availableReviewers = ref<Array<{ email: string; name: string; role: string; isDefault: boolean }>>([]);
 const postForm = ref({
   scheduledAt: computeDefaultLocalSchedule(),
   text: '',
   firstComment: '',
   media: [] as Array<{ id?: string; url: string; type: 'IMAGE' | 'VIDEO' }>,
   networks: ['instagram', 'linkedin'] as NetworkKey[],
-  requestReview: false
+  requestReview: false,
+  assigneeEmail: '',
+  customAssigneeEmail: ''
 });
 
 const composerCapabilityWarnings = computed(() => {
@@ -796,13 +823,16 @@ function postTone(st: PlannerPost['status']): 'accent' | 'success' | 'neutral' |
 async function loadPlanner(): Promise<void> {
   loading.value = true;
   try {
-    const [postsRes, delRes, libRes, alRes, flRes, ftRes] = await Promise.all([
+    const [postsRes, delRes, libRes, alRes, flRes, ftRes, revRes] = await Promise.all([
       apiRequest<{ data: PlannerPost[] }>(`/api/v2/planner/posts?blogId=${store.activeBlogId}`),
       apiRequest<{ data: DeletedPlannerPost[] }>(`/api/v2/planner/deleted?blogId=${store.activeBlogId}`),
       apiRequest<{ data: LibraryPostTemplate[] }>(`/api/v2/planner/library?blogId=${store.activeBlogId}`),
       apiRequest<{ data: AutoList[] }>(`/api/v2/planner/autolists?blogId=${store.activeBlogId}`),
       apiRequest<{ data: AutomationFlow[] }>(`/api/v2/flows?blogId=${store.activeBlogId}`),
-      apiRequest<{ data: FlowTemplate[] }>('/api/v2/flows/templates')
+      apiRequest<{ data: FlowTemplate[] }>('/api/v2/flows/templates'),
+      apiRequest<{ data: Array<{ email: string; name: string; role: string; isDefault: boolean }> }>(
+        `/api/v2/tasks/reviewers?blogId=${store.activeBlogId}`
+      ).catch(() => ({ data: [] }))
     ]);
     posts.value = postsRes.data;
     deletedPosts.value = delRes.data;
@@ -810,6 +840,10 @@ async function loadPlanner(): Promise<void> {
     autolists.value = alRes.data;
     flows.value = flRes.data;
     flowTemplates.value = ftRes.data;
+    availableReviewers.value = revRes.data;
+    if (!postForm.value.assigneeEmail && revRes.data.length > 0) {
+      postForm.value.assigneeEmail = revRes.data.find((r) => r.isDefault)?.email || revRes.data[0].email;
+    }
     await loadBestTimes();
   } finally {
     loading.value = false;
@@ -892,6 +926,10 @@ async function submitPost(dstGapPolicy?: 'reject' | 'shift-forward' | Event): Pr
     });
 
     if (postForm.value.requestReview) {
+      const selectedReviewer =
+        postForm.value.assigneeEmail === '__custom__'
+          ? postForm.value.customAssigneeEmail.trim()
+          : postForm.value.assigneeEmail.trim();
       await apiRequest('/api/v2/tasks', {
         method: 'POST',
         body: JSON.stringify({
@@ -899,7 +937,8 @@ async function submitPost(dstGapPolicy?: 'reject' | 'shift-forward' | Event): Pr
           postId: created.data.id,
           postText: created.data.text,
           network: created.data.networks[0],
-          scheduledAt: created.data.scheduledAt
+          scheduledAt: created.data.scheduledAt,
+          ...(selectedReviewer ? { assigneeEmail: selectedReviewer } : {})
         })
       });
     }
@@ -908,6 +947,7 @@ async function submitPost(dstGapPolicy?: 'reject' | 'shift-forward' | Event): Pr
     postForm.value.firstComment = '';
     postForm.value.media = [];
     postForm.value.requestReview = false;
+    postForm.value.customAssigneeEmail = '';
     dstSuggestion.value = null;
     composerOpen.value = false;
     await loadPlanner();

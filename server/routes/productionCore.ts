@@ -27,6 +27,7 @@ import {
   listAccessibleBrands,
   resolveBrandAccess
 } from '../security/brandAccess.js';
+import { resolveEffectiveFeatures } from '../services/featureFlags.js';
 import { sendTransactionalEmail } from '../services/mailer.js';
 import type { BinaryHttpPayload } from '../services/media.js';
 import { verifyAndConnectRealChannel } from '../services/oauthFlow.js';
@@ -50,6 +51,7 @@ import {
 } from '../services/analyticsMetrics.js';
 import { computeNextAutoListRunIso } from '../services/autolistSchedule.js';
 import { checkMonthlyPostQuota } from '../services/plannerQuota.js';
+import { computePlannerPostRevision, postToRevisionInput } from '../services/plannerRevision.js';
 import { buildMetricsCsv, buildReportPdfBytes } from '../services/reportExport.js';
 import { resolveZonedLocalDateTime, type DstGapPolicy } from '../services/timezone.js';
 import {
@@ -114,18 +116,6 @@ function computeBestTimesMatrix(workspace: BeeloftDatabase, blogId: number, netw
     }
   }
   return matrix;
-}
-
-function resolveEffectiveFeatures(
-  globalFlags: Record<string, boolean> | undefined,
-  userFeatures: Record<string, boolean> | undefined,
-  role: UserAccountRow['role']
-): Record<string, boolean> {
-  return {
-    ...(userFeatures ?? {}),
-    ...(globalFlags ?? {}),
-    ENABLE_BACKOFFICE: role === 'ADMIN'
-  };
 }
 
 export function registerProductionCoreRoutes(
@@ -2307,9 +2297,10 @@ export function registerProductionCoreRoutes(
       updated = await runAtomicUserMutation(
         repo,
         found.owner.userId,
-        (fresh) => {
+        async (fresh) => {
           const post = fresh.workspace.plannerPosts.find((p) => p.id === id);
           if (!post) return { save: false, value: null };
+          const prevRevision = await computePlannerPostRevision(postToRevisionInput(post));
           const nextScheduledAt = normalizedScheduledAt ?? post.scheduledAt;
           const nextStatus: PlannerPost['status'] =
             publishedNow && publishStatus
@@ -2334,6 +2325,26 @@ export function registerProductionCoreRoutes(
           if (typeof body.firstComment === 'string') post.firstComment = body.firstComment;
           if (Array.isArray(body.networks) && body.networks.length) post.networks = body.networks;
           if (Array.isArray(body.media)) post.media = body.media;
+          const nextRevision = await computePlannerPostRevision(postToRevisionInput(post));
+          const contentChanged = nextRevision !== prevRevision;
+          let hadApprovedTask = false;
+          if (contentChanged) {
+            for (const task of fresh.workspace.reviewTasks) {
+              if (task.postId !== post.id) continue;
+              if (task.status === 'PENDING' && task.contentRevision !== nextRevision) {
+                task.stale = true;
+                task.staleReason =
+                  'Post content, media, destinations, or schedule changed after review was requested.';
+              } else if (task.status === 'APPROVED' && task.contentRevision !== nextRevision) {
+                task.stale = true;
+                task.staleReason = 'Post was edited after approval; previous approval was invalidated.';
+                hadApprovedTask = true;
+              }
+            }
+            if (hadApprovedTask || (post.approvedRevision && post.approvedRevision !== nextRevision)) {
+              delete post.approvedRevision;
+            }
+          }
           if (publishedNow && publishStatus) {
             post.status = publishStatus;
             post.notes = publishNotes || post.notes;
@@ -2363,6 +2374,10 @@ export function registerProductionCoreRoutes(
             fresh.workspace.topPosts = fresh.workspace.topPosts.slice(0, 100);
           } else if (typeof body.status === 'string' && body.status !== 'PUBLISHED') {
             post.status = body.status;
+          } else if (contentChanged && hadApprovedTask && post.status === 'SCHEDULED') {
+            // An unpublished post whose approval was invalidated must return to DRAFT for fresh review
+            post.status = 'DRAFT';
+            post.notes = 'Returned to DRAFT because content changed after approval; re-approval required.';
           }
           return { save: true, value: { status: 200 as const, post } };
         },
@@ -2923,10 +2938,18 @@ export function registerProductionCoreRoutes(
       clicks: 0,
       conversions: 0,
       revenue: 0,
-      source: 'local'
+      source: 'local',
+      currency: (body.currency || access.brand.currency || 'USD').trim().toUpperCase()
     };
-    access.owner.workspace.adCampaigns.unshift(campaign);
-    await repo.saveUser(access.owner);
+    await runAtomicUserMutation(
+      repo,
+      access.owner.userId,
+      (fresh) => {
+        fresh.workspace.adCampaigns.unshift(campaign);
+        return { save: true, value: campaign };
+      },
+      { initialUser: access.owner }
+    );
     return { data: campaign };
   });
 
@@ -2971,18 +2994,41 @@ export function registerProductionCoreRoutes(
           providerManageUrl: remote.providerManageUrl
         };
       }
-      cmp.status = remote.confirmedStatus;
-      cmp.dailyBudget = remote.confirmedDailyBudget;
-      cmp.source = 'imported';
-      cmp.providerManageUrl = cmp.providerManageUrl || getProviderManageUrl(cmp.platform);
-      await repo.saveUser(found.owner);
-      return { data: cmp, providerSynced: true, detail: remote.providerDetail };
+      // Persist provider-confirmed state against a fresh workspace revision so concurrent edits
+      // can never fail with 409 and leave the dashboard displaying the opposite state.
+      const saved = await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
+        const target = fresh.workspace.adCampaigns.find((c) => c.id === id);
+        if (!target) return { save: false, value: null };
+        target.status = remote.confirmedStatus;
+        target.dailyBudget = remote.confirmedDailyBudget;
+        target.source = 'imported';
+        target.providerManageUrl = target.providerManageUrl || getProviderManageUrl(target.platform);
+        return { save: true, value: target };
+      });
+      if (!saved?.value) {
+        reply.code(404);
+        return { error: 'Campaign not found.' };
+      }
+      return { data: saved.value, providerSynced: true, detail: remote.providerDetail };
     }
 
-    if (nextStatus) cmp.status = nextStatus;
-    if (nextDailyBudget !== undefined) cmp.dailyBudget = nextDailyBudget;
-    cmp.source = 'local';
-    await repo.saveUser(found.owner);
-    return { data: cmp, providerSynced: false };
+    const savedLocal = await runAtomicUserMutation(
+      repo,
+      found.owner.userId,
+      (fresh) => {
+        const target = fresh.workspace.adCampaigns.find((c) => c.id === id);
+        if (!target) return { save: false, value: null };
+        if (nextStatus) target.status = nextStatus;
+        if (nextDailyBudget !== undefined) target.dailyBudget = nextDailyBudget;
+        target.source = 'local';
+        return { save: true, value: target };
+      },
+      { initialUser: found.owner }
+    );
+    if (!savedLocal?.value) {
+      reply.code(404);
+      return { error: 'Campaign not found.' };
+    }
+    return { data: savedLocal.value, providerSynced: false };
   });
 }

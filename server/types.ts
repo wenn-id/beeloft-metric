@@ -101,6 +101,7 @@ export interface UserProfile {
   role?: 'ADMIN' | 'USER';
   validUntil: string;
   brandLimit: number;
+  creditedOrderIds?: string[];
   apiToken: string;
   totpEnabled: boolean;
   approvedMcpScopes: string[];
@@ -272,6 +273,7 @@ export interface PlannerPost {
   notes: string;
   deliveryResults?: PostDeliveryResult[];
   heldByBrandDelete?: boolean;
+  approvedRevision?: string;
 }
 
 export interface DeletedPlannerPost extends PlannerPost {
@@ -338,6 +340,11 @@ export interface ReviewTask {
   status: 'PENDING' | 'APPROVED' | 'REJECTED';
   reviewerNote: string;
   createdAt: string;
+  contentRevision?: string;
+  stale?: boolean;
+  staleReason?: string;
+  decidedAt?: string;
+  decidedBy?: string;
 }
 
 export interface AutoListEntry {
@@ -401,6 +408,8 @@ export interface AdCampaign {
   externalId?: string;
   source?: 'imported' | 'local';
   providerManageUrl?: string;
+  currency?: string;
+  currencyOffset?: number;
 }
 
 export interface AdGroup {
@@ -633,6 +642,7 @@ export interface EdgeEnv {
   META_APP_ID?: string;
   META_APP_SECRET?: string;
   META_WEBHOOK_VERIFY_TOKEN?: string;
+  META_GRAPH_API_VERSION?: string;
   TIKTOK_CLIENT_KEY?: string;
   TIKTOK_CLIENT_SECRET?: string;
   GOOGLE_CLIENT_ID?: string;
@@ -856,13 +866,38 @@ export interface PendingFlowDeliveryRow {
   contactHandle: string;
   triggerText: string;
   dmPayload: string;
-  status: 'PENDING' | 'SENDING' | 'SENT' | 'FAILED' | 'EXHAUSTED';
+  status: 'PENDING' | 'SENDING' | 'SENT' | 'FAILED' | 'EXHAUSTED' | 'CANCELLED' | 'AMBIGUOUS';
   attempts: number;
   lastError: string | null;
   nextRetryAt: string;
   claimedAt: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface FlowDeliveryReceiptRow {
+  deliveryKey: string;
+  providerMessageId: string | null;
+  deliveryDetail: string;
+  inboxRecorded: boolean;
+  sentAt: string;
+}
+
+export interface DeletedBrandAdminEntry extends Brand {
+  ownerUserId: number;
+  ownerEmail: string;
+  ownerName: string;
+}
+
+export interface MaintenanceStepSummary {
+  pending: boolean;
+  completed: boolean;
+  scheduledPostsIndexed: number;
+  autolistsIndexed: number;
+  scrubbedWebEvents: number;
+  scrubbedWorkspaces: number;
+  invalidatedTokens: number;
+  pendingInvalidationsRemaining: number;
 }
 
 export interface RealtimeAggregation {
@@ -979,12 +1014,42 @@ export interface PlatformRepository {
   ): Promise<PendingFlowDeliveryRow[]>;
   claimFlowDelivery(deliveryKey: string, staleSeconds?: number): Promise<boolean>;
   completeFlowDelivery(deliveryKey: string): Promise<void>;
+  recordFlowDeliverySent(params: {
+    deliveryKey: string;
+    providerMessageId?: string;
+    deliveryDetail: string;
+    sentAt: string;
+  }): Promise<void>;
+  markFlowDeliveryInboxRecorded(deliveryKey: string): Promise<void>;
+  listUnrecordedFlowReceipts(options?: {
+    onlyUserId?: number;
+    limit?: number;
+  }): Promise<Array<{ delivery: PendingFlowDeliveryRow; receipt: FlowDeliveryReceiptRow }>>;
+  reconcileStaleFlowDeliveries(
+    staleIso: string,
+    options?: { onlyUserId?: number; limit?: number }
+  ): Promise<{ markedAmbiguous: PendingFlowDeliveryRow[]; recoveredSent: number }>;
+  markFlowDeliveryAmbiguous(deliveryKey: string, reason: string): Promise<void>;
+  cancelFlowDelivery(deliveryKey: string, reason: string): Promise<void>;
+  cancelPendingFlowDeliveries(filter: {
+    userId: number;
+    blogId?: number;
+    flowId?: string;
+    reason: string;
+  }): Promise<number>;
   failFlowDelivery(
     deliveryKey: string,
     error: string,
     nextRetryAt: string,
     exhausted: boolean
   ): Promise<void>;
+
+  listAllDeletedBrands(): Promise<DeletedBrandAdminEntry[]>;
+  runMaintenanceStep(options?: {
+    userBatchSize?: number;
+    eventBatchSize?: number;
+    maxPages?: number;
+  }): Promise<MaintenanceStepSummary>;
 
   recordInvoice(invoice: InvoiceItem): Promise<void>;
   listInvoices(limit?: number): Promise<InvoiceItem[]>;

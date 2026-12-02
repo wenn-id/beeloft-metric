@@ -9,7 +9,7 @@ import {
 import { zonedLocalToUtcIso } from '../services/timezone.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { evaluateUserTrialStatus } from '../workspaceTemplate.js';
-import type { EdgeEnv, PlatformRepository, PruneSummary } from '../types.js';
+import type { EdgeEnv, MaintenanceStepSummary, PlatformRepository, PruneSummary } from '../types.js';
 
 export interface SchedulerRunSummary {
   checkedUsers: number;
@@ -19,6 +19,7 @@ export interface SchedulerRunSummary {
   expiredTrialsCount: number;
   deliveredFlowReplies?: number;
   failedFlowReplies?: number;
+  maintenance?: MaintenanceStepSummary;
   prunedRecords?: PruneSummary;
   executedAt: string;
 }
@@ -41,6 +42,16 @@ export async function runScheduledJobs(
   let enqueuedAutoListPosts = 0;
   let expiredTrialsCount = 0;
   const touchedUserIds = new Set<number>();
+
+  // 0. Advance bounded migration / index backfill / historical telemetry scrub cursors on each cron tick
+  let maintenance: MaintenanceStepSummary | undefined;
+  if (typeof options.onlyUserId !== 'number') {
+    maintenance = await repo.runMaintenanceStep({
+      userBatchSize: 20,
+      eventBatchSize: 100,
+      maxPages: 1
+    });
+  }
 
   // 1. Query ONLY users whose trial or paid subscription term has expired (indexed lookup, no full-table scan)
   const expiredIds = await repo.listExpiredPlanUserIds(nowIso, options.onlyUserId);
@@ -267,6 +278,7 @@ export async function runScheduledJobs(
     expiredTrialsCount,
     deliveredFlowReplies: flowSummary.delivered,
     failedFlowReplies: flowSummary.failed,
+    maintenance,
     prunedRecords,
     executedAt: nowIso
   };
