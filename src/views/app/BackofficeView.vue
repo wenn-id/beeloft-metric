@@ -280,7 +280,7 @@
                 <div class="bm-bo-card__head">
                   <span>Cloudflare R2 Media</span>
                   <BmBadge :tone="overview.readiness.r2Bound ? 'success' : 'neutral'">
-                    {{ overview.readiness.r2Bound ? 'Bound' : 'D1 Fallback (<=1.5MB)' }}
+                    {{ overview.readiness.r2Bound ? 'Bound' : 'D1 Fallback (<=1MB)' }}
                   </BmBadge>
                 </div>
                 <div class="bm-bo-card__head">
@@ -320,30 +320,59 @@
             </article>
           </div>
 
-          <div class="bm-card bm-table-scroll">
-            <table class="bm-table">
-              <thead>
-                <tr>
-                  <th>Invoice ID</th>
-                  <th>Date</th>
-                  <th>Account</th>
-                  <th>Plan</th>
-                  <th>Amount</th>
-                  <th>Status</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="inv in overview.invoices" :key="inv.id">
-                  <td><strong>{{ inv.id }}</strong></td>
-                  <td class="tabular-nums">{{ inv.date }}</td>
-                  <td>{{ inv.customerEmail }}</td>
-                  <td>{{ inv.plan }}</td>
-                  <td class="tabular-nums">${{ inv.amountUsd }}</td>
-                  <td><BmBadge tone="success">{{ inv.status }}</BmBadge></td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
+          <section class="bm-card bm-bo-form-card">
+            <div class="bm-bo-card__head">
+              <h2>Invoices ({{ invoiceTotal.toLocaleString() }} total)</h2>
+              <div class="bm-bo-oauth-actions">
+                <span class="bm-page-sub tabular-nums">
+                  Showing {{ invoiceTotal === 0 ? 0 : invoiceOffset + 1 }}-{{
+                    Math.min(invoiceOffset + invoiceItems.length, invoiceTotal)
+                  }}
+                  of {{ invoiceTotal }}
+                </span>
+                <BmButton
+                  variant="secondary"
+                  size="sm"
+                  :disabled="invoiceOffset === 0 || loadingInvoices"
+                  @click="loadInvoicesPage(Math.max(0, invoiceOffset - invoiceLimit))"
+                >
+                  Previous
+                </BmButton>
+                <BmButton
+                  variant="secondary"
+                  size="sm"
+                  :disabled="!invoiceHasMore || loadingInvoices"
+                  @click="loadInvoicesPage(invoiceOffset + invoiceLimit)"
+                >
+                  Next
+                </BmButton>
+              </div>
+            </div>
+            <div class="bm-table-scroll" role="region" aria-label="Backoffice invoices" tabindex="0">
+              <table class="bm-table">
+                <thead>
+                  <tr>
+                    <th>Invoice ID</th>
+                    <th>Date</th>
+                    <th>Account</th>
+                    <th>Plan</th>
+                    <th>Amount</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="inv in invoiceItems" :key="inv.id">
+                    <td><strong>{{ inv.id }}</strong></td>
+                    <td class="tabular-nums">{{ inv.date }}</td>
+                    <td>{{ inv.customerEmail }}</td>
+                    <td>{{ inv.plan }}</td>
+                    <td class="tabular-nums">${{ inv.amountUsd }}</td>
+                    <td><BmBadge tone="success">{{ inv.status }}</BmBadge></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
         </template>
       </template>
     </div>
@@ -414,6 +443,33 @@ const cpnCode = ref('');
 const cpnPct = ref(20);
 const cpnPlan = ref('STARTER');
 const adminFeedback = ref('');
+const invoiceItems = ref<BackofficeOverview['invoices']>([]);
+const invoiceTotal = ref(0);
+const invoiceOffset = ref(0);
+const invoiceLimit = 50;
+const invoiceHasMore = ref(false);
+const loadingInvoices = ref(false);
+
+async function loadInvoicesPage(offset: number): Promise<void> {
+  loadingInvoices.value = true;
+  try {
+    const res = await apiRequest<{
+      data: {
+        items: BackofficeOverview['invoices'];
+        total: number;
+        limit: number;
+        offset: number;
+        hasMore: boolean;
+      };
+    }>(`/api/v2/backoffice/invoices?limit=${invoiceLimit}&offset=${offset}`);
+    invoiceItems.value = res.data.items;
+    invoiceTotal.value = res.data.total;
+    invoiceOffset.value = res.data.offset;
+    invoiceHasMore.value = res.data.hasMore;
+  } finally {
+    loadingInvoices.value = false;
+  }
+}
 
 async function loadBackoffice(): Promise<void> {
   const [res, oaRes] = await Promise.all([
@@ -421,6 +477,10 @@ async function loadBackoffice(): Promise<void> {
     apiRequest<{ data: OAuthAppRow[] }>('/api/v2/backoffice/oauth-apps').catch(() => ({ data: [] }))
   ]);
   overview.value = res.data;
+  invoiceItems.value = res.data.invoices;
+  invoiceTotal.value = res.data.invoicesPagination?.total ?? res.data.invoices.length;
+  invoiceOffset.value = res.data.invoicesPagination?.offset ?? 0;
+  invoiceHasMore.value = Boolean(res.data.invoicesPagination?.hasMore);
   oauthApps.value = oaRes.data;
   for (const row of oaRes.data) {
     oauthDrafts.value[row.provider] = {

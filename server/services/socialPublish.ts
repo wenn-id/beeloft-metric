@@ -1,11 +1,13 @@
 import { fetchWithTimeout } from '../security/authGuard.js';
-import { hmacSha256Hex, timingSafeEqualStr } from '../security/crypto.js';
+import { hmacSha256Hex, randomToken, timingSafeEqualStr } from '../security/crypto.js';
+import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { ensureFreshOAuthCredential, resolveInstagramGraphContext } from './socialTransport.js';
 import type {
   BeeloftDatabase,
   EdgeEnv,
   NetworkKey,
   OAuthCredentialRow,
+  PendingFlowDeliveryRow,
   PlannerPost,
   PlatformRepository,
   PostDeliveryResult
@@ -13,6 +15,7 @@ import type {
 
 export interface NetworkPublishCapability {
   supportsImage: boolean;
+  maxImages?: number;
   supportsVideo: boolean;
   requiresMedia: boolean;
   supportsFirstComment: boolean;
@@ -47,6 +50,7 @@ export const NETWORK_PUBLISH_CAPABILITIES: Partial<Record<NetworkKey, NetworkPub
   },
   instagram: {
     supportsImage: true,
+    maxImages: 10,
     supportsVideo: false,
     requiresMedia: true,
     supportsFirstComment: false
@@ -59,11 +63,30 @@ export const NETWORK_PUBLISH_CAPABILITIES: Partial<Record<NetworkKey, NetworkPub
   }
 };
 
+export function mergeDeliveryResults(
+  existing: PostDeliveryResult[] | undefined,
+  incoming: PostDeliveryResult[]
+): PostDeliveryResult[] {
+  const merged = new Map<NetworkKey, PostDeliveryResult>();
+  for (const prev of existing ?? []) {
+    merged.set(prev.network, { ...prev });
+  }
+  for (const next of incoming) {
+    const prior = merged.get(next.network);
+    // Never overwrite a previously confirmed PUBLISHED receipt with a failure or missing entry
+    if (prior?.status === 'PUBLISHED' && next.status !== 'PUBLISHED') {
+      continue;
+    }
+    merged.set(next.network, { ...next });
+  }
+  return Array.from(merged.values());
+}
+
 export function validatePostDestinationCapabilities(
   post: Pick<PlannerPost, 'text' | 'firstComment' | 'media'>,
   net: NetworkKey
 ):
-  | { ok: true; acceptedParts: string[] }
+  | { ok: true; acceptedParts: string[]; acceptedAttachmentIds: string[] }
   | { ok: false; status: 'UNSUPPORTED' | 'FAILED'; detail: string; unsupportedParts: string[] } {
   const cap = NETWORK_PUBLISH_CAPABILITIES[net];
   if (!cap) {
@@ -76,19 +99,26 @@ export function validatePostDestinationCapabilities(
   }
 
   const unsupportedParts: string[] = [];
-  const hasImage = post.media.some((m) => m.type === 'IMAGE');
+  const imageItems = post.media.filter((m) => m.type === 'IMAGE');
+  const hasImage = imageItems.length > 0;
   const hasVideo = post.media.some((m) => m.type === 'VIDEO');
   const hasFirstComment = Boolean(post.firstComment?.trim());
 
   if (hasImage && !cap.supportsImage) unsupportedParts.push('image');
+  if (hasImage && cap.supportsImage && cap.maxImages && imageItems.length > cap.maxImages) {
+    unsupportedParts.push('image_count');
+  }
   if (hasVideo && !cap.supportsVideo) unsupportedParts.push('video');
   if (hasFirstComment && !cap.supportsFirstComment) unsupportedParts.push('firstComment');
 
   if (unsupportedParts.length > 0) {
+    const detail = unsupportedParts.includes('image_count')
+      ? `Destination ${net} supports at most ${cap.maxImages} images per post (${imageItems.length} attached)`
+      : `Destination ${net} does not support: ${unsupportedParts.join(', ')}`;
     return {
       ok: false,
       status: 'UNSUPPORTED',
-      detail: `Destination ${net} does not support: ${unsupportedParts.join(', ')}`,
+      detail,
       unsupportedParts
     };
   }
@@ -103,10 +133,17 @@ export function validatePostDestinationCapabilities(
   }
 
   const acceptedParts: string[] = ['text'];
-  if (hasImage && cap.supportsImage) acceptedParts.push('image');
+  const acceptedAttachmentIds: string[] = [];
+  if (hasImage && cap.supportsImage) {
+    acceptedParts.push('image');
+    if (imageItems.length > 1) acceptedParts.push('carousel');
+    for (let idx = 0; idx < imageItems.length; idx += 1) {
+      acceptedAttachmentIds.push(imageItems[idx].id || imageItems[idx].url || `image-${idx}`);
+    }
+  }
   if (hasVideo && cap.supportsVideo) acceptedParts.push('video');
   if (hasFirstComment && cap.supportsFirstComment) acceptedParts.push('firstComment');
-  return { ok: true, acceptedParts };
+  return { ok: true, acceptedParts, acceptedAttachmentIds };
 }
 
 export async function publishPostToConnectedNetworks(params: {
@@ -117,28 +154,54 @@ export async function publishPostToConnectedNetworks(params: {
   onDestinationResult?: (partialResults: PostDeliveryResult[]) => Promise<void>;
 }): Promise<{ allSucceeded: boolean; summaryNote: string; deliveryResults: PostDeliveryResult[] }> {
   const results: string[] = [];
-  const deliveryResults: PostDeliveryResult[] = [];
   let anyFailure = params.post.networks.length === 0;
   const nowIso = new Date().toISOString();
 
-  // Preserve previously accepted destination receipts so partial retries never duplicate sends
+  // Seed durable receipt map with ALL prior receipts BEFORE iterating so early checkpoints
+  // can NEVER erase an already-confirmed PUBLISHED receipt for a later destination.
+  const receiptMap = new Map<NetworkKey, PostDeliveryResult>();
   const priorPublished = new Map<NetworkKey, PostDeliveryResult>();
   for (const prev of params.post.deliveryResults ?? []) {
+    receiptMap.set(prev.network, { ...prev });
     if (prev.status === 'PUBLISHED') {
-      priorPublished.set(prev.network, prev);
+      priorPublished.set(prev.network, { ...prev });
     }
   }
 
+  const recordReceipt = (item: PostDeliveryResult) => {
+    const existing = receiptMap.get(item.network);
+    if (existing?.status === 'PUBLISHED' && item.status !== 'PUBLISHED') {
+      return;
+    }
+    receiptMap.set(item.network, { ...item });
+  };
+
+  const snapshotReceipts = (): PostDeliveryResult[] => {
+    const ordered: PostDeliveryResult[] = [];
+    const seen = new Set<NetworkKey>();
+    for (const net of params.post.networks) {
+      const hit = receiptMap.get(net);
+      if (hit) {
+        ordered.push({ ...hit });
+        seen.add(net);
+      }
+    }
+    for (const [net, hit] of receiptMap.entries()) {
+      if (!seen.has(net)) ordered.push({ ...hit });
+    }
+    return ordered;
+  };
+
   const emitProgress = async () => {
     if (params.onDestinationResult) {
-      await params.onDestinationResult(deliveryResults.map((item) => ({ ...item })));
+      await params.onDestinationResult(snapshotReceipts());
     }
   };
 
   for (const net of params.post.networks) {
     const existingReceipt = priorPublished.get(net);
     if (existingReceipt) {
-      deliveryResults.push({ ...existingReceipt });
+      recordReceipt(existingReceipt);
       results.push(`${net}: already published (skipped duplicate)`);
       continue;
     }
@@ -146,7 +209,7 @@ export async function publishPostToConnectedNetworks(params: {
     const capCheck = validatePostDestinationCapabilities(params.post, net);
     if (!capCheck.ok) {
       anyFailure = true;
-      deliveryResults.push({
+      recordReceipt({
         network: net,
         status: capCheck.status,
         detail: capCheck.detail,
@@ -167,7 +230,7 @@ export async function publishPostToConnectedNetworks(params: {
     ) {
       anyFailure = true;
       const detail = 'Missing connected write OAuth credential';
-      deliveryResults.push({
+      recordReceipt({
         network: net,
         status: 'FAILED',
         detail,
@@ -200,7 +263,7 @@ export async function publishPostToConnectedNetworks(params: {
         if (!res.ok) {
           anyFailure = true;
           const detail = `HTTP ${res.status}`;
-          deliveryResults.push({
+          recordReceipt({
             network: net,
             status: 'FAILED',
             detail,
@@ -209,7 +272,7 @@ export async function publishPostToConnectedNetworks(params: {
           });
           results.push(`twitter: ${detail}`);
         } else {
-          deliveryResults.push({
+          recordReceipt({
             network: net,
             status: 'PUBLISHED',
             detail: 'Posted live',
@@ -223,7 +286,7 @@ export async function publishPostToConnectedNetworks(params: {
         if (!cred.accountId) {
           anyFailure = true;
           const detail = 'Connected Bluesky credential is missing account DID';
-          deliveryResults.push({
+          recordReceipt({
             network: net,
             status: 'FAILED',
             detail,
@@ -252,7 +315,7 @@ export async function publishPostToConnectedNetworks(params: {
           if (!res.ok) {
             anyFailure = true;
             const detail = `HTTP ${res.status}`;
-            deliveryResults.push({
+            recordReceipt({
               network: net,
               status: 'FAILED',
               detail,
@@ -261,7 +324,7 @@ export async function publishPostToConnectedNetworks(params: {
             });
             results.push(`bluesky: ${detail}`);
           } else {
-            deliveryResults.push({
+            recordReceipt({
               network: net,
               status: 'PUBLISHED',
               detail: 'Posted live',
@@ -281,7 +344,7 @@ export async function publishPostToConnectedNetworks(params: {
         if (!cRes.ok || !cj.id) {
           anyFailure = true;
           const detail = `container HTTP ${cRes.status}`;
-          deliveryResults.push({
+          recordReceipt({
             network: net,
             status: 'FAILED',
             detail,
@@ -298,7 +361,7 @@ export async function publishPostToConnectedNetworks(params: {
           if (!pRes.ok) {
             anyFailure = true;
             const detail = `publish HTTP ${pRes.status}`;
-            deliveryResults.push({
+            recordReceipt({
               network: net,
               status: 'FAILED',
               detail,
@@ -307,7 +370,7 @@ export async function publishPostToConnectedNetworks(params: {
             });
             results.push(`threads: ${detail}`);
           } else {
-            deliveryResults.push({
+            recordReceipt({
               network: net,
               status: 'PUBLISHED',
               detail: 'Posted live',
@@ -322,7 +385,7 @@ export async function publishPostToConnectedNetworks(params: {
         if (!cred.accountId) {
           anyFailure = true;
           const detail = 'Connected Facebook credential is missing Page ID';
-          deliveryResults.push({
+          recordReceipt({
             network: net,
             status: 'FAILED',
             detail,
@@ -343,7 +406,7 @@ export async function publishPostToConnectedNetworks(params: {
           if (!res.ok) {
             anyFailure = true;
             const detail = `HTTP ${res.status}`;
-            deliveryResults.push({
+            recordReceipt({
               network: net,
               status: 'FAILED',
               detail,
@@ -352,7 +415,7 @@ export async function publishPostToConnectedNetworks(params: {
             });
             results.push(`facebook: ${detail}`);
           } else {
-            deliveryResults.push({
+            recordReceipt({
               network: net,
               status: 'PUBLISHED',
               detail: 'Posted live',
@@ -364,12 +427,11 @@ export async function publishPostToConnectedNetworks(params: {
           }
         }
       } else if (net === 'instagram') {
-        const mediaItem = params.post.media.find((m) => m.type === 'IMAGE');
-        const mediaUrl = mediaItem?.url;
+        const imageItems = params.post.media.filter((m) => m.type === 'IMAGE' && Boolean(m.url));
         if (!cred.accessToken.startsWith('igdirect:') && !cred.accountId) {
           anyFailure = true;
           const detail = 'Connected Instagram credential is missing Business Account ID';
-          deliveryResults.push({
+          recordReceipt({
             network: net,
             status: 'FAILED',
             detail,
@@ -377,10 +439,10 @@ export async function publishPostToConnectedNetworks(params: {
             acceptedParts: []
           });
           results.push(`instagram: ${detail}`);
-        } else if (!mediaUrl) {
+        } else if (imageItems.length === 0) {
           anyFailure = true;
           const detail = 'media attachment required by Instagram Graph API';
-          deliveryResults.push({
+          recordReceipt({
             network: net,
             status: 'FAILED',
             detail,
@@ -390,20 +452,70 @@ export async function publishPostToConnectedNetworks(params: {
           results.push(`instagram: ${detail}`);
         } else {
           const { rawToken, graphBase, targetNode } = resolveInstagramGraphContext(cred);
-          const containerRes = await fetchWithTimeout(`${graphBase}/${targetNode}/media`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              image_url: mediaUrl,
-              caption: params.post.text,
-              access_token: rawToken
-            })
-          });
-          const containerJson = (await containerRes.json().catch(() => ({}))) as { id?: string };
-          if (!containerRes.ok || !containerJson.id) {
+          let creationId: string | null = null;
+          let igError: string | null = null;
+
+          if (imageItems.length === 1) {
+            const containerRes = await fetchWithTimeout(`${graphBase}/${targetNode}/media`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                image_url: imageItems[0].url,
+                caption: params.post.text,
+                access_token: rawToken
+              })
+            });
+            const containerJson = (await containerRes.json().catch(() => ({}))) as { id?: string };
+            if (!containerRes.ok || !containerJson.id) {
+              igError = `container error HTTP ${containerRes.status}`;
+            } else {
+              creationId = containerJson.id;
+            }
+          } else {
+            // Real Instagram Carousel flow (2-10 images): create child containers -> CAROUSEL parent -> media_publish
+            const childIds: string[] = [];
+            for (let idx = 0; idx < imageItems.length; idx += 1) {
+              const childRes = await fetchWithTimeout(`${graphBase}/${targetNode}/media`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  image_url: imageItems[idx].url,
+                  is_carousel_item: true,
+                  access_token: rawToken
+                })
+              });
+              const childJson = (await childRes.json().catch(() => ({}))) as { id?: string };
+              if (!childRes.ok || !childJson.id) {
+                igError = `carousel item ${idx + 1} container error HTTP ${childRes.status}`;
+                break;
+              }
+              childIds.push(childJson.id);
+            }
+
+            if (!igError) {
+              const parentRes = await fetchWithTimeout(`${graphBase}/${targetNode}/media`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  media_type: 'CAROUSEL',
+                  children: childIds.join(','),
+                  caption: params.post.text,
+                  access_token: rawToken
+                })
+              });
+              const parentJson = (await parentRes.json().catch(() => ({}))) as { id?: string };
+              if (!parentRes.ok || !parentJson.id) {
+                igError = `carousel container error HTTP ${parentRes.status}`;
+              } else {
+                creationId = parentJson.id;
+              }
+            }
+          }
+
+          if (igError || !creationId) {
             anyFailure = true;
-            const detail = `container error HTTP ${containerRes.status}`;
-            deliveryResults.push({
+            const detail = igError || 'Instagram container creation failed';
+            recordReceipt({
               network: net,
               status: 'FAILED',
               detail,
@@ -416,7 +528,7 @@ export async function publishPostToConnectedNetworks(params: {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
-                creation_id: containerJson.id,
+                creation_id: creationId,
                 access_token: rawToken
               })
             });
@@ -424,7 +536,7 @@ export async function publishPostToConnectedNetworks(params: {
             if (!pubRes.ok) {
               anyFailure = true;
               const detail = `publish HTTP ${pubRes.status}`;
-              deliveryResults.push({
+              recordReceipt({
                 network: net,
                 status: 'FAILED',
                 detail,
@@ -433,15 +545,18 @@ export async function publishPostToConnectedNetworks(params: {
               });
               results.push(`instagram: ${detail}`);
             } else {
-              deliveryResults.push({
+              recordReceipt({
                 network: net,
                 status: 'PUBLISHED',
-                detail: 'Posted live',
+                detail: imageItems.length > 1 ? `Posted live (${imageItems.length}-image carousel)` : 'Posted live',
                 attemptedAt: attemptIso,
-                providerPostId: pubJson.id || containerJson.id,
-                acceptedParts: capCheck.acceptedParts
+                providerPostId: pubJson.id || creationId,
+                acceptedParts: capCheck.acceptedParts,
+                acceptedAttachmentIds: capCheck.acceptedAttachmentIds
               });
-              results.push('instagram: posted live');
+              results.push(
+                imageItems.length > 1 ? `instagram: posted ${imageItems.length}-image carousel` : 'instagram: posted live'
+              );
             }
           }
         }
@@ -449,7 +564,7 @@ export async function publishPostToConnectedNetworks(params: {
         if (!cred.accountId) {
           anyFailure = true;
           const detail = 'Connected LinkedIn credential is missing member URN ID';
-          deliveryResults.push({
+          recordReceipt({
             network: net,
             status: 'FAILED',
             detail,
@@ -481,7 +596,7 @@ export async function publishPostToConnectedNetworks(params: {
           if (!res.ok) {
             anyFailure = true;
             const detail = `HTTP ${res.status}`;
-            deliveryResults.push({
+            recordReceipt({
               network: net,
               status: 'FAILED',
               detail,
@@ -490,7 +605,7 @@ export async function publishPostToConnectedNetworks(params: {
             });
             results.push(`linkedin: ${detail}`);
           } else {
-            deliveryResults.push({
+            recordReceipt({
               network: net,
               status: 'PUBLISHED',
               detail: 'Posted live',
@@ -505,7 +620,7 @@ export async function publishPostToConnectedNetworks(params: {
     } catch (err) {
       anyFailure = true;
       const detail = err instanceof Error ? err.message : 'network failure';
-      deliveryResults.push({
+      recordReceipt({
         network: net,
         status: 'FAILED',
         detail,
@@ -518,6 +633,7 @@ export async function publishPostToConnectedNetworks(params: {
     await emitProgress();
   }
 
+  const deliveryResults = snapshotReceipts();
   const publishedDestinations = deliveryResults.filter((d) => d.status === 'PUBLISHED');
   for (const dest of publishedDestinations) {
     const topId = `tp-${params.post.id}-${dest.network}`;
@@ -750,6 +866,113 @@ export async function dispatchOutboundSocialReply(params: {
       detail: err instanceof Error ? err.message : 'Outbound provider network error'
     };
   }
+}
+
+export async function processPendingFlowDeliveries(params: {
+  repo: PlatformRepository;
+  env?: EdgeEnv;
+  deliveryKeys?: string[];
+  onlyUserId?: number;
+  limit?: number;
+  nowMs?: number;
+}): Promise<{ attempted: number; delivered: number; failed: number }> {
+  const nowMs = params.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const due = await params.repo.listDueFlowDeliveries(nowIso, {
+    deliveryKeys: params.deliveryKeys,
+    onlyUserId: params.onlyUserId,
+    limit: params.limit ?? 30
+  });
+
+  let attempted = 0;
+  let delivered = 0;
+  let failed = 0;
+
+  for (const row of due) {
+    const claimed = await params.repo.claimFlowDelivery(row.deliveryKey, 90);
+    if (!claimed) continue;
+    attempted += 1;
+
+    let delivery: OutboundReplyResult;
+    try {
+      delivery = await dispatchOutboundSocialReply({
+        repo: params.repo,
+        env: params.env,
+        blogId: row.blogId,
+        network: row.network,
+        channelType: 'COMMENT',
+        mode: 'dm',
+        recipientId: row.senderId,
+        commentId: row.commentId,
+        text: row.dmPayload
+      });
+    } catch (err) {
+      delivery = {
+        status: 'FAILED',
+        detail: err instanceof Error ? err.message : 'Outbound automation failed'
+      };
+    }
+
+    const attemptIso = new Date().toISOString();
+    if (delivery.status === 'SENT') {
+      await params.repo.completeFlowDelivery(row.deliveryKey);
+      delivered += 1;
+      await runAtomicUserMutation(params.repo, row.userId, (fresh) => {
+        const fl = fresh.workspace.flows.find((item) => item.id === row.flowId);
+        const thread = fresh.workspace.inboxThreads.find((t) => t.id === row.threadId);
+        if (fl) {
+          fl.executionsCount += 1;
+          fl.executions.unshift({
+            id: randomToken('fex', 4),
+            triggeredBy: `${row.contactHandle}: "${row.triggerText.slice(0, 60)}"`,
+            actionTaken: `Sent DM "${fl.dmText.slice(0, 50)}" (${delivery.detail})`,
+            status: 'SUCCESS',
+            timestamp: attemptIso
+          });
+          fl.executions = fl.executions.slice(0, 50);
+        }
+        if (thread) {
+          thread.messages.push({
+            id: randomToken('msg', 4),
+            sender: 'operator',
+            authorName: 'Automation Flow',
+            text: row.dmPayload,
+            sentAt: attemptIso,
+            deliveryStatus: 'SENT',
+            externalMessageId: delivery.providerMessageId,
+            deliveryDetail: delivery.detail
+          });
+          thread.updatedAt = attemptIso;
+        }
+        return { save: Boolean(fl || thread), value: true };
+      });
+    } else {
+      failed += 1;
+      const nextAttemptNumber = row.attempts + 1;
+      const exhausted = nextAttemptNumber >= 5;
+      const backoffSec = Math.min(900, 30 * Math.pow(2, row.attempts));
+      const nextRetryAt = new Date(Date.now() + backoffSec * 1000).toISOString();
+      await params.repo.failFlowDelivery(row.deliveryKey, delivery.detail, nextRetryAt, exhausted);
+
+      await runAtomicUserMutation(params.repo, row.userId, (fresh) => {
+        const fl = fresh.workspace.flows.find((item) => item.id === row.flowId);
+        if (!fl) return { save: false, value: false };
+        fl.executions.unshift({
+          id: randomToken('fex', 4),
+          triggeredBy: `${row.contactHandle}: "${row.triggerText.slice(0, 60)}"`,
+          actionTaken: exhausted
+            ? `DM delivery exhausted after ${nextAttemptNumber} attempts: ${delivery.detail}`
+            : `DM delivery attempt ${nextAttemptNumber} failed (retry scheduled): ${delivery.detail}`,
+          status: 'FAILED',
+          timestamp: attemptIso
+        });
+        fl.executions = fl.executions.slice(0, 50);
+        return { save: true, value: true };
+      });
+    }
+  }
+
+  return { attempted, delivered, failed };
 }
 
 export async function verifyWebhookSignature(

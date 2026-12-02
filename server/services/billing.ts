@@ -54,6 +54,17 @@ export async function createSubscriptionCheckout(params: {
     if (!coupon) {
       return { error: `Coupon code ${code} is invalid or inactive.` };
     }
+    const targetPlanRequired = (coupon.planTarget || '').trim().toUpperCase();
+    if (
+      targetPlanRequired &&
+      targetPlanRequired !== 'ALL' &&
+      targetPlanRequired !== 'ANY' &&
+      targetPlanRequired !== params.targetPlan.toUpperCase()
+    ) {
+      return {
+        error: `Coupon code ${code} is only eligible for the ${targetPlanRequired} plan and cannot be applied to ${params.targetPlan}.`
+      };
+    }
     const existingCount = await params.repo.countCouponRedemptions(coupon.code);
     if (Math.max(coupon.redemptions, existingCount) >= coupon.maxRedemptions) {
       return { error: `Coupon code ${code} has reached its redemption limit.` };

@@ -173,6 +173,10 @@ export interface PostDeliveryResult {
   status: 'PUBLISHED' | 'FAILED' | 'UNSUPPORTED';
   detail: string;
   attemptedAt: string;
+  providerPostId?: string;
+  acceptedParts?: string[];
+  acceptedAttachmentIds?: string[];
+  unsupportedParts?: string[];
 }
 
 export interface PlannerPost {
@@ -181,11 +185,12 @@ export interface PlannerPost {
   scheduledAt: string;
   text: string;
   firstComment: string;
-  media: Array<{ url: string; type: 'IMAGE' | 'VIDEO' }>;
+  media: Array<{ id?: string; url: string; type: 'IMAGE' | 'VIDEO' }>;
   networks: NetworkKey[];
   status: 'DRAFT' | 'SCHEDULED' | 'PUBLISHED' | 'FAILED';
   notes: string;
   deliveryResults?: PostDeliveryResult[];
+  heldByBrandDelete?: boolean;
 }
 
 export interface AutoListEntry {
@@ -245,6 +250,9 @@ export interface AdCampaign {
   clicks: number;
   conversions: number;
   revenue: number;
+  externalId?: string;
+  source?: 'imported' | 'local';
+  providerManageUrl?: string;
 }
 
 export interface AttributionEvent {
@@ -478,7 +486,7 @@ export interface TeamMember {
   role: 'OWNER' | 'ADMIN' | 'EDITOR' | 'CLIENT_REVIEWER';
   kind: 'user' | 'team' | 'client';
   assignedBrands: number[];
-  status: 'ACTIVE' | 'INVITED';
+  status: 'ACTIVE' | 'INVITED' | 'REVOKING';
 }
 
 export interface AgencySettings {
@@ -537,6 +545,12 @@ export interface BackofficeOverview {
     amountUsd: number;
     status: string;
   }>;
+  invoicesPagination?: {
+    total: number;
+    limit: number;
+    offset: number;
+    hasMore: boolean;
+  };
   featureFlags: Record<string, boolean>;
   apiConsumption: {
     callsToday: number;

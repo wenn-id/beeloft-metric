@@ -256,6 +256,7 @@ export interface PostDeliveryResult {
   attemptedAt: string;
   providerPostId?: string;
   acceptedParts?: string[];
+  acceptedAttachmentIds?: string[];
   unsupportedParts?: string[];
 }
 
@@ -265,11 +266,12 @@ export interface PlannerPost {
   scheduledAt: string;
   text: string;
   firstComment: string;
-  media: Array<{ url: string; type: 'IMAGE' | 'VIDEO' }>;
+  media: Array<{ id?: string; url: string; type: 'IMAGE' | 'VIDEO' }>;
   networks: NetworkKey[];
   status: 'DRAFT' | 'SCHEDULED' | 'PUBLISHED' | 'FAILED';
   notes: string;
   deliveryResults?: PostDeliveryResult[];
+  heldByBrandDelete?: boolean;
 }
 
 export interface DeletedPlannerPost extends PlannerPost {
@@ -357,6 +359,7 @@ export interface AutoList {
   cursor?: number;
   nextRunAt?: string | null;
   lastRunAt?: string | null;
+  pausedByBrandDelete?: boolean;
 }
 
 export interface SmartLinkButton {
@@ -395,6 +398,9 @@ export interface AdCampaign {
   clicks: number;
   conversions: number;
   revenue: number;
+  externalId?: string;
+  source?: 'imported' | 'local';
+  providerManageUrl?: string;
 }
 
 export interface AdGroup {
@@ -455,7 +461,7 @@ export interface TeamMember {
   role: 'OWNER' | 'ADMIN' | 'EDITOR' | 'CLIENT_REVIEWER';
   kind: 'user' | 'team' | 'client';
   assignedBrands: number[];
-  status: 'ACTIVE' | 'INVITED';
+  status: 'ACTIVE' | 'INVITED' | 'REVOKING';
   collaboratorUserId?: number;
 }
 
@@ -623,6 +629,7 @@ export interface EdgeEnv {
   PUBLIC_APP_URL?: string;
   ADMIN_BOOTSTRAP_TOKEN?: string;
   APP_ENCRYPTION_KEY?: string;
+  APP_ENCRYPTION_KEY_PREVIOUS?: string;
   META_APP_ID?: string;
   META_APP_SECRET?: string;
   META_WEBHOOK_VERIFY_TOKEN?: string;
@@ -837,6 +844,27 @@ export interface BrandMembershipRow {
   createdAt: string;
 }
 
+export interface PendingFlowDeliveryRow {
+  deliveryKey: string;
+  userId: number;
+  blogId: number;
+  threadId: string;
+  flowId: string;
+  network: NetworkKey;
+  senderId: string | null;
+  commentId: string | null;
+  contactHandle: string;
+  triggerText: string;
+  dmPayload: string;
+  status: 'PENDING' | 'SENDING' | 'SENT' | 'FAILED' | 'EXHAUSTED';
+  attempts: number;
+  lastError: string | null;
+  nextRetryAt: string;
+  claimedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface RealtimeAggregation {
   activeVisitors: number;
   pageViewsLast30m: number;
@@ -944,24 +972,47 @@ export interface PlatformRepository {
   completeWebhookEvent(eventKey: string): Promise<void>;
   releaseWebhookEvent(eventKey: string): Promise<void>;
 
+  enqueueFlowDeliveries(rows: PendingFlowDeliveryRow[]): Promise<number>;
+  listDueFlowDeliveries(
+    nowIso: string,
+    options?: { deliveryKeys?: string[]; onlyUserId?: number; limit?: number; staleSeconds?: number }
+  ): Promise<PendingFlowDeliveryRow[]>;
+  claimFlowDelivery(deliveryKey: string, staleSeconds?: number): Promise<boolean>;
+  completeFlowDelivery(deliveryKey: string): Promise<void>;
+  failFlowDelivery(
+    deliveryKey: string,
+    error: string,
+    nextRetryAt: string,
+    exhausted: boolean
+  ): Promise<void>;
+
   recordInvoice(invoice: InvoiceItem): Promise<void>;
   listInvoices(limit?: number): Promise<InvoiceItem[]>;
-  backfillDerivedIndexes(): Promise<{
+  listInvoicesPage(options?: { limit?: number; offset?: number }): Promise<{
+    items: InvoiceItem[];
+    total: number;
+  }>;
+  backfillDerivedIndexes(options?: { batchSize?: number }): Promise<{
     scheduledPosts: number;
     autolists: number;
     memberships: number;
     invoices: number;
     planExpiries: number;
+    completed?: boolean;
   }>;
-  scrubHistoricalTelemetry(): Promise<{
+  scrubHistoricalTelemetry(options?: { batchSize?: number }): Promise<{
     scrubbedWebEvents: number;
     scrubbedWorkspaces: number;
     invalidatedTokens: number;
+    pendingInvalidationsRemaining?: number;
   }>;
 
   grantBrandMemberships(rows: BrandMembershipRow[]): Promise<void>;
+  grantBrandMembershipsAndMarkAccepted(token: string, rows: BrandMembershipRow[]): Promise<boolean>;
   listBrandMembershipsForUser(userId: number): Promise<BrandMembershipRow[]>;
+  listBrandMembershipsByOwner(ownerUserId: number): Promise<BrandMembershipRow[]>;
   getBrandMembership(userId: number, blogId: number): Promise<BrandMembershipRow | null>;
+  revokeBrandMembership(userId: number, blogId: number): Promise<void>;
   revokeBrandMembershipsByOwnerAndUser(ownerUserId: number, userId: number): Promise<void>;
 
   saveMediaAsset(row: MediaAssetRow): Promise<void>;

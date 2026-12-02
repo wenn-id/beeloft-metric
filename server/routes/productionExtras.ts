@@ -30,9 +30,19 @@ import {
   buildOAuthPopupBridgeHtml,
   exchangeOAuthCallback
 } from '../services/oauthFlow.js';
-import { dispatchOutboundSocialReply, verifyWebhookSignature } from '../services/socialPublish.js';
+import {
+  dispatchOutboundSocialReply,
+  processPendingFlowDeliveries,
+  verifyWebhookSignature
+} from '../services/socialPublish.js';
 import { listOAuthProviderStatuses, resolveProviderCredentials } from '../services/socialTransport.js';
-import { findWorkspaceOwnerForItem, listAccessibleBrands, resolveBrandAccess } from '../security/brandAccess.js';
+import {
+  canMutateBrandRole,
+  findWorkspaceOwnerForItem,
+  listAccessibleBrands,
+  resolveBrandAccess
+} from '../security/brandAccess.js';
+import { checkMonthlyPostQuota } from '../services/plannerQuota.js';
 import { computeRealtimeAnalytics } from '../services/trackerScript.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { applyAdminEntitlements, createBrandRecord, PLAN_QUOTAS, UNLIMITED_BRAND_LIMIT } from '../workspaceTemplate.js';
@@ -51,8 +61,23 @@ import type {
   StudioBlock,
   StudioReport,
   TeamMember,
+  UserAccountRow,
   UserProfile
 } from '../types.js';
+
+function getOwnerMailTransport(owner: UserAccountRow): {
+  senderEmail?: string;
+  customRelayUrl?: string;
+  requireCustomRelay: boolean;
+} {
+  const relayUrl = (owner.workspace.agencySettings.smtpHost || '').trim() || undefined;
+  const senderEmail = (owner.workspace.agencySettings.senderEmail || '').trim() || undefined;
+  return {
+    senderEmail,
+    customRelayUrl: relayUrl,
+    requireCustomRelay: Boolean(relayUrl)
+  };
+}
 
 export interface RedirectHttpPayload {
   __redirectUrl: string;
@@ -115,19 +140,57 @@ export function registerProductionExtraRoutes(
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string };
     const blogId = Number(q.blogId);
-    const activeBrands = user.workspace.brands.filter((b) => !b.deleted);
-    if (activeBrands.length <= 1) {
-      reply.code(400);
-      return { error: 'At least one active brand must remain in your workspace.' };
-    }
-    const brand = activeBrands.find((b) => b.blogId === blogId);
-    if (!brand) {
+    const updated = await runAtomicUserMutation(
+      repo,
+      user.userId,
+      (fresh) => {
+        const activeBrands = fresh.workspace.brands.filter((b) => !b.deleted);
+        if (activeBrands.length <= 1) {
+          return {
+            save: false,
+            value: { status: 400 as const, error: 'At least one active brand must remain in your workspace.' }
+          };
+        }
+        const brand = activeBrands.find((b) => b.blogId === blogId);
+        if (!brand) {
+          return { save: false, value: { status: 404 as const, error: 'Profile not found.' } };
+        }
+        brand.deleted = true;
+        let heldPosts = 0;
+        for (const post of fresh.workspace.plannerPosts) {
+          if (post.blogId === blogId && post.status === 'SCHEDULED') {
+            post.status = 'DRAFT';
+            post.heldByBrandDelete = true;
+            post.notes = 'Held: brand was deleted. Restoring the brand keeps this post in DRAFT for review.';
+            heldPosts += 1;
+          }
+        }
+        let pausedAutoLists = 0;
+        for (const al of fresh.workspace.autolists) {
+          if (al.blogId === blogId && al.active) {
+            al.active = false;
+            al.pausedByBrandDelete = true;
+            pausedAutoLists += 1;
+          }
+        }
+        return { save: true, value: { status: 200 as const, heldPosts, pausedAutoLists } };
+      },
+      { initialUser: user }
+    );
+    if (!updated) {
       reply.code(404);
-      return { error: 'Profile not found.' };
+      return { error: 'Account not found.' };
     }
-    brand.deleted = true;
-    await repo.saveUser(user);
-    return { ok: true, blogId };
+    if (updated.value.status !== 200) {
+      reply.code(updated.value.status);
+      return { error: updated.value.error };
+    }
+    return {
+      ok: true,
+      blogId,
+      heldScheduledPosts: updated.value.heldPosts,
+      pausedAutoLists: updated.value.pausedAutoLists
+    };
   });
 
   app.post('/api/admin/update-label-blog', async (req, reply) => {
@@ -864,111 +927,67 @@ export function registerProductionExtraRoutes(
           if (eventKey) await repo.releaseWebhookEvent(eventKey);
           continue;
         }
+
+        // 2. Durable outbound flow outbox: enqueue BEFORE completing inbound webhook claim
+        //    so a crash between saveUser and dispatch recovers on webhook redelivery or scheduler run.
+        const queuedKeys: string[] = [];
+        if (inboundResult.matchedFlows.length > 0) {
+          const baseEventKey =
+            eventKey ||
+            `${network}:${targetBlogId}:${ev.externalEventId || ev.commentId || ev.senderId || nowIso}`;
+          const rowsToQueue = inboundResult.matchedFlows.map((fl) => {
+            const deliveryKey = `flow:${baseEventKey}:${fl.id}`;
+            queuedKeys.push(deliveryKey);
+            return {
+              deliveryKey,
+              userId: targetUserId,
+              blogId: targetBlogId,
+              network,
+              threadId: inboundResult!.threadId,
+              flowId: fl.id,
+              senderId: ev.senderId,
+              commentId: ev.commentId,
+              contactHandle: ev.contactHandle,
+              triggerText: ev.text,
+              dmPayload: `${fl.dmText} ${fl.buttonUrl}`.trim(),
+              status: 'PENDING' as const,
+              attempts: 0,
+              lastError: null,
+              nextRetryAt: nowIso,
+              claimedAt: null,
+              createdAt: nowIso,
+              updatedAt: nowIso
+            };
+          });
+          await repo.enqueueFlowDeliveries(rowsToQueue);
+        }
+
         if (eventKey) {
           await repo.completeWebhookEvent(eventKey);
+        }
+
+        if (inboundResult.alreadyRecorded) {
+          deduplicatedEvents += 1;
+        } else {
+          processedEvents += 1;
+        }
+        lastThreadId = inboundResult.threadId;
+
+        if (queuedKeys.length > 0) {
+          const flowRun = await processPendingFlowDeliveries({
+            repo,
+            env: req.env,
+            deliveryKeys: queuedKeys,
+            onlyUserId: targetUserId
+          });
+          triggeredFlows += flowRun.attempted;
+          deliveredFlows += flowRun.delivered;
         }
       } catch (err) {
         if (eventKey) {
           await repo.releaseWebhookEvent(eventKey);
         }
         throw err;
-      }
-
-      if (inboundResult.alreadyRecorded) {
-        deduplicatedEvents += 1;
-        lastThreadId = inboundResult.threadId;
-        continue;
-      }
-
-      processedEvents += 1;
-      lastThreadId = inboundResult.threadId;
-
-      // 2. Track outbound automation independently from inbound message ingestion
-      const flowDeliveries: Array<{
-        flowId: string;
-        dmPayload: string;
-        status: 'SENT' | 'FAILED';
-        detail: string;
-        providerMessageId?: string;
-      }> = [];
-
-      for (const fl of inboundResult.matchedFlows) {
-        const flowKey = eventKey ? `flow:${eventKey}:${fl.id}` : null;
-        if (flowKey) {
-          const claimedFlow = await repo.claimWebhookEvent(flowKey, network, targetBlogId, 60);
-          if (!claimedFlow) continue;
-        }
-        const dmPayload = `${fl.dmText} ${fl.buttonUrl}`.trim();
-        try {
-          const delivery = await dispatchOutboundSocialReply({
-            repo,
-            env: req.env,
-            blogId: targetBlogId,
-            network,
-            channelType: 'COMMENT',
-            mode: 'dm',
-            recipientId: ev.senderId,
-            commentId: ev.commentId,
-            text: dmPayload
-          });
-          triggeredFlows += 1;
-          if (delivery.status === 'SENT') deliveredFlows += 1;
-          flowDeliveries.push({
-            flowId: fl.id,
-            dmPayload,
-            status: delivery.status,
-            detail: delivery.detail,
-            providerMessageId: delivery.providerMessageId
-          });
-          if (flowKey) await repo.completeWebhookEvent(flowKey);
-        } catch (err) {
-          if (flowKey) await repo.releaseWebhookEvent(flowKey);
-          triggeredFlows += 1;
-          flowDeliveries.push({
-            flowId: fl.id,
-            dmPayload,
-            status: 'FAILED',
-            detail: err instanceof Error ? err.message : 'Outbound automation failed'
-          });
-        }
-      }
-
-      if (flowDeliveries.length > 0) {
-        const targetThreadId = inboundResult.threadId;
-        await runAtomicUserMutation(repo, targetUserId, (fresh) => {
-          const thread = fresh.workspace.inboxThreads.find((t) => t.id === targetThreadId);
-          for (const fd of flowDeliveries) {
-            const fl = fresh.workspace.flows.find((item) => item.id === fd.flowId);
-            if (fl) {
-              fl.executionsCount += 1;
-              fl.executions.unshift({
-                id: randomToken('fex', 4),
-                triggeredBy: `${ev.contactHandle}: "${ev.text.slice(0, 60)}"`,
-                actionTaken:
-                  fd.status === 'SENT'
-                    ? `Sent DM "${fl.dmText.slice(0, 50)}" (${fd.detail})`
-                    : `DM delivery failed: ${fd.detail}`,
-                status: fd.status === 'SENT' ? 'SUCCESS' : 'FAILED',
-                timestamp: nowIso
-              });
-              fl.executions = fl.executions.slice(0, 50);
-            }
-            if (thread) {
-              thread.messages.push({
-                id: randomToken('msg', 4),
-                sender: 'operator',
-                authorName: 'Automation Flow',
-                text: fd.dmPayload,
-                sentAt: nowIso,
-                deliveryStatus: fd.status,
-                deliveryDetail: fd.detail,
-                externalMessageId: fd.providerMessageId
-              });
-              thread.updatedAt = nowIso;
-            }
-          }
-          return { save: true, value: true };
-        });
       }
     }
 
@@ -1264,11 +1283,31 @@ export function registerProductionExtraRoutes(
       reply.code(access.status);
       return { error: access.error };
     }
-    let list = access.owner.workspace.reviewTasks.filter((t) => t.blogId === access.brand.blogId);
-    if (q.filter === 'received' || q.filter === 'sent') {
-      list = list.filter((t) => t.direction === q.filter);
-    }
-    return { data: list };
+    const viewerEmail = user.email.trim().toLowerCase();
+    const rawList = access.owner.workspace.reviewTasks.filter((t) => t.blogId === access.brand.blogId);
+
+    const mapped = rawList
+      .filter((t) => {
+        const isAssignee = t.assigneeEmail.trim().toLowerCase() === viewerEmail;
+        const isRequester = t.requesterEmail.trim().toLowerCase() === viewerEmail;
+        if (q.filter === 'received') return isAssignee;
+        if (q.filter === 'sent') return isRequester;
+        return true;
+      })
+      .map((t) => {
+        const isAssignee = t.assigneeEmail.trim().toLowerCase() === viewerEmail;
+        const isRequester = t.requesterEmail.trim().toLowerCase() === viewerEmail;
+        const direction: 'received' | 'sent' =
+          q.filter === 'received'
+            ? 'received'
+            : q.filter === 'sent'
+              ? 'sent'
+              : isAssignee && !isRequester
+                ? 'received'
+                : 'sent';
+        return { ...t, direction };
+      });
+    return { data: mapped };
   });
 
   app.post('/api/v2/tasks', async (req, reply) => {
@@ -1317,17 +1356,23 @@ export function registerProductionExtraRoutes(
     access.owner.workspace.reviewTasks.unshift(task);
     await repo.saveUser(access.owner);
 
+    let emailDelivered = false;
+    let emailDetail: string | undefined;
     if (sendsExternalMail) {
-      const reviewUrl = `${getRequestOrigin(req)}/my-tasks`;
-      await sendTransactionalEmail(req.env, {
+      const reviewUrl = `${getRequestOrigin(req)}/my-tasks/received`;
+      const mailTransport = getOwnerMailTransport(access.owner);
+      const delivery = await sendTransactionalEmail(req.env, {
         to: task.assigneeEmail,
+        ...mailTransport,
         subject: `Post approval requested by ${user.name}`,
         text: `${user.name} requested review for a ${task.network} post scheduled at ${task.scheduledAt}:\n\n"${task.postText}"\n\nReview at: ${reviewUrl}`,
         html: `<p><strong>${escapeHtml(user.name)}</strong> requested approval for a ${escapeHtml(task.network)} post:</p><blockquote>${escapeHtml(task.postText)}</blockquote><p><a href="${escapeHtml(reviewUrl)}">Open Tasks &amp; Approvals</a></p>`
       });
+      emailDelivered = delivery.delivered;
+      emailDetail = delivery.detail;
     }
 
-    return { data: task };
+    return { data: task, emailDelivered, emailDetail };
   });
 
   app.patch('/api/v2/tasks/:id', async (req, reply) => {
@@ -1346,21 +1391,58 @@ export function registerProductionExtraRoutes(
         const hit = owner.workspace.reviewTasks.find((t) => t.id === id);
         return hit ? { item: hit, blogId: hit.blogId } : null;
       },
-      { requireWrite: true }
+      { requireWrite: false }
     );
     if (!found.ok) {
       reply.code(found.status);
       return { error: found.status === 404 ? 'Review task not found or status invalid.' : found.error };
     }
-    const task = found.item;
-    task.status = body.status;
-    if (typeof body.reviewerNote === 'string') task.reviewerNote = body.reviewerNote.trim();
-    const post = found.owner.workspace.plannerPosts.find((p) => p.id === task.postId);
-    if (post && body.status === 'APPROVED') {
-      post.status = 'SCHEDULED';
+
+    const viewerEmail = user.email.trim().toLowerCase();
+    const isWriter = canMutateBrandRole(found.role);
+    const isAssignedReviewer =
+      found.role === 'CLIENT_REVIEWER' &&
+      found.item.assigneeEmail.trim().toLowerCase() === viewerEmail;
+    if (!isWriter && !isAssignedReviewer) {
+      reply.code(403);
+      return { error: 'Only workspace editors or the assigned reviewer can approve or reject this task.' };
     }
-    await repo.saveUser(found.owner);
-    return { data: task };
+
+    const updated = await runAtomicUserMutation(
+      repo,
+      found.owner.userId,
+      (fresh) => {
+        const task = fresh.workspace.reviewTasks.find((t) => t.id === id);
+        if (!task) return { save: false, value: null };
+        const post = fresh.workspace.plannerPosts.find((p) => p.id === task.postId);
+        if (post && body.status === 'APPROVED' && post.status === 'DRAFT') {
+          const quotaCheck = checkMonthlyPostQuota({
+            owner: fresh,
+            blogId: post.blogId,
+            scheduledAt: post.scheduledAt,
+            targetStatus: 'SCHEDULED',
+            excludePostId: post.id
+          });
+          if (!quotaCheck.allowed) {
+            return { save: false, value: { status: 403 as const, error: quotaCheck.error } };
+          }
+          post.status = 'SCHEDULED';
+        }
+        task.status = body.status!;
+        if (typeof body.reviewerNote === 'string') task.reviewerNote = body.reviewerNote.trim();
+        return { save: true, value: { status: 200 as const, task } };
+      },
+      { initialUser: found.owner }
+    );
+    if (!updated?.value) {
+      reply.code(404);
+      return { error: 'Review task not found or status invalid.' };
+    }
+    if (updated.value.status === 403) {
+      reply.code(403);
+      return { error: updated.value.error };
+    }
+    return { data: updated.value.task };
   });
 
   // ==========================================
@@ -2096,8 +2178,10 @@ export function registerProductionExtraRoutes(
     );
 
     const acceptUrl = `${getRequestOrigin(req)}/activate-collaborator?token=${encodeURIComponent(inviteToken)}`;
+    const mailTransport = getOwnerMailTransport(user);
     const delivery = await sendTransactionalEmail(req.env, {
       to: member.email,
+      ...mailTransport,
       subject: `${user.name} invited you to BeeloftMetric`,
       text: `You have been invited as ${member.role} to ${user.workspace.agencySettings.organizationName}.\nAccept your invitation:\n${acceptUrl}`,
       html: `<p><strong>${escapeHtml(user.name)}</strong> invited you as <strong>${escapeHtml(member.role)}</strong> on BeeloftMetric.</p><p><a href="${escapeHtml(acceptUrl)}">Accept invitation</a></p>`
@@ -2115,18 +2199,24 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
-    const removed = await runAtomicUserMutation(
+    const q = (req.query ?? {}) as { collaboratorUserId?: string; email?: string };
+
+    // Step 1: Mark member as REVOKING (instead of deleting roster first) so any cleanup failure is 100% retryable
+    const marked = await runAtomicUserMutation(
       repo,
       user.userId,
       (fresh) => {
         const target = fresh.workspace.teamMembers.find((m) => m.id === id);
-        if (!target || target.role === 'OWNER') {
-          return { save: false, value: null };
+        if (!target) return { save: false, value: null };
+        if (target.role === 'OWNER') {
+          return { save: false, value: { isOwner: true as const } };
         }
-        fresh.workspace.teamMembers = fresh.workspace.teamMembers.filter((m) => m.id !== id);
+        const changed = target.status !== 'REVOKING';
+        target.status = 'REVOKING';
         return {
-          save: true,
+          save: changed,
           value: {
+            isOwner: false as const,
             id: target.id,
             email: target.email,
             collaboratorUserId: target.collaboratorUserId ?? null
@@ -2135,25 +2225,105 @@ export function registerProductionExtraRoutes(
       },
       { initialUser: user }
     );
-    if (!removed?.value) {
+
+    if (marked?.value && 'isOwner' in marked.value && marked.value.isOwner) {
       reply.code(400);
       return { error: 'Cannot remove owner or missing member.' };
     }
 
-    await repo.revokeInvitationsForMember(user.userId, removed.value.id, removed.value.email);
+    const fallbackCollabId =
+      q.collaboratorUserId && Number.isFinite(Number(q.collaboratorUserId))
+        ? Number(q.collaboratorUserId)
+        : null;
+    const fallbackEmail = q.email?.trim().toLowerCase() || '';
 
-    if (typeof removed.value.collaboratorUserId === 'number') {
-      await repo.revokeBrandMembershipsByOwnerAndUser(
-        user.userId,
-        removed.value.collaboratorUserId
+    if (!marked?.value && !fallbackCollabId && !fallbackEmail) {
+      reply.code(400);
+      return { error: 'Cannot remove owner or missing member.' };
+    }
+
+    const targetEmail = (marked?.value ? marked.value.email : fallbackEmail) || '';
+    let resolvedCollabUserId: number | null =
+      (marked?.value ? marked.value.collaboratorUserId : null) ?? fallbackCollabId;
+
+    if (resolvedCollabUserId === null && targetEmail) {
+      const targetUser = await repo.getUserByEmail(targetEmail);
+      if (targetUser) resolvedCollabUserId = targetUser.userId;
+    }
+
+    // Step 2: Revoke pending invitations AND brand_memberships grants BEFORE deleting roster row
+    await repo.revokeInvitationsForMember(user.userId, id, targetEmail);
+    if (typeof resolvedCollabUserId === 'number') {
+      await repo.revokeBrandMembershipsByOwnerAndUser(user.userId, resolvedCollabUserId);
+    }
+
+    // Reconcile any remaining orphan grants for this owner that no longer match an active roster member
+    const latestOwner = await repo.getUserById(user.userId);
+    if (latestOwner) {
+      const activeIds = new Set(
+        latestOwner.workspace.teamMembers
+          .filter((m) => m.status === 'ACTIVE' && m.role !== 'OWNER' && typeof m.collaboratorUserId === 'number')
+          .map((m) => m.collaboratorUserId!)
       );
-    } else {
-      const targetUser = await repo.getUserByEmail(removed.value.email);
-      if (targetUser) {
-        await repo.revokeBrandMembershipsByOwnerAndUser(user.userId, targetUser.userId);
+      const activeEmails = new Set(
+        latestOwner.workspace.teamMembers
+          .filter((m) => m.status === 'ACTIVE' && m.role !== 'OWNER' && typeof m.collaboratorUserId !== 'number')
+          .map((m) => m.email.trim().toLowerCase())
+      );
+      const ownerGrants = await repo.listBrandMembershipsByOwner(user.userId);
+      const checkedUsers = new Set<number>();
+      for (const g of ownerGrants) {
+        if (activeIds.has(g.userId) || checkedUsers.has(g.userId)) continue;
+        checkedUsers.add(g.userId);
+        const grantee = await repo.getUserById(g.userId);
+        if (!grantee || !activeEmails.has(grantee.email.trim().toLowerCase())) {
+          await repo.revokeBrandMembershipsByOwnerAndUser(user.userId, g.userId);
+        }
       }
     }
-    return { ok: true };
+
+    // Step 3: Remove roster row only after grants and pending invitations are fully revoked
+    if (marked?.value) {
+      await runAtomicUserMutation(repo, user.userId, (fresh) => {
+        const before = fresh.workspace.teamMembers.length;
+        fresh.workspace.teamMembers = fresh.workspace.teamMembers.filter((m) => m.id !== id);
+        return { save: fresh.workspace.teamMembers.length !== before, value: true };
+      });
+    }
+    return { ok: true, revokedUserId: resolvedCollabUserId };
+  });
+
+  app.delete('/api/v2/user-management/by-user/:collaboratorUserId', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const { collaboratorUserId } = req.params as { collaboratorUserId: string };
+    const targetUserId = Number(collaboratorUserId);
+    if (!Number.isFinite(targetUserId) || targetUserId <= 0 || targetUserId === user.userId) {
+      reply.code(400);
+      return { error: 'Valid collaborator user ID is required.' };
+    }
+    const targetUser = await repo.getUserById(targetUserId);
+    const matchingMembers = user.workspace.teamMembers.filter(
+      (m) =>
+        m.role !== 'OWNER' &&
+        (m.collaboratorUserId === targetUserId ||
+          (targetUser && m.email.trim().toLowerCase() === targetUser.email.trim().toLowerCase()))
+    );
+    for (const m of matchingMembers) {
+      await repo.revokeInvitationsForMember(user.userId, m.id, m.email);
+    }
+    if (targetUser) {
+      await repo.revokeInvitationsForMember(user.userId, '', targetUser.email);
+    }
+    await repo.revokeBrandMembershipsByOwnerAndUser(user.userId, targetUserId);
+    if (matchingMembers.length > 0) {
+      const removeIds = new Set(matchingMembers.map((m) => m.id));
+      await runAtomicUserMutation(repo, user.userId, (fresh) => {
+        fresh.workspace.teamMembers = fresh.workspace.teamMembers.filter((m) => !removeIds.has(m.id));
+        return { save: true, value: true };
+      });
+    }
+    return { ok: true, revokedUserId: targetUserId };
   });
 
   app.get('/api/v2/agency-CK/details', async (req, reply) => {
@@ -2203,15 +2373,12 @@ export function registerProductionExtraRoutes(
 
     const body = (req.body ?? {}) as { recipient?: string };
     const to = body.recipient?.trim() || user.email;
-    const smtpHost = (user.workspace.agencySettings.smtpHost || '').trim();
-    const customRelay = smtpHost || undefined;
     const orgName = user.workspace.agencySettings.organizationName;
+    const mailTransport = getOwnerMailTransport(user);
 
     const result = await sendTransactionalEmail(req.env, {
       to,
-      senderEmail: user.workspace.agencySettings.senderEmail || undefined,
-      customRelayUrl: customRelay,
-      requireCustomRelay: Boolean(customRelay),
+      ...mailTransport,
       subject: `BeeloftMetric Test Email (${orgName})`,
       text: `This is a live test email sent from BeeloftMetric for ${orgName}.`,
       html: `<p>This is a live test email sent from <strong>BeeloftMetric</strong> for ${escapeHtml(orgName)}.</p>`
@@ -2261,8 +2428,11 @@ export function registerProductionExtraRoutes(
       return { error: 'Administrator privileges required to access Backoffice.' };
     }
 
-    const meta = await repo.getGlobalMeta();
-    const usersList = await repo.listUsers();
+    const [meta, usersList, invoicePage] = await Promise.all([
+      repo.getGlobalMeta(),
+      repo.listUsers(),
+      repo.listInvoicesPage({ limit: 50, offset: 0 })
+    ]);
     const nodeVer = (globalThis as { process?: { version?: string } }).process?.version;
 
     return {
@@ -2270,7 +2440,13 @@ export function registerProductionExtraRoutes(
         usersList,
         deletedBrands: user.workspace.brands.filter((b) => b.deleted),
         coupons: meta.coupons,
-        invoices: meta.invoices,
+        invoices: invoicePage.items,
+        invoicesPagination: {
+          total: invoicePage.total,
+          limit: 50,
+          offset: 0,
+          hasMore: invoicePage.items.length < invoicePage.total
+        },
         featureFlags: meta.featureFlags,
         apiConsumption: {
           callsToday: meta.apiCallsToday,
@@ -2303,6 +2479,28 @@ export function registerProductionExtraRoutes(
             (p) => p.oauthSupported && p.configured
           ).length
         }
+      }
+    };
+  });
+
+  app.get('/api/v2/backoffice/invoices', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    if (user.role !== 'ADMIN') {
+      reply.code(403);
+      return { error: 'Administrator privileges required to access invoices.' };
+    }
+    const q = (req.query ?? {}) as { limit?: string; offset?: string };
+    const limit = Math.max(1, Math.min(200, Number(q.limit) || 50));
+    const offset = Math.max(0, Number(q.offset) || 0);
+    const page = await repo.listInvoicesPage({ limit, offset });
+    return {
+      data: {
+        items: page.items,
+        total: page.total,
+        limit,
+        offset,
+        hasMore: offset + page.items.length < page.total
       }
     };
   });
@@ -2456,12 +2654,21 @@ export function registerProductionExtraRoutes(
       reply.code(400);
       return { error: 'Coupon code is required.' };
     }
+    const rawTarget = String(body.planTarget || 'STARTER').trim().toUpperCase();
+    const normalizedPlanTarget =
+      rawTarget === 'ALL' || rawTarget === 'STARTER' || rawTarget === 'ADVANCED' || rawTarget === 'CUSTOM'
+        ? rawTarget
+        : null;
+    if (!normalizedPlanTarget) {
+      reply.code(400);
+      return { error: 'Invalid coupon planTarget. Use ALL, STARTER, ADVANCED, or CUSTOM.' };
+    }
     const meta = await repo.getGlobalMeta();
     const coupon = {
       id: randomToken('cpn', 4),
       code: body.code.trim().toUpperCase(),
       discountPct: Math.min(100, Math.max(5, Number(body.discountPct) || 20)),
-      planTarget: body.planTarget || 'STARTER',
+      planTarget: normalizedPlanTarget,
       redemptions: 0,
       maxRedemptions: 100,
       active: true
@@ -2595,14 +2802,41 @@ export function registerProductionExtraRoutes(
       return { error: 'Administrator privileges required.' };
     }
     const { blogId } = req.params as { blogId: string };
-    const brand = user.workspace.brands.find((b) => b.blogId === Number(blogId) && b.deleted);
-    if (!brand) {
+    const targetBlogId = Number(blogId);
+    const restored = await runAtomicUserMutation(
+      repo,
+      user.userId,
+      (fresh) => {
+        const brand = fresh.workspace.brands.find((b) => b.blogId === targetBlogId && b.deleted);
+        if (!brand) return { save: false, value: null };
+        brand.deleted = false;
+        let heldPostsRemainingInDraft = 0;
+        for (const post of fresh.workspace.plannerPosts) {
+          if (post.blogId === targetBlogId && post.heldByBrandDelete) {
+            post.heldByBrandDelete = false;
+            post.status = 'DRAFT';
+            post.notes = 'Brand restored; review and re-schedule before publishing.';
+            heldPostsRemainingInDraft += 1;
+          }
+        }
+        for (const al of fresh.workspace.autolists) {
+          if (al.blogId === targetBlogId && al.pausedByBrandDelete) {
+            al.pausedByBrandDelete = false;
+            al.active = false;
+          }
+        }
+        return { save: true, value: { brand, heldPostsRemainingInDraft } };
+      },
+      { initialUser: user }
+    );
+    if (!restored?.value) {
       reply.code(404);
       return { error: 'Deleted brand not found.' };
     }
-    brand.deleted = false;
-    await repo.saveUser(user);
-    return { data: brand };
+    return {
+      data: restored.value.brand,
+      heldPostsRemainingInDraft: restored.value.heldPostsRemainingInDraft
+    };
   });
 }
 

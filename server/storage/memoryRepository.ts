@@ -19,6 +19,7 @@ import {
   type OAuthStateRow,
   type PasswordResetRow,
   type PaymentOrderRow,
+  type PendingFlowDeliveryRow,
   type PlatformGlobalMeta,
   type PlatformRepository,
   type PruneSummary,
@@ -53,6 +54,7 @@ export interface PlatformSnapshot {
   userPlanExpiries?: Array<{ userId: number; expiresAt: string }>;
   processedWebhookEvents?: Array<{ eventKey: string; network: NetworkKey; blogId: number; receivedAt: string }>;
   webhookEventCompletions?: Array<{ eventKey: string; completedAt: string }>;
+  pendingFlowDeliveries?: PendingFlowDeliveryRow[];
   brandMemberships?: BrandMembershipRow[];
   invoices?: InvoiceItem[];
   globalMeta: PlatformGlobalMeta;
@@ -273,14 +275,20 @@ export class MemoryPlatformRepository implements PlatformRepository {
       }
     }
 
-    // Sync autolistSchedules index
+    const activeBrands = new Set(
+      copy.workspace.brands.filter((b) => !b.deleted).map((b) => b.blogId)
+    );
+    const brandTz = new Map<number, string>();
+    for (const b of copy.workspace.brands) brandTz.set(b.blogId, b.timezone || 'UTC');
+
+    // Sync autolistSchedules index ONLY for active brands
     if (!this.data.autolistSchedules) this.data.autolistSchedules = [];
     this.data.autolistSchedules = this.data.autolistSchedules.filter(
       (a) => a.userId !== copy.userId
     );
     for (const al of copy.workspace.autolists) {
       const entryCount = al.entries?.length ?? 0;
-      if (!al.active || entryCount === 0 || !al.nextRunAt) continue;
+      if (!al.active || entryCount === 0 || !al.nextRunAt || !activeBrands.has(al.blogId)) continue;
       this.data.autolistSchedules.push({
         autolistId: al.id,
         userId: copy.userId,
@@ -292,7 +300,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
     if (pos >= 0) this.data.users[pos] = copy;
     else this.data.users.push(copy);
 
-    // Sync scheduledPosts index (preserve active PUBLISHING claims)
+    // Sync scheduledPosts index ONLY for active brands (preserve active PUBLISHING claims)
     if (!this.data.scheduledPosts) this.data.scheduledPosts = [];
     const publishingIds = new Set(
       this.data.scheduledPosts
@@ -302,10 +310,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
     this.data.scheduledPosts = this.data.scheduledPosts.filter(
       (sp) => !(sp.userId === copy.userId && sp.status !== 'PUBLISHING')
     );
-    const brandTz = new Map<number, string>();
-    for (const b of copy.workspace.brands) brandTz.set(b.blogId, b.timezone || 'UTC');
     for (const post of copy.workspace.plannerPosts) {
-      if (post.status !== 'SCHEDULED' || publishingIds.has(post.id)) continue;
+      if (post.status !== 'SCHEDULED' || publishingIds.has(post.id) || !activeBrands.has(post.blogId)) continue;
       const normalizedIso =
         zonedLocalToUtcIso(post.scheduledAt, brandTz.get(post.blogId) || 'UTC') ||
         post.scheduledAt;
@@ -907,6 +913,87 @@ export class MemoryPlatformRepository implements PlatformRepository {
     }
   }
 
+  async enqueueFlowDeliveries(rows: PendingFlowDeliveryRow[]): Promise<number> {
+    await this.ensureReady();
+    if (!this.data.pendingFlowDeliveries) this.data.pendingFlowDeliveries = [];
+    let added = 0;
+    for (const r of rows) {
+      if (this.data.pendingFlowDeliveries.some((d) => d.deliveryKey === r.deliveryKey)) continue;
+      this.data.pendingFlowDeliveries.push({ ...r, status: 'PENDING', attempts: 0, lastError: null, claimedAt: null });
+      added += 1;
+    }
+    if (added > 0) await this.flush();
+    return added;
+  }
+
+  async listDueFlowDeliveries(
+    nowIso: string,
+    options?: { deliveryKeys?: string[]; onlyUserId?: number; limit?: number; staleSeconds?: number }
+  ): Promise<PendingFlowDeliveryRow[]> {
+    await this.ensureReady();
+    const staleSeconds = options?.staleSeconds ?? 90;
+    const staleIso = new Date(Date.parse(nowIso) - staleSeconds * 1000).toISOString();
+    const limit = Math.max(1, Math.min(100, options?.limit ?? 30));
+    const keySet = options?.deliveryKeys?.length ? new Set(options.deliveryKeys) : null;
+    return (this.data.pendingFlowDeliveries ?? [])
+      .filter((d) => {
+        if (typeof options?.onlyUserId === 'number' && d.userId !== options.onlyUserId) return false;
+        if (keySet && !keySet.has(d.deliveryKey)) return false;
+        if (d.status === 'PENDING' || d.status === 'FAILED') return d.nextRetryAt <= nowIso;
+        if (d.status === 'SENDING') return Boolean(d.claimedAt && d.claimedAt <= staleIso);
+        return false;
+      })
+      .slice(0, limit)
+      .map((d) => ({ ...d }));
+  }
+
+  async claimFlowDelivery(deliveryKey: string, staleSeconds = 90): Promise<boolean> {
+    await this.ensureReady();
+    const hit = (this.data.pendingFlowDeliveries ?? []).find((d) => d.deliveryKey === deliveryKey);
+    if (!hit) return false;
+    const nowIso = new Date().toISOString();
+    const staleIso = new Date(Date.now() - staleSeconds * 1000).toISOString();
+    const canClaim =
+      hit.status === 'PENDING' ||
+      hit.status === 'FAILED' ||
+      (hit.status === 'SENDING' && Boolean(hit.claimedAt && hit.claimedAt <= staleIso));
+    if (!canClaim) return false;
+    hit.status = 'SENDING';
+    hit.claimedAt = nowIso;
+    hit.updatedAt = nowIso;
+    await this.flush();
+    return true;
+  }
+
+  async completeFlowDelivery(deliveryKey: string): Promise<void> {
+    await this.ensureReady();
+    const hit = (this.data.pendingFlowDeliveries ?? []).find((d) => d.deliveryKey === deliveryKey);
+    if (!hit) return;
+    hit.status = 'SENT';
+    hit.claimedAt = null;
+    hit.lastError = null;
+    hit.updatedAt = new Date().toISOString();
+    await this.flush();
+  }
+
+  async failFlowDelivery(
+    deliveryKey: string,
+    error: string,
+    nextRetryAt: string,
+    exhausted: boolean
+  ): Promise<void> {
+    await this.ensureReady();
+    const hit = (this.data.pendingFlowDeliveries ?? []).find((d) => d.deliveryKey === deliveryKey);
+    if (!hit || hit.status === 'SENT') return;
+    hit.status = exhausted ? 'EXHAUSTED' : 'FAILED';
+    hit.attempts += 1;
+    hit.lastError = error.slice(0, 500);
+    hit.nextRetryAt = nextRetryAt;
+    hit.claimedAt = null;
+    hit.updatedAt = new Date().toISOString();
+    await this.flush();
+  }
+
   async grantBrandMemberships(rows: BrandMembershipRow[]): Promise<void> {
     await this.ensureReady();
     if (!this.data.brandMemberships) this.data.brandMemberships = [];
@@ -920,10 +1007,37 @@ export class MemoryPlatformRepository implements PlatformRepository {
     await this.flush();
   }
 
+  async grantBrandMembershipsAndMarkAccepted(
+    token: string,
+    rows: BrandMembershipRow[]
+  ): Promise<boolean> {
+    await this.ensureReady();
+    const inv = this.data.invitations.find((i) => i.token === token);
+    if (!inv || inv.status !== 'ACCEPTING') return false;
+    if (!this.data.brandMemberships) this.data.brandMemberships = [];
+    for (const row of rows) {
+      const idx = this.data.brandMemberships.findIndex(
+        (m) => m.userId === row.userId && m.blogId === row.blogId
+      );
+      if (idx >= 0) this.data.brandMemberships[idx] = { ...row };
+      else this.data.brandMemberships.push({ ...row });
+    }
+    inv.status = 'ACCEPTED';
+    await this.flush();
+    return true;
+  }
+
   async listBrandMembershipsForUser(userId: number): Promise<BrandMembershipRow[]> {
     await this.ensureReady();
     return (this.data.brandMemberships ?? [])
       .filter((m) => m.userId === userId)
+      .map((m) => ({ ...m }));
+  }
+
+  async listBrandMembershipsByOwner(ownerUserId: number): Promise<BrandMembershipRow[]> {
+    await this.ensureReady();
+    return (this.data.brandMemberships ?? [])
+      .filter((m) => m.ownerUserId === ownerUserId)
       .map((m) => ({ ...m }));
   }
 
@@ -933,6 +1047,15 @@ export class MemoryPlatformRepository implements PlatformRepository {
       (m) => m.userId === userId && m.blogId === blogId
     );
     return hit ? { ...hit } : null;
+  }
+
+  async revokeBrandMembership(userId: number, blogId: number): Promise<void> {
+    await this.ensureReady();
+    if (!this.data.brandMemberships) return;
+    this.data.brandMemberships = this.data.brandMemberships.filter(
+      (m) => !(m.userId === userId && m.blogId === blogId)
+    );
+    await this.flush();
   }
 
   async revokeBrandMembershipsByOwnerAndUser(ownerUserId: number, userId: number): Promise<void> {
@@ -1096,9 +1219,13 @@ export class MemoryPlatformRepository implements PlatformRepository {
     await this.flush();
   }
 
-  async listInvoices(limit = 200): Promise<InvoiceItem[]> {
+  async listInvoicesPage(options?: { limit?: number; offset?: number }): Promise<{
+    items: InvoiceItem[];
+    total: number;
+  }> {
     await this.ensureReady();
-    const safeLimit = Math.max(1, Math.min(500, limit));
+    const safeLimit = Math.max(1, Math.min(200, options?.limit ?? 50));
+    const safeOffset = Math.max(0, options?.offset ?? 0);
     const list: InvoiceItem[] = [...(this.data.invoices ?? [])];
     const seen = new Set(list.map((i) => i.id));
     for (const legacy of this.data.globalMeta.invoices ?? []) {
@@ -1106,7 +1233,15 @@ export class MemoryPlatformRepository implements PlatformRepository {
       seen.add(legacy.id);
       list.push({ ...legacy });
     }
-    return list.slice(0, safeLimit).map((i) => ({ ...i }));
+    return {
+      total: list.length,
+      items: list.slice(safeOffset, safeOffset + safeLimit).map((i) => ({ ...i }))
+    };
+  }
+
+  async listInvoices(limit = 200): Promise<InvoiceItem[]> {
+    const page = await this.listInvoicesPage({ limit, offset: 0 });
+    return page.items;
   }
 
   async backfillDerivedIndexes() {
@@ -1137,7 +1272,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
         if (!b.deleted) activeBrands.add(b.blogId);
       }
       for (const post of u.workspace.plannerPosts) {
-        if (post.status !== 'SCHEDULED') continue;
+        if (post.status !== 'SCHEDULED' || !activeBrands.has(post.blogId)) continue;
         if (this.data.scheduledPosts.some((sp) => sp.postId === post.id)) continue;
         const normalizedIso =
           zonedLocalToUtcIso(post.scheduledAt, brandTz.get(post.blogId) || 'UTC') ||
@@ -1155,7 +1290,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
         scheduledPosts += 1;
       }
       for (const al of u.workspace.autolists) {
-        if (!al.active || (al.entries?.length ?? 0) === 0 || !al.nextRunAt) continue;
+        if (!al.active || (al.entries?.length ?? 0) === 0 || !al.nextRunAt || !activeBrands.has(al.blogId)) continue;
         if (this.data.autolistSchedules.some((a) => a.autolistId === al.id)) continue;
         this.data.autolistSchedules.push({
           autolistId: al.id,
@@ -1175,6 +1310,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
           planExpiries += 1;
         }
       }
+      const authoritative = new Set<string>();
       for (const member of u.workspace.teamMembers) {
         if (member.status !== 'ACTIVE' || member.role === 'OWNER') continue;
         const collabUserId =
@@ -1182,8 +1318,12 @@ export class MemoryPlatformRepository implements PlatformRepository {
             ? member.collaboratorUserId
             : emailToUserId.get(member.email.trim().toLowerCase());
         if (!collabUserId || collabUserId === u.userId) continue;
+        if (member.collaboratorUserId !== collabUserId) {
+          member.collaboratorUserId = collabUserId;
+        }
         for (const blogId of member.assignedBrands) {
           if (!activeBrands.has(blogId)) continue;
+          authoritative.add(`${collabUserId}:${blogId}`);
           if (this.data.brandMemberships.some((m) => m.userId === collabUserId && m.blogId === blogId)) {
             continue;
           }
@@ -1197,6 +1337,9 @@ export class MemoryPlatformRepository implements PlatformRepository {
           memberships += 1;
         }
       }
+      this.data.brandMemberships = this.data.brandMemberships.filter(
+        (m) => m.ownerUserId !== u.userId || authoritative.has(`${m.userId}:${m.blogId}`)
+      );
     }
 
     for (const inv of this.data.globalMeta.invoices ?? []) {
@@ -1208,11 +1351,12 @@ export class MemoryPlatformRepository implements PlatformRepository {
       this.data.invoices.push({ ...inv, orderId });
       invoices += 1;
     }
+    this.data.globalMeta.invoices = [];
 
     if (scheduledPosts + autolists + memberships + invoices + planExpiries > 0) {
       await this.flush();
     }
-    return { scheduledPosts, autolists, memberships, invoices, planExpiries };
+    return { scheduledPosts, autolists, memberships, invoices, planExpiries, completed: true };
   }
 
   async scrubHistoricalTelemetry() {
@@ -1286,7 +1430,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
   async getGlobalMeta(): Promise<PlatformGlobalMeta> {
     await this.ensureReady();
     const copy = JSON.parse(JSON.stringify(this.data.globalMeta)) as PlatformGlobalMeta;
-    copy.invoices = await this.listInvoices(200);
+    copy.invoices = [];
     const today = new Date().toISOString().slice(0, 10);
     const counter = this.data.dailyApiCounters?.[today];
     if (typeof counter === 'number') {
@@ -1302,11 +1446,6 @@ export class MemoryPlatformRepository implements PlatformRepository {
   async saveGlobalMeta(meta: PlatformGlobalMeta): Promise<void> {
     await this.ensureReady();
     const next = JSON.parse(JSON.stringify(meta)) as PlatformGlobalMeta;
-    for (const inv of next.invoices ?? []) {
-      if (inv?.id) {
-        await this.recordInvoice(inv);
-      }
-    }
     next.invoices = [];
     this.data.globalMeta = next;
     await this.flush();

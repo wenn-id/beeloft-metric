@@ -32,9 +32,16 @@ import type { BinaryHttpPayload } from '../services/media.js';
 import { verifyAndConnectRealChannel } from '../services/oauthFlow.js';
 import {
   dispatchOutboundSocialReply,
+  mergeDeliveryResults,
   publishPostToConnectedNetworks
 } from '../services/socialPublish.js';
-import { syncBrandChannelMetrics, verifyLiveWebsiteTracker } from '../services/socialSync.js';
+import {
+  getProviderManageUrl,
+  isImportedAdCampaign,
+  syncBrandChannelMetrics,
+  updateRemoteAdCampaign,
+  verifyLiveWebsiteTracker
+} from '../services/socialSync.js';
 import { recordInitialMetricSnapshot } from '../services/socialTransport.js';
 import {
   computeCanonicalBrandMetrics,
@@ -42,6 +49,7 @@ import {
   isIsoDateString
 } from '../services/analyticsMetrics.js';
 import { computeNextAutoListRunIso } from '../services/autolistSchedule.js';
+import { checkMonthlyPostQuota } from '../services/plannerQuota.js';
 import { buildMetricsCsv, buildReportPdfBytes } from '../services/reportExport.js';
 import { resolveZonedLocalDateTime, type DstGapPolicy } from '../services/timezone.js';
 import {
@@ -106,6 +114,18 @@ function computeBestTimesMatrix(workspace: BeeloftDatabase, blogId: number, netw
     }
   }
   return matrix;
+}
+
+function resolveEffectiveFeatures(
+  globalFlags: Record<string, boolean> | undefined,
+  userFeatures: Record<string, boolean> | undefined,
+  role: UserAccountRow['role']
+): Record<string, boolean> {
+  return {
+    ...(userFeatures ?? {}),
+    ...(globalFlags ?? {}),
+    ENABLE_BACKOFFICE: role === 'ADMIN'
+  };
 }
 
 export function registerProductionCoreRoutes(
@@ -410,11 +430,11 @@ export function registerProductionCoreRoutes(
       role: user.role,
       brandLimit: user.role === 'ADMIN' ? UNLIMITED_BRAND_LIMIT : safeUser.brandLimit,
       validUntil: user.role === 'ADMIN' ? '2099-12-31T23:59:59.000Z' : safeUser.validUntil,
-      features: {
-        ...meta.featureFlags,
-        ...user.workspace.user.features,
-        ENABLE_BACKOFFICE: user.role === 'ADMIN'
-      },
+      features: resolveEffectiveFeatures(
+        meta.featureFlags,
+        user.workspace.user.features,
+        user.role
+      ),
       brands: accessibleBrands
     };
   });
@@ -939,21 +959,30 @@ export function registerProductionCoreRoutes(
       }
 
       grantedBlogIds = ownerMutation.value.validAssigned;
-      if (grantedBlogIds.length > 0 && collaborator.userId !== inv.ownerUserId) {
-        const nowIso = new Date().toISOString();
-        await repo.grantBrandMemberships(
-          grantedBlogIds.map((blogId) => ({
-            userId: collaborator!.userId,
-            ownerUserId: inv.ownerUserId,
-            blogId,
-            role: inv.role,
-            createdAt: nowIso
-          }))
-        );
-      }
+      const nowGrantIso = new Date().toISOString();
+      const grantRows =
+        grantedBlogIds.length > 0 && collaborator.userId !== inv.ownerUserId
+          ? grantedBlogIds.map((blogId) => ({
+              userId: collaborator!.userId,
+              ownerUserId: inv.ownerUserId,
+              blogId,
+              role: inv.role,
+              createdAt: nowGrantIso
+            }))
+          : [];
 
-      // Mark accepted ONLY after provisioning and membership grants have succeeded
-      await repo.markInvitationAccepted(inv.token);
+      // Atomically grant brand memberships ONLY if invitation is still actively ACCEPTING (not concurrently revoked)
+      const acceptedAtomically = await repo.grantBrandMembershipsAndMarkAccepted(inv.token, grantRows);
+      if (!acceptedAtomically) {
+        await runAtomicUserMutation(repo, inv.ownerUserId, (owner) => {
+          owner.workspace.teamMembers = owner.workspace.teamMembers.filter((m) =>
+            inv.memberId ? m.id !== inv.memberId : m.email.toLowerCase() !== inv.email.toLowerCase()
+          );
+          return { save: true, value: true };
+        });
+        reply.code(400);
+        return { error: 'This invitation has been revoked by the workspace owner.' };
+      }
 
       const tokenToVerify =
         freshVerificationToken ||
@@ -1098,11 +1127,11 @@ export function registerProductionCoreRoutes(
     if (!user) return { error: 'Authentication required.' };
     const meta = await repo.getGlobalMeta();
     return {
-      data: {
-        ...meta.featureFlags,
-        ...user.workspace.user.features,
-        ENABLE_BACKOFFICE: user.role === 'ADMIN'
-      }
+      data: resolveEffectiveFeatures(
+        meta.featureFlags,
+        user.workspace.user.features,
+        user.role
+      )
     };
   });
 
@@ -2053,6 +2082,14 @@ export function registerProductionCoreRoutes(
       };
     }
     const initialStatus: 'DRAFT' | 'SCHEDULED' = body.status === 'DRAFT' ? 'DRAFT' : 'SCHEDULED';
+    const mediaList = Array.isArray(body.media) ? body.media : [];
+    const imageCount = mediaList.filter((m) => m.type === 'IMAGE').length;
+    if (body.networks.includes('instagram') && imageCount > 10) {
+      reply.code(400);
+      return {
+        error: `Instagram supports at most 10 images per carousel post (${imageCount} attached).`
+      };
+    }
 
     const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
     if (!access.ok) {
@@ -2083,21 +2120,20 @@ export function registerProductionCoreRoutes(
       repo,
       access.owner.userId,
       (fresh) => {
-        const quota = PLAN_QUOTAS[fresh.plan];
-        if (fresh.role !== 'ADMIN' && quota.monthlyScheduledPostLimit !== null) {
-          const currentMonth = new Date().toISOString().slice(0, 7);
-          const monthlyCount = fresh.workspace.plannerPosts.filter((p) =>
-            p.scheduledAt.startsWith(currentMonth)
-          ).length;
-          if (monthlyCount >= quota.monthlyScheduledPostLimit) {
-            return {
-              save: false,
-              value: {
-                status: 403 as const,
-                error: `Monthly post limit (${quota.monthlyScheduledPostLimit}) reached on ${quota.label} plan. Upgrade to schedule more posts.`
-              }
-            };
-          }
+        const quotaCheck = checkMonthlyPostQuota({
+          owner: fresh,
+          blogId: access.brand.blogId,
+          scheduledAt: normalizedScheduledAt,
+          targetStatus: initialStatus
+        });
+        if (!quotaCheck.allowed) {
+          return {
+            save: false,
+            value: {
+              status: 403 as const,
+              error: quotaCheck.error
+            }
+          };
         }
 
         const post: PlannerPost = {
@@ -2188,7 +2224,37 @@ export function registerProductionCoreRoutes(
     let publishNotes: string | undefined;
     let publishDeliveryResults: PlannerPost['deliveryResults'];
     let claimToken: string | null = null;
+
+    const effectiveNetworks =
+      Array.isArray(body.networks) && body.networks.length ? body.networks : existingPost.networks;
+    const effectiveMedia = Array.isArray(body.media) ? body.media : existingPost.media;
+    const effectiveImages = effectiveMedia.filter((m) => m.type === 'IMAGE').length;
+    if (effectiveNetworks.includes('instagram') && effectiveImages > 10) {
+      reply.code(400);
+      return {
+        error: `Instagram supports at most 10 images per carousel post (${effectiveImages} attached).`
+      };
+    }
+
     if (body.status === 'PUBLISHED' && existingPost.status !== 'PUBLISHED') {
+      const targetBrand = found.owner.workspace.brands.find(
+        (b) => b.blogId === existingPost.blogId && !b.deleted
+      );
+      if (!targetBrand) {
+        reply.code(400);
+        return { error: 'Cannot publish a post belonging to a deleted brand.' };
+      }
+      const preQuota = checkMonthlyPostQuota({
+        owner: found.owner,
+        blogId: existingPost.blogId,
+        scheduledAt: normalizedScheduledAt ?? existingPost.scheduledAt,
+        targetStatus: 'PUBLISHED',
+        excludePostId: existingPost.id
+      });
+      if (!preQuota.allowed) {
+        reply.code(403);
+        return { error: preQuota.error };
+      }
       claimToken = await repo.claimManualPostPublish({
         postId: existingPost.id,
         userId: found.owner.userId,
@@ -2206,8 +2272,8 @@ export function registerProductionCoreRoutes(
           text: typeof body.text === 'string' ? body.text.trim() : existingPost.text,
           scheduledAt: normalizedScheduledAt ?? existingPost.scheduledAt,
           firstComment: typeof body.firstComment === 'string' ? body.firstComment : existingPost.firstComment,
-          networks: Array.isArray(body.networks) && body.networks.length ? body.networks : existingPost.networks,
-          media: Array.isArray(body.media) ? body.media : existingPost.media
+          networks: effectiveNetworks,
+          media: effectiveMedia
         };
         const pubRes = await publishPostToConnectedNetworks({
           repo,
@@ -2218,7 +2284,7 @@ export function registerProductionCoreRoutes(
             await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
               const target = fresh.workspace.plannerPosts.find((p) => p.id === id);
               if (!target) return { save: false, value: false };
-              target.deliveryResults = partialResults;
+              target.deliveryResults = mergeDeliveryResults(target.deliveryResults, partialResults);
               return { save: true, value: true };
             });
           }
@@ -2233,7 +2299,10 @@ export function registerProductionCoreRoutes(
       }
     }
 
-    let updated: { user: typeof found.owner; value: PlannerPost | null } | null = null;
+    let updated: {
+      user: typeof found.owner;
+      value: { status: 200; post: PlannerPost } | { status: 403; error: string } | null;
+    } | null = null;
     try {
       updated = await runAtomicUserMutation(
         repo,
@@ -2241,6 +2310,25 @@ export function registerProductionCoreRoutes(
         (fresh) => {
           const post = fresh.workspace.plannerPosts.find((p) => p.id === id);
           if (!post) return { save: false, value: null };
+          const nextScheduledAt = normalizedScheduledAt ?? post.scheduledAt;
+          const nextStatus: PlannerPost['status'] =
+            publishedNow && publishStatus
+              ? publishStatus
+              : typeof body.status === 'string' && body.status !== 'PUBLISHED'
+                ? body.status
+                : post.status;
+          if (!publishedNow && nextStatus !== 'DRAFT') {
+            const quotaCheck = checkMonthlyPostQuota({
+              owner: fresh,
+              blogId: post.blogId,
+              scheduledAt: nextScheduledAt,
+              targetStatus: nextStatus,
+              excludePostId: post.id
+            });
+            if (!quotaCheck.allowed) {
+              return { save: false, value: { status: 403 as const, error: quotaCheck.error } };
+            }
+          }
           if (typeof body.text === 'string') post.text = body.text.trim();
           if (normalizedScheduledAt !== undefined) post.scheduledAt = normalizedScheduledAt;
           if (typeof body.firstComment === 'string') post.firstComment = body.firstComment;
@@ -2249,7 +2337,10 @@ export function registerProductionCoreRoutes(
           if (publishedNow && publishStatus) {
             post.status = publishStatus;
             post.notes = publishNotes || post.notes;
-            post.deliveryResults = publishDeliveryResults;
+            post.deliveryResults = mergeDeliveryResults(
+              post.deliveryResults,
+              publishDeliveryResults ?? []
+            );
             const nowDate = new Date().toISOString().slice(0, 10);
             for (const dest of publishDeliveryResults ?? []) {
               if (dest.status !== 'PUBLISHED') continue;
@@ -2273,7 +2364,7 @@ export function registerProductionCoreRoutes(
           } else if (typeof body.status === 'string' && body.status !== 'PUBLISHED') {
             post.status = body.status;
           }
-          return { save: true, value: post };
+          return { save: true, value: { status: 200 as const, post } };
         },
         { initialUser: found.owner }
       );
@@ -2290,7 +2381,11 @@ export function registerProductionCoreRoutes(
       reply.code(404);
       return { error: 'Scheduled post not found.' };
     }
-    return { data: updated.value };
+    if (updated.value.status === 403) {
+      reply.code(403);
+      return { error: updated.value.error };
+    }
+    return { data: updated.value.post };
   });
 
   app.delete('/api/v2/planner/posts/:id', async (req, reply) => {
@@ -2779,7 +2874,18 @@ export function registerProductionCoreRoutes(
     const connectedAdPlatforms = (['metaAds', 'googleAds', 'tiktokAds'] as const).filter(
       (p) => brand.connections[p]?.connected
     );
-    let campaigns = access.owner.workspace.adCampaigns.filter((c) => c.blogId === blogId);
+    let campaigns = access.owner.workspace.adCampaigns
+      .filter((c) => c.blogId === blogId)
+      .map((c) => {
+        const imported = isImportedAdCampaign(c);
+        return {
+          ...c,
+          source: c.source ?? (imported ? 'imported' : 'local'),
+          providerManageUrl: imported
+            ? c.providerManageUrl || getProviderManageUrl(c.platform)
+            : c.providerManageUrl
+        };
+      });
     if (q.platform && q.platform !== 'ALL') {
       campaigns = campaigns.filter((c) => c.platform === q.platform);
     }
@@ -2816,7 +2922,8 @@ export function registerProductionCoreRoutes(
       impressions: 0,
       clicks: 0,
       conversions: 0,
-      revenue: 0
+      revenue: 0,
+      source: 'local'
     };
     access.owner.workspace.adCampaigns.unshift(campaign);
     await repo.saveUser(access.owner);
@@ -2842,9 +2949,40 @@ export function registerProductionCoreRoutes(
       return { error: found.status === 404 ? 'Campaign not found.' : found.error };
     }
     const cmp = found.item;
-    if (body.status === 'ACTIVE' || body.status === 'PAUSED') cmp.status = body.status;
-    if (typeof body.dailyBudget === 'number' && body.dailyBudget > 0) cmp.dailyBudget = body.dailyBudget;
+    const nextStatus =
+      body.status === 'ACTIVE' || body.status === 'PAUSED' ? body.status : undefined;
+    const nextDailyBudget =
+      typeof body.dailyBudget === 'number' && body.dailyBudget > 0 ? body.dailyBudget : undefined;
+
+    if (isImportedAdCampaign(cmp)) {
+      const remote = await updateRemoteAdCampaign({
+        repo,
+        env: req.env,
+        blogId: cmp.blogId,
+        campaign: cmp,
+        nextStatus,
+        nextDailyBudget
+      });
+      if (!remote.ok) {
+        reply.code(remote.status);
+        return {
+          error: remote.error,
+          code: remote.code,
+          providerManageUrl: remote.providerManageUrl
+        };
+      }
+      cmp.status = remote.confirmedStatus;
+      cmp.dailyBudget = remote.confirmedDailyBudget;
+      cmp.source = 'imported';
+      cmp.providerManageUrl = cmp.providerManageUrl || getProviderManageUrl(cmp.platform);
+      await repo.saveUser(found.owner);
+      return { data: cmp, providerSynced: true, detail: remote.providerDetail };
+    }
+
+    if (nextStatus) cmp.status = nextStatus;
+    if (nextDailyBudget !== undefined) cmp.dailyBudget = nextDailyBudget;
+    cmp.source = 'local';
     await repo.saveUser(found.owner);
-    return { data: cmp };
+    return { data: cmp, providerSynced: false };
   });
 }

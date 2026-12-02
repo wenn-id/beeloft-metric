@@ -37,6 +37,27 @@ export function canAdminBrandRole(role: TeamMember['role']): boolean {
   return role === 'OWNER' || role === 'ADMIN';
 }
 
+function findAuthoritativeRosterMember(
+  owner: UserAccountRow,
+  user: UserAccountRow,
+  blogId: number
+): TeamMember | null {
+  const emailLower = user.email.trim().toLowerCase();
+  for (const m of owner.workspace.teamMembers ?? []) {
+    if (m.role === 'OWNER' || m.status !== 'ACTIVE') continue;
+    const assigned = Array.isArray(m.assignedBrands) ? m.assignedBrands : [];
+    if (!assigned.includes(blogId)) continue;
+    if (typeof m.collaboratorUserId === 'number') {
+      if (m.collaboratorUserId === user.userId) return m;
+      continue;
+    }
+    if (m.email.trim().toLowerCase() === emailLower) {
+      return m;
+    }
+  }
+  return null;
+}
+
 export async function listAccessibleBrands(
   repo: PlatformRepository,
   user: UserAccountRow
@@ -76,6 +97,11 @@ export async function listAccessibleBrands(
     if (!owner || owner.status !== 'ACTIVE') continue;
     const brand = owner.workspace.brands.find((b) => b.blogId === mem.blogId && !b.deleted);
     if (!brand) continue;
+    const rosterEntry = findAuthoritativeRosterMember(owner, user, mem.blogId);
+    if (!rosterEntry) {
+      await repo.revokeBrandMembership(user.userId, mem.blogId);
+      continue;
+    }
 
     seenBlogIds.add(brand.blogId);
     results.push({
@@ -90,7 +116,7 @@ export async function listAccessibleBrands(
       websiteDomain: brand.websiteDomain || '',
       connectionsCount: Object.values(brand.connections).filter((c) => c.connected).length,
       isShared: true,
-      accessRole: mem.role
+      accessRole: rosterEntry.role
     });
   }
 
@@ -138,19 +164,25 @@ export async function resolveBrandAccess(
     if (!owner || !sharedBrand) {
       return { ok: false, status: 404, error: 'Brand not found.' };
     }
+    const rosterEntry = findAuthoritativeRosterMember(owner, user, requestedId);
+    if (!rosterEntry) {
+      await repo.revokeBrandMembership(user.userId, requestedId);
+      return { ok: false, status: 404, error: 'Brand not found.' };
+    }
+    const effectiveRole = rosterEntry.role;
 
-    if (options?.requireAdmin && !canAdminBrandRole(membership.role)) {
+    if (options?.requireAdmin && !canAdminBrandRole(effectiveRole)) {
       return { ok: false, status: 403, error: 'Brand admin permissions are required for this action.' };
     }
-    if (options?.requireWrite && !canMutateBrandRole(membership.role)) {
+    if (options?.requireWrite && !canMutateBrandRole(effectiveRole)) {
       return {
         ok: false,
         status: 403,
-        error: `Your ${membership.role} role has read-only access to this brand.`
+        error: `Your ${effectiveRole} role has read-only access to this brand.`
       };
     }
 
-    return { ok: true, owner, brand: sharedBrand, role: membership.role, isShared: true };
+    return { ok: true, owner, brand: sharedBrand, role: effectiveRole, isShared: true };
   }
 
   const defaultOwn = user.workspace.brands.find((b) => !b.deleted);
@@ -166,17 +198,23 @@ export async function resolveBrandAccess(
         ? owner.workspace.brands.find((b) => b.blogId === mem.blogId && !b.deleted)
         : undefined;
     if (!owner || !sharedBrand) continue;
-    if (options?.requireAdmin && !canAdminBrandRole(mem.role)) {
+    const rosterEntry = findAuthoritativeRosterMember(owner, user, mem.blogId);
+    if (!rosterEntry) {
+      await repo.revokeBrandMembership(user.userId, mem.blogId);
+      continue;
+    }
+    const effectiveRole = rosterEntry.role;
+    if (options?.requireAdmin && !canAdminBrandRole(effectiveRole)) {
       return { ok: false, status: 403, error: 'Brand admin permissions are required for this action.' };
     }
-    if (options?.requireWrite && !canMutateBrandRole(mem.role)) {
+    if (options?.requireWrite && !canMutateBrandRole(effectiveRole)) {
       return {
         ok: false,
         status: 403,
-        error: `Your ${mem.role} role has read-only access to this brand.`
+        error: `Your ${effectiveRole} role has read-only access to this brand.`
       };
     }
-    return { ok: true, owner, brand: sharedBrand, role: mem.role, isShared: true };
+    return { ok: true, owner, brand: sharedBrand, role: effectiveRole, isShared: true };
   }
 
   return { ok: false, status: 404, error: 'Brand not found.' };
@@ -217,14 +255,20 @@ export async function findWorkspaceOwnerForItem<T>(
     if (!hit) continue;
     const role = allowedBrands.get(hit.blogId);
     if (!role) continue;
-    if (options?.requireAdmin && !canAdminBrandRole(role)) {
+    const rosterEntry = findAuthoritativeRosterMember(owner, user, hit.blogId);
+    if (!rosterEntry) {
+      await repo.revokeBrandMembership(user.userId, hit.blogId);
+      continue;
+    }
+    const effectiveRole = rosterEntry.role;
+    if (options?.requireAdmin && !canAdminBrandRole(effectiveRole)) {
       return { ok: false, status: 403, error: 'Brand admin permissions are required for this action.' };
     }
-    if (options?.requireWrite && !canMutateBrandRole(role)) {
+    if (options?.requireWrite && !canMutateBrandRole(effectiveRole)) {
       return {
         ok: false,
         status: 403,
-        error: `Your ${role} role has read-only access to this brand.`
+        error: `Your ${effectiveRole} role has read-only access to this brand.`
       };
     }
     return {
@@ -232,7 +276,7 @@ export async function findWorkspaceOwnerForItem<T>(
       owner,
       item: hit.item,
       blogId: hit.blogId,
-      role,
+      role: effectiveRole,
       isShared: true
     };
   }

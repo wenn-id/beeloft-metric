@@ -16,6 +16,8 @@
 
       <BmTabs v-model="activeTab" :tabs="tabs" label="Task filters" />
 
+      <p v-if="actionError" class="bm-error-text" role="alert">{{ actionError }}</p>
+
       <BmStateView
         v-if="loading"
         kind="loading"
@@ -103,6 +105,7 @@ const activeTab = ref(
 const loading = ref(true);
 const tasks = ref<ReviewTask[]>([]);
 const notesMap = ref<Record<string, string>>({});
+const actionError = ref('');
 
 function statusTone(st: ReviewTask['status']): 'warning' | 'success' | 'danger' {
   if (st === 'APPROVED') return 'success';
@@ -123,11 +126,16 @@ async function loadTasks(): Promise<void> {
 }
 
 async function updateTask(id: string, status: 'APPROVED' | 'REJECTED'): Promise<void> {
-  await apiRequest(`/api/v2/tasks/${id}`, {
-    method: 'PATCH',
-    body: JSON.stringify({ status, reviewerNote: notesMap.value[id] || '' })
-  });
-  await loadTasks();
+  actionError.value = '';
+  try {
+    await apiRequest(`/api/v2/tasks/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status, reviewerNote: notesMap.value[id] || '' })
+    });
+    await loadTasks();
+  } catch (err) {
+    actionError.value = err instanceof Error ? err.message : 'Unable to update task status.';
+  }
 }
 
 watch(activeTab, () => {

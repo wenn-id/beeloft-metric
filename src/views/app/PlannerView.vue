@@ -504,7 +504,16 @@
           <p v-if="composerCapabilityWarnings.length > 0" class="bm-error-text" role="status">
             {{ composerCapabilityWarnings.join(' ') }}
           </p>
-          <p v-if="formError" class="bm-error-text">{{ formError }}</p>
+          <p v-if="formError" class="bm-error-text" role="alert">{{ formError }}</p>
+          <div v-if="dstSuggestion" class="bm-dst-prompt" role="status">
+            <span>
+              That wall-clock time is skipped by DST in {{ brandTimeZone }}. Next valid time:
+              <strong>{{ dstSuggestion.localTime.replace('T', ' ') }}</strong>
+            </span>
+            <BmButton type="button" variant="secondary" size="sm" :loading="saving" @click="confirmDstShift">
+              Schedule at {{ dstSuggestion.localTime.replace('T', ' ') }}
+            </BmButton>
+          </div>
 
           <div class="bm-modal-actions">
             <BmButton variant="secondary" @click="composerOpen = false">Cancel</BmButton>
@@ -603,12 +612,11 @@ import BmTabs from '@/components/common/designSystem/atoms/BmTabs.vue';
 import NetworkBadge from '@/components/common/designSystem/atoms/NetworkBadge.vue';
 import DeviceStage3D from '@/components/three/DeviceStage3D.vue';
 import { useAppStore } from '@/stores/appStore';
-import { apiRequest } from '@/services/api';
+import { ApiError, apiRequest } from '@/services/api';
 import {
   formatDateTimeInTimeZone,
   todayDateInTimeZone,
-  utcIsoToZonedLocal,
-  zonedLocalToUtcIso
+  utcIsoToZonedLocal
 } from '@/utils/timezone';
 import type {
   AutoList,
@@ -649,6 +657,7 @@ const saving = ref(false);
 const composerOpen = ref(false);
 const flowModalOpen = ref(false);
 const formError = ref('');
+const dstSuggestion = ref<{ localTime: string; utcIso: string } | null>(null);
 
 const posts = ref<PlannerPost[]>([]);
 const deletedPosts = ref<DeletedPlannerPost[]>([]);
@@ -685,7 +694,7 @@ const postForm = ref({
   scheduledAt: computeDefaultLocalSchedule(),
   text: '',
   firstComment: '',
-  media: [] as Array<{ url: string; type: 'IMAGE' | 'VIDEO' }>,
+  media: [] as Array<{ id?: string; url: string; type: 'IMAGE' | 'VIDEO' }>,
   networks: ['instagram', 'linkedin'] as NetworkKey[],
   requestReview: false
 });
@@ -817,8 +826,14 @@ async function loadBestTimes(): Promise<void> {
 
 function openComposer(): void {
   formError.value = '';
+  dstSuggestion.value = null;
   postForm.value.scheduledAt = computeDefaultLocalSchedule();
   composerOpen.value = true;
+}
+
+async function confirmDstShift(): Promise<void> {
+  if (!dstSuggestion.value) return;
+  await submitPost('shift-forward');
 }
 
 async function generateAiCopy(): Promise<void> {
@@ -847,24 +862,27 @@ async function generateAiCopy(): Promise<void> {
   }
 }
 
-async function submitPost(): Promise<void> {
+async function submitPost(dstGapPolicy?: 'reject' | 'shift-forward' | Event): Promise<void> {
   if (postForm.value.networks.length === 0) {
     formError.value = 'Select at least one destination network.';
     return;
   }
-  const scheduledUtc = zonedLocalToUtcIso(postForm.value.scheduledAt, brandTimeZone.value);
-  if (!scheduledUtc) {
+  const rawLocalSchedule = postForm.value.scheduledAt.trim();
+  if (!rawLocalSchedule) {
     formError.value = 'Enter a valid schedule date and time.';
     return;
   }
+  const policy = dstGapPolicy === 'shift-forward' ? 'shift-forward' : undefined;
   saving.value = true;
   formError.value = '';
+  dstSuggestion.value = null;
   try {
     const created = await apiRequest<{ data: PlannerPost }>('/api/v2/planner/posts', {
       method: 'POST',
       body: JSON.stringify({
         blogId: store.activeBlogId,
-        scheduledAt: scheduledUtc,
+        scheduledAt: rawLocalSchedule,
+        ...(policy ? { dstGapPolicy: policy } : {}),
         text: postForm.value.text,
         firstComment: postForm.value.firstComment,
         media: postForm.value.media,
@@ -890,9 +908,20 @@ async function submitPost(): Promise<void> {
     postForm.value.firstComment = '';
     postForm.value.media = [];
     postForm.value.requestReview = false;
+    dstSuggestion.value = null;
     composerOpen.value = false;
     await loadPlanner();
   } catch (err) {
+    if (
+      err instanceof ApiError &&
+      err.data?.code === 'NONEXISTENT_DST_TIME' &&
+      typeof err.data.suggestedLocalTime === 'string'
+    ) {
+      dstSuggestion.value = {
+        localTime: err.data.suggestedLocalTime,
+        utcIso: typeof err.data.suggestedUtcIso === 'string' ? err.data.suggestedUtcIso : ''
+      };
+    }
     formError.value = err instanceof Error ? err.message : 'Unable to save post.';
   } finally {
     saving.value = false;
@@ -925,7 +954,7 @@ async function handleMediaFileChange(ev: Event): Promise<void> {
       reader.onerror = () => reject(new Error('Failed to read file.'));
       reader.readAsDataURL(file);
     });
-    const res = await apiRequest<{ data: { url: string; mimeType: string } }>('/api/v2/media/upload', {
+    const res = await apiRequest<{ data: { id?: string; url: string; mimeType: string } }>('/api/v2/media/upload', {
       method: 'POST',
       body: JSON.stringify({
         blogId: store.activeBlogId,
@@ -935,6 +964,7 @@ async function handleMediaFileChange(ev: Event): Promise<void> {
       })
     });
     postForm.value.media.push({
+      ...(res.data.id ? { id: res.data.id } : {}),
       url: res.data.url,
       type: res.data.mimeType.startsWith('video/') ? 'VIDEO' : 'IMAGE'
     });
@@ -1067,6 +1097,19 @@ onMounted(loadPlanner);
 <style scoped>
 .bm-page-sub {
   color: var(--bm-text-muted);
+}
+
+.bm-dst-prompt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.75rem 0.9rem;
+  border-radius: var(--radius-inputs);
+  border: 1px solid var(--bm-warning-border, #d97706);
+  background: var(--bm-warning-bg, rgba(217, 119, 6, 0.1));
+  font-size: 0.875rem;
 }
 
 .bm-calendar-bar {

@@ -273,13 +273,29 @@ export async function encryptAtRest(
   return `${ENCRYPTED_VALUE_PREFIX}${bytesToBase64Url(iv)}.${bytesToBase64Url(new Uint8Array(cipherBuf))}`;
 }
 
-export async function decryptAtRest(
+export async function decryptAtRestWithStatus(
   stored: string,
-  secretKey?: string | null
-): Promise<string> {
-  if (!stored || !isEncryptedValue(stored)) return stored;
-  const trimmedKey = secretKey?.trim();
-  if (!trimmedKey) {
+  secretKey?: string | null,
+  fallbackKeys: Array<string | null | undefined> = []
+): Promise<{ plaintext: string; usedPrimaryKey: boolean }> {
+  if (!stored || !isEncryptedValue(stored)) {
+    return { plaintext: stored, usedPrimaryKey: false };
+  }
+  const candidates: Array<{ key: string; isPrimary: boolean }> = [];
+  const seen = new Set<string>();
+  const primary = secretKey?.trim();
+  if (primary) {
+    candidates.push({ key: primary, isPrimary: true });
+    seen.add(primary);
+  }
+  for (const fk of fallbackKeys) {
+    const trimmed = fk?.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      candidates.push({ key: trimmed, isPrimary: false });
+      seen.add(trimmed);
+    }
+  }
+  if (candidates.length === 0) {
     throw new Error('APP_ENCRYPTION_KEY is required to decrypt stored credentials.');
   }
 
@@ -290,11 +306,32 @@ export async function decryptAtRest(
   }
   const iv = base64UrlToBytes(payload.slice(0, dotIdx));
   const cipherBytes = base64UrlToBytes(payload.slice(dotIdx + 1));
-  const key = await deriveAesGcmKey(trimmedKey);
-  const plainBuf = await globalThis.crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: iv as BufferSource },
-    key,
-    cipherBytes as BufferSource
-  );
-  return new TextDecoder().decode(plainBuf);
+
+  let lastErr: unknown = null;
+  for (const cand of candidates) {
+    try {
+      const key = await deriveAesGcmKey(cand.key);
+      const plainBuf = await globalThis.crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: iv as BufferSource },
+        key,
+        cipherBytes as BufferSource
+      );
+      return {
+        plaintext: new TextDecoder().decode(plainBuf),
+        usedPrimaryKey: cand.isPrimary
+      };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Unable to decrypt credential with configured encryption keys.');
+}
+
+export async function decryptAtRest(
+  stored: string,
+  secretKey?: string | null,
+  fallbackKeys: Array<string | null | undefined> = []
+): Promise<string> {
+  const res = await decryptAtRestWithStatus(stored, secretKey, fallbackKeys);
+  return res.plaintext;
 }

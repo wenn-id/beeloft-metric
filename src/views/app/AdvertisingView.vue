@@ -132,7 +132,11 @@
                 <tr v-for="c in campaigns" :key="c.id">
                   <td>
                     <strong>{{ c.name }}</strong>
-                    <div class="bm-obj-text">{{ c.objective }}</div>
+                    <div class="bm-obj-text">
+                      {{ c.objective }}
+                      <span v-if="isImportedCampaign(c)"> &middot; Imported</span>
+                      <span v-else> &middot; Local plan</span>
+                    </div>
                   </td>
                   <td><NetworkBadge :network="c.platform" /></td>
                   <td>
@@ -148,7 +152,16 @@
                     {{ c.spend > 0 ? (c.revenue / c.spend).toFixed(2) : '0.00' }}x
                   </td>
                   <td>
-                    <BmButton variant="secondary" size="sm" @click="toggleCampaign(c)">
+                    <a
+                      v-if="isImportedCampaign(c) && c.platform !== 'metaAds'"
+                      class="bm-btn bm-btn--secondary bm-btn--sm"
+                      :href="c.providerManageUrl || (c.platform === 'googleAds' ? 'https://ads.google.com/' : 'https://ads.tiktok.com/')"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      Manage in {{ platformLabels[c.platform] }}
+                    </a>
+                    <BmButton v-else variant="secondary" size="sm" @click="toggleCampaign(c)">
                       {{ c.status === 'ACTIVE' ? 'Pause' : 'Resume' }}
                     </BmButton>
                   </td>
@@ -602,14 +615,29 @@ function onAdPlatformError(msg: string): void {
   errorMsg.value = msg;
 }
 
+function isImportedCampaign(cmp: AdCampaign): boolean {
+  if (cmp.source === 'imported') return true;
+  if (cmp.source === 'local') return false;
+  return Boolean(cmp.externalId) || /^(meta|google|tiktok)-/i.test(cmp.id);
+}
+
 async function toggleCampaign(cmp: AdCampaign): Promise<void> {
   errorMsg.value = '';
+  statusMsg.value = '';
   try {
     const nextStatus = cmp.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE';
-    await apiRequest(`/api/v2/advertising/campaigns/${cmp.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ status: nextStatus })
-    });
+    const res = await apiRequest<{ data: AdCampaign; providerSynced?: boolean; detail?: string }>(
+      `/api/v2/advertising/campaigns/${cmp.id}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ status: nextStatus })
+      }
+    );
+    if (res.providerSynced) {
+      statusMsg.value = res.detail
+        ? `Campaign ${nextStatus.toLowerCase()} in ${platformLabels[cmp.platform]} (${res.detail}).`
+        : `Campaign ${nextStatus.toLowerCase()} in ${platformLabels[cmp.platform]}.`;
+    }
     await loadAds();
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : 'Unable to update campaign status.';

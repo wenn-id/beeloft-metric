@@ -1,6 +1,11 @@
 import { randomToken } from '../security/crypto.js';
 import { computeNextAutoListRunIso } from '../services/autolistSchedule.js';
-import { publishPostToConnectedNetworks } from '../services/socialPublish.js';
+import { checkMonthlyPostQuota } from '../services/plannerQuota.js';
+import {
+  mergeDeliveryResults,
+  processPendingFlowDeliveries,
+  publishPostToConnectedNetworks
+} from '../services/socialPublish.js';
 import { zonedLocalToUtcIso } from '../services/timezone.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { evaluateUserTrialStatus } from '../workspaceTemplate.js';
@@ -12,6 +17,8 @@ export interface SchedulerRunSummary {
   failedCount: number;
   enqueuedAutoListPosts: number;
   expiredTrialsCount: number;
+  deliveredFlowReplies?: number;
+  failedFlowReplies?: number;
   prunedRecords?: PruneSummary;
   executedAt: string;
 }
@@ -68,6 +75,26 @@ export async function runScheduledJobs(
       const brand = fresh.workspace.brands.find((b) => b.blogId === al.blogId && !b.deleted);
       if (!brand) return { save: false, value: false };
 
+      const quotaCheck = checkMonthlyPostQuota({
+        owner: fresh,
+        blogId: al.blogId,
+        scheduledAt: nowIso,
+        targetStatus: 'SCHEDULED'
+      });
+      if (!quotaCheck.allowed) {
+        al.nextRunAt = computeNextAutoListRunIso(al.scheduleRule, brand.timezone || 'UTC', nowMs, nextMs);
+        fresh.workspace.notifications.unshift({
+          id: `ntf-al-quota-${al.id}-${nowMs}`,
+          title: 'AutoList skipped: monthly quota reached',
+          body: `AutoList "${al.name}" skipped enqueue because ${quotaCheck.error}`,
+          category: 'unread',
+          createdAt: nowIso,
+          read: false
+        });
+        fresh.workspace.notifications = fresh.workspace.notifications.slice(0, 50);
+        return { save: true, value: false };
+      }
+
       const cursor = Math.max(0, Number(al.cursor) || 0) % entries.length;
       const entry = entries[cursor];
       al.cursor = (cursor + 1) % entries.length;
@@ -121,8 +148,22 @@ export async function runScheduledJobs(
       continue;
     }
 
-    const brand = user.workspace.brands.find((b) => b.blogId === post.blogId);
-    const normalizedIso = zonedLocalToUtcIso(post.scheduledAt, brand?.timezone || 'UTC');
+    const brand = user.workspace.brands.find((b) => b.blogId === post.blogId && !b.deleted);
+    if (!brand) {
+      // Brand was deleted: never dispatch to external providers; move queued post to held DRAFT
+      await runAtomicUserMutation(repo, due.userId, (fresh) => {
+        const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
+        if (!targetPost || targetPost.status !== 'SCHEDULED') return { save: false, value: false };
+        targetPost.status = 'DRAFT';
+        targetPost.heldByBrandDelete = true;
+        targetPost.notes = 'Held: brand was deleted before scheduled dispatch.';
+        return { save: true, value: true };
+      });
+      await repo.finalizeScheduledPost(due.postId, claimToken, 'FAILED');
+      continue;
+    }
+
+    const normalizedIso = zonedLocalToUtcIso(post.scheduledAt, brand.timezone || 'UTC');
     const dueMs = normalizedIso ? Date.parse(normalizedIso) : Number.NaN;
     if (!Number.isFinite(dueMs) || dueMs > nowMs) {
       continue;
@@ -137,7 +178,7 @@ export async function runScheduledJobs(
         await runAtomicUserMutation(repo, due.userId, (fresh) => {
           const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
           if (!targetPost) return { save: false, value: false };
-          targetPost.deliveryResults = partialResults;
+          targetPost.deliveryResults = mergeDeliveryResults(targetPost.deliveryResults, partialResults);
           return { save: true, value: true };
         });
       }
@@ -169,7 +210,7 @@ export async function runScheduledJobs(
 
       targetPost.status = finalStatus;
       targetPost.notes = res.summaryNote;
-      targetPost.deliveryResults = res.deliveryResults;
+      targetPost.deliveryResults = mergeDeliveryResults(targetPost.deliveryResults, res.deliveryResults);
 
       for (const dest of res.deliveryResults) {
         if (dest.status !== 'PUBLISHED') continue;
@@ -204,6 +245,15 @@ export async function runScheduledJobs(
     else failedCount += 1;
   }
 
+  // 3. Process pending / retryable outbound Comment-to-DM automation deliveries from durable outbox
+  const flowSummary = await processPendingFlowDeliveries({
+    repo,
+    env,
+    onlyUserId: options.onlyUserId,
+    limit: 30,
+    nowMs
+  });
+
   let prunedRecords: PruneSummary | undefined;
   if (options.pruneExpired) {
     prunedRecords = await repo.pruneExpiredRecords(90);
@@ -215,6 +265,8 @@ export async function runScheduledJobs(
     failedCount,
     enqueuedAutoListPosts,
     expiredTrialsCount,
+    deliveredFlowReplies: flowSummary.delivered,
+    failedFlowReplies: flowSummary.failed,
     prunedRecords,
     executedAt: nowIso
   };

@@ -402,8 +402,7 @@ describe('Audit Remediation Issues #3 through #10 (Real SQLite D1 + API + Servic
     });
     expect(saveGoogle.statusCode).toBe(200);
 
-    const metaBefore = await repo.getGlobalMeta();
-    metaBefore.invoices.unshift({
+    await repo.recordInvoice({
       id: 'INV-KEEP-001',
       date: '2026-12-01',
       customerEmail: 'buyer@beeloft.test',
@@ -411,7 +410,6 @@ describe('Audit Remediation Issues #3 through #10 (Real SQLite D1 + API + Servic
       amountUsd: 18,
       status: 'PAID'
     });
-    await repo.saveGlobalMeta(metaBefore);
 
     // Run concurrent /api/admin/userstatus reads + counter increments + another OAuth save
     const results = await Promise.all([
@@ -437,7 +435,8 @@ describe('Audit Remediation Issues #3 through #10 (Real SQLite D1 + API + Servic
     expect(metaAfter.apiCallsToday).toBeGreaterThanOrEqual(8);
     expect(metaAfter.oauthAppConfig?.google?.clientSecret).toBe('g-secret-1');
     expect(metaAfter.oauthAppConfig?.pinterest?.clientSecret).toBe('pin-secret-2');
-    expect(metaAfter.invoices.some((i) => i.id === 'INV-KEEP-001')).toBe(true);
+    const savedInvoices = await repo.listInvoices();
+    expect(savedInvoices.some((i) => i.id === 'INV-KEEP-001')).toBe(true);
 
     await app.close();
   });
@@ -605,7 +604,8 @@ describe('Audit Remediation Issues #3 through #10 (Real SQLite D1 + API + Servic
     expect((await repo.getPaymentOrder(orderId))?.status).toBe('PAID');
     expect((await repo.getUserById(userId))?.plan).toBe('ADVANCED');
     const finalMeta = await repo.getGlobalMeta();
-    const orderInvoices = finalMeta.invoices.filter((i) => i.id === `INV-${orderId}`);
+    const allInvoices = await repo.listInvoices();
+    const orderInvoices = allInvoices.filter((i) => i.id === `INV-${orderId}`);
     expect(orderInvoices).toHaveLength(1);
 
     // 4. Concurrent limited coupon (maxRedemptions = 1) permits only 1 checkout

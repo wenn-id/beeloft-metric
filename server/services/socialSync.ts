@@ -230,6 +230,9 @@ export async function syncSingleChannel(params: {
           const idx = workspace.adCampaigns.findIndex((a) => a.id === `meta-${c.id}`);
           const record = {
             id: `meta-${c.id}`,
+            externalId: c.id,
+            source: 'imported' as const,
+            providerManageUrl: 'https://adsmanager.facebook.com/adsmanager/manage/campaigns',
             blogId: brand.blogId,
             platform: 'metaAds' as const,
             name: c.name,
@@ -889,6 +892,142 @@ export async function verifyLiveWebsiteTracker(params: {
       keyMatched: false,
       trackingKey: params.trackingKey,
       error: err instanceof Error ? err.message : 'Unable to fetch website HTML.'
+    };
+  }
+}
+
+export function isImportedAdCampaign(campaign: {
+  id: string;
+  source?: 'imported' | 'local';
+  externalId?: string;
+}): boolean {
+  if (campaign.source === 'imported') return true;
+  if (campaign.source === 'local') return false;
+  if (campaign.externalId) return true;
+  return /^(meta|google|tiktok)-/i.test(campaign.id);
+}
+
+export function getProviderManageUrl(platform: 'metaAds' | 'googleAds' | 'tiktokAds'): string {
+  if (platform === 'metaAds') return 'https://adsmanager.facebook.com/adsmanager/manage/campaigns';
+  if (platform === 'googleAds') return 'https://ads.google.com/';
+  return 'https://ads.tiktok.com/';
+}
+
+export async function updateRemoteAdCampaign(params: {
+  repo: PlatformRepository;
+  env?: EdgeEnv;
+  blogId: number;
+  campaign: {
+    id: string;
+    platform: 'metaAds' | 'googleAds' | 'tiktokAds';
+    externalId?: string;
+    status: 'ACTIVE' | 'PAUSED';
+    dailyBudget: number;
+  };
+  nextStatus?: 'ACTIVE' | 'PAUSED';
+  nextDailyBudget?: number;
+}): Promise<
+  | { ok: true; confirmedStatus: 'ACTIVE' | 'PAUSED'; confirmedDailyBudget: number; providerDetail: string }
+  | { ok: false; status: 400 | 409 | 502; code: string; error: string; providerManageUrl: string }
+> {
+  const manageUrl = getProviderManageUrl(params.campaign.platform);
+
+  if (params.campaign.platform !== 'metaAds') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'REMOTE_CAMPAIGN_READ_ONLY',
+      error: `Imported ${params.campaign.platform} campaigns are read-only in BeeloftMetric. Manage live status directly in the ad platform so local status never diverges from live spend.`,
+      providerManageUrl: manageUrl
+    };
+  }
+
+  const remoteId = params.campaign.externalId || params.campaign.id.replace(/^meta-/i, '');
+  if (!remoteId) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'MISSING_REMOTE_CAMPAIGN_ID',
+      error: 'Imported Meta campaign is missing its remote Meta campaign ID.',
+      providerManageUrl: manageUrl
+    };
+  }
+
+  const storedCred = await params.repo.getOAuthCredential(params.blogId, 'metaAds');
+  if (
+    !storedCred?.accessToken ||
+    storedCred.accessToken.startsWith('public:') ||
+    storedCred.accessToken.startsWith('apikey:')
+  ) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'PROVIDER_AUTH_REQUIRED',
+      error: 'Connect Meta Ads with write permissions before pausing or resuming an imported campaign.',
+      providerManageUrl: manageUrl
+    };
+  }
+
+  const cred = await ensureFreshOAuthCredential({
+    repo: params.repo,
+    env: params.env,
+    cred: storedCred
+  });
+
+  const payload: Record<string, unknown> = {
+    access_token: cred.accessToken
+  };
+  const targetStatus = params.nextStatus ?? params.campaign.status;
+  const targetBudget =
+    typeof params.nextDailyBudget === 'number' && params.nextDailyBudget > 0
+      ? params.nextDailyBudget
+      : params.campaign.dailyBudget;
+
+  if (params.nextStatus) payload.status = params.nextStatus;
+  if (typeof params.nextDailyBudget === 'number' && params.nextDailyBudget > 0) {
+    payload.daily_budget = Math.round(params.nextDailyBudget * 100);
+  }
+
+  try {
+    const res = await fetchWithTimeout(
+      `https://graph.facebook.com/v20.0/${encodeURIComponent(remoteId)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      }
+    );
+    const body = (await res.json().catch(() => ({}))) as {
+      success?: boolean;
+      error?: { message?: string };
+    };
+    if (!res.ok || body.success === false) {
+      return {
+        ok: false,
+        status: 502,
+        code: 'PROVIDER_UPDATE_REJECTED',
+        error:
+          body.error?.message ||
+          `Meta Ads rejected campaign update (HTTP ${res.status}). Campaign status was NOT changed locally.`,
+        providerManageUrl: manageUrl
+      };
+    }
+    return {
+      ok: true,
+      confirmedStatus: targetStatus,
+      confirmedDailyBudget: targetBudget,
+      providerDetail: `Confirmed by Meta Graph API for campaign ${remoteId}`
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 502,
+      code: 'PROVIDER_UNREACHABLE',
+      error:
+        err instanceof Error
+          ? `Could not reach Meta Ads to confirm update (${err.message}). Campaign status was NOT changed locally.`
+          : 'Could not reach Meta Ads to confirm update. Campaign status was NOT changed locally.',
+      providerManageUrl: manageUrl
     };
   }
 }

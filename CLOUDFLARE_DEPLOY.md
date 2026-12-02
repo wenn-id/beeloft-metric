@@ -14,8 +14,8 @@ npm run cf:deploy
 Apa yang dilakukan `npm run cf:deploy` secara otomatis:
 1. Memastikan sesi login Cloudflare Wrangler aktif.
 2. Membuat database **Cloudflare D1** bernama `beeloft-metric-db` dan menuliskan `database_id` ke `wrangler.toml`.
-3. Menjalankan skema tabel produksi (`migrations/0001_production_schema.sql`) ke D1 remote.
-4. Membuat bucket **Cloudflare R2** `beeloft-metric-media` (jika R2 sudah diaktifkan di akun Cloudflare Anda; jika belum, upload gambar ukuran `<= 1.5 MB` tetap berjalan otomatis memakai tabel D1).
+3. Menjalankan skema tabel produksi (`migrations/0001_production_schema.sql` hingga `migrations/0007_audit3_hardening.sql`) ke D1 remote.
+4. Membuat bucket **Cloudflare R2** `beeloft-metric-media` (jika R2 sudah diaktifkan di akun Cloudflare Anda; jika belum, upload gambar ukuran `<= 1 MB` / `<= 1.4 MB` base64 tetap berjalan otomatis memakai tabel D1 agar aman di bawah batas baris 2 MB D1).
 5. Mem-build bundle produksi frontend ke `dist/` dan men-deploy Worker beserta custom domain `beeloftmetric.biz.id` serta `www.beeloftmetric.biz.id` dan jadwal Cron tiap 5 menit (`*/5 * * * *`).
 
 > **Catatan Provisioning Admin Awal & Free Trial 7 Hari**: Pendaftaran publik di `https://beeloftmetric.biz.id/register` **selalu** membuat akun standar (`USER`, belum terverifikasi email) dengan **Free Trial 7 hari** pada paket `STARTER` (hingga 5 brand, 2.000 jadwal post/bulan, dan ekspor laporan), lalu otomatis beralih ke paket `FREE` saat masa 7 hari berakhir jika belum upgrade berbayar. Untuk mempromosikan akun admin pertama pada deployment baru secara aman: (1) daftar akun operator lalu verifikasi emailnya lewat `/activate-user`, (2) set secret sementara minimal 24 karakter `npx wrangler secret put ADMIN_BOOTSTRAP_TOKEN`, (3) panggil `POST https://beeloftmetric.biz.id/api/v2/auth/bootstrap-admin` dengan header `X-Bootstrap-Token` dan body `{"email":"admin@domain.com"}`, lalu (4) hapus secret sementara dengan `npx wrangler secret delete ADMIN_BOOTSTRAP_TOKEN`.
@@ -30,7 +30,15 @@ Sebelum menyimpan token OAuth sosial, TOTP 2FA secret, atau OAuth app client sec
 npx wrangler secret put APP_ENCRYPTION_KEY
 ```
 
-Untuk rotasi kunci atau enkripsi ulang data lama ke format `enc:v1:` (AES-256-GCM), jalankan `reencryptStoredCredentials(newKey)` pada repository D1 lalu perbarui `APP_ENCRYPTION_KEY` lewat `npx wrangler secret put APP_ENCRYPTION_KEY`.
+Untuk rotasi kunci tanpa downtime (zero-downtime dual-key rotation) ke format `enc:v1:` (AES-256-GCM):
+1. Set `APP_ENCRYPTION_KEY_PREVIOUS` ke kunci lama (bisa beberapa kunci dipisahkan koma) lalu perbarui `APP_ENCRYPTION_KEY` ke kunci baru:
+   ```bash
+   npx wrangler secret put APP_ENCRYPTION_KEY_PREVIOUS
+   npx wrangler secret put APP_ENCRYPTION_KEY
+   ```
+2. Selama `APP_ENCRYPTION_KEY_PREVIOUS` aktif, semua pembacaan tetap bisa mendekripsi baris yang masih memakai kunci lama maupun yang sudah memakai kunci baru, sedangkan penulisan baru otomatis memakai kunci baru.
+3. Jalankan `reencryptStoredCredentials(newKey)` secara resumable (bertahap / idempoten) hingga seluruh baris `oauth_credentials`, `users.totp_secret`, dan `platform_meta` terenkripsi dengan kunci baru.
+4. Setelah rotasi selesai 100%, hapus `APP_ENCRYPTION_KEY_PREVIOUS` via `npx wrangler secret delete APP_ENCRYPTION_KEY_PREVIOUS`.
 
 ---
 
@@ -55,7 +63,11 @@ Pilih salah satu provider:
   - Set Payment Notification URL di dashboard Midtrans ke: `https://beeloftmetric.biz.id/api/v2/webhooks/billing/midtrans`
 - **Stripe Checkout (USD)**:
   - `STRIPE_SECRET_KEY`: Secret key Stripe (`sk_live_...`)
-  - `STRIPE_WEBHOOK_SECRET`: Signing secret webhook Stripe (`whsec_...`) untuk event `checkout.session.completed` ke `https://beeloftmetric.biz.id/api/v2/webhooks/billing/stripe`
+  - `STRIPE_WEBHOOK_SECRET`: Signing secret webhook Stripe (`whsec_...`) ke `https://beeloftmetric.biz.id/api/v2/webhooks/billing/stripe`
+  - **Event Stripe yang wajib diaktifkan**:
+    - `checkout.session.completed` (pembayaran instan kartu/dompet)
+    - `checkout.session.async_payment_succeeded` (aktivasi paket untuk pembayaran tertunda seperti SEPA, ACH, atau transfer bank)
+    - `checkout.session.async_payment_failed` (menandai order gagal dan melepas kupon jika pembayaran tertunda ditolak)
 
 ### OAuth2 Sosial Media & Auto-Publish API
 Setel Redirect URI di portal developer masing-masing platform ke `https://beeloftmetric.biz.id/api/v2/oauth/<network>/callback`:

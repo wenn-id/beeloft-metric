@@ -486,7 +486,7 @@
         aria-label="BeeloftMetric intro product walkthrough"
         @click.self="closeTheaterModal"
       >
-        <div class="bm-theater-shell">
+        <div ref="theaterDialogRef" class="bm-theater-shell" tabindex="-1">
           <ProductDemoReel
             :is-modal="true"
             :initial-time="0"
@@ -500,7 +500,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 
 defineOptions({ name: 'ProductDemoReel' });
 
@@ -959,24 +959,78 @@ function onScrubClick(event: MouseEvent): void {
   seekTo(frac * TOTAL_DURATION);
 }
 
+const theaterDialogRef = ref<HTMLElement | null>(null);
+let lastTriggerEl: HTMLElement | null = null;
+
+function getTheaterFocusables(): HTMLElement[] {
+  const root = theaterDialogRef.value;
+  if (!root) return [];
+  const selector =
+    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  return Array.from(root.querySelectorAll<HTMLElement>(selector)).filter(
+    (el) => el.offsetParent !== null || el === document.activeElement
+  );
+}
+
 function openTheaterModal(): void {
+  lastTriggerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   theaterOpen.value = true;
+  void nextTick(() => {
+    const focusables = getTheaterFocusables();
+    const closeBtn = theaterDialogRef.value?.querySelector<HTMLElement>('.bm-cinema__hud-btn--close');
+    (closeBtn ?? focusables[0] ?? theaterDialogRef.value)?.focus();
+  });
 }
 
 function closeTheaterModal(): void {
+  if (!theaterOpen.value) return;
   theaterOpen.value = false;
+  void nextTick(() => {
+    const fallbackTrigger = stageRoot.value?.querySelector<HTMLElement>('.bm-cinema__play-intro') ?? null;
+    const target = lastTriggerEl && lastTriggerEl.isConnected ? lastTriggerEl : fallbackTrigger;
+    target?.focus();
+    lastTriggerEl = null;
+  });
 }
 
 function onKeyDown(event: KeyboardEvent): void {
   if (props.isModal) {
     if (event.key === 'Escape') {
       emit('close');
-    } else if (event.code === 'Space') {
+    } else if (event.code === 'Space' && !(event.target instanceof HTMLButtonElement)) {
       event.preventDefault();
       togglePlay();
     }
-  } else if (theaterOpen.value && event.key === 'Escape') {
+    return;
+  }
+
+  if (!theaterOpen.value) return;
+
+  if (event.key === 'Escape') {
+    event.preventDefault();
     closeTheaterModal();
+    return;
+  }
+
+  if (event.key === 'Tab') {
+    const focusables = getTheaterFocusables();
+    if (focusables.length === 0) {
+      event.preventDefault();
+      theaterDialogRef.value?.focus();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement as HTMLElement | null;
+    if (event.shiftKey) {
+      if (!active || active === first || !theaterDialogRef.value?.contains(active)) {
+        event.preventDefault();
+        last.focus();
+      }
+    } else if (!active || active === last || !theaterDialogRef.value?.contains(active)) {
+      event.preventDefault();
+      first.focus();
+    }
   }
 }
 

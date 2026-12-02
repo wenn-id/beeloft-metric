@@ -258,9 +258,9 @@ describe('Re-audit High Blockers (#32-#40 / Audit #1-#9)', () => {
     expect(invoices.filter((i) => i.id === 'INV-BM-CONC-A')).toHaveLength(1);
     expect(invoices.filter((i) => i.id === 'INV-BM-CONC-B')).toHaveLength(1);
 
-    const meta = await repo.getGlobalMeta();
-    expect(meta.invoices.some((i) => i.id === 'INV-BM-CONC-A')).toBe(true);
-    expect(meta.invoices.some((i) => i.id === 'INV-BM-CONC-B')).toBe(true);
+    const invoicePage = await repo.listInvoicesPage({ limit: 50, offset: 0 });
+    expect(invoicePage.items.some((i) => i.id === 'INV-BM-CONC-A')).toBe(true);
+    expect(invoicePage.items.some((i) => i.id === 'INV-BM-CONC-B')).toBe(true);
 
     await app.close();
   });
@@ -470,15 +470,15 @@ describe('Re-audit High Blockers (#32-#40 / Audit #1-#9)', () => {
     const freshMemberId = String(invNewRes.json().data.id);
     const freshToken = new URL(invNewRes.json().inviteUrl).searchParams.get('token')!;
 
-    // Simulate transient grantBrandMemberships failure once so we verify accept-after-provision retryability
-    const origGrant = repo.grantBrandMemberships.bind(repo);
+    // Simulate transient grantBrandMembershipsAndMarkAccepted failure once so we verify accept-after-provision retryability
+    const origGrant = repo.grantBrandMembershipsAndMarkAccepted.bind(repo);
     let failGrantOnce = true;
-    vi.spyOn(repo, 'grantBrandMemberships').mockImplementation(async (rows) => {
+    vi.spyOn(repo, 'grantBrandMembershipsAndMarkAccepted').mockImplementation(async (token, rows) => {
       if (failGrantOnce) {
         failGrantOnce = false;
         throw new Error('Transient membership DB failure');
       }
-      return origGrant(rows);
+      return origGrant(token, rows);
     });
     const failedAccept = await app.inject({
       method: 'POST',

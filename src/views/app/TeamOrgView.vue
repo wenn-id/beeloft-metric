@@ -17,7 +17,7 @@
 
       <!-- Tab 1: Users, Roles, Team & Clients -->
       <template v-if="activeTab === 'members'">
-        <div class="bm-card bm-table-scroll">
+        <div class="bm-card bm-table-scroll" role="region" aria-label="Workspace team members" tabindex="0">
           <table class="bm-table">
             <thead>
               <tr>

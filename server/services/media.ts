@@ -124,20 +124,23 @@ export async function uploadMediaObject(params: {
     return { error: 'File exceeds 10 MB upload limit.' };
   }
 
+  const cleanB64 = params.dataBase64.includes(',')
+    ? params.dataBase64.slice(params.dataBase64.indexOf(',') + 1).trim()
+    : params.dataBase64.trim();
+
   const hasR2 = Boolean(params.env?.MEDIA_BUCKET);
-  if (!hasR2 && bytes.byteLength > 1.5 * 1024 * 1024) {
+  const MAX_D1_RAW_BYTES = 1_000_000;
+  const MAX_D1_BASE64_CHARS = 1_400_000;
+  if (!hasR2 && (bytes.byteLength > MAX_D1_RAW_BYTES || cleanB64.length > MAX_D1_BASE64_CHARS)) {
     return {
       error:
-        'Files larger than 1.5 MB require Cloudflare R2 (MEDIA_BUCKET binding). Smaller images work immediately.'
+        'Files larger than 1 MB (1.4 MB base64-encoded) require Cloudflare R2 (MEDIA_BUCKET binding) to stay safely within D1 row size limits. Smaller images work immediately.'
     };
   }
 
   const id = randomToken('med', 10);
   const safeName = (params.filename || 'upload').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
   const r2Key = `brands/${params.blogId}/${id}-${safeName}`;
-  const cleanB64 = params.dataBase64.includes(',')
-    ? params.dataBase64.slice(params.dataBase64.indexOf(',') + 1).trim()
-    : params.dataBase64.trim();
 
   if (params.env?.MEDIA_BUCKET) {
     await params.env.MEDIA_BUCKET.put(r2Key, bytes, {
