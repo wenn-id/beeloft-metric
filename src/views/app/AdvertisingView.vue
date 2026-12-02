@@ -28,6 +28,9 @@
         </div>
       </div>
 
+      <p v-if="statusMsg" class="bm-ads-status" role="status">{{ statusMsg }}</p>
+      <p v-if="errorMsg" class="bm-ads-error" role="alert">{{ errorMsg }}</p>
+
       <BmStateView
         v-if="loading"
         kind="loading"
@@ -38,11 +41,8 @@
       <!-- Empty / Disconnected State -->
       <template v-else-if="connectedPlatforms.length === 0">
         <div class="bm-card bm-ads-intro">
-          <h2>Manage your advertising campaigns</h2>
-          <p>
-            No advertising accounts are connected to {{ store.activeBrand?.name }} yet. Connect one
-            of the supported ad networks below to load spend, CPC, conversions, and ROAS.
-          </p>
+          <h2>{{ disconnectedCopy.title }}</h2>
+          <p>{{ disconnectedCopy.description }}</p>
         </div>
 
         <div class="bm-connect-grid">
@@ -414,6 +414,11 @@
           </div>
         </form>
       </BmModal>
+      <SocialOAuthModal
+        ref="oauthModal"
+        @connected="onAdPlatformConnected"
+        @error="onAdPlatformError"
+      />
     </div>
   </AppShell>
 </template>
@@ -428,6 +433,7 @@ import BmModal from '@/components/common/designSystem/atoms/BmModal.vue';
 import BmStateView from '@/components/common/designSystem/atoms/BmStateView.vue';
 import BmTabs from '@/components/common/designSystem/atoms/BmTabs.vue';
 import NetworkBadge from '@/components/common/designSystem/atoms/NetworkBadge.vue';
+import SocialOAuthModal from '@/components/common/SocialOAuthModal.vue';
 import { useAppStore } from '@/stores/appStore';
 import { apiRequest } from '@/services/api';
 import type {
@@ -461,6 +467,46 @@ const loading = ref(true);
 const modalOpen = ref(false);
 const groupModalOpen = ref(false);
 const kwModalOpen = ref(false);
+const statusMsg = ref('');
+const errorMsg = ref('');
+const oauthModal = ref<InstanceType<typeof SocialOAuthModal> | null>(null);
+
+const platformLabels: Record<AdCampaign['platform'], string> = {
+  metaAds: 'Meta Ads',
+  googleAds: 'Google Ads',
+  tiktokAds: 'TikTok Ads'
+};
+
+const disconnectedCopy = computed(() => {
+  const brandName = store.activeBrand?.name || 'this workspace';
+  switch (activeTab.value) {
+    case 'groups':
+      return {
+        title: 'Organize ad groups and bid strategies',
+        description: `No advertising accounts are connected to ${brandName} yet. Connect Meta Ads, Google Ads, or TikTok Ads below to manage ad sets, budgets, and CPA.`
+      };
+    case 'advertisements':
+      return {
+        title: 'Inspect individual ad creatives',
+        description: `Connect an ad network for ${brandName} below to review live creative impressions, CTR, conversions, and pause or resume ads.`
+      };
+    case 'keywords':
+      return {
+        title: 'Track search keywords and target CPC',
+        description: `Connect Google Ads or another supported ad account for ${brandName} below to monitor match types, clicks, CPC, and quality score.`
+      };
+    case 'recommendations':
+      return {
+        title: 'Review automated ad optimization tips',
+        description: `Connect an advertising account for ${brandName} below to surface budget, keyword, and creative recommendations.`
+      };
+    default:
+      return {
+        title: 'Manage your advertising campaigns',
+        description: `No advertising accounts are connected to ${brandName} yet. Connect one of the supported ad networks below to load spend, CPC, conversions, and ROAS.`
+      };
+  }
+});
 
 const connectedPlatforms = ref<AdCampaign['platform'][]>([]);
 const campaigns = ref<AdCampaign[]>([]);
@@ -511,6 +557,7 @@ const blendedRoas = computed(() =>
 
 async function loadAds(): Promise<void> {
   loading.value = true;
+  errorMsg.value = '';
   try {
     const [cmpRes, grpRes, adRes, kwRes, recRes] = await Promise.all([
       apiRequest<{ data: { connectedPlatforms: AdCampaign['platform'][]; campaigns: AdCampaign[] } }>(
@@ -529,68 +576,119 @@ async function loadAds(): Promise<void> {
     adCreatives.value = adRes.data;
     keywords.value = kwRes.data;
     recommendations.value = recRes.data;
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : 'Unable to load advertising data.';
   } finally {
     loading.value = false;
   }
 }
 
-async function connectAdPlatform(net: NetworkKey): Promise<void> {
-  await store.toggleNetworkConnection(net, undefined, true);
+function connectAdPlatform(net: AdCampaign['platform']): void {
+  errorMsg.value = '';
+  statusMsg.value = '';
+  oauthModal.value?.openChannel(net, platformLabels[net]);
+}
+
+async function onAdPlatformConnected(payload: { network: NetworkKey; detail?: string }): Promise<void> {
+  const label = platformLabels[payload.network as AdCampaign['platform']] || payload.network;
+  statusMsg.value = payload.detail
+    ? `${label} connected (${payload.detail}).`
+    : `${label} connected and synced.`;
+  await store.refreshConnections();
   await loadAds();
+}
+
+function onAdPlatformError(msg: string): void {
+  errorMsg.value = msg;
 }
 
 async function toggleCampaign(cmp: AdCampaign): Promise<void> {
-  const nextStatus = cmp.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE';
-  await apiRequest(`/api/v2/advertising/campaigns/${cmp.id}`, {
-    method: 'PATCH',
-    body: JSON.stringify({ status: nextStatus })
-  });
-  await loadAds();
+  errorMsg.value = '';
+  try {
+    const nextStatus = cmp.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE';
+    await apiRequest(`/api/v2/advertising/campaigns/${cmp.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status: nextStatus })
+    });
+    await loadAds();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : 'Unable to update campaign status.';
+  }
 }
 
 async function toggleAdGroup(g: AdGroup): Promise<void> {
-  await apiRequest(`/api/v2/advertising/adgroups/${g.id}`, { method: 'PATCH', body: JSON.stringify({}) });
-  await loadAds();
+  errorMsg.value = '';
+  try {
+    await apiRequest(`/api/v2/advertising/adgroups/${g.id}`, { method: 'PATCH', body: JSON.stringify({}) });
+    await loadAds();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : 'Unable to update ad group status.';
+  }
 }
 
 async function toggleCreative(ad: AdCreative): Promise<void> {
-  await apiRequest(`/api/v2/advertising/ads/${ad.id}`, { method: 'PATCH', body: JSON.stringify({}) });
-  await loadAds();
+  errorMsg.value = '';
+  try {
+    await apiRequest(`/api/v2/advertising/ads/${ad.id}`, { method: 'PATCH', body: JSON.stringify({}) });
+    await loadAds();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : 'Unable to update ad creative status.';
+  }
 }
 
 async function applyRecommendation(id: string): Promise<void> {
-  await apiRequest(`/api/v2/advertising/recommendations/${id}/apply`, { method: 'POST' });
-  await loadAds();
+  errorMsg.value = '';
+  try {
+    await apiRequest(`/api/v2/advertising/recommendations/${id}/apply`, { method: 'POST' });
+    await loadAds();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : 'Unable to apply recommendation.';
+  }
 }
 
 async function submitCampaign(): Promise<void> {
-  await apiRequest('/api/v2/advertising/campaigns', {
-    method: 'POST',
-    body: JSON.stringify({ blogId: store.activeBlogId, ...cmpForm.value })
-  });
-  cmpForm.value.name = '';
-  modalOpen.value = false;
-  await loadAds();
+  errorMsg.value = '';
+  try {
+    await apiRequest('/api/v2/advertising/campaigns', {
+      method: 'POST',
+      body: JSON.stringify({ blogId: store.activeBlogId, ...cmpForm.value })
+    });
+    cmpForm.value.name = '';
+    modalOpen.value = false;
+    await loadAds();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : 'Unable to create campaign.';
+  }
 }
 
 async function submitAdGroup(): Promise<void> {
-  await apiRequest('/api/v2/advertising/adgroups', {
-    method: 'POST',
-    body: JSON.stringify({ blogId: store.activeBlogId, ...groupForm.value })
-  });
-  groupForm.value.name = '';
-  groupModalOpen.value = false;
-  await loadAds();
+  errorMsg.value = '';
+  try {
+    await apiRequest('/api/v2/advertising/adgroups', {
+      method: 'POST',
+      body: JSON.stringify({ blogId: store.activeBlogId, ...groupForm.value })
+    });
+    groupForm.value.name = '';
+    groupModalOpen.value = false;
+    await loadAds();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : 'Unable to create ad group.';
+  }
 }
 
 async function submitKeyword(): Promise<void> {
-  await apiRequest('/api/v2/advertising/keywords', {
-    method: 'POST',
-    body: JSON.stringify({ blogId: store.activeBlogId, ...kwForm.value })
-  });
-  kwForm.value.keyword = '';
-  kwModalOpen.value = false;
-  await loadAds();
+  errorMsg.value = '';
+  try {
+    await apiRequest('/api/v2/advertising/keywords', {
+      method: 'POST',
+      body: JSON.stringify({ blogId: store.activeBlogId, ...kwForm.value })
+    });
+    kwForm.value.keyword = '';
+    kwModalOpen.value = false;
+    await loadAds();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : 'Unable to save keyword.';
+  }
 }
 
 watch(() => route.path, (p) => {
@@ -615,6 +713,26 @@ onMounted(loadAds);
   align-items: center;
   justify-content: space-between;
   gap: 12px 20px;
+}
+
+.bm-ads-status,
+.bm-ads-error {
+  padding: 10px 14px;
+  border-radius: var(--radius-inputs);
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+
+.bm-ads-status {
+  background: var(--bm-success-bg);
+  color: var(--bm-success-text);
+  border: 1px solid var(--bm-success-border);
+}
+
+.bm-ads-error {
+  background: var(--bm-danger-bg);
+  color: var(--bm-danger-text);
+  border: 1px solid var(--bm-danger-border);
 }
 
 .bm-ads-platforms {
