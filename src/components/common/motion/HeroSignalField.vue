@@ -390,13 +390,9 @@ function draw(now: number): void {
   const pulseThetaRadius = pulseAge * 3.2;
 
   const spectrum = props.dark ? darkSpectrum : lightSpectrum;
-  const neutralLight: [number, number, number] = props.dark ? [74, 86, 108] : [206, 212, 222];
-  const neutralMid: [number, number, number] = props.dark ? [112, 126, 150] : [166, 174, 188];
-  const neutralAccent: [number, number, number] = props.dark ? [164, 178, 202] : [98, 106, 118];
   const bgColor = props.dark ? '#0b0c10' : '#ffffff';
 
   const maxLitBarH = Math.min(height * (props.variant === 'closing' ? 0.2 : 0.255), width < 640 ? 96 : 168);
-  const maxNeutralBarH = Math.min(height * (props.variant === 'closing' ? 0.1 : 0.125), width < 640 ? 48 : 84);
   const scrollFade = Math.max(0.32, 1 - scrollShift * 0.58);
 
   ctx.clearRect(0, 0, width, height);
@@ -415,19 +411,13 @@ function draw(now: number): void {
     const sweepDelay = (angDist / Math.PI) * 0.36;
     const barBloom = smoothstep(sweepDelay, sweepDelay + 0.58, bloomT);
 
-    // Subtle real-time breathing on neutral bars + sculptural multi-peak rise on illuminated bars
-    const idleWave = 0.88 + 0.12 * Math.sin(time * bar.speed + bar.phase);
-    const neutralH =
-      (10 + bar.baseWeight * maxNeutralBarH) *
-      (0.76 + bar.depth01 * 0.3) *
-      idleWave;
-
+    // Sculptural multi-peak rise only on bars illuminated by the active spotlight or click ripple
     const env = litEnvelope(bar.theta, activeAngle, time);
     const litTargetH =
       (16 + env * maxLitBarH * (1 + bar.jitter * 0.38)) *
       (0.76 + bar.depth01 * 0.34);
 
-    // Click radar wave ripples symmetrically around the 360-degree bar ring
+    // Click radar wave momentarily reveals bars around the 360-degree ring as it passes
     let pulseLift = 0;
     if (pulseActive) {
       const pDist = angularDistance(bar.theta, pulseOriginAngle);
@@ -438,46 +428,37 @@ function draw(now: number): void {
       }
     }
 
-    let desiredH = (neutralH + (litTargetH - neutralH) * lit + pulseLift * 34) * barBloom;
+    // Unlit orbital segments stay completely collapsed (0 height) until the cursor moves toward them
+    let desiredH = (litTargetH * lit + pulseLift * 46) * barBloom;
 
     // Keep bars neatly framed inside hero bounds (never clipping top edge or crossing CTA pills)
     if (bar.sinT < -0.5) {
-      desiredH = Math.min(desiredH, Math.max(12, by - 14));
+      desiredH = Math.min(desiredH, Math.max(0, by - 14));
     }
     if (props.variant === 'hero' && bar.sinT > 0.62 && Math.abs(bar.cosT) < 0.48) {
       desiredH = Math.min(desiredH, height * 0.165);
     }
 
-    if (still || bar.currentHeight === 0) {
+    if (still) {
       bar.currentHeight = desiredH;
     } else {
       bar.currentHeight += (desiredH - bar.currentHeight) * 0.14;
+      if (desiredH < 0.25 && bar.currentHeight < 0.4) {
+        bar.currentHeight = 0;
+      }
     }
 
     const h = Math.max(0, bar.currentHeight);
 
     // Map spectral position: 0 (Cobalt Blue) at inner lit boundary -> 1 (Coral Red) at leading crest
     const specNorm = Math.max(0, Math.min(1, 1 - angDist / litHalfSpan));
-    const specRgb = sampleGradient(Math.pow(specNorm, 1.08), spectrum);
-    const baseRgb = bar.isAccentTick
-      ? neutralAccent
-      : bar.baseWeight > 0.42
-        ? neutralMid
-        : neutralLight;
+    const [r, g, b] = sampleGradient(Math.pow(specNorm, 1.08), spectrum);
 
-    const colorMix = Math.min(1, lit * 1.38 + pulseLift * 0.65);
-    const r = Math.round(baseRgb[0] + (specRgb[0] - baseRgb[0]) * colorMix);
-    const g = Math.round(baseRgb[1] + (specRgb[1] - baseRgb[1]) * colorMix);
-    const b = Math.round(baseRgb[2] + (specRgb[2] - baseRgb[2]) * colorMix);
-
-    const neutralAlpha = bar.isAccentTick
-      ? 0.56 + bar.depth01 * 0.34
-      : 0.38 + bar.depth01 * 0.36;
-    const litAlpha = 0.72 + bar.depth01 * 0.24;
-    const alpha =
-      (neutralAlpha + (litAlpha - neutralAlpha) * Math.min(1, lit + pulseLift * 0.4)) *
-      barBloom *
-      scrollFade;
+    // Unlit bars remain fully invisible (alpha = 0) and fade in smoothly only as the cursor approaches
+    const presence = Math.min(1, lit + pulseLift * 0.9);
+    const revealAlpha = smoothstep(0.02, 0.28, presence) * smoothstep(0.5, 10, h);
+    const litAlpha = 0.76 + bar.depth01 * 0.22;
+    const alpha = litAlpha * revealAlpha * barBloom * scrollFade;
 
     const baseWidth = bar.isAccentTick ? 1.85 : 1.45;
     const litWidth = 2.15 + bar.depth01 * 1.45;
