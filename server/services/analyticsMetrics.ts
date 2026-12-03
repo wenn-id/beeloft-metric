@@ -11,6 +11,7 @@ import {
   zoneOffsetSegments,
   type DayConvention
 } from './reportingDay.js';
+import { MAX_REPORTING_DAYS } from './reportingInterval.js';
 import { resolveSafeTimeZone } from './timezone.js';
 import { WEB_EVENT_RETENTION_DAYS } from './webEventFacts.js';
 
@@ -70,7 +71,8 @@ function enumerateDatesInclusive(dateFrom: string, dateTo: string): string[] {
     return [];
   }
   const out: string[] = [];
-  const maxDays = 366;
+  // Same explicit maximum the interval parser enforces, so a valid interval is never cut short.
+  const maxDays = MAX_REPORTING_DAYS;
   for (let ms = startMs, count = 0; ms <= endMs && count < maxDays; ms += 86400000, count += 1) {
     out.push(new Date(ms).toISOString().slice(0, 10));
   }
@@ -596,7 +598,8 @@ export async function computeCanonicalBrandMetrics(params: {
   const byDate = new Map<string, DailyMetricPoint>();
   if (fillMissingDates) {
     for (const d of enumerateDatesInclusive(dateFrom, dateTo)) {
-      byDate.set(d, { date: d, impressions: 0, reach: 0, followers: 0, interactions: 0, clicks: 0 });
+      // A filled day is unmeasured until a stored observation of a selected channel lands on it.
+      byDate.set(d, { date: d, impressions: 0, reach: 0, followers: 0, interactions: 0, clicks: 0, measured: false });
     }
   }
 
@@ -818,6 +821,7 @@ export async function computeCanonicalBrandMetrics(params: {
       chanInteractions += pt.interactions;
       const existing = byDate.get(pt.date);
       if (existing) {
+        if (existing.measured === false) existing.measured = true;
         existing.impressions += pt.impressions;
         existing.reach += pt.reach;
         // An unknown visitor count stays absent (never a zero) on days without retained identities.
@@ -924,4 +928,31 @@ export async function computeCanonicalBrandMetrics(params: {
     dayConvention: describeDayConvention(brand, selectedNetworks),
     webCoverage: liveWeb.coverage
   };
+}
+
+/** A daily row as the API returns it: metric values are null on a day nothing was measured. */
+export type PresentedDailyPoint = Omit<DailyMetricPoint, 'impressions' | 'reach' | 'interactions' | 'clicks' | 'measured'> & {
+  impressions: number | null;
+  reach: number | null;
+  interactions: number | null;
+  clicks: number | null;
+  measured: boolean;
+};
+
+/**
+ * Every day of the interval, with `measured` stated per day. A day without any stored observation
+ * carries null metrics (unknown), never a zero that would read as "nothing happened".
+ */
+export function presentDailySeries(series: DailyMetricPoint[]): PresentedDailyPoint[] {
+  return series.map((pt) =>
+    pt.measured === false
+      ? { ...pt, impressions: null, reach: null, interactions: null, clicks: null, measured: false }
+      : { ...pt, measured: true }
+  );
+}
+
+/** How many days of the interval have at least one stored observation. */
+export function summarizeDayCoverage(series: DailyMetricPoint[]): { days: number; measuredDays: number; unmeasuredDays: number } {
+  const unmeasuredDays = series.filter((pt) => pt.measured === false).length;
+  return { days: series.length, measuredDays: series.length - unmeasuredDays, unmeasuredDays };
 }

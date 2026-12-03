@@ -36,7 +36,14 @@ async function novemberCsv(h: Harness, network: string, accountId?: string) {
     headers: { cookie: h.cookie }
   });
   expect(res.statusCode).toBe(200);
-  const lines = res.body.trim().split('\r\n').slice(1).map((l) => l.split(','));
+  // Since #145 the export lists every day of the interval; days nobody measured have empty metric
+  // cells. This file asserts on the measured rows only.
+  const lines = res.body
+    .trim()
+    .split('\r\n')
+    .slice(1)
+    .map((l) => l.split(','))
+    .filter((c) => c[3] !== '');
   return lines.map((c) => ({ date: c[0], impressions: Number(c[3]), account: (c[8] ?? '').replace(/^'/, '') }));
   // (a leading apostrophe is the export's spreadsheet-formula guard for handles starting with @)
 }

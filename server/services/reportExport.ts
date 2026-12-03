@@ -443,19 +443,28 @@ export function buildMetricsCsv(params: {
   for (const block of blocks) {
     for (const pt of block.series) lines.push({ date: pt.date, account: block.account, pt });
   }
+  if (params.accounts) {
+    // Per-account blocks only hold measured days: the days of the interval nobody measured are
+    // still exported (empty cells), so the file covers the same dates as the chart.
+    for (const pt of params.series) {
+      if (pt.measured === false) lines.push({ date: pt.date, account: '', pt });
+    }
+  }
   lines.sort((a, b) => a.date.localeCompare(b.date) || a.account.localeCompare(b.account));
   for (const { account, pt } of lines) {
+    // A day without any stored observation is exported with empty metric cells, never zeros.
+    const unmeasured = pt.measured === false;
     rows.push(
       [
         escapeCsvCell(pt.date),
         escapeCsvCell(params.brandName),
         escapeCsvCell(params.network),
-        pt.impressions,
-        pt.reach,
+        unmeasured ? '' : pt.impressions,
+        unmeasured ? '' : pt.reach,
         // An unknown audience is an empty cell, never a zero.
         pt.followersObserved === false ? '' : pt.followers,
-        pt.interactions,
-        pt.clicks,
+        unmeasured ? '' : pt.interactions,
+        unmeasured ? '' : pt.clicks,
         escapeCsvCell(account),
         escapeCsvCell(pt.followersAsOf ?? ''),
         typeof pt.visitors === 'number' ? pt.visitors : '',

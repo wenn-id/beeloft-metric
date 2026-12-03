@@ -67,11 +67,14 @@ export interface UserStatus {
 
 export interface DailyMetricPoint {
   date: string;
-  impressions: number;
-  reach: number;
+  /** Null on a day of the interval without any stored observation (unknown, not zero). */
+  impressions: number | null;
+  reach: number | null;
   followers: number;
-  interactions: number;
-  clicks: number;
+  interactions: number | null;
+  clicks: number | null;
+  /** False when nothing was measured for this day; its metric values are then null. */
+  measured?: boolean;
   /** False when no selected account has a known audience count as of this date. */
   followersObserved?: boolean;
   /** Oldest observation date behind the carried-forward audience stock; null = unknown. */
@@ -126,6 +129,10 @@ export interface EvolutionSummaryResponse {
   connectedCount?: number;
   kpis: EvolutionKpi[];
   series: DailyMetricPoint[];
+  /** Days of the interval with / without a stored observation. */
+  dayCoverage?: { days: number; measuredDays: number; unmeasuredDays: number } | null;
+  /** The resolved interval (inclusive calendar days) every figure of this response covers. */
+  interval?: { dateFrom: string; dateTo: string; days: number };
   topPosts: EvolutionPostRow[];
   /** What the post list contains: posts published inside the selected dates (brand timezone). */
   topPostsBasis?: 'published_in_window';

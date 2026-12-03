@@ -573,7 +573,12 @@
                 <div class="bm-chart-card__head">
                   <div>
                     <h2 id="impressions-trend">Impressions and reach</h2>
-                    <p class="bm-chart-period" aria-live="polite">Daily trend · {{ summary.periodLabel }}</p>
+                    <p class="bm-chart-period" aria-live="polite">
+                      Daily trend · {{ summary.periodLabel }}
+                      <template v-if="summary.dayCoverage && summary.dayCoverage.unmeasuredDays > 0">
+                        · {{ summary.dayCoverage.measuredDays }} of {{ summary.dayCoverage.days }} days have data; the others are shown empty, not as zero
+                      </template>
+                    </p>
                   </div>
                   <div class="bm-chart-legend">
                     <span><i class="bm-legend-swatch bm-legend-swatch--bar"></i> Impressions</span>

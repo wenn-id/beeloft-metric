@@ -10,8 +10,9 @@
         <option v-for="(day, index) in series" :key="day.date" :value="index">{{ day.date }}</option>
       </select>
       <div class="bm-ic-readout__metrics" aria-live="polite">
-        <span>Impressions: <strong>{{ activePoint.impressions.toLocaleString() }}</strong></span>
-        <span>Reach: <strong>{{ activePoint.reach.toLocaleString() }}</strong></span>
+        <span>Impressions: <strong>{{ activePoint.impressions === null ? '—' : activePoint.impressions.toLocaleString() }}</strong></span>
+        <span>Reach: <strong>{{ activePoint.reach === null ? '—' : activePoint.reach.toLocaleString() }}</strong></span>
+        <span v-if="activePoint.measured === false" class="bm-ic-readout__nodata">No data recorded for this day</span>
         <span :title="activePoint.followersAsOf ? `Last observed ${activePoint.followersAsOf}` : undefined">
           Followers: <strong>{{ activePoint.followersObserved === false ? '—' : activePoint.followers.toLocaleString() }}</strong>
         </span>
@@ -56,6 +57,7 @@
         <!-- Impressions bars -->
         <g v-for="(pt, idx) in series" :key="pt.date">
           <rect
+            v-if="pt.impressions !== null"
             :x="barX(idx)"
             :y="valY(pt.impressions)"
             :width="barWidth"
@@ -102,6 +104,7 @@
           />
           <circle
             :cx="pointX(highlightedIndex)"
+            v-if="activePoint.reach !== null"
             :cy="valY(activePoint.reach)"
             r="5.5"
             fill="var(--bm-elevated)"
@@ -120,7 +123,7 @@
             fill="transparent"
             tabindex="0"
             role="button"
-            :aria-label="`${pt.date}: ${pt.impressions} impressions, ${pt.reach} reach`"
+            :aria-label="pt.measured === false ? `${pt.date}: no data recorded` : `${pt.date}: ${pt.impressions ?? 'unknown'} impressions, ${pt.reach ?? 'unknown'} reach`"
             @pointerenter="activeIdx = idx"
             @click="selectedIdx = idx"
             @focus="activeIdx = idx"
@@ -186,7 +189,7 @@ function selectDay(event: Event): void {
 }
 
 const maxVal = computed(() => {
-  const mx = Math.max(100, ...props.series.map((p) => Math.max(p.impressions, p.reach)));
+  const mx = Math.max(100, ...props.series.map((p) => Math.max(p.impressions ?? 0, p.reach ?? 0)));
   return Math.ceil(mx * 1.12);
 });
 
@@ -214,8 +217,8 @@ function valY(val: number): number {
   return plotBottom.value - Math.round((val / maxVal.value) * usable);
 }
 
-const curvePath = computed(() => {
-  const pts = props.series.map((p, i) => ({ x: pointX(i), y: valY(p.reach) }));
+/** Smooth curve through one run of consecutive measured days. */
+function segmentPath(pts: Array<{ x: number; y: number }>): string {
   if (pts.length === 0) return '';
   if (pts.length === 1) return `M ${pts[0].x} ${pts[0].y}`;
 
@@ -233,14 +236,36 @@ const curvePath = computed(() => {
     d += ` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
   }
   return d;
+}
+
+// The reach line is broken at days without data: it never dips to zero for an unmeasured day.
+const reachSegments = computed(() => {
+  const segments: Array<Array<{ x: number; y: number }>> = [];
+  let run: Array<{ x: number; y: number }> = [];
+  props.series.forEach((p, i) => {
+    if (p.reach === null) {
+      if (run.length > 0) segments.push(run);
+      run = [];
+      return;
+    }
+    run.push({ x: pointX(i), y: valY(p.reach) });
+  });
+  if (run.length > 0) segments.push(run);
+  return segments;
 });
 
-const areaPath = computed(() => {
-  if (!curvePath.value || props.series.length < 2) return '';
-  const firstX = pointX(0).toFixed(1);
-  const lastX = pointX(props.series.length - 1).toFixed(1);
-  return `${curvePath.value} L ${lastX} ${plotBottom.value} L ${firstX} ${plotBottom.value} Z`;
-});
+const curvePath = computed(() => reachSegments.value.map(segmentPath).join(' '));
+
+const areaPath = computed(() =>
+  reachSegments.value
+    .filter((pts) => pts.length >= 2)
+    .map((pts) => {
+      const firstX = pts[0].x.toFixed(1);
+      const lastX = pts[pts.length - 1].x.toFixed(1);
+      return `${segmentPath(pts)} L ${lastX} ${plotBottom.value} L ${firstX} ${plotBottom.value} Z`;
+    })
+    .join(' ')
+);
 </script>
 
 <style scoped>

@@ -353,6 +353,7 @@ import BmStateView from '@/components/common/designSystem/atoms/BmStateView.vue'
 import BmTabs from '@/components/common/designSystem/atoms/BmTabs.vue';
 import { useAppStore } from '@/stores/appStore';
 import { apiRequest } from '@/services/api';
+import { defaultReportRange } from '@/utils/reportRange';
 import type {
   CampaignDashboardItem,
   ReportArchiveItem,
@@ -417,7 +418,8 @@ function brandLocalDate(ms: number): string {
   }
 }
 const todayStr = brandLocalDate(Date.now());
-const thirtyAgoStr = new Date(Date.parse(`${todayStr}T00:00:00.000Z`) - 30 * 86400000).toISOString().slice(0, 10);
+// 30 days inclusive of today (today - 29): the same window as Evolution's "Last 30 days".
+const thirtyAgoStr = defaultReportRange(todayStr).dateFrom;
 const apiOrigin = typeof window !== 'undefined' ? window.location.origin : 'https://beeloftmetric.biz.id';
 
 const form = ref({

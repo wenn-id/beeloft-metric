@@ -162,6 +162,12 @@ export interface DailyMetricPoint {
   /** Report output only: website visitors observed on this day (a daily count, never a stock). */
   visitors?: number;
   /**
+   * Report output only: false on a day of the requested interval for which no selected channel has
+   * a stored observation. Its metric values are placeholders (not measured zeros) and are reported
+   * as null / empty. Absent or true = at least one stored observation exists for the day.
+   */
+  measured?: boolean;
+  /**
    * Report output only (website rows): where the day's figures come from. raw = retained events;
    * finalized = facts materialised before the raw events were removed; partial = both, over disjoint
    * parts of the day; legacy_snapshot = an older stored row with no event coverage behind it.

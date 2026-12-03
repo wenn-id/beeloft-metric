@@ -59,9 +59,11 @@ import {
   type EngagementSet,
   isPaidNetwork,
   computeCanonicalBrandMetrics,
-  computeRollingDateWindow,
-  isIsoDateString
+  presentDailySeries,
+  summarizeDayCoverage
 } from '../services/analyticsMetrics.js';
+import { resolveReportingInterval } from '../services/reportingInterval.js';
+import { localDateOf } from '../services/reportingDay.js';
 import { computeNextAutoListRunIso } from '../services/autolistSchedule.js';
 import { checkMonthlyPostQuota } from '../services/plannerQuota.js';
 import {
@@ -1654,24 +1656,21 @@ export function registerProductionCoreRoutes(
     const brand = access.brand;
 
     const network = (q.network || 'brandSummary').trim();
-    const hasCustomRange = isIsoDateString(q.dateFrom) && isIsoDateString(q.dateTo) && q.dateFrom <= q.dateTo;
-    const days = Math.min(30, Math.max(7, Number(q.days) || 30));
-    const rolling = computeRollingDateWindow(days, Date.now(), brand.timezone);
-    const dateFrom = hasCustomRange ? q.dateFrom!.trim() : rolling.dateFrom;
-    const dateTo = hasCustomRange ? q.dateTo!.trim() : rolling.dateTo;
-    const rangeDays = hasCustomRange
-      ? Math.max(
-          1,
-          Math.round((Date.parse(`${dateTo}T00:00:00.000Z`) - Date.parse(`${dateFrom}T00:00:00.000Z`)) / 86400000) +
-            1
-        )
-      : days;
-    const prevDateTo = hasCustomRange
-      ? new Date(Date.parse(`${dateFrom}T00:00:00.000Z`) - 86400000).toISOString().slice(0, 10)
-      : rolling.prevDateTo;
-    const prevDateFrom = hasCustomRange
-      ? new Date(Date.parse(`${dateFrom}T00:00:00.000Z`) - rangeDays * 86400000).toISOString().slice(0, 10)
-      : rolling.prevDateFrom;
+    // One interval parser for the summary, the CSV export and report generation (#145).
+    const interval = resolveReportingInterval({
+      days: q.days,
+      dateFrom: q.dateFrom,
+      dateTo: q.dateTo,
+      timeZone: brand.timezone
+    });
+    if (!interval.ok) {
+      reply.code(400);
+      return { error: interval.error };
+    }
+    const hasCustomRange = interval.custom;
+    const days = interval.days;
+    const rangeDays = interval.days;
+    const { dateFrom, dateTo, prevDateFrom, prevDateTo } = interval;
 
     // How far back each channel's post list has been read, against the start of this window.
     const brandPostCoverage = describePostInventoryCoverage(workspace, brand, POST_INVENTORY_NETWORKS, dateFrom);
@@ -1831,7 +1830,9 @@ export function registerProductionCoreRoutes(
             },
             engagementKpi
           ],
-          series: current.series,
+          series: presentDailySeries(current.series),
+          dayCoverage: summarizeDayCoverage(current.series),
+          interval: { dateFrom, dateTo, days: rangeDays },
           reachBasis: current.reachBasis,
           dayConvention: current.dayConvention,
           webCoverage: current.webCoverage,
@@ -1978,7 +1979,9 @@ export function registerProductionCoreRoutes(
             ? { id: 'engagement', label: 'Engagement Rate', value: '—', deltaText: notImportedText }
             : engagementKpi
         ],
-        series: noDailySeries ? [] : current.series,
+        series: noDailySeries ? [] : presentDailySeries(current.series),
+        dayCoverage: noDailySeries ? null : summarizeDayCoverage(current.series),
+        interval: { dateFrom, dateTo, days: rangeDays },
         engagement: current.engagement,
         reachBasis: current.reachBasis,
         dayConvention: current.dayConvention,
@@ -2132,9 +2135,19 @@ export function registerProductionCoreRoutes(
     }
     const brand = access.brand;
 
-    const defaultWindow = computeRollingDateWindow(30, Date.now(), brand.timezone);
-    const from = isIsoDateString(body.dateFrom) ? body.dateFrom.trim() : defaultWindow.dateFrom;
-    const to = isIsoDateString(body.dateTo) ? body.dateTo.trim() : defaultWindow.dateTo;
+    // Same parser as the Evolution summary and CSV: default = last 30 days inclusive of today; an
+    // invalid, reversed or oversized interval is rejected instead of archived as a READY zero report.
+    const interval = resolveReportingInterval({
+      dateFrom: body.dateFrom,
+      dateTo: body.dateTo,
+      timeZone: brand.timezone
+    });
+    if (!interval.ok) {
+      reply.code(400);
+      return { error: interval.error };
+    }
+    const from = interval.dateFrom;
+    const to = interval.dateTo;
 
     const metrics = await computeCanonicalBrandMetrics({
       repo,
@@ -2221,11 +2234,17 @@ export function registerProductionCoreRoutes(
     }
     const brand = access.brand;
     const network = (q.network || 'brandSummary').trim();
-    const daysNum = Math.min(365, Math.max(1, Number(q.days) || 30));
-    const rolling = computeRollingDateWindow(daysNum, Date.now(), brand.timezone);
-    const hasCustomRange = isIsoDateString(q.dateFrom) && isIsoDateString(q.dateTo) && q.dateFrom <= q.dateTo;
-    const dateFrom = hasCustomRange ? q.dateFrom!.trim() : rolling.dateFrom;
-    const dateTo = hasCustomRange ? q.dateTo!.trim() : rolling.dateTo;
+    const interval = resolveReportingInterval({
+      days: q.days,
+      dateFrom: q.dateFrom,
+      dateTo: q.dateTo,
+      timeZone: brand.timezone
+    });
+    if (!interval.ok) {
+      reply.code(400);
+      return { error: interval.error };
+    }
+    const { dateFrom, dateTo } = interval;
 
     const metrics = await computeCanonicalBrandMetrics({
       repo,
@@ -2234,7 +2253,8 @@ export function registerProductionCoreRoutes(
       network,
       dateFrom,
       dateTo,
-      fillMissingDates: false,
+      // The same date domain as the summary chart: every day of the interval, measured or not.
+      fillMissingDates: true,
       accountId: network === 'brandSummary' ? undefined : q.accountId
     });
 
@@ -2248,7 +2268,7 @@ export function registerProductionCoreRoutes(
         metrics.dayConvention.providerDays.find((p) => p.network === network)?.timeZone ??
         metrics.dayConvention.timeZone
     });
-    const today = rolling.dateTo;
+    const today = localDateOf(Date.now(), brand.timezone);
     reply.header('Content-Type', 'text/csv; charset=utf-8');
     reply.header(
       'Content-Disposition',
