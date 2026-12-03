@@ -138,11 +138,25 @@ export interface DailyMetricPoint {
    */
   followersObserved?: boolean;
   /**
+   * Provider account this row was measured for. Rows are keyed by brand, network, account and date.
+   * Absent on rows written before attribution existed (see metricAccounts.ts) and on website rows.
+   */
+  accountId?: string;
+  /**
    * Fields of this row whose stored value is known not to be a measurement of that day
    * (written by a pre-audit sync that stamped lifetime, rolling or estimated totals on a date).
    * Invalid fields are excluded from every sum until a real dated measurement overwrites them.
    */
   invalid?: DailyMetricField[];
+}
+
+/** A provider account that has produced daily observations for one brand network. */
+export interface MetricAccountRecord {
+  accountId: string;
+  handle: string | null;
+  firstSeenAt: string;
+  /** Set when the account was disconnected or replaced; its history stays readable. */
+  endedAt?: string;
 }
 
 /** One reading of provider counters that only ever expose a cumulative (lifetime) value. */
@@ -681,6 +695,8 @@ export interface BeeloftDatabase {
   metricsSeries: Record<string, Record<string, DailyMetricPoint[]>>;
   /** Per brand (blogId) and network: lifetime/rolling provider values kept apart from the daily series. */
   metricSnapshots?: Record<string, Record<string, NetworkMetricSnapshot>>;
+  /** Per brand (blogId) and network: every provider account that has stored daily observations. */
+  metricAccounts?: Record<string, Record<string, MetricAccountRecord[]>>;
   topPosts: EvolutionPostRow[];
   hashtags: HashtagTrack[];
   competitors: CompetitorProfile[];

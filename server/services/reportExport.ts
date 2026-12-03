@@ -360,11 +360,24 @@ export function buildMetricsCsv(params: {
   brandName: string;
   network: string;
   series: DailyMetricPoint[];
+  /** Single-network exports: one block of rows per provider account, so accounts are never merged. */
+  accounts?: Array<{ accountId: string; handle: string | null; ambiguous: boolean; series: DailyMetricPoint[] }>;
 }): string {
   const rows = [
-    ['date', 'brand', 'channel', 'impressions', 'reach', 'followers', 'interactions', 'clicks'].join(',')
+    ['date', 'brand', 'channel', 'impressions', 'reach', 'followers', 'interactions', 'clicks', 'account'].join(',')
   ];
-  for (const pt of params.series) {
+  const blocks: Array<{ account: string; series: DailyMetricPoint[] }> = params.accounts
+    ? params.accounts.map((a) => ({
+        account: a.ambiguous ? 'unattributed (before account tracking)' : a.handle || a.accountId,
+        series: a.series
+      }))
+    : [{ account: params.network === 'brandSummary' ? 'all accounts' : '', series: params.series }];
+  const lines: Array<{ date: string; account: string; pt: DailyMetricPoint }> = [];
+  for (const block of blocks) {
+    for (const pt of block.series) lines.push({ date: pt.date, account: block.account, pt });
+  }
+  lines.sort((a, b) => a.date.localeCompare(b.date) || a.account.localeCompare(b.account));
+  for (const { account, pt } of lines) {
     rows.push(
       [
         escapeCsvCell(pt.date),
@@ -374,7 +387,8 @@ export function buildMetricsCsv(params: {
         pt.reach,
         pt.followers,
         pt.interactions,
-        pt.clicks
+        pt.clicks,
+        escapeCsvCell(account)
       ].join(',')
     );
   }

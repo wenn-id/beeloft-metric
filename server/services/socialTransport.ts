@@ -1,4 +1,5 @@
 import { fetchWithTimeout } from '../security/authGuard.js';
+import { currentAccountKey } from './metricAccounts.js';
 import type {
   BeeloftDatabase,
   Brand,
@@ -400,11 +401,15 @@ export function upsertDailyPoint(
     workspace.metricsSeries[blogKey][network] = [];
   }
   const list = workspace.metricsSeries[blogKey][network];
-  let pt = list.find((item) => item.date === date);
+  // The write key is brand, network, provider account and date: a row measured for a former account
+  // is never overwritten or extended by the account that is connected now.
+  const accountKey = currentAccountKey(workspace, blogId, network);
+  let pt = list.find((item) => item.date === date && (item.accountId ?? accountKey) === accountKey);
   if (!pt) {
     pt = { date, impressions: 0, reach: 0, followers: 0, interactions: 0, clicks: 0 };
     list.push(pt);
   }
+  if (accountKey && pt.accountId === undefined) pt.accountId = accountKey;
   const measured: DailyMetricField[] = [];
   if (typeof patch.impressions === 'number') {
     pt.impressions = Math.max(0, Math.round(patch.impressions));
@@ -467,7 +472,10 @@ export function recordInitialMetricSnapshot(
   const today = new Date().toISOString().slice(0, 10);
   if (network !== 'web' && (followersCount === null || !Number.isFinite(followersCount))) {
     upsertDailyPoint(workspace, brand.blogId, network, today, {});
-    const pt = workspace.metricsSeries[String(brand.blogId)]?.[network]?.find((item) => item.date === today);
+    const accountKey = currentAccountKey(workspace, brand.blogId, network);
+    const pt = workspace.metricsSeries[String(brand.blogId)]?.[network]?.find(
+      (item) => item.date === today && (item.accountId ?? accountKey) === accountKey
+    );
     if (pt && pt.followersObserved !== true) pt.followersObserved = false;
     return;
   }

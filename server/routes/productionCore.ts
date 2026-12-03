@@ -46,6 +46,7 @@ import {
   verifyLiveWebsiteTracker
 } from '../services/socialSync.js';
 import { getMetaCurrencyOffset, recordInitialMetricSnapshot } from '../services/socialTransport.js';
+import { endMetricAccount } from '../services/metricAccounts.js';
 import {
   computeCanonicalBrandMetrics,
   computeRollingDateWindow,
@@ -1447,6 +1448,8 @@ export function registerProductionCoreRoutes(
       await repo.saveUser(access.owner);
       return { data: target, detail: verified.detail };
     } else {
+      // The stored series stays attributed to the account that is leaving (#128).
+      endMetricAccount(access.owner.workspace, brand, network, nowIso);
       target.connected = false;
       target.verified = false;
       target.authMode = undefined;
@@ -1472,6 +1475,7 @@ export function registerProductionCoreRoutes(
       days?: string;
       dateFrom?: string;
       dateTo?: string;
+      accountId?: string;
     };
     const access = await resolveBrandAccess(repo, user, q.blogId);
     if (!access.ok) {
@@ -1508,8 +1512,28 @@ export function registerProductionCoreRoutes(
       network,
       dateFrom,
       dateTo,
-      fillMissingDates: true
+      fillMissingDates: true,
+      accountId: network === 'brandSummary' ? undefined : q.accountId
     });
+    // Accounts behind the figures: a past period keeps the account it was measured for (#128).
+    const accountsInWindow = current.accounts.map((a) => ({
+      network: a.network,
+      accountId: a.accountId,
+      handle: a.handle,
+      current: a.current,
+      ambiguous: a.ambiguous,
+      firstDate: a.firstDate,
+      lastDate: a.lastDate
+    }));
+    const describeAccount = (a: { handle: string | null; accountId: string; ambiguous: boolean }) =>
+      a.ambiguous ? 'an earlier account that can no longer be identified' : a.handle || a.accountId;
+    const formerAccounts = accountsInWindow.filter((a) => !a.current);
+    const historyNotice =
+      formerAccounts.length > 0
+        ? `Includes stored history measured for accounts that are no longer connected: ${formerAccounts
+            .map((a) => `${brand.connections[a.network]?.label ?? a.network} (${describeAccount(a)}, ${a.firstDate} to ${a.lastDate})`)
+            .join('; ')}.`
+        : null;
 
     if (network === 'brandSummary') {
       if (!current.connected) {
@@ -1611,12 +1635,19 @@ export function registerProductionCoreRoutes(
           ],
           series: current.series,
           unavailableChannels,
+          accounts: accountsInWindow,
+          historicalNetworks: current.historicalNetworks,
           analyticsNotice:
-            unavailableChannels.length > 0
-              ? `Not included in these totals: ${unavailableChannels
-                  .map((u) => `${u.label} (${u.metrics.length >= 5 ? 'no analytics import' : u.metrics.join(', ')})`)
-                  .join('; ')}.`
-              : null,
+            [
+              unavailableChannels.length > 0
+                ? `Not included in these totals: ${unavailableChannels
+                    .map((u) => `${u.label} (${u.metrics.length >= 5 ? 'no analytics import' : u.metrics.join(', ')})`)
+                    .join('; ')}.`
+                : null,
+              historyNotice
+            ]
+              .filter(Boolean)
+              .join(' ') || null,
           topPosts: presentPostRows(
             workspace.topPosts.filter((p) => p.blogId === brand.blogId),
             brand.engagementRatioMode
@@ -1676,6 +1707,9 @@ export function registerProductionCoreRoutes(
         network,
         networkLabel: targetConn.label,
         accountHandle: targetConn.accountHandle,
+        connectionActive: Boolean(targetConn.connected || network === 'web'),
+        accounts: accountsInWindow,
+        accountFilter: (q.accountId || '').trim() || null,
         brandName: brand.name,
         isSample: false,
         periodLabel: hasCustomRange ? `${dateFrom} to ${dateTo}` : `Last ${days} days`,
@@ -1695,7 +1729,9 @@ export function registerProductionCoreRoutes(
             id: 'reach',
             label: network === 'web' ? 'Unique Visitors' : 'Accounts Reached',
             value: notImported('reach') ? '—' : current.reach,
-            deltaText: notImported('reach') ? notImportedText : `${targetConn.accountHandle}`
+            deltaText: notImported('reach')
+              ? notImportedText
+              : `${targetConn.accountHandle ?? (accountsInWindow.map(describeAccount).join(', ') || 'stored history')}`
           },
           {
             id: 'followers',
@@ -1718,7 +1754,7 @@ export function registerProductionCoreRoutes(
         ],
         series: noDailySeries ? [] : current.series,
         metricAvailability,
-        analyticsNotice: channelGap ? channelGap.reason : null,
+        analyticsNotice: [channelGap ? channelGap.reason : null, historyNotice].filter(Boolean).join(' ') || null,
         topPosts: presentPostRows(
           workspace.topPosts.filter((p) => p.blogId === brand.blogId && p.network === network),
           brand.engagementRatioMode
@@ -1948,6 +1984,7 @@ export function registerProductionCoreRoutes(
       days?: string;
       dateFrom?: string;
       dateTo?: string;
+      accountId?: string;
     };
     const access = await resolveBrandAccess(repo, user, q.blogId);
     if (!access.ok) {
@@ -1969,10 +2006,16 @@ export function registerProductionCoreRoutes(
       network,
       dateFrom,
       dateTo,
-      fillMissingDates: false
+      fillMissingDates: false,
+      accountId: network === 'brandSummary' ? undefined : q.accountId
     });
 
-    const csv = buildMetricsCsv({ brandName: brand.name, network, series: metrics.series });
+    const csv = buildMetricsCsv({
+      brandName: brand.name,
+      network,
+      series: metrics.series,
+      accounts: network === 'brandSummary' || network === 'web' ? undefined : metrics.accounts
+    });
     const today = new Date().toISOString().slice(0, 10);
     reply.header('Content-Type', 'text/csv; charset=utf-8');
     reply.header(

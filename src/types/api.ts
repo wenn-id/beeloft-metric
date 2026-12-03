@@ -120,6 +120,20 @@ export interface EvolutionSummaryResponse {
   unavailableChannels?: Array<{ network: string; label: string; metrics: string[]; reason: string }>;
   /** Why some figures are unavailable; null when everything shown is imported. */
   analyticsNotice?: string | null;
+  /** False when the channel is disconnected and only its stored history is shown. */
+  connectionActive?: boolean;
+  /** Provider accounts whose stored observations make up the figures of this window. */
+  accounts?: Array<{
+    network: string;
+    accountId: string;
+    handle: string | null;
+    current: boolean;
+    ambiguous: boolean;
+    firstDate: string;
+    lastDate: string;
+  }>;
+  accountFilter?: string | null;
+  historicalNetworks?: string[];
 }
 
 export interface HashtagTrack {

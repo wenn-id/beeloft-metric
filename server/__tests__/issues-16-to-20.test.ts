@@ -442,7 +442,8 @@ describe('Issues #16-#20 Hardening & Analytics Accuracy', () => {
 
       // Seed realistic workspace state:
       // - Connected Instagram with follower drop (1000 -> 920, delta -80)
-      // - Disconnected Facebook with large leftover series (must be excluded)
+      // - Disconnected Facebook with stored history: it stays in the dates it was measured for
+      //   (audit #128: history is independent of today's connection), but is not a current audience
       // - Published posts inside and outside [dateFrom, dateTo]
       const userRow = (await repo.getUserById(owner.userId))!;
       const brand = userRow.workspace.brands.find((b) => b.blogId === blogId)!;
@@ -559,9 +560,9 @@ describe('Issues #16-#20 Hardening & Analytics Accuracy', () => {
       });
       expect(pptxRes.statusCode).toBe(400);
 
-      // Expected canonical totals across Instagram + live Web (excluding disconnected Facebook):
-      // impressions = 700 + 12 = 712
-      // reach = 450 + 5 = 455
+      // Expected canonical totals across Instagram + live Web + stored Facebook history:
+      // impressions = 700 + 12 + 99999 = 100711
+      // reach = 450 + 5 + 88888 = 89343
       // latestFollowers = 920 + 2 = 922
       // followersDelta = (920 - 1000) + (2 - 3) = -81
       // postsPublished = 2
@@ -575,8 +576,8 @@ describe('Issues #16-#20 Hardening & Analytics Accuracy', () => {
       const kpiById = Object.fromEntries(
         summaryData.kpis.map((k: { id: string; value: number | string; deltaText: string }) => [k.id, k])
       );
-      expect(kpiById.impressions.value).toBe(712);
-      expect(kpiById.reach.value).toBe(455);
+      expect(kpiById.impressions.value).toBe(100711);
+      expect(kpiById.reach.value).toBe(89343);
       expect(kpiById.followers.value).toBe(922);
       expect(kpiById.followers.deltaText).toContain('-81 net');
 
@@ -596,8 +597,8 @@ describe('Issues #16-#20 Hardening & Analytics Accuracy', () => {
         csvImpr += Number(cols[3]);
         csvReach += Number(cols[4]);
       }
-      expect(csvImpr).toBe(712);
-      expect(csvReach).toBe(455);
+      expect(csvImpr).toBe(100711);
+      expect(csvReach).toBe(89343);
 
       // 3. Report generation matches canonical metrics and date-filtered postsPublished
       const reportRes = await app.inject({
@@ -610,8 +611,8 @@ describe('Issues #16-#20 Hardening & Analytics Accuracy', () => {
       const report = reportRes.json().data;
       expect(report.format).toBe('PDF');
       expect(report.summaryMetrics).toEqual({
-        impressions: 712,
-        reach: 455,
+        impressions: 100711,
+        reach: 89343,
         followersDelta: -81,
         postsPublished: 2
       });
@@ -626,10 +627,10 @@ describe('Issues #16-#20 Hardening & Analytics Accuracy', () => {
       expect(downloadRes.headers['content-type']).toContain('application/pdf');
       const pdfText = downloadRes.rawPayload.toString('latin1');
       expect(pdfText.startsWith('%PDF-1.4')).toBe(true);
-      expect(pdfText).toContain('(712)');
-      expect(pdfText).toContain('(455)');
+      expect(pdfText).toContain('(100,711)');
+      expect(pdfText).toContain('(89,343)');
       expect(pdfText).toContain('(-81)');
-      expect(pdfText).toContain('(405)'); // Day 1 combined impressions (400 + 5)
+      expect(pdfText).toContain('(100404)'); // Day 1 combined impressions (400 + 5 + 99999)
       expect(pdfText).toContain('(307)'); // Day 2 combined impressions (300 + 7)
     } finally {
       await app.close();
