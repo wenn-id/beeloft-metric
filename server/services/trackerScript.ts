@@ -171,12 +171,17 @@ export function buildEmbedTrackerScript(origin: string): string {
         utmMedium: q.get('utm_medium'),
         referrer: ref
       });
-      if (navigator.sendBeacon) {
-        var blob = new Blob([payload], { type: 'application/json' });
-        navigator.sendBeacon(endpoint, blob);
-      } else {
-        fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload, keepalive: true, mode: 'cors' }).catch(function(){});
-      }
+      // Always deliver through fetch with credentials omitted. navigator.sendBeacon with a JSON Blob is a
+      // credentialed CORS request, which Chrome rejects against the public collector's wildcard
+      // Access-Control-Allow-Origin preflight, silently dropping every cross-origin pageview (#114).
+      fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload,
+        keepalive: true,
+        mode: 'cors',
+        credentials: 'omit'
+      }).catch(function(){});
     }
     send('pageview', 'page_view');
     var origPush = history.pushState;

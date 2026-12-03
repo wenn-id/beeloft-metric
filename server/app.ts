@@ -70,15 +70,29 @@ export async function buildApp(
     bodyLimit: 15 * 1024 * 1024
   });
 
-  await app.register(cors, {
-    credentials: true,
-    origin(origin, cb) {
-      if (!origin) {
-        cb(null, true);
-        return;
-      }
-      cb(null, isTrustedOrigin(origin, mergedEnv));
+  await app.register(cors, () => (req, cb) => {
+    const pathOnly = (req.url || '').split('?')[0];
+    if (pathOnly === '/s/collect' || pathOnly === '/tracker.js') {
+      // Public tracker endpoints are embedded on customer websites (any origin) and never use cookies.
+      // Mirror the edge router: wildcard origin, no credentials, so the JSON preflight succeeds (#114).
+      cb(null, {
+        origin: '*',
+        credentials: false,
+        methods: ['GET', 'POST', 'OPTIONS'],
+        allowedHeaders: ['Content-Type']
+      });
+      return;
     }
+    cb(null, {
+      credentials: true,
+      origin(origin, originCb) {
+        if (!origin) {
+          originCb(null, true);
+          return;
+        }
+        originCb(null, isTrustedOrigin(origin, mergedEnv));
+      }
+    });
   });
   await app.register(cookie);
 
