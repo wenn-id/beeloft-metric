@@ -239,8 +239,14 @@
                 <td><BmBadge tone="neutral">#{{ cd.tag }}</BmBadge></td>
                 <td class="tabular-nums">{{ cd.startDate }} to {{ cd.endDate }}</td>
                 <td class="tabular-nums">{{ cd.postsCount }}</td>
-                <td class="tabular-nums">{{ cd.impressions.toLocaleString() }}</td>
-                <td class="tabular-nums">{{ cd.clicks.toLocaleString() }}</td>
+                <td
+                  class="tabular-nums"
+                  :title="cd.impressions === null ? 'No matching publication has provider-measured impressions yet' : `Measured for ${cd.impressionsMeasuredPublications ?? 0} of ${cd.publications ?? 0} publication(s)`"
+                >{{ cd.impressions === null ? '—' : cd.impressions.toLocaleString() }}</td>
+                <td
+                  class="tabular-nums"
+                  :title="cd.clicks === null ? 'No matching publication has provider-measured clicks yet' : `Measured for ${cd.clicksMeasuredPublications ?? 0} of ${cd.publications ?? 0} publication(s)`"
+                >{{ cd.clicks === null ? '—' : cd.clicks.toLocaleString() }}</td>
                 <td>
                   <BmBadge :tone="cd.archived ? 'neutral' : 'success'">
                     {{ cd.archived ? 'Archived' : 'Tracking' }}

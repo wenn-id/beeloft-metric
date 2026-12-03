@@ -1,3 +1,6 @@
+import { indexTaggedPublications, normalizeTag, presentCampaignTracker } from '../services/tagTrackers.js';
+import { isCalendarDate } from '../services/reportingInterval.js';
+import { localDateOf, shiftIsoDate } from '../services/reportingDay.js';
 import { runScheduledJobs } from '../jobs/scheduler.js';
 import {
   enforceRateLimit,
@@ -2420,8 +2423,13 @@ export function registerProductionExtraRoutes(
       reply.code(access.status);
       return { error: access.error };
     }
+    // Figures are recomputed on every read against the tracker's dates (#148): exact tag tokens,
+    // successful publications only, measured post values joined by stable id.
+    const tagIndex = indexTaggedPublications(access.owner.workspace, access.brand);
     return {
-      data: access.owner.workspace.campaignsDashboard.filter((c) => c.blogId === access.brand.blogId)
+      data: access.owner.workspace.campaignsDashboard
+        .filter((c) => c.blogId === access.brand.blogId)
+        .map((c) => presentCampaignTracker(c, tagIndex))
     };
   });
 
@@ -2438,29 +2446,45 @@ export function registerProductionExtraRoutes(
       reply.code(access.status);
       return { error: access.error };
     }
-    const today = new Date().toISOString().slice(0, 10);
-    const nextMonth = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
+    const tag = normalizeTag(body.tag);
+    if (!tag) {
+      reply.code(400);
+      return { error: 'Campaign name and tag are required.' };
+    }
+    const hasStart = body.startDate !== undefined && body.startDate !== null && String(body.startDate).trim() !== '';
+    const hasEnd = body.endDate !== undefined && body.endDate !== null && String(body.endDate).trim() !== '';
+    if ((hasStart && !isCalendarDate(String(body.startDate).trim())) || (hasEnd && !isCalendarDate(String(body.endDate).trim()))) {
+      reply.code(400);
+      return { error: 'startDate and endDate must be valid calendar dates in YYYY-MM-DD format.' };
+    }
+    // Default: 30 days from today, in the brand's calendar (the days publications are bucketed in).
+    const today = localDateOf(Date.now(), access.brand.timezone);
+    const startDate = hasStart ? String(body.startDate).trim() : today;
+    const endDate = hasEnd ? String(body.endDate).trim() : shiftIsoDate(startDate > today ? startDate : today, 30);
+    if (startDate > endDate) {
+      reply.code(400);
+      return { error: 'startDate must not be after endDate.' };
+    }
     const blogId = access.brand.blogId;
-    const cleanTag = body.tag.trim();
-    const taggedPosts = access.owner.workspace.plannerPosts.filter(
-      (p) => p.blogId === blogId && p.text.toLowerCase().includes(cleanTag.toLowerCase())
-    ).length;
 
+    // Only the definition is stored. Posts, impressions and clicks are computed when the tracker
+    // is read; the stored zeros are placeholders that no response returns.
     const item: CampaignDashboardItem = {
       id: randomToken('cd', 4),
       blogId,
       name: body.name.trim(),
-      tag: cleanTag,
-      startDate: body.startDate || today,
-      endDate: body.endDate || nextMonth,
-      postsCount: taggedPosts,
+      // Stored as typed (without the leading #); matching is case-insensitive on the exact token.
+      tag: body.tag.trim().replace(/^#+/, ''),
+      startDate,
+      endDate,
+      postsCount: 0,
       impressions: 0,
       clicks: 0,
       archived: false
     };
     access.owner.workspace.campaignsDashboard.unshift(item);
     await repo.saveUser(access.owner);
-    return { data: item };
+    return { data: presentCampaignTracker(item, indexTaggedPublications(access.owner.workspace, access.brand)) };
   });
 
   app.patch('/api/v2/reporting/campaigns-dashboard/:id/archive', async (req, reply) => {
@@ -2482,7 +2506,12 @@ export function registerProductionExtraRoutes(
     }
     found.item.archived = !found.item.archived;
     await repo.saveUser(found.owner);
-    return { data: found.item };
+    const trackerBrand = found.owner.workspace.brands.find((b) => b.blogId === found.item.blogId);
+    return {
+      data: trackerBrand
+        ? presentCampaignTracker(found.item, indexTaggedPublications(found.owner.workspace, trackerBrand))
+        : found.item
+    };
   });
 
   // ==========================================

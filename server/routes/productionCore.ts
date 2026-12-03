@@ -65,6 +65,7 @@ import {
 } from '../services/analyticsMetrics.js';
 import { resolveReportingInterval } from '../services/reportingInterval.js';
 import { describeTemplate, resolveReportSections } from '../services/reportSections.js';
+import { indexTaggedPublications, normalizeTag, presentHashtagTracker } from '../services/tagTrackers.js';
 import { localDateOf } from '../services/reportingDay.js';
 import { computeNextAutoListRunIso } from '../services/autolistSchedule.js';
 import { checkMonthlyPostQuota } from '../services/plannerQuota.js';
@@ -104,6 +105,7 @@ import type {
   AutoList,
   AutoListEntry,
   BeeloftDatabase,
+  HashtagTrack,
   NetworkKey,
   PlannerPost,
   PlatformRepository,
@@ -2033,7 +2035,13 @@ export function registerProductionCoreRoutes(
       reply.code(access.status);
       return { error: access.error };
     }
-    return { data: access.owner.workspace.hashtags.filter((h) => h.blogId === access.brand.blogId) };
+    // Figures are recomputed on every read, against the tracker's own network (#148).
+    const tagIndex = indexTaggedPublications(access.owner.workspace, access.brand);
+    return {
+      data: access.owner.workspace.hashtags
+        .filter((h) => h.blogId === access.brand.blogId)
+        .map((h) => presentHashtagTracker(h, tagIndex))
+    };
   });
 
   app.post('/api/v2/hashtags/historical', async (req, reply) => {
@@ -2049,28 +2057,32 @@ export function registerProductionCoreRoutes(
       reply.code(access.status);
       return { error: access.error };
     }
-    const cleanTag = body.hashtag?.trim().replace(/^#?/, '#');
-    if (!cleanTag || cleanTag.length < 2) {
+    const tag = normalizeTag(body.hashtag);
+    if (!tag) {
       reply.code(400);
       return { error: 'Hashtag cannot be empty.' };
     }
+    const network = body.network || 'instagram';
+    if (!['instagram', 'twitter', 'tiktok'].includes(network)) {
+      reply.code(400);
+      return { error: 'Hashtag tracking supports Instagram, TikTok and X.' };
+    }
     const blogId = access.brand.blogId;
-    const matchingPosts = access.owner.workspace.plannerPosts.filter(
-      (p) => p.blogId === blogId && p.text.toLowerCase().includes(cleanTag.toLowerCase())
-    ).length;
-
-    const created = {
+    // Only the definition is stored. Counts are computed when the tracker is read; the stored
+    // zeros are placeholders that no response returns.
+    const created: HashtagTrack = {
       id: randomToken('ht', 4),
       blogId,
-      hashtag: cleanTag,
-      network: body.network || 'instagram',
-      postsCount: matchingPosts,
+      // Stored as typed with a single leading #; matching is case-insensitive on the exact token.
+      hashtag: `#${String(body.hashtag).trim().replace(/^#+/, '')}`,
+      network,
+      postsCount: 0,
       impressions: 0,
       trackedAt: new Date().toISOString()
     };
     access.owner.workspace.hashtags.unshift(created);
     await repo.saveUser(access.owner);
-    return { data: created };
+    return { data: presentHashtagTracker(created, indexTaggedPublications(access.owner.workspace, access.brand)) };
   });
 
   // ==========================================

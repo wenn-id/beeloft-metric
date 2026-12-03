@@ -428,7 +428,7 @@
             v-if="hashtags.length === 0"
             kind="empty"
             title="No hashtags tracked for this brand yet"
-            description="Submit a hashtag above to monitor post count and estimated impressions."
+            description="Submit a hashtag above to count your published posts that use it on that network, with their measured impressions."
           />
 
           <div v-else class="bm-card bm-table-scroll">
@@ -437,8 +437,8 @@
                 <tr>
                   <th>Hashtag</th>
                   <th>Network</th>
-                  <th>Tracked Posts</th>
-                  <th>Estimated Impressions</th>
+                  <th>Published Posts</th>
+                  <th>Measured Impressions</th>
                   <th>Last Updated</th>
                 </tr>
               </thead>
@@ -447,8 +447,11 @@
                   <td><strong>{{ h.hashtag }}</strong></td>
                   <td><NetworkBadge :network="h.network" /></td>
                   <td class="tabular-nums">{{ h.postsCount.toLocaleString() }}</td>
-                  <td class="tabular-nums">{{ h.impressions.toLocaleString() }}</td>
-                  <td class="tabular-nums">{{ h.trackedAt.slice(0, 10) }}</td>
+                  <td
+                    class="tabular-nums"
+                    :title="h.impressions === null ? 'No matching publication has provider-measured impressions yet' : `Measured for ${h.impressionsMeasuredPublications ?? 0} of ${h.publications ?? 0} publication(s)`"
+                  >{{ h.impressions === null ? '—' : h.impressions.toLocaleString() }}</td>
+                  <td class="tabular-nums">{{ (h.computedAt ?? h.trackedAt).slice(0, 10) }}</td>
                 </tr>
               </tbody>
             </table>

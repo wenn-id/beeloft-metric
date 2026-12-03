@@ -207,8 +207,13 @@ export interface HashtagTrack {
   blogId: number;
   hashtag: string;
   network: 'instagram' | 'twitter' | 'tiktok';
+  /** Planner posts published on this network with exactly this hashtag, as of `computedAt`. */
   postsCount: number;
-  impressions: number;
+  /** Provider-measured impressions of those publications; null = none measured. */
+  impressions: number | null;
+  publications?: number;
+  impressionsMeasuredPublications?: number;
+  computedAt?: string;
   trackedAt: string;
 }
 
@@ -635,9 +640,15 @@ export interface CampaignDashboardItem {
   tag: string;
   startDate: string;
   endDate: string;
+  /** Planner posts published inside the dates with exactly this tag, as of `computedAt`. */
   postsCount: number;
-  impressions: number;
-  clicks: number;
+  /** Provider-measured values of those publications; null = none measured (not zero). */
+  impressions: number | null;
+  clicks: number | null;
+  publications?: number;
+  impressionsMeasuredPublications?: number;
+  clicksMeasuredPublications?: number;
+  computedAt?: string;
   archived: boolean;
 }
 
