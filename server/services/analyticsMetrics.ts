@@ -156,6 +156,11 @@ export interface CanonicalBrandMetrics {
   clicks: number;
   latestFollowers: number;
   followersDelta: number;
+  hasSocialChannels: boolean;
+  socialReach: number;
+  socialInteractions: number;
+  socialFollowers: number;
+  socialMissingReachForInteractions: boolean;
   postsPublished: number;
   deliveriesPublished: number;
 }
@@ -203,6 +208,11 @@ export async function computeCanonicalBrandMetrics(params: {
         clicks: 0,
         latestFollowers: 0,
         followersDelta: 0,
+        hasSocialChannels: false,
+        socialReach: 0,
+        socialInteractions: 0,
+        socialFollowers: 0,
+        socialMissingReachForInteractions: false,
         postsPublished,
         deliveriesPublished
       };
@@ -225,6 +235,11 @@ export async function computeCanonicalBrandMetrics(params: {
         clicks: 0,
         latestFollowers: 0,
         followersDelta: 0,
+        hasSocialChannels: false,
+        socialReach: 0,
+        socialInteractions: 0,
+        socialFollowers: 0,
+        socialMissingReachForInteractions: false,
         postsPublished,
         deliveriesPublished
       };
@@ -253,6 +268,11 @@ export async function computeCanonicalBrandMetrics(params: {
 
   let latestFollowers = 0;
   let followersDelta = 0;
+  let hasSocialChannels = false;
+  let socialReach = 0;
+  let socialInteractions = 0;
+  let socialFollowers = 0;
+  let socialMissingReachForInteractions = false;
 
   for (const net of selectedNetworks) {
     const rawPts = net === 'web' ? liveWebSeries : (brandSeriesMap[net] ?? []);
@@ -269,14 +289,20 @@ export async function computeCanonicalBrandMetrics(params: {
       a.date.localeCompare(b.date)
     );
 
+    let chanLatestFollowers = 0;
     if (cleanChannelPts.length > 0) {
       const firstPt = cleanChannelPts[0];
       const lastPt = cleanChannelPts[cleanChannelPts.length - 1];
+      chanLatestFollowers = lastPt.followers;
       latestFollowers += lastPt.followers;
       followersDelta += lastPt.followers - firstPt.followers;
     }
 
+    let chanReach = 0;
+    let chanInteractions = 0;
     for (const pt of cleanChannelPts) {
+      chanReach += pt.reach;
+      chanInteractions += pt.interactions;
       const existing = byDate.get(pt.date);
       if (existing) {
         existing.impressions += pt.impressions;
@@ -286,6 +312,16 @@ export async function computeCanonicalBrandMetrics(params: {
         existing.clicks += pt.clicks;
       } else {
         byDate.set(pt.date, { ...pt });
+      }
+    }
+
+    if (net !== 'web') {
+      hasSocialChannels = true;
+      socialReach += chanReach;
+      socialInteractions += chanInteractions;
+      socialFollowers += chanLatestFollowers;
+      if (chanInteractions > 0 && chanReach === 0) {
+        socialMissingReachForInteractions = true;
       }
     }
   }
@@ -309,6 +345,11 @@ export async function computeCanonicalBrandMetrics(params: {
     clicks,
     latestFollowers,
     followersDelta,
+    hasSocialChannels,
+    socialReach,
+    socialInteractions,
+    socialFollowers,
+    socialMissingReachForInteractions,
     postsPublished,
     deliveriesPublished
   };

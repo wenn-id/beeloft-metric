@@ -3207,7 +3207,13 @@ export class D1PlatformRepository implements PlatformRepository {
   async hasBrandWebEvents(blogId: number): Promise<boolean> {
     await this.ensureReady();
     const row = await this.db
-      .prepare('SELECT 1 AS hit FROM web_events WHERE blog_id = ? LIMIT 1')
+      .prepare(
+        `SELECT 1 AS hit FROM web_events
+         WHERE blog_id = ?
+           AND event_type != 'telemetry'
+           AND lower(event_name) NOT IN ('route_view', 'session_init')
+         LIMIT 1`
+      )
       .bind(blogId)
       .first<{ hit: number }>();
     return Boolean(row?.hit);
@@ -3237,7 +3243,9 @@ export class D1PlatformRepository implements PlatformRepository {
              COUNT(DISTINCT CASE WHEN created_at >= ? THEN visitor_id END) AS active_visitors,
              COALESCE(SUM(CASE WHEN event_type IN ('pageview', 'session', 'smartlink_click') THEN 1 ELSE 0 END), 0) AS page_views_30m
            FROM web_events
-           WHERE blog_id = ? AND created_at >= ?`
+           WHERE blog_id = ? AND created_at >= ?
+             AND event_type != 'telemetry'
+             AND lower(event_name) NOT IN ('route_view', 'session_init')`
         )
         .bind(since5mIso, blogId, since30mIso),
       this.db
@@ -3247,6 +3255,8 @@ export class D1PlatformRepository implements PlatformRepository {
              COUNT(DISTINCT visitor_id) AS visitors
            FROM web_events
            WHERE blog_id = ? AND created_at >= ?
+             AND event_type != 'telemetry'
+             AND lower(event_name) NOT IN ('route_view', 'session_init')
            GROUP BY COALESCE(NULLIF(path, ''), '/')
            ORDER BY visitors DESC, path ASC
            LIMIT 8`
@@ -3297,6 +3307,8 @@ export class D1PlatformRepository implements PlatformRepository {
                    END AS raw_source
                  FROM web_events
                  WHERE blog_id = ? AND created_at >= ?
+                   AND event_type != 'telemetry'
+                   AND lower(event_name) NOT IN ('route_view', 'session_init')
                )
              )
            )
@@ -3313,6 +3325,8 @@ export class D1PlatformRepository implements PlatformRepository {
              COUNT(DISTINCT visitor_id) AS visitors
            FROM web_events
            WHERE blog_id = ? AND created_at >= ?
+             AND event_type != 'telemetry'
+             AND lower(event_name) NOT IN ('route_view', 'session_init')
            GROUP BY COALESCE(NULLIF(country_code, ''), 'UN')
            ORDER BY visitors DESC, code ASC
            LIMIT 8`
@@ -3362,6 +3376,8 @@ export class D1PlatformRepository implements PlatformRepository {
            COALESCE(SUM(CASE WHEN event_type = 'smartlink_click' OR instr(lower(event_name), 'click') > 0 THEN 1 ELSE 0 END), 0) AS clicks
          FROM web_events
          WHERE blog_id = ? AND created_at >= ? AND created_at <= ?
+           AND event_type != 'telemetry'
+           AND lower(event_name) NOT IN ('route_view', 'session_init')
          GROUP BY substr(created_at, 1, 10)
          ORDER BY date ASC`
       )
@@ -3409,7 +3425,10 @@ export class D1PlatformRepository implements PlatformRepository {
     await this.ensureReady();
     const row = await this.db
       .prepare(
-        `SELECT COUNT(DISTINCT visitor_id) as cnt FROM web_events WHERE blog_id = ? AND created_at >= ?`
+        `SELECT COUNT(DISTINCT visitor_id) as cnt FROM web_events
+         WHERE blog_id = ? AND created_at >= ?
+           AND event_type != 'telemetry'
+           AND lower(event_name) NOT IN ('route_view', 'session_init')`
       )
       .bind(blogId, sinceIso)
       .first<{ cnt: number }>();

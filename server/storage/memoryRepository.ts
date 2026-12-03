@@ -514,9 +514,15 @@ export class MemoryPlatformRepository implements PlatformRepository {
     await this.flush();
   }
 
+  private isExternalBrandWebEvent(ev: WebEventRow): boolean {
+    if (ev.eventType === 'telemetry') return false;
+    const name = ev.eventName.toLowerCase();
+    return name !== 'route_view' && name !== 'session_init';
+  }
+
   async hasBrandWebEvents(blogId: number): Promise<boolean> {
     await this.ensureReady();
-    return this.data.webEvents.some((e) => e.blogId === blogId);
+    return this.data.webEvents.some((e) => e.blogId === blogId && this.isExternalBrandWebEvent(e));
   }
 
   async listWebEventsSince(blogId: number, sinceIso: string, limit = 500): Promise<WebEventRow[]> {
@@ -539,7 +545,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
     let pageViewsLast30m = 0;
 
     for (const ev of this.data.webEvents) {
-      if (ev.blogId !== blogId || ev.createdAt < since30mIso) continue;
+      if (ev.blogId !== blogId || ev.createdAt < since30mIso || !this.isExternalBrandWebEvent(ev)) continue;
       if (ev.createdAt >= since5mIso) {
         activeSet5m.add(ev.visitorId);
       }
@@ -610,7 +616,9 @@ export class MemoryPlatformRepository implements PlatformRepository {
     const dayHits = new Map<string, { impressions: number; clicks: number; interactions: number }>();
 
     for (const ev of this.data.webEvents) {
-      if (ev.blogId !== blogId || ev.createdAt < sinceIso || ev.createdAt > untilIso) continue;
+      if (ev.blogId !== blogId || ev.createdAt < sinceIso || ev.createdAt > untilIso || !this.isExternalBrandWebEvent(ev)) {
+        continue;
+      }
       const d = ev.createdAt.slice(0, 10);
       if (!dayVisitors.has(d)) dayVisitors.set(d, new Set());
       dayVisitors.get(d)!.add(ev.visitorId);
@@ -653,7 +661,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
     await this.ensureReady();
     const visitors = new Set<string>();
     for (const ev of this.data.webEvents) {
-      if (ev.blogId === blogId && ev.createdAt >= sinceIso) {
+      if (ev.blogId === blogId && ev.createdAt >= sinceIso && this.isExternalBrandWebEvent(ev)) {
         visitors.add(ev.visitorId);
       }
     }

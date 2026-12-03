@@ -1541,10 +1541,20 @@ export function registerProductionCoreRoutes(
       const prevImpr = previous.impressions;
       const imprPct =
         prevImpr > 0 ? (((current.impressions - prevImpr) / prevImpr) * 100).toFixed(1) : '0.0';
-      const denominator =
-        brand.engagementRatioMode === 'FOLLOWERS' ? current.latestFollowers : current.reach;
+      const engagementNumerator = current.hasSocialChannels ? current.socialInteractions : current.interactions;
+      const engagementDenominator = current.hasSocialChannels
+        ? brand.engagementRatioMode === 'FOLLOWERS'
+          ? current.socialFollowers
+          : current.socialReach > 0 && !current.socialMissingReachForInteractions
+            ? current.socialReach
+            : current.socialFollowers > 0
+              ? current.socialFollowers
+              : current.socialReach
+        : current.impressions > 0
+          ? current.impressions
+          : current.reach;
       const engagementRate =
-        denominator > 0 ? ((current.interactions / denominator) * 100).toFixed(2) : '0.00';
+        engagementDenominator > 0 ? ((engagementNumerator / engagementDenominator) * 100).toFixed(2) : '0.00';
 
       return {
         data: {
@@ -1581,7 +1591,7 @@ export function registerProductionCoreRoutes(
               id: 'engagement',
               label: 'Engagement Rate',
               value: `${engagementRate}%`,
-              deltaText: `${current.interactions} recorded interactions`
+              deltaText: `${engagementNumerator} recorded interactions`
             }
           ],
           series: current.series,
@@ -1608,8 +1618,18 @@ export function registerProductionCoreRoutes(
       };
     }
 
+    const channelDenominator =
+      network === 'web'
+        ? current.impressions > 0
+          ? current.impressions
+          : current.reach
+        : brand.engagementRatioMode === 'FOLLOWERS'
+          ? current.latestFollowers
+          : current.reach > 0
+            ? current.reach
+            : current.latestFollowers;
     const engagementRate =
-      current.reach > 0 ? ((current.interactions / current.reach) * 100).toFixed(2) : '0.00';
+      channelDenominator > 0 ? ((current.interactions / channelDenominator) * 100).toFixed(2) : '0.00';
 
     return {
       data: {

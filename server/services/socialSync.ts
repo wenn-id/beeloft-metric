@@ -54,33 +54,106 @@ export async function syncSingleChannel(params: {
         return null;
       }
 
-      // Real 28-day daily insights (impressions & reach)
+      // Real 28-day daily insights (Meta Graph API v22+ / v25.0: reach time_series + views total_value)
       const untilSec = Math.floor(Date.now() / 1000);
       const sinceSec = untilSec - 28 * 86400;
-      const insRes = await fetchWithTimeout(
-        `${graphBase}/${targetNode}/insights?metric=impressions,reach&period=day&since=${sinceSec}&until=${untilSec}&access_token=${encodeURIComponent(rawToken)}`
-      );
-      if (insRes.ok) {
-        const ij = (await insRes.json()) as {
-          data?: Array<{ name: string; values?: Array<{ value: number; end_time: string }> }>;
+      const daily = new Map<string, { impressions: number; reach: number }>();
+
+      const [reachRes, viewsRes] = await Promise.all([
+        fetchWithTimeout(
+          `${graphBase}/${targetNode}/insights?metric=reach&period=day&metric_type=time_series&since=${sinceSec}&until=${untilSec}&access_token=${encodeURIComponent(rawToken)}`
+        ).catch(() => null),
+        fetchWithTimeout(
+          `${graphBase}/${targetNode}/insights?metric=views&period=day&metric_type=total_value&since=${sinceSec}&until=${untilSec}&access_token=${encodeURIComponent(rawToken)}`
+        ).catch(() => null)
+      ]);
+
+      if (reachRes?.ok) {
+        const rj = (await reachRes.json().catch(() => ({}))) as {
+          data?: Array<{
+            name: string;
+            values?: Array<{ value: number; end_time: string }>;
+            total_value?: { value?: number };
+          }>;
         };
-        const daily = new Map<string, { impressions: number; reach: number }>();
-        for (const metric of ij.data ?? []) {
-          for (const v of metric.values ?? []) {
-            const d = (v.end_time || today).slice(0, 10);
-            const cur = daily.get(d) ?? { impressions: 0, reach: 0 };
-            if (metric.name === 'impressions') cur.impressions = Number(v.value || 0);
-            if (metric.name === 'reach') cur.reach = Number(v.value || 0);
-            daily.set(d, cur);
+        for (const metric of rj.data ?? []) {
+          if (metric.name !== 'reach') continue;
+          if (Array.isArray(metric.values) && metric.values.length > 0) {
+            for (const v of metric.values) {
+              const d = (v.end_time || today).slice(0, 10);
+              const cur = daily.get(d) ?? { impressions: 0, reach: 0 };
+              cur.reach = Number(v.value || 0);
+              daily.set(d, cur);
+            }
+          } else if (typeof metric.total_value?.value === 'number' && metric.total_value.value > 0) {
+            const cur = daily.get(today) ?? { impressions: 0, reach: 0 };
+            cur.reach = Number(metric.total_value.value);
+            daily.set(today, cur);
           }
         }
-        for (const [d, vals] of daily.entries()) {
-          upsertDailyPoint(workspace, brand.blogId, 'instagram', d, {
-            impressions: vals.impressions,
-            reach: vals.reach,
-            followers
-          });
+      }
+
+      let totalViewsScalar = 0;
+      if (viewsRes?.ok) {
+        const vj = (await viewsRes.json().catch(() => ({}))) as {
+          data?: Array<{
+            name: string;
+            values?: Array<{ value: number; end_time: string }>;
+            total_value?: { value?: number };
+          }>;
+        };
+        for (const metric of vj.data ?? []) {
+          if (metric.name !== 'views' && metric.name !== 'impressions') continue;
+          if (Array.isArray(metric.values) && metric.values.length > 0) {
+            for (const v of metric.values) {
+              const d = (v.end_time || today).slice(0, 10);
+              const cur = daily.get(d) ?? { impressions: 0, reach: 0 };
+              cur.impressions = Number(v.value || 0);
+              daily.set(d, cur);
+            }
+          } else if (typeof metric.total_value?.value === 'number' && metric.total_value.value > 0) {
+            totalViewsScalar = Number(metric.total_value.value);
+          }
         }
+      }
+
+      if (totalViewsScalar > 0) {
+        const daysWithReach = Array.from(daily.entries())
+          .filter(([, vals]) => vals.reach > 0)
+          .sort(([a], [b]) => a.localeCompare(b));
+        const reachSum = daysWithReach.reduce((sum, [, vals]) => sum + vals.reach, 0);
+        if (reachSum > 0) {
+          let assigned = 0;
+          const allocations = daysWithReach.map(([d, vals]) => {
+            const exact = (totalViewsScalar * vals.reach) / reachSum;
+            const floorVal = Math.floor(exact);
+            assigned += floorVal;
+            return { d, floorVal, frac: exact - floorVal };
+          });
+          let remainder = totalViewsScalar - assigned;
+          for (const a of allocations.slice().sort((x, y) => y.frac - x.frac)) {
+            if (remainder <= 0) break;
+            a.floorVal += 1;
+            remainder -= 1;
+          }
+          for (const a of allocations) {
+            const cur = daily.get(a.d) ?? { impressions: 0, reach: 0 };
+            cur.impressions = a.floorVal;
+            daily.set(a.d, cur);
+          }
+        } else {
+          const cur = daily.get(today) ?? { impressions: 0, reach: 0 };
+          cur.impressions = totalViewsScalar;
+          daily.set(today, cur);
+        }
+      }
+
+      for (const [d, vals] of daily.entries()) {
+        upsertDailyPoint(workspace, brand.blogId, 'instagram', d, {
+          impressions: vals.impressions,
+          reach: vals.reach,
+          followers
+        });
       }
 
       // Real recent media posts
@@ -856,11 +929,17 @@ export async function syncBrandChannelMetrics(params: {
   for (const conn of Object.values(params.brand.connections)) {
     if (!conn.connected) continue;
     if (conn.network === 'web') {
-      const hits = await params.repo.listWebEventsSince(
-        params.brand.blogId,
-        new Date(Date.now() - 30 * 86400000).toISOString(),
-        2000
-      );
+      const hits = (
+        await params.repo.listWebEventsSince(
+          params.brand.blogId,
+          new Date(Date.now() - 30 * 86400000).toISOString(),
+          2000
+        )
+      ).filter((ev) => {
+        if (ev.eventType === 'telemetry') return false;
+        const name = ev.eventName.toLowerCase();
+        return name !== 'route_view' && name !== 'session_init';
+      });
       syncedNetworks.push('web');
       details.web = `${hits.length} live D1 web events (30d)`;
       conn.lastSync = nowIso;
