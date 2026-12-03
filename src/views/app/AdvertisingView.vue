@@ -455,6 +455,7 @@ import NetworkBadge from '@/components/common/designSystem/atoms/NetworkBadge.vu
 import SocialOAuthModal from '@/components/common/SocialOAuthModal.vue';
 import { useAppStore } from '@/stores/appStore';
 import { apiRequest } from '@/services/api';
+import { createLatestRequestGuard } from '@/utils/latestRequest';
 import type {
   AdCampaign,
   AdCampaignTotals,
@@ -649,7 +650,25 @@ function campaignWindowLabel(c: AdCampaign): string {
   return c.metricsStatus === 'current' ? 'Last 30 days' : '';
 }
 
+// Advertising responses are applied only for the brand on screen (#149).
+const adRequests = createLatestRequestGuard();
+
+function clearAds(): void {
+  connectedPlatforms.value = [];
+  campaigns.value = [];
+  adTotals.value = null;
+  adGroups.value = [];
+  adCreatives.value = [];
+  keywords.value = [];
+  recommendations.value = [];
+}
+
 async function loadAds(): Promise<void> {
+  // The brand this load is for. All five results are applied together, and only while that brand
+  // is still the one on screen: a slow answer for another brand must never replace these figures.
+  const blogId = store.activeBlogId;
+  const ticket = adRequests.begin(String(blogId));
+  if (ticket.scopeChanged) clearAds();
   loading.value = true;
   errorMsg.value = '';
   try {
@@ -657,15 +676,16 @@ async function loadAds(): Promise<void> {
       apiRequest<{
         data: { connectedPlatforms: AdCampaign['platform'][]; campaigns: AdCampaign[]; totals?: AdCampaignTotals };
       }>(
-        `/api/v2/advertising/campaigns?blogId=${store.activeBlogId}`
+        `/api/v2/advertising/campaigns?blogId=${blogId}`
       ),
-      apiRequest<{ data: AdGroup[] }>(`/api/v2/advertising/adgroups?blogId=${store.activeBlogId}`),
-      apiRequest<{ data: AdCreative[] }>(`/api/v2/advertising/ads?blogId=${store.activeBlogId}`),
-      apiRequest<{ data: AdKeyword[] }>(`/api/v2/advertising/keywords?blogId=${store.activeBlogId}`),
+      apiRequest<{ data: AdGroup[] }>(`/api/v2/advertising/adgroups?blogId=${blogId}`),
+      apiRequest<{ data: AdCreative[] }>(`/api/v2/advertising/ads?blogId=${blogId}`),
+      apiRequest<{ data: AdKeyword[] }>(`/api/v2/advertising/keywords?blogId=${blogId}`),
       apiRequest<{ data: AdRecommendation[] }>(
-        `/api/v2/advertising/recommendations?blogId=${store.activeBlogId}`
+        `/api/v2/advertising/recommendations?blogId=${blogId}`
       )
     ]);
+    if (!ticket.accept()) return;
     connectedPlatforms.value = cmpRes.data.connectedPlatforms;
     campaigns.value = cmpRes.data.campaigns;
     adTotals.value = cmpRes.data.totals ?? null;
@@ -673,9 +693,10 @@ async function loadAds(): Promise<void> {
     adCreatives.value = adRes.data;
     keywords.value = kwRes.data;
     recommendations.value = recRes.data;
+    loading.value = false;
   } catch (err) {
+    if (!ticket.isCurrent()) return;
     errorMsg.value = err instanceof Error ? err.message : 'Unable to load advertising data.';
-  } finally {
     loading.value = false;
   }
 }

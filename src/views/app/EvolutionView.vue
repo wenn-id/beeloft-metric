@@ -264,7 +264,13 @@
             action-label="Connect Website & Blog"
             @action="connectWebNow"
           />
-          <template v-else-if="realtime">
+          <BmStateView
+            v-else-if="!realtime"
+            kind="loading"
+            title="Loading real-time activity"
+            description="Fetching active visitors and page views for this brand."
+          />
+          <template v-else>
             <div class="bm-kpi-grid">
               <TiltSurface class="bm-card bm-kpi-card">
                 <div class="bm-rt-head">
@@ -708,6 +714,7 @@ import InteractiveMetricChart from '@/components/common/motion/InteractiveMetric
 import TiltSurface from '@/components/common/motion/TiltSurface.vue';
 import { useAppStore } from '@/stores/appStore';
 import { apiRequest } from '@/services/api';
+import { createLatestRequestGuard } from '@/utils/latestRequest';
 
 const RealtimeGlobe3D = defineAsyncComponent({
   loader: () => import('@/components/three/RealtimeGlobe3D.vue'),
@@ -757,6 +764,8 @@ const loading = ref(true);
 const syncingLive = ref(false);
 const syncFeedback = ref('');
 let latestSummaryRequest = 0;
+// Real-time, competitor and hashtag responses: applied only for the brand and section on screen.
+const liveRequests = createLatestRequestGuard();
 const errorMsg = ref('');
 const summary = ref<EvolutionSummaryResponse | null>(null);
 const realtime = ref<RealtimeOverview | null>(null);
@@ -846,27 +855,35 @@ async function selectSection(sec: string): Promise<void> {
 }
 
 async function loadSummary(): Promise<void> {
-  if (activeSection.value === 'real-time') {
+  // The brand and section this request is for. A response is applied only while they are still the
+  // ones on screen: a slow answer for another brand must never be shown under this one.
+  const blogId = store.activeBlogId;
+  const section = activeSection.value;
+
+  if (section === 'real-time') {
+    const ticket = liveRequests.begin(`${blogId}|${section}`);
     const res = await apiRequest<{ data: RealtimeOverview }>(
-      `/api/v2/evolution/realtime?blogId=${store.activeBlogId}`
+      `/api/v2/evolution/realtime?blogId=${blogId}`
     );
-    realtime.value = res.data;
+    if (ticket.accept()) realtime.value = res.data;
     return;
   }
 
-  if (activeSection.value === 'competitors') {
+  if (section === 'competitors') {
+    const ticket = liveRequests.begin(`${blogId}|${section}`);
     const res = await apiRequest<{ data: CompetitorProfile[] }>(
-      `/api/v2/evolution/competitors?blogId=${store.activeBlogId}`
+      `/api/v2/evolution/competitors?blogId=${blogId}`
     );
-    competitors.value = res.data;
+    if (ticket.accept()) competitors.value = res.data;
     return;
   }
 
-  if (activeSection.value === 'hashtag-tracker') {
+  if (section === 'hashtag-tracker') {
+    const ticket = liveRequests.begin(`${blogId}|${section}`);
     const res = await apiRequest<{ data: HashtagTrack[] }>(
-      `/api/v2/hashtags/historical?blogId=${store.activeBlogId}`
+      `/api/v2/hashtags/historical?blogId=${blogId}`
     );
-    hashtags.value = res.data;
+    if (ticket.accept()) hashtags.value = res.data;
     return;
   }
 
@@ -875,7 +892,7 @@ async function loadSummary(): Promise<void> {
   errorMsg.value = '';
   try {
     const res = await apiRequest<{ data: EvolutionSummaryResponse }>(
-      `/api/v2/evolution/summary?blogId=${store.activeBlogId}&network=${activeSection.value}&days=${days.value}`
+      `/api/v2/evolution/summary?blogId=${blogId}&network=${section}&days=${days.value}`
     );
     if (request === latestSummaryRequest) summary.value = res.data;
   } catch (err) {
@@ -1023,10 +1040,17 @@ async function exportCsv(): Promise<void> {
 
 let rtTimer: ReturnType<typeof setInterval> | null = null;
 
-watch([() => store.activeBlogId, activeSection], () => {
+watch([() => store.activeBlogId, activeSection], ([blogId], previous) => {
   latestSummaryRequest += 1;
+  liveRequests.invalidate();
   clearSyncFeedback();
   summary.value = null;
+  if (blogId !== previous?.[0]) {
+    // Another brand: nothing loaded for the previous one may stay on screen while this one loads.
+    realtime.value = null;
+    competitors.value = [];
+    hashtags.value = [];
+  }
   return loadSummary();
 }, { immediate: true });
 onMounted(() => {
@@ -1038,6 +1062,7 @@ onMounted(() => {
 });
 onUnmounted(() => {
   if (rtTimer) clearInterval(rtTimer);
+  liveRequests.invalidate();
   clearSyncFeedback();
 });
 </script>
