@@ -234,6 +234,16 @@ export interface CanonicalBrandMetrics {
   followersAccounts: number;
   followersDeltaAccounts: number;
   /**
+   * Engagement by explicit metric set. Organic social, paid and website are never mixed: each ratio
+   * pairs its own interactions with its own denominator. A set is null when no such network is selected.
+   */
+  engagement: {
+    mode: 'REACH' | 'FOLLOWERS';
+    organicSocial: EngagementSet | null;
+    paid: EngagementSet | null;
+    web: EngagementSet | null;
+  };
+  /**
    * `reach` is additive: daily reach summed over dates and channels. The same person reached on two
    * days or on two channels is counted twice, so it is not a count of unique people for the period.
    */
@@ -271,6 +281,42 @@ export interface CanonicalBrandMetrics {
   accounts: MetricAccountSummary[];
   /** Selected networks that have stored history in the window but no live connection today. */
   historicalNetworks: NetworkKey[];
+}
+
+/**
+ * One engagement ratio whose numerator and denominator come from the same networks, the same dates
+ * and the same coverage. `rate` is null when the configured denominator was not measured: it is
+ * never replaced by a different denominator under the same label.
+ */
+export interface EngagementSet {
+  /** Percentage, unrounded; may exceed 100 when one person interacts repeatedly. */
+  rate: number | null;
+  numerator: number;
+  denominator: number | null;
+  denominatorKind: 'daily reach' | 'followers' | 'pageviews' | 'impressions';
+  networks: NetworkKey[];
+  /** REACH mode: days with interactions and measured reach / all days with interactions. */
+  coveredDays: number | null;
+  activeDays: number | null;
+  /** Interactions left out because their day or network has no measured denominator. */
+  uncoveredInteractions: number;
+  /** Networks left out of the ratio because their denominator is unknown. */
+  excludedNetworks: NetworkKey[];
+  reason: string | null;
+}
+
+function finishEngagement(set: EngagementSet, missingReason: string): EngagementSet {
+  // Every recorded interaction lacks a denominator: the covered subset says nothing about them.
+  const nothingCovered = set.numerator === 0 && set.uncoveredInteractions > 0;
+  if (set.denominator !== null && set.denominator > 0 && !nothingCovered) {
+    set.rate = (set.numerator / set.denominator) * 100;
+    set.reason = set.uncoveredInteractions > 0 || set.excludedNetworks.length > 0 ? missingReason : null;
+  } else {
+    set.rate = null;
+    set.denominator = null;
+    set.reason = missingReason;
+  }
+  return set;
 }
 
 export interface MetricAccountSummary {
@@ -356,6 +402,12 @@ export async function computeCanonicalBrandMetrics(params: {
         followersDeltaAvailable: false,
         followersAccounts: 0,
         followersDeltaAccounts: 0,
+        engagement: {
+          mode: brand.engagementRatioMode === 'FOLLOWERS' ? 'FOLLOWERS' : 'REACH',
+          organicSocial: null,
+          paid: null,
+          web: null
+        },
         reachBasis: 'daily_sum',
         webUniqueVisitors: null,
         paid: null,
@@ -397,6 +449,12 @@ export async function computeCanonicalBrandMetrics(params: {
         followersDeltaAvailable: false,
         followersAccounts: 0,
         followersDeltaAccounts: 0,
+        engagement: {
+          mode: brand.engagementRatioMode === 'FOLLOWERS' ? 'FOLLOWERS' : 'REACH',
+          organicSocial: null,
+          paid: null,
+          web: null
+        },
         reachBasis: 'daily_sum',
         webUniqueVisitors: null,
         paid: null,
@@ -473,6 +531,22 @@ export async function computeCanonicalBrandMetrics(params: {
   let socialMissingReachForInteractions = false;
   const unavailable: CanonicalBrandMetrics['unavailable'] = [];
   const accounts: MetricAccountSummary[] = [];
+  const engagementMode: 'REACH' | 'FOLLOWERS' = brand.engagementRatioMode === 'FOLLOWERS' ? 'FOLLOWERS' : 'REACH';
+  const newSet = (kind: EngagementSet['denominatorKind'], daily: boolean): EngagementSet => ({
+    rate: null,
+    numerator: 0,
+    denominator: null,
+    denominatorKind: kind,
+    networks: [],
+    coveredDays: daily ? 0 : null,
+    activeDays: daily ? 0 : null,
+    uncoveredInteractions: 0,
+    excludedNetworks: [],
+    reason: null
+  });
+  const organicSet = newSet(engagementMode === 'FOLLOWERS' ? 'followers' : 'daily reach', engagementMode === 'REACH');
+  const paidSet = newSet('impressions', false);
+  const webSet = newSet('pageviews', false);
 
   for (const net of selectedNetworks) {
     const missing = unavailableFields(net);
@@ -595,6 +669,52 @@ export async function computeCanonicalBrandMetrics(params: {
     }
     cleanChannelPts.sort((a, b) => a.date.localeCompare(b.date));
 
+    // Engagement inputs, by metric set. Numerator and denominator are always taken from the same
+    // network, dates and coverage.
+    if (net === 'web') {
+      webSet.networks.push(net);
+      for (const pt of cleanChannelPts) {
+        webSet.numerator += pt.interactions;
+        webSet.denominator = (webSet.denominator ?? 0) + pt.impressions;
+      }
+    } else if (isPaidNetwork(net)) {
+      if (importsMetric(net, 'interactions') && importsMetric(net, 'impressions')) {
+        paidSet.networks.push(net);
+        for (const pt of cleanChannelPts) {
+          paidSet.numerator += pt.interactions;
+          paidSet.denominator = (paidSet.denominator ?? 0) + pt.impressions;
+        }
+      }
+    } else if (importsMetric(net, 'interactions')) {
+      organicSet.networks.push(net);
+      if (engagementMode === 'REACH') {
+        // A day counts only when its reach was measured. Interactions of a day without reach have
+        // no denominator and are reported as uncovered, not divided by other days' reach.
+        for (const pt of cleanChannelPts) {
+          if (pt.reach > 0) {
+            organicSet.numerator += pt.interactions;
+            organicSet.denominator = (organicSet.denominator ?? 0) + pt.reach;
+            if (pt.interactions > 0) {
+              organicSet.coveredDays = (organicSet.coveredDays ?? 0) + 1;
+              organicSet.activeDays = (organicSet.activeDays ?? 0) + 1;
+            }
+          } else if (pt.interactions > 0) {
+            organicSet.uncoveredInteractions += pt.interactions;
+            organicSet.activeDays = (organicSet.activeDays ?? 0) + 1;
+          }
+        }
+      } else {
+        const netInteractions = cleanChannelPts.reduce((sum, pt) => sum + pt.interactions, 0);
+        if (chanLatestFollowers > 0) {
+          organicSet.numerator += netInteractions;
+          organicSet.denominator = (organicSet.denominator ?? 0) + chanLatestFollowers;
+        } else {
+          organicSet.uncoveredInteractions += netInteractions;
+          organicSet.excludedNetworks.push(net);
+        }
+      }
+    }
+
     let chanReach = 0;
     let chanInteractions = 0;
     if (separatePaid && isPaidNetwork(net)) {
@@ -678,6 +798,20 @@ export async function computeCanonicalBrandMetrics(params: {
     followersDeltaAvailable,
     followersAccounts,
     followersDeltaAccounts,
+    engagement: {
+      mode: engagementMode,
+      organicSocial:
+        organicSet.networks.length > 0
+          ? finishEngagement(
+              organicSet,
+              engagementMode === 'REACH'
+                ? 'Reach was not returned for every day with interactions; those days are left out'
+                : 'No follower count is known for every channel with interactions; those channels are left out'
+            )
+          : null,
+      paid: paidSet.networks.length > 0 ? finishEngagement(paidSet, 'No paid impressions were reported') : null,
+      web: webSet.networks.length > 0 ? finishEngagement(webSet, 'No pageviews were recorded') : null
+    },
     reachBasis: 'daily_sum',
     webUniqueVisitors,
     paid: paidNetworks.length > 0 ? paid : null,

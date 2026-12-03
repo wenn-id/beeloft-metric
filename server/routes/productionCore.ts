@@ -48,6 +48,9 @@ import {
 import { getMetaCurrencyOffset, recordInitialMetricSnapshot } from '../services/socialTransport.js';
 import { endMetricAccount } from '../services/metricAccounts.js';
 import {
+  type CanonicalBrandMetrics,
+  type EngagementSet,
+  isPaidNetwork,
   computeCanonicalBrandMetrics,
   computeRollingDateWindow,
   isIsoDateString
@@ -1462,6 +1465,91 @@ export function registerProductionCoreRoutes(
     }
   });
 
+  /**
+   * One engagement KPI from an explicit metric set. The label names the set and its denominator, the
+   * text shows the actual numerator and denominator, and a missing denominator is shown as a dash:
+   * it is never swapped for another one under the same label.
+   */
+  function buildEngagementKpi(
+    engagement: CanonicalBrandMetrics['engagement'],
+    scope: 'brand' | 'organic' | 'web' | 'paid'
+  ): { id: string; label: string; value: string; deltaText: string } {
+    const fmt = (n: number) => n.toLocaleString('en-US');
+    const describe = (set: EngagementSet): string => {
+      const parts: string[] = [];
+      if (set.rate !== null && set.denominator !== null) {
+        parts.push(`${fmt(set.numerator)} interactions ÷ ${fmt(set.denominator)} ${set.denominatorKind}`);
+      } else {
+        parts.push(`${fmt(set.numerator + set.uncoveredInteractions)} interactions, ${set.denominatorKind} unavailable`);
+      }
+      if (set.activeDays !== null && set.activeDays > 0 && set.coveredDays !== null && set.coveredDays < set.activeDays) {
+        parts.push(`covers ${set.coveredDays} of ${set.activeDays} days with interactions`);
+      }
+      if (set.excludedNetworks.length > 0) {
+        parts.push(`excludes ${set.excludedNetworks.join(', ')} (no follower count)`);
+      }
+      if (set.rate !== null && set.uncoveredInteractions > 0) {
+        parts.push(`${fmt(set.uncoveredInteractions)} interactions without a denominator left out`);
+      }
+      return parts.join(' · ');
+    };
+    const pct = (set: EngagementSet) => (set.rate === null ? '—' : `${set.rate.toFixed(2)}%`);
+    const socialLabel = `Social Engagement Rate (by ${engagement.mode === 'FOLLOWERS' ? 'followers' : 'daily reach'})`;
+    const webLabel = 'Website Engagement Rate (by pageviews)';
+    const paidLabel = 'Paid Interaction Rate (by impressions)';
+    const social = engagement.organicSocial;
+    const web = engagement.web;
+    const paid = engagement.paid;
+
+    if (scope === 'web') {
+      return web
+        ? { id: 'engagement', label: webLabel, value: pct(web), deltaText: describe(web) }
+        : { id: 'engagement', label: webLabel, value: '—', deltaText: 'No website data in this window' };
+    }
+    if (scope === 'paid') {
+      return paid
+        ? { id: 'engagement', label: paidLabel, value: pct(paid), deltaText: describe(paid) }
+        : { id: 'engagement', label: paidLabel, value: '—', deltaText: 'No paid delivery reported in this window' };
+    }
+    if (scope === 'organic') {
+      return social
+        ? { id: 'engagement', label: socialLabel, value: pct(social), deltaText: describe(social) }
+        : { id: 'engagement', label: socialLabel, value: '—', deltaText: 'No interactions imported for this channel' };
+    }
+    // Brand: organic social is the headline when it has any activity or denominator; a connected
+    // channel with nothing recorded does not displace the website's own ratio. The other sets are
+    // stated next to it, each with its own denominator, never blended in.
+    const socialHasData =
+      social !== null && (social.numerator > 0 || social.uncoveredInteractions > 0 || social.denominator !== null);
+    const extras = (skip: 'social' | 'web') =>
+      [
+        skip !== 'web' && web ? `Website: ${pct(web)} of pageviews` : null,
+        paid ? `Paid: ${pct(paid)} of impressions` : null
+      ].filter(Boolean);
+    if (social && (socialHasData || !web)) {
+      return {
+        id: 'engagement',
+        label: socialLabel,
+        value: pct(social),
+        deltaText: [describe(social), ...extras('social')].join(' · ')
+      };
+    }
+    if (web) {
+      return {
+        id: 'engagement',
+        label: webLabel,
+        value: pct(web),
+        deltaText: [describe(web), ...extras('web')].join(' · ')
+      };
+    }
+    return {
+      id: 'engagement',
+      label: 'Engagement Rate',
+      value: '—',
+      deltaText: paid ? `Paid: ${pct(paid)} of impressions` : 'No engagement data in this window'
+    };
+  }
+
   // ==========================================
   // Analytics / Evolution & Hashtags
   // ==========================================
@@ -1579,20 +1667,7 @@ export function registerProductionCoreRoutes(
       const prevImpr = previous.impressions;
       const imprPct =
         prevImpr > 0 ? (((current.impressions - prevImpr) / prevImpr) * 100).toFixed(1) : '0.0';
-      const engagementNumerator = current.hasSocialChannels ? current.socialInteractions : current.interactions;
-      const engagementDenominator = current.hasSocialChannels
-        ? brand.engagementRatioMode === 'FOLLOWERS'
-          ? current.socialFollowers
-          : current.socialReach > 0 && !current.socialMissingReachForInteractions
-            ? current.socialReach
-            : current.socialFollowers > 0
-              ? current.socialFollowers
-              : current.socialReach
-        : current.impressions > 0
-          ? current.impressions
-          : current.reach;
-      const engagementRate =
-        engagementDenominator > 0 ? ((engagementNumerator / engagementDenominator) * 100).toFixed(2) : '0.00';
+      const engagementKpi = buildEngagementKpi(current.engagement, 'brand');
 
       return {
         data: {
@@ -1643,17 +1718,13 @@ export function registerProductionCoreRoutes(
                       : 'Net change unavailable: no opening balance and no second observation in this window'
                   } · as of ${current.followersAsOf}`
             },
-            {
-              id: 'engagement',
-              label: 'Engagement Rate',
-              value: `${engagementRate}%`,
-              deltaText: `${engagementNumerator} recorded interactions`
-            }
+            engagementKpi
           ],
           series: current.series,
           reachBasis: current.reachBasis,
           webUniqueVisitors: current.webUniqueVisitors,
           paidTotals: current.paid,
+          engagement: current.engagement,
           unavailableChannels,
           accounts: accountsInWindow,
           historicalNetworks: current.historicalNetworks,
@@ -1708,18 +1779,10 @@ export function registerProductionCoreRoutes(
     const noDailySeries =
       notImported('impressions') && notImported('reach') && notImported('interactions') && notImported('clicks');
 
-    const channelDenominator =
-      network === 'web'
-        ? current.impressions > 0
-          ? current.impressions
-          : current.reach
-        : brand.engagementRatioMode === 'FOLLOWERS'
-          ? current.latestFollowers
-          : current.reach > 0
-            ? current.reach
-            : current.latestFollowers;
-    const engagementRate =
-      channelDenominator > 0 ? ((current.interactions / channelDenominator) * 100).toFixed(2) : '0.00';
+    const engagementKpi = buildEngagementKpi(
+      current.engagement,
+      network === 'web' ? 'web' : isPaidNetwork(network as NetworkKey) ? 'paid' : 'organic'
+    );
 
     return {
       data: {
@@ -1792,14 +1855,12 @@ export function registerProductionCoreRoutes(
                           : 'Net change unavailable: no opening balance and no second observation'
                       } · as of ${current.followersAsOf} · synced ${targetConn.lastSync?.slice(0, 10) ?? 'never'}`
           },
-          {
-            id: 'engagement',
-            label: 'Engagement Rate',
-            value: notImported('interactions') ? '—' : `${engagementRate}%`,
-            deltaText: notImported('interactions') ? notImportedText : `${current.interactions} interactions`
-          }
+          notImported('interactions')
+            ? { id: 'engagement', label: 'Engagement Rate', value: '—', deltaText: notImportedText }
+            : engagementKpi
         ],
         series: noDailySeries ? [] : current.series,
+        engagement: current.engagement,
         reachBasis: current.reachBasis,
         webUniqueVisitors: current.webUniqueVisitors,
         metricAvailability,
