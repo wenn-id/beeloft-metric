@@ -1,3 +1,12 @@
+import {
+  WEB_FACT_BUCKET_MS,
+  factBucketOf,
+  factsOfEvent,
+  floorToFactBucketMs,
+  resolveRetentionWindow
+} from '../services/webEventFacts.js';
+import { localDayFromSegments } from '../services/reportingDay.js';
+import { isBrandTrafficEvent } from '../services/webEventProducers.js';
 import { randomToken, sha256Hex } from '../security/crypto.js';
 import { zonedLocalToUtcIso } from '../services/timezone.js';
 import {
@@ -45,6 +54,9 @@ export interface PlatformSnapshot {
   publicSmartlinks: Array<{ slug: string; userId: number; blogId: number; linkId: string; updatedAt: string }>;
   publicStudioReports: Array<{ reportId: string; userId: number; blogId: number; updatedAt: string }>;
   webEvents: WebEventRow[];
+  /** Additive facts of removed raw web events, keyed `${blogId}|${bucketIso}` (see webEventFacts.ts). */
+  webEventFacts?: Record<string, { impressions: number; interactions: number; clicks: number }>;
+  webHistoryRetainedFromIso?: string | null;
   oauthStates: OAuthStateRow[];
   oauthCredentials: OAuthCredentialRow[];
   mediaAssets: MediaAssetRow[];
@@ -110,6 +122,9 @@ export function createEmptySnapshot(): PlatformSnapshot {
     }
   };
 }
+
+/** Raw web events kept in memory; older ones are materialised into facts, never silently dropped. */
+const MEMORY_RAW_WEB_EVENT_LIMIT = 20000;
 
 export class MemoryPlatformRepository implements PlatformRepository {
   driver: 'local-file' | 'memory' = 'memory';
@@ -508,16 +523,78 @@ export class MemoryPlatformRepository implements PlatformRepository {
   async insertWebEvent(ev: WebEventRow): Promise<void> {
     await this.ensureReady();
     this.data.webEvents.unshift({ ...ev });
-    if (this.data.webEvents.length > 20000) {
-      this.data.webEvents = this.data.webEvents.slice(0, 20000);
+    if (this.data.webEvents.length > MEMORY_RAW_WEB_EVENT_LIMIT) {
+      // The raw list stays bounded, but an event leaving it is not forgotten: like age-based
+      // retention, whole buckets are materialised into additive facts first (same rule as D1), so
+      // one brand's history is not erased by other brands' traffic.
+      const overflow = [...this.data.webEvents]
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+        .slice(0, this.data.webEvents.length - MEMORY_RAW_WEB_EVENT_LIMIT);
+      const newestOverflow = overflow[overflow.length - 1];
+      if (newestOverflow) {
+        const windowEndIso = new Date(floorToFactBucketMs(Date.parse(newestOverflow.createdAt)) + WEB_FACT_BUCKET_MS).toISOString();
+        this.materialiseWebEventsBefore(windowEndIso);
+      }
     }
     await this.flush();
   }
 
+  /** Moves every raw event before `windowEndIso` (bucket-aligned, exclusive) into additive facts. */
+  private materialiseWebEventsBefore(windowEndIso: string): number {
+    const facts = (this.data.webEventFacts ??= {});
+    const kept: WebEventRow[] = [];
+    let removed = 0;
+    for (const ev of this.data.webEvents) {
+      if (ev.createdAt >= windowEndIso) {
+        kept.push(ev);
+        continue;
+      }
+      removed += 1;
+      if (!this.isExternalBrandWebEvent(ev)) continue;
+      const key = `${ev.blogId}|${factBucketOf(ev.createdAt)}`;
+      const add = factsOfEvent(ev);
+      const cur = facts[key] ?? { impressions: 0, interactions: 0, clicks: 0 };
+      cur.impressions += add.impressions;
+      cur.interactions += add.interactions;
+      cur.clicks += add.clicks;
+      facts[key] = cur;
+    }
+    this.data.webEvents = kept;
+    return removed;
+  }
+
+  async aggregateWebEventFacts(
+    blogId: number,
+    sinceIso: string,
+    untilExclusiveIso: string,
+    daySegments?: Array<{ untilIso: string | null; offsetMinutes: number }>
+  ): Promise<Array<{ date: string; impressions: number; interactions: number; clicks: number }>> {
+    await this.ensureReady();
+    const segments = daySegments?.length ? daySegments : [{ untilIso: null, offsetMinutes: 0 }];
+    const since = factBucketOf(sinceIso);
+    const prefix = `${blogId}|`;
+    const days = new Map<string, { date: string; impressions: number; interactions: number; clicks: number }>();
+    for (const [key, fact] of Object.entries(this.data.webEventFacts ?? {})) {
+      if (!key.startsWith(prefix)) continue;
+      const bucket = key.slice(prefix.length);
+      if (bucket < since || bucket >= untilExclusiveIso) continue;
+      const date = localDayFromSegments(bucket, segments);
+      const cur = days.get(date) ?? { date, impressions: 0, interactions: 0, clicks: 0 };
+      cur.impressions += fact.impressions;
+      cur.interactions += fact.interactions;
+      cur.clicks += fact.clicks;
+      days.set(date, cur);
+    }
+    return Array.from(days.values()).sort((a, b) => a.date.localeCompare(b.date));
+  }
+
+  async getWebHistoryCoverage(): Promise<{ retainedFromIso: string | null }> {
+    await this.ensureReady();
+    return { retainedFromIso: this.data.webHistoryRetainedFromIso ?? null };
+  }
+
   private isExternalBrandWebEvent(ev: WebEventRow): boolean {
-    if (ev.eventType === 'telemetry') return false;
-    const name = ev.eventName.toLowerCase();
-    return name !== 'route_view' && name !== 'session_init' && name !== 'login_success' && name !== 'register_success';
+    return isBrandTrafficEvent(ev);
   }
 
   async hasBrandWebEvents(blogId: number): Promise<boolean> {
@@ -609,9 +686,11 @@ export class MemoryPlatformRepository implements PlatformRepository {
   async aggregateWebDailyMetrics(
     blogId: number,
     sinceIso: string,
-    untilIso: string
+    untilIso: string,
+    daySegments?: Array<{ untilIso: string | null; offsetMinutes: number }>
   ): Promise<DailyMetricPoint[]> {
     await this.ensureReady();
+    const segments = daySegments?.length ? daySegments : [{ untilIso: null, offsetMinutes: 0 }];
     const dayVisitors = new Map<string, Set<string>>();
     const dayHits = new Map<string, { impressions: number; clicks: number; interactions: number }>();
 
@@ -619,7 +698,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
       if (ev.blogId !== blogId || ev.createdAt < sinceIso || ev.createdAt > untilIso || !this.isExternalBrandWebEvent(ev)) {
         continue;
       }
-      const d = ev.createdAt.slice(0, 10);
+      const d = localDayFromSegments(ev.createdAt, segments);
       if (!dayVisitors.has(d)) dayVisitors.set(d, new Set());
       dayVisitors.get(d)!.add(ev.visitorId);
       const cur = dayHits.get(d) ?? { impressions: 0, clicks: 0, interactions: 0 };
@@ -1706,7 +1785,11 @@ export class MemoryPlatformRepository implements PlatformRepository {
     const nowIso = new Date(nowMs).toISOString();
     this.retentionPruneState = { lastPruneAt: nowIso, deferredTicks: 0 };
     const oauthCutoffIso = new Date(nowMs - 3600 * 1000).toISOString();
-    const webCutoffIso = new Date(nowMs - webEventRetentionDays * 86400 * 1000).toISOString();
+    const oldestRaw = this.data.webEvents.reduce<string | null>(
+      (min, ev) => (min === null || ev.createdAt < min ? ev.createdAt : min),
+      null
+    );
+    const retention = resolveRetentionWindow(nowMs, webEventRetentionDays, oldestRaw);
 
     const sBefore = this.data.sessions.length;
     this.data.sessions = this.data.sessions.filter((s) => s.expiresAt > nowIso);
@@ -1719,8 +1802,11 @@ export class MemoryPlatformRepository implements PlatformRepository {
     const oaBefore = this.data.oauthStates.length;
     this.data.oauthStates = this.data.oauthStates.filter((o) => o.createdAt > oauthCutoffIso);
 
-    const weBefore = this.data.webEvents.length;
-    this.data.webEvents = this.data.webEvents.filter((w) => w.createdAt > webCutoffIso);
+    // Same rule as D1: whole buckets, a bounded batch, facts materialised before removal.
+    const deletedWebEvents = this.materialiseWebEventsBefore(retention.windowEndIso);
+    if (this.data.webHistoryRetainedFromIso == null) {
+      this.data.webHistoryRetainedFromIso = retention.retainedFromIso;
+    }
 
     let deletedRateLimits = 0;
     for (const [k, v] of this.rateLimits.entries()) {
@@ -1734,8 +1820,10 @@ export class MemoryPlatformRepository implements PlatformRepository {
       deletedSessions: sBefore - this.data.sessions.length,
       deletedPasswordResets: prBefore - this.data.passwordResets.length,
       deletedOAuthStates: oaBefore - this.data.oauthStates.length,
-      deletedWebEvents: weBefore - this.data.webEvents.length,
-      deletedRateLimits
+      deletedWebEvents,
+      deletedRateLimits,
+      webEventsFinalizedBefore: retention.windowEndIso,
+      webRetentionBacklog: retention.windowEndIso < retention.cutoffIso
     };
 
     if (

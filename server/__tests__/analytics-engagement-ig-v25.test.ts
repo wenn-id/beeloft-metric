@@ -246,8 +246,9 @@ describe('Analytics Engagement Rate Stability & Meta v25 Instagram Insights', ()
     expect(totalImpressions).toBe(1000);
     expect(totalReach).toBe(200);
     // Exact provider-day values, not the 500 / 500 reach-proportional split.
-    expect(igPoints.find((p) => p.date === '2026-12-02')?.impressions).toBe(900);
-    expect(igPoints.find((p) => p.date === '2026-12-03')?.impressions).toBe(100);
+    // #129: a period ending Dec 2 08:00Z is the provider (Pacific) day of Dec 1.
+    expect(igPoints.find((p) => p.date === '2026-12-01')?.impressions).toBe(900);
+    expect(igPoints.find((p) => p.date === '2026-12-02')?.impressions).toBe(100);
 
     // The 28-day total is kept with its exact interval and units, outside the daily series.
     const igSnap = userRow.workspace.metricSnapshots?.[String(owner.blogId)]?.instagram;
@@ -258,7 +259,7 @@ describe('Analytics Engagement Rate Stability & Meta v25 Instagram Insights', ()
       intervalEnd: '2026-12-03T10:00:00.000Z',
       intervalStart: '2026-11-05T10:00:00.000Z'
     });
-    expect(igSnap?.totals['day:2026-12-02']).toMatchObject({
+    expect(igSnap?.totals['day:2026-12-01']).toMatchObject({
       value: 900,
       intervalStart: '2026-12-01T08:00:00.000Z',
       intervalEnd: '2026-12-02T08:00:00.000Z'

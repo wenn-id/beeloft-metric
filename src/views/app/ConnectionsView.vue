@@ -572,18 +572,14 @@ async function sendTestBeacon(): Promise<void> {
   testingBeacon.value = true;
   errBanner.value = '';
   try {
-    await apiRequest('/s/collect', {
-      method: 'POST',
-      body: JSON.stringify({
-        trackingKey: key,
-        eventType: 'pageview',
-        eventName: 'verification_ping',
-        path: '/verification-test',
-        utmSource: 'beeloft_connections'
-      })
-    });
+    // A dedicated self-test: it proves the collector accepts this brand's key without posting a
+    // pageview, so testing never adds visitors or pageviews to analytics.
+    const res = await apiRequest<{ data: { lastTestAt: string } }>(
+      '/api/v2/settings/brands/connections/web/test',
+      { method: 'POST', body: JSON.stringify({ blogId: store.activeBlogId }) }
+    );
     await store.bootstrap();
-    savedBanner.value = 'Live test beacon recorded. Inspect Real-Time Web and Brand Summary in Analytics.';
+    savedBanner.value = `Test beacon accepted at ${res.data.lastTestAt.slice(0, 16).replace('T', ' ')} UTC. Test traffic is not counted in analytics.`;
   } catch (err) {
     errBanner.value = err instanceof Error ? err.message : 'Unable to send test beacon.';
   } finally {

@@ -1,3 +1,6 @@
+import { FACT_BUCKET_SQL, factBucketOf, resolveRetentionWindow } from '../services/webEventFacts.js';
+import { localDaySqlExpr } from '../services/reportingDay.js';
+import { BRAND_TRAFFIC_SQL } from '../services/webEventProducers.js';
 import {
   decryptAtRest,
   decryptAtRestWithStatus,
@@ -352,6 +355,16 @@ const SCHEMA_STATEMENTS = [
     reset_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_web_events_visitor ON web_events(visitor_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_web_events_created ON web_events(created_at)`,
+  `CREATE TABLE IF NOT EXISTS web_event_facts (
+    blog_id INTEGER NOT NULL,
+    bucket TEXT NOT NULL,
+    impressions INTEGER NOT NULL DEFAULT 0,
+    interactions INTEGER NOT NULL DEFAULT 0,
+    clicks INTEGER NOT NULL DEFAULT 0,
+    finalized_at TEXT NOT NULL,
+    PRIMARY KEY (blog_id, bucket)
+  )`,
   `CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)`,
   `CREATE INDEX IF NOT EXISTS idx_rate_limits_reset ON rate_limits(reset_at)`,
   `CREATE TABLE IF NOT EXISTS user_revisions (
@@ -3210,8 +3223,7 @@ export class D1PlatformRepository implements PlatformRepository {
       .prepare(
         `SELECT 1 AS hit FROM web_events
          WHERE blog_id = ?
-           AND event_type != 'telemetry'
-           AND lower(event_name) NOT IN ('route_view', 'session_init', 'login_success', 'register_success')
+           AND ${BRAND_TRAFFIC_SQL}
          LIMIT 1`
       )
       .bind(blogId)
@@ -3244,8 +3256,7 @@ export class D1PlatformRepository implements PlatformRepository {
              COALESCE(SUM(CASE WHEN event_type IN ('pageview', 'session', 'smartlink_click') THEN 1 ELSE 0 END), 0) AS page_views_30m
            FROM web_events
            WHERE blog_id = ? AND created_at >= ?
-             AND event_type != 'telemetry'
-             AND lower(event_name) NOT IN ('route_view', 'session_init', 'login_success', 'register_success')`
+             AND ${BRAND_TRAFFIC_SQL}`
         )
         .bind(since5mIso, blogId, since30mIso),
       this.db
@@ -3255,8 +3266,7 @@ export class D1PlatformRepository implements PlatformRepository {
              COUNT(DISTINCT visitor_id) AS visitors
            FROM web_events
            WHERE blog_id = ? AND created_at >= ?
-             AND event_type != 'telemetry'
-             AND lower(event_name) NOT IN ('route_view', 'session_init', 'login_success', 'register_success')
+             AND ${BRAND_TRAFFIC_SQL}
            GROUP BY COALESCE(NULLIF(path, ''), '/')
            ORDER BY visitors DESC, path ASC
            LIMIT 8`
@@ -3307,8 +3317,7 @@ export class D1PlatformRepository implements PlatformRepository {
                    END AS raw_source
                  FROM web_events
                  WHERE blog_id = ? AND created_at >= ?
-                   AND event_type != 'telemetry'
-                   AND lower(event_name) NOT IN ('route_view', 'session_init', 'login_success', 'register_success')
+                   AND ${BRAND_TRAFFIC_SQL}
                )
              )
            )
@@ -3325,8 +3334,7 @@ export class D1PlatformRepository implements PlatformRepository {
              COUNT(DISTINCT visitor_id) AS visitors
            FROM web_events
            WHERE blog_id = ? AND created_at >= ?
-             AND event_type != 'telemetry'
-             AND lower(event_name) NOT IN ('route_view', 'session_init', 'login_success', 'register_success')
+             AND ${BRAND_TRAFFIC_SQL}
            GROUP BY COALESCE(NULLIF(country_code, ''), 'UN')
            ORDER BY visitors DESC, code ASC
            LIMIT 8`
@@ -3362,13 +3370,16 @@ export class D1PlatformRepository implements PlatformRepository {
   async aggregateWebDailyMetrics(
     blogId: number,
     sinceIso: string,
-    untilIso: string
+    untilIso: string,
+    daySegments?: Array<{ untilIso: string | null; offsetMinutes: number }>
   ): Promise<DailyMetricPoint[]> {
     await this.ensureReady();
+    // One range scan; each row is mapped to its local calendar day (UTC when no mapping is given).
+    const dayExpr = localDaySqlExpr('created_at', daySegments?.length ? daySegments : [{ untilIso: null, offsetMinutes: 0 }]);
     const res = await this.db
       .prepare(
         `SELECT
-           substr(created_at, 1, 10) AS date,
+           ${dayExpr} AS date,
            COALESCE(SUM(CASE WHEN event_type IN ('pageview', 'session') THEN 1 ELSE 0 END), 0) AS impressions,
            COUNT(DISTINCT visitor_id) AS reach,
            COUNT(DISTINCT visitor_id) AS followers,
@@ -3376,9 +3387,8 @@ export class D1PlatformRepository implements PlatformRepository {
            COALESCE(SUM(CASE WHEN event_type = 'smartlink_click' OR instr(lower(event_name), 'click') > 0 THEN 1 ELSE 0 END), 0) AS clicks
          FROM web_events
          WHERE blog_id = ? AND created_at >= ? AND created_at <= ?
-           AND event_type != 'telemetry'
-           AND lower(event_name) NOT IN ('route_view', 'session_init', 'login_success', 'register_success')
-         GROUP BY substr(created_at, 1, 10)
+           AND ${BRAND_TRAFFIC_SQL}
+         GROUP BY ${dayExpr}
          ORDER BY date ASC`
       )
       .bind(blogId, sinceIso, untilIso)
@@ -3392,6 +3402,67 @@ export class D1PlatformRepository implements PlatformRepository {
       interactions: Number(r.interactions ?? 0),
       clicks: Number(r.clicks ?? 0)
     }));
+  }
+
+  async aggregateWebEventFacts(
+    blogId: number,
+    sinceIso: string,
+    untilExclusiveIso: string,
+    daySegments?: Array<{ untilIso: string | null; offsetMinutes: number }>
+  ): Promise<Array<{ date: string; impressions: number; interactions: number; clicks: number }>> {
+    await this.ensureReady();
+    const dayExpr = localDaySqlExpr('bucket', daySegments?.length ? daySegments : [{ untilIso: null, offsetMinutes: 0 }]);
+    const res = await this.withWebFactsTable(() => this.db
+      .prepare(
+        `SELECT ${dayExpr} AS date,
+                COALESCE(SUM(impressions), 0) AS impressions,
+                COALESCE(SUM(interactions), 0) AS interactions,
+                COALESCE(SUM(clicks), 0) AS clicks
+         FROM web_event_facts
+         WHERE blog_id = ? AND bucket >= ? AND bucket < ?
+         GROUP BY ${dayExpr}
+         ORDER BY date ASC`
+      )
+      .bind(blogId, factBucketOf(sinceIso), untilExclusiveIso)
+      .all<Record<string, unknown>>());
+    return res.results.map((r) => ({
+      date: String(r.date),
+      impressions: Number(r.impressions ?? 0),
+      interactions: Number(r.interactions ?? 0),
+      clicks: Number(r.clicks ?? 0)
+    }));
+  }
+
+  /**
+   * `web_event_facts` is created by migration 0009 (applied before each deploy) and by the fresh
+   * schema. It is deliberately not part of the cold-start schema check, which would replay the whole
+   * schema batch. If the table is somehow absent, it is created on first use and the call retried.
+   */
+  private async withWebFactsTable<T>(run: () => Promise<T>): Promise<T> {
+    try {
+      return await run();
+    } catch (err) {
+      if (!/no such table: web_event_facts/i.test(err instanceof Error ? err.message : String(err))) throw err;
+      await this.db.batch(
+        SCHEMA_STATEMENTS.filter((sql) => /web_event_facts|idx_web_events_created/.test(sql)).map((sql) =>
+          this.db.prepare(sql)
+        )
+      );
+      return run();
+    }
+  }
+
+  async getWebHistoryCoverage(): Promise<{ retainedFromIso: string | null }> {
+    await this.ensureReady();
+    const row = await this.db
+      .prepare("SELECT value_json FROM platform_meta WHERE key = 'web_event_facts_v1'")
+      .first<{ value_json: string }>();
+    try {
+      const parsed = row?.value_json ? (JSON.parse(row.value_json) as { retainedFromIso?: unknown }) : null;
+      return { retainedFromIso: typeof parsed?.retainedFromIso === 'string' ? parsed.retainedFromIso : null };
+    } catch {
+      return { retainedFromIso: null };
+    }
   }
 
   async listRecentBrandEvents(blogIds: number[], limit = 15): Promise<WebEventRow[]> {
@@ -3427,8 +3498,7 @@ export class D1PlatformRepository implements PlatformRepository {
       .prepare(
         `SELECT COUNT(DISTINCT visitor_id) as cnt FROM web_events
          WHERE blog_id = ? AND created_at >= ?
-           AND event_type != 'telemetry'
-           AND lower(event_name) NOT IN ('route_view', 'session_init', 'login_success', 'register_success')`
+           AND ${BRAND_TRAFFIC_SQL}`
       )
       .bind(blogId, sinceIso)
       .first<{ cnt: number }>();
@@ -3441,8 +3511,7 @@ export class D1PlatformRepository implements PlatformRepository {
       .prepare(
         `SELECT COUNT(DISTINCT visitor_id) as cnt FROM web_events
          WHERE blog_id = ? AND created_at >= ? AND created_at <= ?
-           AND event_type != 'telemetry'
-           AND lower(event_name) NOT IN ('route_view', 'session_init', 'login_success', 'register_success')`
+           AND ${BRAND_TRAFFIC_SQL}`
       )
       .bind(blogId, sinceIso, untilIso)
       .first<{ cnt: number }>();
@@ -4846,7 +4915,9 @@ export class D1PlatformRepository implements PlatformRepository {
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
     const oauthCutoffIso = new Date(nowMs - 3600 * 1000).toISOString();
-    const webCutoffIso = new Date(nowMs - webEventRetentionDays * 86400 * 1000).toISOString();
+    // Website retention removes whole fact buckets only, in a bounded batch from the oldest raw
+    // event, and materialises their additive facts in the same atomic batch (see webEventFacts.ts).
+    const fullCutoffIso = resolveRetentionWindow(nowMs, webEventRetentionDays, null).cutoffIso;
 
     // Count all 5 retention targets in ONE single SQL statement (saving 4 D1 queries per prune)
     const counts = await this.db
@@ -4855,19 +4926,52 @@ export class D1PlatformRepository implements PlatformRepository {
            (SELECT COUNT(*) FROM sessions WHERE expires_at <= ?) AS s,
            (SELECT COUNT(*) FROM password_resets WHERE used = 1 OR expires_at <= ?) AS pr,
            (SELECT COUNT(*) FROM oauth_states WHERE created_at <= ?) AS oa,
-           (SELECT COUNT(*) FROM web_events WHERE created_at <= ?) AS we,
-           (SELECT COUNT(*) FROM rate_limits WHERE reset_at <= ?) AS rl`
+           (SELECT COUNT(*) FROM web_events WHERE created_at < ?) AS we,
+           (SELECT COUNT(*) FROM rate_limits WHERE reset_at <= ?) AS rl,
+           (SELECT MIN(created_at) FROM web_events) AS oldest`
       )
-      .bind(nowIso, nowIso, oauthCutoffIso, webCutoffIso, nowMs)
-      .first<{ s: number; pr: number; oa: number; we: number; rl: number }>();
+      .bind(nowIso, nowIso, oauthCutoffIso, fullCutoffIso, nowMs)
+      .first<{ s: number; pr: number; oa: number; we: number; rl: number; oldest: string | null }>();
+    const retention = resolveRetentionWindow(nowMs, webEventRetentionDays, counts?.oldest ?? null);
+    const webCutoffIso = retention.windowEndIso;
+    let deletedWebEvents = Number(counts?.we ?? 0);
+    if (webCutoffIso < fullCutoffIso) {
+      // Backlog larger than one bounded batch (retention was deferred for a long time): this run
+      // only handles the oldest batch, so count that batch.
+      const batch = await this.db
+        .prepare('SELECT COUNT(*) AS we FROM web_events WHERE created_at < ?')
+        .bind(webCutoffIso)
+        .first<{ we: number }>();
+      deletedWebEvents = Number(batch?.we ?? 0);
+    }
 
     const thirtyDaysAgoIso = new Date(nowMs - 30 * 86400 * 1000).toISOString();
     const pruneStateJson = JSON.stringify({ lastPruneAt: nowIso, deferredTicks: 0 });
-    await this.db.batch([
+    await this.withWebFactsTable(() => this.db.batch([
       this.db.prepare('DELETE FROM sessions WHERE expires_at <= ?').bind(nowIso),
       this.db.prepare('DELETE FROM password_resets WHERE used = 1 OR expires_at <= ?').bind(nowIso),
       this.db.prepare('DELETE FROM oauth_states WHERE created_at <= ?').bind(oauthCutoffIso),
-      this.db.prepare('DELETE FROM web_events WHERE created_at <= ?').bind(webCutoffIso),
+      this.db
+        .prepare(
+          `INSERT INTO web_event_facts (blog_id, bucket, impressions, interactions, clicks, finalized_at)
+           SELECT blog_id,
+                  ${FACT_BUCKET_SQL} AS bucket,
+                  COALESCE(SUM(CASE WHEN event_type IN ('pageview', 'session') THEN 1 ELSE 0 END), 0),
+                  COALESCE(SUM(CASE WHEN event_type = 'smartlink_click' OR instr(lower(event_name), 'click') > 0 OR event_type = 'event' THEN 1 ELSE 0 END), 0),
+                  COALESCE(SUM(CASE WHEN event_type = 'smartlink_click' OR instr(lower(event_name), 'click') > 0 THEN 1 ELSE 0 END), 0),
+                  ?
+           FROM web_events
+           WHERE created_at < ? AND ${BRAND_TRAFFIC_SQL}
+           GROUP BY blog_id, ${FACT_BUCKET_SQL}
+           ON CONFLICT(blog_id, bucket) DO UPDATE SET
+             impressions = impressions + excluded.impressions,
+             interactions = interactions + excluded.interactions,
+             clicks = clicks + excluded.clicks,
+             finalized_at = excluded.finalized_at`
+        )
+        .bind(nowIso, webCutoffIso),
+      this.db.prepare('DELETE FROM web_events WHERE created_at < ?').bind(webCutoffIso),
+
       this.db.prepare('DELETE FROM rate_limits WHERE reset_at <= ?').bind(nowMs),
       this.db
         .prepare('DELETE FROM processed_webhook_events WHERE received_at <= ?')
@@ -4880,17 +4984,24 @@ export class D1PlatformRepository implements PlatformRepository {
           "DELETE FROM scheduled_posts WHERE status IN ('PUBLISHED', 'FAILED') AND updated_at <= ?"
         )
         .bind(thirtyDaysAgoIso),
+      // One statement: the prune state is replaced, the history watermark is written only once.
       this.db
-        .prepare("INSERT OR REPLACE INTO platform_meta (key, value_json) VALUES ('retention_prune_v1', ?)")
-        .bind(pruneStateJson)
-    ]);
+        .prepare(
+          `INSERT INTO platform_meta (key, value_json) VALUES ('retention_prune_v1', ?), ('web_event_facts_v1', ?)
+           ON CONFLICT(key) DO UPDATE SET value_json =
+             CASE WHEN excluded.key = 'retention_prune_v1' THEN excluded.value_json ELSE platform_meta.value_json END`
+        )
+        .bind(pruneStateJson, JSON.stringify({ retainedFromIso: retention.retainedFromIso }))
+    ]));
 
     return {
       deletedSessions: Number(counts?.s ?? 0),
       deletedPasswordResets: Number(counts?.pr ?? 0),
       deletedOAuthStates: Number(counts?.oa ?? 0),
-      deletedWebEvents: Number(counts?.we ?? 0),
-      deletedRateLimits: Number(counts?.rl ?? 0)
+      deletedWebEvents,
+      deletedRateLimits: Number(counts?.rl ?? 0),
+      webEventsFinalizedBefore: retention.windowEndIso,
+      webRetentionBacklog: retention.windowEndIso < retention.cutoffIso
     };
   }
 }

@@ -37,6 +37,8 @@ export interface BrandConnection {
   accountId: string | null;
   accountHandle: string | null;
   lastSync: string | null;
+  /** Website only: when the last Connections test beacon was accepted. Not traffic; never counted. */
+  lastTestAt?: string | null;
 }
 
 export interface UserStatus {
@@ -142,7 +144,17 @@ export interface EvolutionSummaryResponse {
   historicalNetworks?: string[];
   /** Reach totals are daily reach added up, not unique people for the period. */
   reachBasis?: 'daily_sum';
+  /** Calendar of the daily rows: brand timezone, plus channels reported in the provider's own days. */
+  dayConvention?: { timeZone: string; providerDays: Array<{ network: string; timeZone: string; note: string }> };
   webUniqueVisitors?: { value: number; basis: 'period_distinct' | 'daily_sum' } | null;
+  /** Where the website days come from (raw events, materialised facts, legacy snapshot) and what is not retained. */
+  webCoverage?: {
+    sources: { raw: number; finalized: number; partial: number; legacy_snapshot: number };
+    reachUnavailableDays: number;
+    unretainedDays: number;
+    retainedFrom: string | null;
+    rawRetentionDays: number;
+  } | null;
   /** Ad-network delivery, reported next to (never inside) the platform totals of the brand summary. */
   paidTotals?: { networks: string[]; impressions: number; reach: number; interactions: number; clicks: number } | null;
 }
@@ -276,6 +288,11 @@ export interface SmartLink {
   };
   buttons: SmartLinkButton[];
   views: number;
+  /**
+   * Clicks counted on buttons that were later removed from the link. They stay part of the link
+   * total because their click events remain in Web analytics. Absent = no button was retired.
+   */
+  retiredClicks?: number;
 }
 
 export interface AdCampaign {

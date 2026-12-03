@@ -403,8 +403,21 @@ const activeStudio = computed(
   () => studioReports.value.find((s) => s.id === selectedStudioId.value) ?? studioReports.value[0] ?? null
 );
 
-const todayStr = new Date().toISOString().slice(0, 10);
-const thirtyAgoStr = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
+// Default report dates are calendar days in the brand's timezone, the same days the server buckets into.
+function brandLocalDate(ms: number): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: store.activeBrand?.timezone || 'UTC',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).format(new Date(ms));
+  } catch {
+    return new Date(ms).toISOString().slice(0, 10);
+  }
+}
+const todayStr = brandLocalDate(Date.now());
+const thirtyAgoStr = new Date(Date.parse(`${todayStr}T00:00:00.000Z`) - 30 * 86400000).toISOString().slice(0, 10);
 const apiOrigin = typeof window !== 'undefined' ? window.location.origin : 'https://beeloftmetric.biz.id';
 
 const form = ref({

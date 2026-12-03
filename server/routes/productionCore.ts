@@ -72,6 +72,7 @@ import {
   buildEmbedTrackerScript,
   recordBrandWebEvent,
   resolveCountryName,
+  resolvePublicPageTracking,
   sanitizeTelemetryPath,
   sanitizeTelemetryReferrer
 } from '../services/trackerScript.js';
@@ -233,7 +234,8 @@ export function registerProductionCoreRoutes(
       blogId: activeBrand?.blogId ?? 0,
       visitorId,
       sessionId,
-      eventType: 'session',
+      // Producer = dashboard: the app's own session bootstrap, never brand traffic (#130).
+      eventType: 'dashboard',
       eventName: 'session_init',
       path: safePath,
       utmSource: typeof body.utmSource === 'string' ? body.utmSource.slice(0, 80) : 'direct',
@@ -277,7 +279,8 @@ export function registerProductionCoreRoutes(
       blogId: activeBrand?.blogId ?? 0,
       visitorId,
       sessionId,
-      eventType: 'event',
+      // Producer = dashboard: SPA route/login/register telemetry, whatever its event name (#130).
+      eventType: 'dashboard',
       eventName: typeof body.eventName === 'string' ? body.eventName.slice(0, 80) : 'route_view',
       path: safePath,
       utmSource: typeof body.utmSource === 'string' ? body.utmSource.slice(0, 80) : null,
@@ -371,7 +374,7 @@ export function registerProductionCoreRoutes(
         visitorId: r.visitorId,
         sessionId: r.sessionId,
         type:
-          r.eventType === 'session'
+          r.eventType === 'session' || (r.eventType === 'dashboard' && r.eventName === 'session_init')
             ? ('session' as const)
             : r.eventType === 'telemetry'
               ? ('telemetry' as const)
@@ -1311,6 +1314,52 @@ export function registerProductionCoreRoutes(
     return { data: result };
   });
 
+  // Website tracker self-test. The test is recorded as a `verification` event and as a timestamp on
+  // the connection; it is not a visitor page load and is never aggregated into analytics (#130).
+  app.post('/api/v2/settings/brands/connections/web/test', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const body = (req.body ?? {}) as { blogId?: number | string };
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const blogId = access.brand.blogId;
+    // Exercise the same path a real beacon takes: tracking key -> brand -> event store.
+    const indexed = access.brand.trackingKey ? await repo.getBrandByTrackingKey(access.brand.trackingKey) : null;
+    if (!indexed || indexed.blogId !== blogId) {
+      reply.code(409);
+      return { error: 'This brand\'s tracking key is not registered with the collector yet. Save the brand and retry.' };
+    }
+    const recorded = await recordBrandWebEvent({
+      repo,
+      blogId,
+      visitorId: 'verification',
+      sessionId: 'verification',
+      eventType: 'verification',
+      eventName: 'verification_ping',
+      path: '/verification-test',
+      countryCode: req.countryCode || req.headers?.['cf-ipcountry'] || null
+    });
+    const updated = await runAtomicUserMutation(
+      repo,
+      access.owner.userId,
+      (owner) => {
+        const conn = owner.workspace.brands.find((b) => b.blogId === blogId && !b.deleted)?.connections.web;
+        if (!conn) return { save: false, value: null };
+        conn.lastTestAt = recorded.createdAt;
+        return { save: true, value: recorded.createdAt };
+      },
+      { initialUser: access.owner }
+    );
+    if (!updated?.value) {
+      reply.code(404);
+      return { error: 'Brand not found.' };
+    }
+    return { data: { ok: true, eventId: recorded.id, lastTestAt: updated.value } };
+  });
+
   app.get('/api/v2/settings/brands/connections', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
@@ -1576,7 +1625,7 @@ export function registerProductionCoreRoutes(
     const network = (q.network || 'brandSummary').trim();
     const hasCustomRange = isIsoDateString(q.dateFrom) && isIsoDateString(q.dateTo) && q.dateFrom <= q.dateTo;
     const days = Math.min(30, Math.max(7, Number(q.days) || 30));
-    const rolling = computeRollingDateWindow(days);
+    const rolling = computeRollingDateWindow(days, Date.now(), brand.timezone);
     const dateFrom = hasCustomRange ? q.dateFrom!.trim() : rolling.dateFrom;
     const dateTo = hasCustomRange ? q.dateTo!.trim() : rolling.dateTo;
     const rangeDays = hasCustomRange
@@ -1616,6 +1665,24 @@ export function registerProductionCoreRoutes(
     const describeAccount = (a: { handle: string | null; accountId: string; ambiguous: boolean }) =>
       a.ambiguous ? 'an earlier account that can no longer be identified' : a.handle || a.accountId;
     const formerAccounts = accountsInWindow.filter((a) => !a.current);
+    // Website history that is not (fully) retained is labelled, never shown as a measured zero.
+    const webCov = current.webCoverage;
+    const webHistoryNotice =
+      webCov && (webCov.unretainedDays > 0 || webCov.reachUnavailableDays > 0 || webCov.sources.legacy_snapshot > 0)
+        ? [
+            webCov.unretainedDays > 0
+              ? `Website: ${webCov.unretainedDays} day(s) before ${webCov.retainedFrom} have no retained history (unknown, not zero).`
+              : null,
+            webCov.reachUnavailableDays > 0
+              ? `Website: unique visitors are unavailable for ${webCov.reachUnavailableDays} day(s) older than the ${webCov.rawRetentionDays}-day raw event retention; pageviews and interactions of those days are kept.`
+              : null,
+            webCov.sources.legacy_snapshot > 0
+              ? `Website: ${webCov.sources.legacy_snapshot} day(s) come from an older stored snapshot without event coverage.`
+              : null
+          ]
+            .filter(Boolean)
+            .join(' ')
+        : null;
     const historyNotice =
       formerAccounts.length > 0
         ? `Includes stored history measured for accounts that are no longer connected: ${formerAccounts
@@ -1722,6 +1789,8 @@ export function registerProductionCoreRoutes(
           ],
           series: current.series,
           reachBasis: current.reachBasis,
+          dayConvention: current.dayConvention,
+          webCoverage: current.webCoverage,
           webUniqueVisitors: current.webUniqueVisitors,
           paidTotals: current.paid,
           engagement: current.engagement,
@@ -1735,7 +1804,8 @@ export function registerProductionCoreRoutes(
                     .map((u) => `${u.label} (${u.metrics.length >= 5 ? 'no analytics import' : u.metrics.join(', ')})`)
                     .join('; ')}.`
                 : null,
-              historyNotice
+              historyNotice,
+              webHistoryNotice
             ]
               .filter(Boolean)
               .join(' ') || null,
@@ -1862,9 +1932,11 @@ export function registerProductionCoreRoutes(
         series: noDailySeries ? [] : current.series,
         engagement: current.engagement,
         reachBasis: current.reachBasis,
+        dayConvention: current.dayConvention,
+        webCoverage: current.webCoverage,
         webUniqueVisitors: current.webUniqueVisitors,
         metricAvailability,
-        analyticsNotice: [channelGap ? channelGap.reason : null, historyNotice].filter(Boolean).join(' ') || null,
+        analyticsNotice: [channelGap ? channelGap.reason : null, historyNotice, webHistoryNotice].filter(Boolean).join(' ') || null,
         topPosts: presentPostRows(
           workspace.topPosts.filter((p) => p.blogId === brand.blogId && p.network === network),
           brand.engagementRatioMode
@@ -2005,7 +2077,7 @@ export function registerProductionCoreRoutes(
     }
     const brand = access.brand;
 
-    const defaultWindow = computeRollingDateWindow(30);
+    const defaultWindow = computeRollingDateWindow(30, Date.now(), brand.timezone);
     const from = isIsoDateString(body.dateFrom) ? body.dateFrom.trim() : defaultWindow.dateFrom;
     const to = isIsoDateString(body.dateTo) ? body.dateTo.trim() : defaultWindow.dateTo;
 
@@ -2104,7 +2176,7 @@ export function registerProductionCoreRoutes(
     const brand = access.brand;
     const network = (q.network || 'brandSummary').trim();
     const daysNum = Math.min(365, Math.max(1, Number(q.days) || 30));
-    const rolling = computeRollingDateWindow(daysNum);
+    const rolling = computeRollingDateWindow(daysNum, Date.now(), brand.timezone);
     const hasCustomRange = isIsoDateString(q.dateFrom) && isIsoDateString(q.dateTo) && q.dateFrom <= q.dateTo;
     const dateFrom = hasCustomRange ? q.dateFrom!.trim() : rolling.dateFrom;
     const dateTo = hasCustomRange ? q.dateTo!.trim() : rolling.dateTo;
@@ -2124,9 +2196,13 @@ export function registerProductionCoreRoutes(
       brandName: brand.name,
       network,
       series: metrics.series,
-      accounts: network === 'brandSummary' || network === 'web' ? undefined : metrics.accounts
+      accounts: network === 'brandSummary' || network === 'web' ? undefined : metrics.accounts,
+      // A single provider-day channel follows the provider's calendar; everything else the brand's.
+      dayTimeZone:
+        metrics.dayConvention.providerDays.find((p) => p.network === network)?.timeZone ??
+        metrics.dayConvention.timeZone
     });
-    const today = new Date().toISOString().slice(0, 10);
+    const today = rolling.dateTo;
     reply.header('Content-Type', 'text/csv; charset=utf-8');
     reply.header(
       'Content-Disposition',
@@ -3241,30 +3317,33 @@ export function registerProductionCoreRoutes(
       reply.code(found.status);
       return { error: found.status === 404 ? 'SmartLink not found.' : found.error };
     }
-    const link = found.item;
+    const current = found.item;
 
+    // Validate the whole edit before touching the stored link, so a rejected edit changes nothing.
+    let nextSlug: string | null = null;
     if (typeof body.slug === 'string' && body.slug.trim()) {
-      const nextSlug = body.slug
+      const cleaned = body.slug
         .trim()
         .toLowerCase()
         .replace(/[^a-z0-9-]/g, '-')
         .replace(/-{2,}/g, '-')
         .replace(/^-|-$/g, '');
-      if (nextSlug !== link.slug) {
-        const conflict = await repo.getPublicSmartLinkOwner(nextSlug);
-        if (conflict && conflict.linkId !== link.id) {
+      if (cleaned !== current.slug) {
+        const conflict = await repo.getPublicSmartLinkOwner(cleaned);
+        if (conflict && conflict.linkId !== current.id) {
           reply.code(409);
-          return { error: `The public URL /bio/${nextSlug} is already taken.` };
+          return { error: `The public URL /bio/${cleaned} is already taken.` };
         }
-        link.slug = nextSlug;
+        nextSlug = cleaned;
       }
     }
 
-    if (typeof body.title === 'string') link.title = body.title.trim();
-    if (typeof body.description === 'string') link.description = body.description.trim();
-    if (body.theme) link.theme = { ...link.theme, ...body.theme };
+    // Only button configuration is accepted. Click counters are measurements owned by the server:
+    // whatever the browser's (possibly stale) copy says about `clicks` or `views` is ignored (#131).
+    let nextButtons: Array<{ id: string; label: string; url: string; active: boolean }> | null = null;
     if (Array.isArray(body.buttons)) {
-      const sanitizedButtons = [];
+      nextButtons = [];
+      const seenIds = new Set<string>();
       for (const b of body.buttons) {
         const cleanUrl = sanitizeExternalUrl(String(b.url || ''));
         if (!cleanUrl) {
@@ -3273,18 +3352,53 @@ export function registerProductionCoreRoutes(
             error: `Invalid button URL for "${String(b.label || 'button')}". Only http://, https://, mailto:, and tel: links are permitted.`
           };
         }
-        sanitizedButtons.push({
-          id: String(b.id || randomToken('btn', 4)),
+        const buttonId = String(b.id || randomToken('btn', 4));
+        if (seenIds.has(buttonId)) {
+          reply.code(400);
+          return { error: `Duplicate button id "${buttonId}". Each button needs its own id.` };
+        }
+        seenIds.add(buttonId);
+        nextButtons.push({
+          id: buttonId,
           label: String(b.label || 'Link').trim().slice(0, 80),
           url: cleanUrl,
-          active: b.active !== false,
-          clicks: Math.max(0, Number(b.clicks) || 0)
+          active: b.active !== false
         });
       }
-      link.buttons = sanitizedButtons;
     }
-    await repo.saveUser(found.owner);
-    return { data: link };
+
+    // Counters are merged inside the optimistic mutation from the freshly loaded link, so a click
+    // recorded between the editor opening and this save (or during a retry) is never overwritten.
+    const updated = await runAtomicUserMutation(
+      repo,
+      found.owner.userId,
+      (owner) => {
+        const link = owner.workspace.smartLinks.find((s) => s.id === id);
+        if (!link) return { save: false, value: null };
+        if (nextSlug) link.slug = nextSlug;
+        if (typeof body.title === 'string') link.title = body.title.trim();
+        if (typeof body.description === 'string') link.description = body.description.trim();
+        if (body.theme) link.theme = { ...link.theme, ...body.theme };
+        if (nextButtons) {
+          const storedClicks = new Map(link.buttons.map((b) => [b.id, Math.max(0, Number(b.clicks) || 0)]));
+          const keptIds = new Set(nextButtons.map((b) => b.id));
+          // A retired button's clicks stay in the link total: their events remain in Web analytics.
+          let retired = Math.max(0, Number(link.retiredClicks) || 0);
+          for (const [buttonId, clicks] of storedClicks) {
+            if (!keptIds.has(buttonId)) retired += clicks;
+          }
+          link.buttons = nextButtons.map((b) => ({ ...b, clicks: storedClicks.get(b.id) ?? 0 }));
+          if (retired > 0) link.retiredClicks = retired;
+        }
+        return { save: true, value: { ...link, buttons: link.buttons.map((b) => ({ ...b })) } };
+      },
+      { initialUser: found.owner }
+    );
+    if (!updated?.value) {
+      reply.code(404);
+      return { error: 'SmartLink not found.' };
+    }
+    return { data: updated.value };
   });
 
   app.get('/api/v2/public/smart-links/:slug', async (req, reply) => {
@@ -3307,25 +3421,37 @@ export function registerProductionCoreRoutes(
       return { error: 'Public SmartLink profile not found.' };
     }
 
+    // One stable visitor + session identity for this view and its later click, with the landing
+    // UTM tags and navigation referrer the page reports (#132).
+    const tracking = resolvePublicPageTracking({
+      bmCookie: getCookieValue(req, '_bm'),
+      input: (req.query ?? {}) as Record<string, unknown>,
+      pagePath: `/bio/${updated.value.slug}`
+    });
     if (ownerRef.blogId) {
       await recordBrandWebEvent({
         repo,
         blogId: ownerRef.blogId,
-        visitorId: getCookieValue(req, '_bm') || randomToken('vis', 6),
-        sessionId: randomToken('ses', 6),
+        visitorId: tracking.visitorId,
+        sessionId: tracking.sessionId,
         eventType: 'pageview',
         eventName: 'smartlink_view',
         path: `/bio/${updated.value.slug}`,
-        referrer: req.headers?.referer || null,
+        utmSource: tracking.utmSource,
+        utmMedium: tracking.utmMedium,
+        referrer: tracking.referrer,
         countryCode: req.countryCode || req.headers?.['cf-ipcountry'] || null
       });
     }
-    return { data: updated.value };
+    return {
+      data: updated.value,
+      tracking: { visitorId: tracking.visitorId, sessionId: tracking.sessionId }
+    };
   });
 
   app.post('/api/v2/public/smart-links/:slug/click', async (req, reply) => {
     const { slug } = req.params as { slug: string };
-    const body = (req.body ?? {}) as { buttonId?: string };
+    const body = (req.body ?? {}) as { buttonId?: string } & Record<string, unknown>;
     const ownerRef = await repo.getPublicSmartLinkOwner(slug.trim().toLowerCase());
     if (!ownerRef) {
       reply.code(404);
@@ -3358,15 +3484,23 @@ export function registerProductionCoreRoutes(
     }
 
     if (updated.value.label && ownerRef.blogId) {
+      // Same identity and landing attribution as the view that preceded this click.
+      const tracking = resolvePublicPageTracking({
+        bmCookie: getCookieValue(req, '_bm'),
+        input: body,
+        pagePath: `/bio/${updated.value.slug}`
+      });
       await recordBrandWebEvent({
         repo,
         blogId: ownerRef.blogId,
-        visitorId: getCookieValue(req, '_bm') || randomToken('vis', 6),
-        sessionId: randomToken('ses', 6),
+        visitorId: tracking.visitorId,
+        sessionId: tracking.sessionId,
         eventType: 'smartlink_click',
         eventName: `click:${updated.value.label.slice(0, 40)}`,
         path: `/bio/${updated.value.slug}`,
-        referrer: req.headers?.referer || null,
+        utmSource: tracking.utmSource,
+        utmMedium: tracking.utmMedium,
+        referrer: tracking.referrer,
         countryCode: req.countryCode || req.headers?.['cf-ipcountry'] || null
       });
     }

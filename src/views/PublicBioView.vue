@@ -28,6 +28,7 @@ import { useRoute, useRouter } from 'vue-router';
 import SmartLinkBio from '@/components/common/SmartLinkBio.vue';
 import BmStateView from '@/components/common/designSystem/atoms/BmStateView.vue';
 import { apiRequest } from '@/services/api';
+import { getOrCreateVisitorId } from '@/services/attribution';
 import type { SmartLink, SmartLinkButton } from '@/types/api';
 
 const route = useRoute();
@@ -37,13 +38,56 @@ const loading = ref(true);
 const errorMsg = ref('');
 const smartLink = ref<SmartLink | null>(null);
 
+function navigationReferrer(): string | null {
+  const raw = document.referrer || '';
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    // Origin and path only: query strings and fragments of the referring page are never sent.
+    return `${parsed.origin}${parsed.pathname}`.slice(0, 240);
+  } catch {
+    return null;
+  }
+}
+
+/** Identity and landing attribution of this visit, shared by the view and every click on it. */
+const visit = ref<{
+  visitorId: string | null;
+  sessionId: string | null;
+  utmSource: string | null;
+  utmMedium: string | null;
+  referrer: string | null;
+}>({ visitorId: null, sessionId: null, utmSource: null, utmMedium: null, referrer: null });
+
 async function fetchBio(): Promise<void> {
   loading.value = true;
   errorMsg.value = '';
   try {
     const slug = String(route.params.slug || '');
-    const res = await apiRequest<{ data: SmartLink }>(`/api/v2/public/smart-links/${encodeURIComponent(slug)}`);
+    const landing = new URLSearchParams(window.location.search);
+    visit.value = {
+      visitorId: visit.value.visitorId || getOrCreateVisitorId(),
+      sessionId: visit.value.sessionId,
+      utmSource: landing.get('utm_source'),
+      utmMedium: landing.get('utm_medium'),
+      referrer: navigationReferrer()
+    };
+    const query = new URLSearchParams();
+    if (visit.value.visitorId) query.set('visitorId', visit.value.visitorId);
+    if (visit.value.sessionId) query.set('sessionId', visit.value.sessionId);
+    if (visit.value.utmSource) query.set('utm_source', visit.value.utmSource);
+    if (visit.value.utmMedium) query.set('utm_medium', visit.value.utmMedium);
+    if (visit.value.referrer) query.set('ref', visit.value.referrer);
+    const qs = query.toString();
+    const res = await apiRequest<{ data: SmartLink; tracking?: { visitorId: string; sessionId: string } }>(
+      `/api/v2/public/smart-links/${encodeURIComponent(slug)}${qs ? `?${qs}` : ''}`
+    );
     smartLink.value = res.data;
+    if (res.tracking) {
+      visit.value.visitorId = res.tracking.visitorId;
+      visit.value.sessionId = res.tracking.sessionId;
+    }
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : 'Unable to load SmartLink.';
   } finally {
@@ -56,7 +100,14 @@ function recordButtonClick(btn: SmartLinkButton): void {
   const endpoint = `/api/v2/public/smart-links/${encodeURIComponent(smartLink.value.slug)}/click`;
   void apiRequest(endpoint, {
     method: 'POST',
-    body: JSON.stringify({ buttonId: btn.id }),
+    body: JSON.stringify({
+      buttonId: btn.id,
+      visitorId: visit.value.visitorId,
+      sessionId: visit.value.sessionId,
+      utmSource: visit.value.utmSource,
+      utmMedium: visit.value.utmMedium,
+      referrer: visit.value.referrer
+    }),
     keepalive: true
   }).catch(() => undefined);
 }
