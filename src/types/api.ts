@@ -67,11 +67,14 @@ export interface UserStatus {
 
 export interface DailyMetricPoint {
   date: string;
-  impressions: number;
-  reach: number;
+  /** Null on a day of the interval without any stored observation (unknown, not zero). */
+  impressions: number | null;
+  reach: number | null;
   followers: number;
-  interactions: number;
-  clicks: number;
+  interactions: number | null;
+  clicks: number | null;
+  /** False when nothing was measured for this day; its metric values are then null. */
+  measured?: boolean;
   /** False when no selected account has a known audience count as of this date. */
   followersObserved?: boolean;
   /** Oldest observation date behind the carried-forward audience stock; null = unknown. */
@@ -126,6 +129,30 @@ export interface EvolutionSummaryResponse {
   connectedCount?: number;
   kpis: EvolutionKpi[];
   series: DailyMetricPoint[];
+  /** Days of the interval with / without a stored observation. */
+  dayCoverage?: { days: number; measuredDays: number; unmeasuredDays: number } | null;
+  /**
+   * Impressions against the previous period, like for like: only channel-days measured in both
+   * periods are compared. `subset` = the periods are not equally covered; `unavailable` = nothing comparable.
+   */
+  comparison?: {
+    metric: 'impressions';
+    basis: 'full' | 'subset' | 'unavailable';
+    changePct: number | null;
+    currentValue: number;
+    previousValue: number;
+    comparedChannelDays: number;
+    observedChannelDays: number;
+    comparedDays: number;
+    periodDays: number;
+    currentOnlyChannelDays: number;
+    previousOnlyChannelDays: number;
+    channels: number;
+    previousDateFrom: string;
+    previousDateTo: string;
+  };
+  /** The resolved interval (inclusive calendar days) every figure of this response covers. */
+  interval?: { dateFrom: string; dateTo: string; days: number };
   topPosts: EvolutionPostRow[];
   /** What the post list contains: posts published inside the selected dates (brand timezone). */
   topPostsBasis?: 'published_in_window';
@@ -180,8 +207,13 @@ export interface HashtagTrack {
   blogId: number;
   hashtag: string;
   network: 'instagram' | 'twitter' | 'tiktok';
+  /** Planner posts published on this network with exactly this hashtag, as of `computedAt`. */
   postsCount: number;
-  impressions: number;
+  /** Provider-measured impressions of those publications; null = none measured. */
+  impressions: number | null;
+  publications?: number;
+  impressionsMeasuredPublications?: number;
+  computedAt?: string;
   trackedAt: string;
 }
 
@@ -191,6 +223,28 @@ export interface ReportTemplate {
   description: string;
   kind: 'system' | 'custom';
   sections: string[];
+  /** Per section: whether the PDF can deliver it from stored facts, and why not when it cannot. */
+  sectionSupport?: Array<{ name: string; supported: boolean; reason: string | null }>;
+}
+
+/** A template section as resolved for one generated report. */
+export interface ReportSectionSnapshot {
+  name: string;
+  status: 'included' | 'unavailable';
+  reason: string | null;
+  rows: Array<{ label: string; value: string }>;
+  window?: { since: string; until: string };
+  spendByCurrency?: Array<{
+    currency: string | null;
+    spend: number;
+    impressions: number;
+    clicks: number;
+    conversions: number | null;
+    revenue: number | null;
+    roas: number | null;
+    campaigns: number;
+    revenueCampaigns: number;
+  }>;
 }
 
 export interface ReportArchiveItem {
@@ -225,6 +279,8 @@ export interface ReportArchiveItem {
     followers: number | null;
     clicks: number;
   }>;
+  /** The template's sections as resolved (and frozen) when the report was generated. */
+  sections?: ReportSectionSnapshot[];
 }
 
 export interface InboxMessage {
@@ -584,9 +640,15 @@ export interface CampaignDashboardItem {
   tag: string;
   startDate: string;
   endDate: string;
+  /** Planner posts published inside the dates with exactly this tag, as of `computedAt`. */
   postsCount: number;
-  impressions: number;
-  clicks: number;
+  /** Provider-measured values of those publications; null = none measured (not zero). */
+  impressions: number | null;
+  clicks: number | null;
+  publications?: number;
+  impressionsMeasuredPublications?: number;
+  clicksMeasuredPublications?: number;
+  computedAt?: string;
   archived: boolean;
 }
 

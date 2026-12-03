@@ -428,7 +428,7 @@
             v-if="hashtags.length === 0"
             kind="empty"
             title="No hashtags tracked for this brand yet"
-            description="Submit a hashtag above to monitor post count and estimated impressions."
+            description="Submit a hashtag above to count your published posts that use it on that network, with their measured impressions."
           />
 
           <div v-else class="bm-card bm-table-scroll">
@@ -437,8 +437,8 @@
                 <tr>
                   <th>Hashtag</th>
                   <th>Network</th>
-                  <th>Tracked Posts</th>
-                  <th>Estimated Impressions</th>
+                  <th>Published Posts</th>
+                  <th>Measured Impressions</th>
                   <th>Last Updated</th>
                 </tr>
               </thead>
@@ -447,8 +447,11 @@
                   <td><strong>{{ h.hashtag }}</strong></td>
                   <td><NetworkBadge :network="h.network" /></td>
                   <td class="tabular-nums">{{ h.postsCount.toLocaleString() }}</td>
-                  <td class="tabular-nums">{{ h.impressions.toLocaleString() }}</td>
-                  <td class="tabular-nums">{{ h.trackedAt.slice(0, 10) }}</td>
+                  <td
+                    class="tabular-nums"
+                    :title="h.impressions === null ? 'No matching publication has provider-measured impressions yet' : `Measured for ${h.impressionsMeasuredPublications ?? 0} of ${h.publications ?? 0} publication(s)`"
+                  >{{ h.impressions === null ? '—' : h.impressions.toLocaleString() }}</td>
+                  <td class="tabular-nums">{{ (h.computedAt ?? h.trackedAt).slice(0, 10) }}</td>
                 </tr>
               </tbody>
             </table>
@@ -573,7 +576,12 @@
                 <div class="bm-chart-card__head">
                   <div>
                     <h2 id="impressions-trend">Impressions and reach</h2>
-                    <p class="bm-chart-period" aria-live="polite">Daily trend · {{ summary.periodLabel }}</p>
+                    <p class="bm-chart-period" aria-live="polite">
+                      Daily trend · {{ summary.periodLabel }}
+                      <template v-if="summary.dayCoverage && summary.dayCoverage.unmeasuredDays > 0">
+                        · {{ summary.dayCoverage.measuredDays }} of {{ summary.dayCoverage.days }} days have data; the others are shown empty, not as zero
+                      </template>
+                    </p>
                   </div>
                   <div class="bm-chart-legend">
                     <span><i class="bm-legend-swatch bm-legend-swatch--bar"></i> Impressions</span>

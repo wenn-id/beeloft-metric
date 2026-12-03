@@ -162,6 +162,12 @@ export interface DailyMetricPoint {
   /** Report output only: website visitors observed on this day (a daily count, never a stock). */
   visitors?: number;
   /**
+   * Report output only: false on a day of the requested interval for which no selected channel has
+   * a stored observation. Its metric values are placeholders (not measured zeros) and are reported
+   * as null / empty. Absent or true = at least one stored observation exists for the day.
+   */
+  measured?: boolean;
+  /**
    * Report output only (website rows): where the day's figures come from. raw = retained events;
    * finalized = facts materialised before the raw events were removed; partial = both, over disjoint
    * parts of the day; legacy_snapshot = an older stored row with no event coverage behind it.
@@ -417,6 +423,39 @@ export interface ReportArchiveItem {
    * against the stored headline, so it is omitted from the document.
    */
   dailyRows?: ReportArchiveDailyRow[];
+  /**
+   * The template's sections as resolved at generation time, frozen with the snapshot above: what
+   * each section delivered (its printed rows) or why it is missing. Download renders these and
+   * never re-reads live data. Absent on reports archived before sections were resolved.
+   */
+  sections?: ReportSectionSnapshot[];
+}
+
+export interface ReportSectionSnapshot {
+  name: string;
+  /** included = rendered from facts of the report's own window; unavailable = named, not rendered. */
+  status: 'included' | 'unavailable';
+  /** Why the section is unavailable, or what an included section had to leave out; null otherwise. */
+  reason: string | null;
+  /** The label / value lines the document prints for this section. */
+  rows: Array<{ label: string; value: string }>;
+  /** Campaign Spend & ROAS: the date window the campaign figures cover (always the report window). */
+  window?: { since: string; until: string };
+  /** Campaign Spend & ROAS: one row per currency, never added across currencies. */
+  spendByCurrency?: Array<{
+    currency: string | null;
+    spend: number;
+    impressions: number;
+    clicks: number;
+    /** null = no campaign of this currency reported conversions. */
+    conversions: number | null;
+    /** null = no campaign of this currency reported a purchase value. */
+    revenue: number | null;
+    /** Revenue / spend over the campaigns that reported revenue; null when none did. */
+    roas: number | null;
+    campaigns: number;
+    revenueCampaigns: number;
+  }>;
 }
 
 export interface ReportArchiveDailyRow {

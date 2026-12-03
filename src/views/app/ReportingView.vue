@@ -40,7 +40,10 @@
                 <BmBadge tone="neutral">System</BmBadge>
               </div>
               <p class="bm-tpl-card__desc">{{ tpl.description }}</p>
-              <p class="bm-tpl-card__secs">Includes: {{ tpl.sections.join(', ') }}</p>
+              <p class="bm-tpl-card__secs">Includes: {{ includedSections(tpl).join(', ') || 'no section the PDF can render yet' }}</p>
+              <p v-if="missingSections(tpl).length > 0" class="bm-tpl-card__secs">
+                Not in the PDF yet: {{ missingSections(tpl).map((s) => `${s.name} (${s.reason})`).join('; ') }}
+              </p>
               <BmButton variant="secondary" size="sm" @click="prefillGenerate(tpl)">
                 Use template
               </BmButton>
@@ -62,7 +65,10 @@
                 <BmBadge tone="accent">Custom</BmBadge>
               </div>
               <p class="bm-tpl-card__desc">{{ tpl.description }}</p>
-              <p class="bm-tpl-card__secs">Includes: {{ tpl.sections.join(', ') }}</p>
+              <p class="bm-tpl-card__secs">Includes: {{ includedSections(tpl).join(', ') || 'no section the PDF can render yet' }}</p>
+              <p v-if="missingSections(tpl).length > 0" class="bm-tpl-card__secs">
+                Not in the PDF yet: {{ missingSections(tpl).map((s) => `${s.name} (${s.reason})`).join('; ') }}
+              </p>
               <BmButton variant="secondary" size="sm" @click="prefillGenerate(tpl)">
                 Use template
               </BmButton>
@@ -98,7 +104,12 @@
             </thead>
             <tbody>
               <tr v-for="rep in history" :key="rep.id">
-                <td><strong>{{ rep.title }}</strong></td>
+                <td>
+                  <strong>{{ rep.title }}</strong>
+                  <p v-for="sec in unavailableSections(rep)" :key="sec.name" class="bm-tpl-card__secs">
+                    {{ sec.name }}: {{ sec.reason || 'not included' }}
+                  </p>
+                </td>
                 <td><BmBadge tone="neutral">{{ rep.format === 'PPTX' ? 'PDF' : rep.format }}</BmBadge></td>
                 <td class="tabular-nums">{{ rep.dateFrom }} to {{ rep.dateTo }}</td>
                 <td class="tabular-nums">{{ rep.summaryMetrics.impressions.toLocaleString() }}</td>
@@ -228,8 +239,14 @@
                 <td><BmBadge tone="neutral">#{{ cd.tag }}</BmBadge></td>
                 <td class="tabular-nums">{{ cd.startDate }} to {{ cd.endDate }}</td>
                 <td class="tabular-nums">{{ cd.postsCount }}</td>
-                <td class="tabular-nums">{{ cd.impressions.toLocaleString() }}</td>
-                <td class="tabular-nums">{{ cd.clicks.toLocaleString() }}</td>
+                <td
+                  class="tabular-nums"
+                  :title="cd.impressions === null ? 'No matching publication has provider-measured impressions yet' : `Measured for ${cd.impressionsMeasuredPublications ?? 0} of ${cd.publications ?? 0} publication(s)`"
+                >{{ cd.impressions === null ? '—' : cd.impressions.toLocaleString() }}</td>
+                <td
+                  class="tabular-nums"
+                  :title="cd.clicks === null ? 'No matching publication has provider-measured clicks yet' : `Measured for ${cd.clicksMeasuredPublications ?? 0} of ${cd.publications ?? 0} publication(s)`"
+                >{{ cd.clicks === null ? '—' : cd.clicks.toLocaleString() }}</td>
                 <td>
                   <BmBadge :tone="cd.archived ? 'neutral' : 'success'">
                     {{ cd.archived ? 'Archived' : 'Tracking' }}
@@ -353,6 +370,7 @@ import BmStateView from '@/components/common/designSystem/atoms/BmStateView.vue'
 import BmTabs from '@/components/common/designSystem/atoms/BmTabs.vue';
 import { useAppStore } from '@/stores/appStore';
 import { apiRequest } from '@/services/api';
+import { defaultReportRange } from '@/utils/reportRange';
 import type {
   CampaignDashboardItem,
   ReportArchiveItem,
@@ -417,7 +435,8 @@ function brandLocalDate(ms: number): string {
   }
 }
 const todayStr = brandLocalDate(Date.now());
-const thirtyAgoStr = new Date(Date.parse(`${todayStr}T00:00:00.000Z`) - 30 * 86400000).toISOString().slice(0, 10);
+// 30 days inclusive of today (today - 29): the same window as Evolution's "Last 30 days".
+const thirtyAgoStr = defaultReportRange(todayStr).dateFrom;
 const apiOrigin = typeof window !== 'undefined' ? window.location.origin : 'https://beeloftmetric.biz.id';
 
 const form = ref({
@@ -458,6 +477,17 @@ async function loadReports(): Promise<void> {
   } finally {
     loading.value = false;
   }
+}
+
+// What the PDF can deliver per template section (resolved by the server), and what it cannot.
+function includedSections(tpl: ReportTemplate): string[] {
+  return tpl.sectionSupport ? tpl.sectionSupport.filter((s) => s.supported).map((s) => s.name) : tpl.sections;
+}
+function missingSections(tpl: ReportTemplate): Array<{ name: string; reason: string | null }> {
+  return (tpl.sectionSupport ?? []).filter((s) => !s.supported);
+}
+function unavailableSections(rep: ReportArchiveItem): Array<{ name: string; reason: string | null }> {
+  return (rep.sections ?? []).filter((s) => s.status === 'unavailable');
 }
 
 function prefillGenerate(tpl: ReportTemplate): void {

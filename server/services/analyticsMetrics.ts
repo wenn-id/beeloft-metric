@@ -11,6 +11,7 @@ import {
   zoneOffsetSegments,
   type DayConvention
 } from './reportingDay.js';
+import { MAX_REPORTING_DAYS } from './reportingInterval.js';
 import { resolveSafeTimeZone } from './timezone.js';
 import { WEB_EVENT_RETENTION_DAYS } from './webEventFacts.js';
 
@@ -70,7 +71,8 @@ function enumerateDatesInclusive(dateFrom: string, dateTo: string): string[] {
     return [];
   }
   const out: string[] = [];
-  const maxDays = 366;
+  // Same explicit maximum the interval parser enforces, so a valid interval is never cut short.
+  const maxDays = MAX_REPORTING_DAYS;
   for (let ms = startMs, count = 0; ms <= endMs && count < maxDays; ms += 86400000, count += 1) {
     out.push(new Date(ms).toISOString().slice(0, 10));
   }
@@ -343,6 +345,13 @@ export interface CanonicalBrandMetrics {
   dayConvention: DayConvention;
   /** Where the website days of the window come from; null when the website is not selected. */
   webCoverage: WebHistoryCoverageSummary | null;
+  /**
+   * Impressions actually measured, per channel and day (the rows behind `impressions`). A day is
+   * present only when a stored observation with a valid impressions value exists for that channel;
+   * an absent day is unknown, not zero. Channels that do not import impressions, and ad networks in
+   * the brand summary, are absent. Used to compare periods like for like.
+   */
+  impressionsByNetworkDay: Record<string, Record<string, number>>;
 }
 
 /**
@@ -504,7 +513,8 @@ export async function computeCanonicalBrandMetrics(params: {
         accounts: [],
         historicalNetworks: [],
         dayConvention: describeDayConvention(brand, []),
-        webCoverage: null
+        webCoverage: null,
+        impressionsByNetworkDay: {}
       };
     }
     selectedNetworks = [...connectedNetworks, ...historicalNetworks];
@@ -554,7 +564,8 @@ export async function computeCanonicalBrandMetrics(params: {
         accounts: [],
         historicalNetworks: [],
         dayConvention: describeDayConvention(brand, []),
-        webCoverage: null
+        webCoverage: null,
+        impressionsByNetworkDay: {}
       };
     }
     selectedNetworks = [network as NetworkKey];
@@ -593,10 +604,12 @@ export async function computeCanonicalBrandMetrics(params: {
     clicks: 0
   };
 
+  const impressionsByNetworkDay: CanonicalBrandMetrics['impressionsByNetworkDay'] = {};
   const byDate = new Map<string, DailyMetricPoint>();
   if (fillMissingDates) {
     for (const d of enumerateDatesInclusive(dateFrom, dateTo)) {
-      byDate.set(d, { date: d, impressions: 0, reach: 0, followers: 0, interactions: 0, clicks: 0 });
+      // A filled day is unmeasured until a stored observation of a selected channel lands on it.
+      byDate.set(d, { date: d, impressions: 0, reach: 0, followers: 0, interactions: 0, clicks: 0, measured: false });
     }
   }
 
@@ -663,9 +676,12 @@ export async function computeCanonicalBrandMetrics(params: {
     // keeping the latest entry. Values flagged invalid (pre-audit lifetime/rolling/estimated totals
     // stamped on a date) are not measurements of that day and never enter a sum.
     const perAccount = new Map<string, Map<string, DailyMetricPoint>>();
+    // Whether each kept (account, date) row holds a real impressions measurement (see #146).
+    const impressionsMeasured = new Map<string, boolean>();
     for (const pt of inWindow) {
       const key = rowAccountKey(pt, currentKey, net);
       if (!perAccount.has(key)) perAccount.set(key, new Map());
+      impressionsMeasured.set(`${key}|${pt.date}`, !pt.invalid?.includes('impressions'));
       const clean = withoutInvalidFields(pt);
       if (missing.length === 0) {
         perAccount.get(key)!.set(pt.date, clean);
@@ -755,6 +771,16 @@ export async function computeCanonicalBrandMetrics(params: {
       }
     }
     cleanChannelPts.sort((a, b) => a.date.localeCompare(b.date));
+    if (!missing.includes('impressions') && !(separatePaid && isPaidNetwork(net))) {
+      const days: Record<string, number> = {};
+      for (const [accountKey, byAccountDate] of perAccount) {
+        for (const pt of byAccountDate.values()) {
+          if (impressionsMeasured.get(`${accountKey}|${pt.date}`) === false) continue;
+          days[pt.date] = (days[pt.date] ?? 0) + pt.impressions;
+        }
+      }
+      impressionsByNetworkDay[net] = days;
+    }
 
     // Engagement inputs, by metric set. Numerator and denominator are always taken from the same
     // network, dates and coverage.
@@ -818,6 +844,7 @@ export async function computeCanonicalBrandMetrics(params: {
       chanInteractions += pt.interactions;
       const existing = byDate.get(pt.date);
       if (existing) {
+        if (existing.measured === false) existing.measured = true;
         existing.impressions += pt.impressions;
         existing.reach += pt.reach;
         // An unknown visitor count stays absent (never a zero) on days without retained identities.
@@ -922,6 +949,123 @@ export async function computeCanonicalBrandMetrics(params: {
     accounts,
     historicalNetworks: historicalNetworks.filter((net) => selectedNetworks.includes(net)),
     dayConvention: describeDayConvention(brand, selectedNetworks),
-    webCoverage: liveWeb.coverage
+    webCoverage: liveWeb.coverage,
+    impressionsByNetworkDay
   };
+}
+
+export interface PeriodComparison {
+  metric: 'impressions';
+  /**
+   * full = every channel-day measured in either period is measured in both;
+   * subset = only part of the period is measured in both, and only that part is compared;
+   * unavailable = nothing comparable (no channel-day measured in both, or a zero baseline).
+   */
+  basis: 'full' | 'subset' | 'unavailable';
+  /** Percentage change over the compared channel-days; null when unavailable. */
+  changePct: number | null;
+  /** Sums over the compared channel-days only (equal to the period totals when basis is full). */
+  currentValue: number;
+  previousValue: number;
+  /** Channel-days measured in both periods / channel-days measured in at least one of them. */
+  comparedChannelDays: number;
+  observedChannelDays: number;
+  /** Distinct day offsets with at least one compared channel, out of the period length. */
+  comparedDays: number;
+  periodDays: number;
+  /** Channel-days measured only now / only before: what makes the two periods unequal. */
+  currentOnlyChannelDays: number;
+  previousOnlyChannelDays: number;
+  channels: number;
+}
+
+/**
+ * Compares two periods of equal length like for like. Day N of the current period is paired with
+ * day N of the previous one, per channel, and a pair counts only when both sides were measured. A
+ * previous period that was only partly imported therefore never makes flat performance look like
+ * growth: the missing days are left out of both sides and the coverage is stated. Works on rows
+ * already loaded for the two periods (no additional query).
+ */
+export function comparePeriodsLikeForLike(
+  current: Pick<CanonicalBrandMetrics, 'dateFrom' | 'impressionsByNetworkDay'>,
+  previous: Pick<CanonicalBrandMetrics, 'dateFrom' | 'impressionsByNetworkDay'>,
+  periodDays: number
+): PeriodComparison {
+  const networks = new Set([
+    ...Object.keys(current.impressionsByNetworkDay),
+    ...Object.keys(previous.impressionsByNetworkDay)
+  ]);
+  let currentValue = 0;
+  let previousValue = 0;
+  let compared = 0;
+  let observed = 0;
+  let currentOnly = 0;
+  let previousOnly = 0;
+  let channels = 0;
+  const comparedOffsets = new Set<number>();
+  for (const net of networks) {
+    const cur = current.impressionsByNetworkDay[net] ?? {};
+    const prev = previous.impressionsByNetworkDay[net] ?? {};
+    let any = false;
+    for (let offset = 0; offset < periodDays; offset += 1) {
+      const c = cur[shiftIsoDate(current.dateFrom, offset)];
+      const p = prev[shiftIsoDate(previous.dateFrom, offset)];
+      if (c === undefined && p === undefined) continue;
+      any = true;
+      observed += 1;
+      if (c !== undefined && p !== undefined) {
+        compared += 1;
+        comparedOffsets.add(offset);
+        currentValue += c;
+        previousValue += p;
+      } else if (c !== undefined) {
+        currentOnly += 1;
+      } else {
+        previousOnly += 1;
+      }
+    }
+    if (any) channels += 1;
+  }
+  const comparable = compared > 0 && previousValue > 0;
+  return {
+    metric: 'impressions',
+    basis: !comparable ? 'unavailable' : compared === observed ? 'full' : 'subset',
+    changePct: comparable ? ((currentValue - previousValue) / previousValue) * 100 : null,
+    currentValue,
+    previousValue,
+    comparedChannelDays: compared,
+    observedChannelDays: observed,
+    comparedDays: comparedOffsets.size,
+    periodDays,
+    currentOnlyChannelDays: currentOnly,
+    previousOnlyChannelDays: previousOnly,
+    channels
+  };
+}
+
+/** A daily row as the API returns it: metric values are null on a day nothing was measured. */
+export type PresentedDailyPoint = Omit<DailyMetricPoint, 'impressions' | 'reach' | 'interactions' | 'clicks' | 'measured'> & {
+  impressions: number | null;
+  reach: number | null;
+  interactions: number | null;
+  clicks: number | null;
+  measured: boolean;
+};
+
+/**
+ * Every day of the interval, with `measured` stated per day. A day without any stored observation
+ * carries null metrics (unknown), never a zero that would read as "nothing happened".
+ */
+export function presentDailySeries(series: DailyMetricPoint[]): PresentedDailyPoint[] {
+  return series.map((pt) =>
+    pt.measured === false
+      ? { ...pt, impressions: null, reach: null, interactions: null, clicks: null, measured: false }
+      : { ...pt, measured: true }
+  );
+}
+
+/** How many days of the interval have at least one stored observation. */
+export function summarizeDayCoverage(series: DailyMetricPoint[]): { days: number; measuredDays: number; unmeasuredDays: number } {
+  const unmeasuredDays = series.filter((pt) => pt.measured === false).length;
+  return { days: series.length, measuredDays: series.length - unmeasuredDays, unmeasuredDays };
 }

@@ -598,14 +598,14 @@ const demoSample: DailyMetricPoint[] = [
 
 const demoSeries = computed(() => demoSample.slice(-demoDays.value));
 const demoImpressions = computed(() =>
-  demoSeries.value.reduce((total, day) => total + day.impressions, 0)
+  demoSeries.value.reduce((total, day) => total + (day.impressions ?? 0), 0)
 );
 const demoAverageReach = computed(() => {
-  const total = demoSeries.value.reduce((sum, day) => sum + day.reach, 0);
+  const total = demoSeries.value.reduce((sum, day) => sum + (day.reach ?? 0), 0);
   return Math.round(total / demoSeries.value.length);
 });
 const demoTotalClicks = computed(() =>
-  demoSeries.value.reduce((total, day) => total + day.clicks, 0)
+  demoSeries.value.reduce((total, day) => total + (day.clicks ?? 0), 0)
 );
 
 const recentEvents = ref<AttributionEvent[]>([]);

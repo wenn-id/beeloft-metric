@@ -588,8 +588,12 @@ describe('Issues #16-#20 Hardening & Analytics Accuracy', () => {
         headers: { cookie: owner.cookie }
       });
       expect(csvRes.statusCode).toBe(200);
-      const csvLines = csvRes.body.trim().split('\n').slice(1);
+      // Since #145 the export lists every day of the interval (the same date domain as the chart);
+      // a day nobody measured has empty metric cells. Two of the days here are measured.
+      const allCsvLines = csvRes.body.trim().split('\n').slice(1);
+      const csvLines = allCsvLines.filter((line) => line.split(',')[3] !== '');
       expect(csvLines).toHaveLength(2);
+      expect(allCsvLines.length).toBeGreaterThanOrEqual(csvLines.length);
       let csvImpr = 0;
       let csvReach = 0;
       for (const line of csvLines) {

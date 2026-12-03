@@ -121,7 +121,8 @@ export const SYSTEM_REPORT_TEMPLATES: ReportTemplate[] = [
   {
     id: 'tpl-ads-roi',
     name: 'Paid Campaigns & Attribution Review',
-    description: 'Consolidated spend, clicks, conversions, ROAS, and first-party UTM session attribution.',
+    description:
+      'Spend, clicks, revenue and ROAS per currency for imported campaigns measured over exactly the report dates. Ad groups, SmartLink clicks and web attribution are not part of the PDF yet.',
     kind: 'system',
     sections: ['Campaign Spend & ROAS', 'Ad Groups & Keywords', 'SmartLink Clicks', 'Web Attribution']
   }
