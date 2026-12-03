@@ -139,7 +139,7 @@
             <div class="bm-kpi-card">
               <dt class="bm-kpi-card__label">Total Button Clicks</dt>
               <dd class="bm-kpi-card__value tabular-nums">
-                <AnimatedNumber :value="activeLink.buttons.reduce((s, b) => s + b.clicks, 0)" />
+                <AnimatedNumber :value="activeLink.buttons.reduce((s, b) => s + b.clicks, 0) + (activeLink.retiredClicks ?? 0)" />
               </dd>
             </div>
           </dl>
@@ -164,6 +164,12 @@
                     </BmBadge>
                   </td>
                   <td class="tabular-nums">{{ btn.clicks.toLocaleString() }}</td>
+                </tr>
+                <tr v-if="(activeLink.retiredClicks ?? 0) > 0">
+                  <td><strong>Removed buttons</strong></td>
+                  <td>—</td>
+                  <td><BmBadge tone="neutral">Retired</BmBadge></td>
+                  <td class="tabular-nums">{{ (activeLink.retiredClicks ?? 0).toLocaleString() }}</td>
                 </tr>
               </tbody>
             </table>
@@ -267,7 +273,15 @@ async function saveChanges(): Promise<void> {
       `/api/v2/smart-links/links/${activeLink.value.id}`,
       {
         method: 'PUT',
-        body: JSON.stringify(activeLink.value)
+        // Send configuration only. Click and view counters are measured by the server; a copy cached
+        // when the editor opened would be stale by the time it is saved.
+        body: JSON.stringify({
+          slug: activeLink.value.slug,
+          title: activeLink.value.title,
+          description: activeLink.value.description,
+          theme: activeLink.value.theme,
+          buttons: activeLink.value.buttons.map((b) => ({ id: b.id, label: b.label, url: b.url, active: b.active }))
+        })
       }
     );
     activeLink.value = res.data;

@@ -3241,30 +3241,33 @@ export function registerProductionCoreRoutes(
       reply.code(found.status);
       return { error: found.status === 404 ? 'SmartLink not found.' : found.error };
     }
-    const link = found.item;
+    const current = found.item;
 
+    // Validate the whole edit before touching the stored link, so a rejected edit changes nothing.
+    let nextSlug: string | null = null;
     if (typeof body.slug === 'string' && body.slug.trim()) {
-      const nextSlug = body.slug
+      const cleaned = body.slug
         .trim()
         .toLowerCase()
         .replace(/[^a-z0-9-]/g, '-')
         .replace(/-{2,}/g, '-')
         .replace(/^-|-$/g, '');
-      if (nextSlug !== link.slug) {
-        const conflict = await repo.getPublicSmartLinkOwner(nextSlug);
-        if (conflict && conflict.linkId !== link.id) {
+      if (cleaned !== current.slug) {
+        const conflict = await repo.getPublicSmartLinkOwner(cleaned);
+        if (conflict && conflict.linkId !== current.id) {
           reply.code(409);
-          return { error: `The public URL /bio/${nextSlug} is already taken.` };
+          return { error: `The public URL /bio/${cleaned} is already taken.` };
         }
-        link.slug = nextSlug;
+        nextSlug = cleaned;
       }
     }
 
-    if (typeof body.title === 'string') link.title = body.title.trim();
-    if (typeof body.description === 'string') link.description = body.description.trim();
-    if (body.theme) link.theme = { ...link.theme, ...body.theme };
+    // Only button configuration is accepted. Click counters are measurements owned by the server:
+    // whatever the browser's (possibly stale) copy says about `clicks` or `views` is ignored (#131).
+    let nextButtons: Array<{ id: string; label: string; url: string; active: boolean }> | null = null;
     if (Array.isArray(body.buttons)) {
-      const sanitizedButtons = [];
+      nextButtons = [];
+      const seenIds = new Set<string>();
       for (const b of body.buttons) {
         const cleanUrl = sanitizeExternalUrl(String(b.url || ''));
         if (!cleanUrl) {
@@ -3273,18 +3276,53 @@ export function registerProductionCoreRoutes(
             error: `Invalid button URL for "${String(b.label || 'button')}". Only http://, https://, mailto:, and tel: links are permitted.`
           };
         }
-        sanitizedButtons.push({
-          id: String(b.id || randomToken('btn', 4)),
+        const buttonId = String(b.id || randomToken('btn', 4));
+        if (seenIds.has(buttonId)) {
+          reply.code(400);
+          return { error: `Duplicate button id "${buttonId}". Each button needs its own id.` };
+        }
+        seenIds.add(buttonId);
+        nextButtons.push({
+          id: buttonId,
           label: String(b.label || 'Link').trim().slice(0, 80),
           url: cleanUrl,
-          active: b.active !== false,
-          clicks: Math.max(0, Number(b.clicks) || 0)
+          active: b.active !== false
         });
       }
-      link.buttons = sanitizedButtons;
     }
-    await repo.saveUser(found.owner);
-    return { data: link };
+
+    // Counters are merged inside the optimistic mutation from the freshly loaded link, so a click
+    // recorded between the editor opening and this save (or during a retry) is never overwritten.
+    const updated = await runAtomicUserMutation(
+      repo,
+      found.owner.userId,
+      (owner) => {
+        const link = owner.workspace.smartLinks.find((s) => s.id === id);
+        if (!link) return { save: false, value: null };
+        if (nextSlug) link.slug = nextSlug;
+        if (typeof body.title === 'string') link.title = body.title.trim();
+        if (typeof body.description === 'string') link.description = body.description.trim();
+        if (body.theme) link.theme = { ...link.theme, ...body.theme };
+        if (nextButtons) {
+          const storedClicks = new Map(link.buttons.map((b) => [b.id, Math.max(0, Number(b.clicks) || 0)]));
+          const keptIds = new Set(nextButtons.map((b) => b.id));
+          // A retired button's clicks stay in the link total: their events remain in Web analytics.
+          let retired = Math.max(0, Number(link.retiredClicks) || 0);
+          for (const [buttonId, clicks] of storedClicks) {
+            if (!keptIds.has(buttonId)) retired += clicks;
+          }
+          link.buttons = nextButtons.map((b) => ({ ...b, clicks: storedClicks.get(b.id) ?? 0 }));
+          if (retired > 0) link.retiredClicks = retired;
+        }
+        return { save: true, value: { ...link, buttons: link.buttons.map((b) => ({ ...b })) } };
+      },
+      { initialUser: found.owner }
+    );
+    if (!updated?.value) {
+      reply.code(404);
+      return { error: 'SmartLink not found.' };
+    }
+    return { data: updated.value };
   });
 
   app.get('/api/v2/public/smart-links/:slug', async (req, reply) => {

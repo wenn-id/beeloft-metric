@@ -276,6 +276,11 @@ export interface SmartLink {
   };
   buttons: SmartLinkButton[];
   views: number;
+  /**
+   * Clicks counted on buttons that were later removed from the link. They stay part of the link
+   * total because their click events remain in Web analytics. Absent = no button was retired.
+   */
+  retiredClicks?: number;
 }
 
 export interface AdCampaign {
