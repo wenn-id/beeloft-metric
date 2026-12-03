@@ -1,4 +1,11 @@
-import { buildUnmeasuredPostRow, presentPostRows } from '../services/postMetrics.js';
+import {
+  POST_INVENTORY_NETWORKS,
+  describePostInventoryCoverage,
+  postInventoryNotice,
+  recordPublishedDeliveries,
+  selectPostsPublishedInWindow
+} from '../services/postInventory.js';
+import { presentPostRows } from '../services/postMetrics.js';
 import {
   destroyUserSession,
   enforceRateLimit,
@@ -62,7 +69,7 @@ import {
   computePlannerPostRevision,
   postToRevisionInput
 } from '../services/plannerRevision.js';
-import { buildMetricsCsv, buildReportPdfBytes } from '../services/reportExport.js';
+import { buildMetricsCsv, buildReportPdfBytes, snapshotReportDailyRows } from '../services/reportExport.js';
 import {
   resolveZonedLocalDateTime,
   zonedLocalToUtcIso,
@@ -1642,6 +1649,10 @@ export function registerProductionCoreRoutes(
       ? new Date(Date.parse(`${dateFrom}T00:00:00.000Z`) - rangeDays * 86400000).toISOString().slice(0, 10)
       : rolling.prevDateFrom;
 
+    // How far back each channel's post list has been read, against the start of this window.
+    const brandPostCoverage = describePostInventoryCoverage(workspace, brand, POST_INVENTORY_NETWORKS, dateFrom);
+    const channelPostCoverage = brandPostCoverage.filter((c) => c.network === network);
+
     const current = await computeCanonicalBrandMetrics({
       repo,
       workspace,
@@ -1809,8 +1820,11 @@ export function registerProductionCoreRoutes(
             ]
               .filter(Boolean)
               .join(' ') || null,
+          topPostsBasis: 'published_in_window' as const,
+          topPostsCoverage: brandPostCoverage,
+          topPostsNotice: postInventoryNotice(brand, brandPostCoverage),
           topPosts: presentPostRows(
-            workspace.topPosts.filter((p) => p.blogId === brand.blogId),
+            selectPostsPublishedInWindow(workspace, brand, null, dateFrom, dateTo),
             brand.engagementRatioMode
           )
         }
@@ -1937,8 +1951,11 @@ export function registerProductionCoreRoutes(
         webUniqueVisitors: current.webUniqueVisitors,
         metricAvailability,
         analyticsNotice: [channelGap ? channelGap.reason : null, historyNotice, webHistoryNotice].filter(Boolean).join(' ') || null,
+        topPostsBasis: 'published_in_window' as const,
+        topPostsCoverage: channelPostCoverage,
+        topPostsNotice: postInventoryNotice(brand, channelPostCoverage),
         topPosts: presentPostRows(
-          workspace.topPosts.filter((p) => p.blogId === brand.blogId && p.network === network),
+          selectPostsPublishedInWindow(workspace, brand, network as NetworkKey, dateFrom, dateTo),
           brand.engagementRatioMode
         )
       }
@@ -2041,8 +2058,10 @@ export function registerProductionCoreRoutes(
     return {
       data: access.owner.workspace.reportsHistory
         .filter((r) => r.blogId === access.brand.blogId)
-        .map((r) => ({
+        .map(({ dailyRows, ...r }) => ({
           ...r,
+          // The archived rows stay server-side; the list only says whether a breakdown was archived.
+          hasArchivedBreakdown: Array.isArray(dailyRows),
           format: 'PDF' as const
         }))
     };
@@ -2106,7 +2125,10 @@ export function registerProductionCoreRoutes(
         reach: metrics.reach,
         followersDelta: metrics.followersDeltaAvailable ? metrics.followersDelta : null,
         postsPublished: metrics.postsPublished
-      }
+      },
+      publications: metrics.publications,
+      // Frozen from the same calculation as the headline: download renders exactly these rows.
+      dailyRows: snapshotReportDailyRows(metrics.series)
     };
     access.owner.workspace.reportsHistory.unshift(report);
     await repo.saveUser(access.owner);
@@ -2127,24 +2149,12 @@ export function registerProductionCoreRoutes(
     }
     const report = found.item;
     const brand = found.owner.workspace.brands.find((b) => b.blogId === report.blogId);
-    const recentSeries = brand
-      ? (
-          await computeCanonicalBrandMetrics({
-            repo,
-            workspace: found.owner.workspace,
-            brand,
-            network: 'brandSummary',
-            dateFrom: report.dateFrom,
-            dateTo: report.dateTo,
-            fillMissingDates: false
-          })
-        ).series
-      : [];
 
+    // The document is rendered from the archived snapshot only (headline + daily rows captured by
+    // one calculation at generation). Live metrics are not read here.
     const pdfBytes = buildReportPdfBytes({
       report: { ...report, format: 'PDF' },
-      brand,
-      recentSeries
+      brand
     });
     const safeFilename = `${report.id.replace(/[^a-zA-Z0-9_-]/g, '')}.pdf`;
     reply.header('Content-Type', 'application/pdf');
@@ -2718,30 +2728,15 @@ export function registerProductionCoreRoutes(
               if (existingRevIdx >= 0) fresh.workspace.plannerPosts[existingRevIdx] = revPost;
               else fresh.workspace.plannerPosts.push(revPost);
 
-              const nowDate = new Date().toISOString().slice(0, 10);
-              for (const dest of publishDeliveryResults ?? []) {
-                if (dest.status !== 'PUBLISHED') continue;
-                const topId = `tp-${id}-${revShort}-${dest.network}`;
-                if (!fresh.workspace.topPosts.some((tp) => tp.id === topId)) {
-                  fresh.workspace.topPosts.unshift(
-                    buildUnmeasuredPostRow(
-                      {
-                        id: topId,
-                        blogId: dispatchedPublishSnapshot.blogId,
-                        network: dest.network,
-                        title: dispatchedPublishSnapshot.text.slice(0, 90),
-                        publishedAt: (dest.attemptedAt || nowDate).slice(0, 10),
-                        format:
-                          dispatchedPublishSnapshot.media.length > 0
-                            ? dispatchedPublishSnapshot.media[0].type
-                            : 'Post'
-                      },
-                      new Date().toISOString()
-                    )
-                  );
-                }
-              }
-              fresh.workspace.topPosts = fresh.workspace.topPosts.slice(0, 100);
+              recordPublishedDeliveries(fresh.workspace, {
+                blogId: dispatchedPublishSnapshot.blogId,
+                plannerPostId: id,
+                rowIdStem: `tp-${id}-${revShort}`,
+                text: dispatchedPublishSnapshot.text,
+                media: dispatchedPublishSnapshot.media,
+                deliveries: publishDeliveryResults ?? [],
+                fallbackIso: new Date().toISOString()
+              });
               return {
                 save: true,
                 value: {
@@ -2798,27 +2793,15 @@ export function registerProductionCoreRoutes(
                   zonedLocalToUtcIso(post.scheduledAt, liveBrand.timezone || 'UTC') || post.scheduledAt;
               }
             }
-            const nowDate = new Date().toISOString().slice(0, 10);
-            for (const dest of publishDeliveryResults ?? []) {
-              if (dest.status !== 'PUBLISHED') continue;
-              const topId = `tp-${post.id}-${revShort}-${dest.network}`;
-              if (!fresh.workspace.topPosts.some((tp) => tp.id === topId)) {
-                fresh.workspace.topPosts.unshift(
-                  buildUnmeasuredPostRow(
-                    {
-                      id: topId,
-                      blogId: dispatchedPublishSnapshot.blogId,
-                      network: dest.network,
-                      title: dispatchedPublishSnapshot.text.slice(0, 90),
-                      publishedAt: (dest.attemptedAt || nowDate).slice(0, 10),
-                      format: dispatchedPublishSnapshot.media.length > 0 ? dispatchedPublishSnapshot.media[0].type : 'Post'
-                    },
-                    new Date().toISOString()
-                  )
-                );
-              }
-            }
-            fresh.workspace.topPosts = fresh.workspace.topPosts.slice(0, 100);
+            recordPublishedDeliveries(fresh.workspace, {
+              blogId: dispatchedPublishSnapshot.blogId,
+              plannerPostId: post.id,
+              rowIdStem: `tp-${post.id}-${revShort}`,
+              text: dispatchedPublishSnapshot.text,
+              media: dispatchedPublishSnapshot.media,
+              deliveries: publishDeliveryResults ?? [],
+              fallbackIso: new Date().toISOString()
+            });
             return {
               save: true,
               value: { status: 200 as const, post, publishedRevisionPost: revPost, rescheduleAtIso }
@@ -2912,27 +2895,15 @@ export function registerProductionCoreRoutes(
             post.deliveryResults = outboundPayloadChanged
               ? (publishDeliveryResults ?? []).map((r) => ({ ...r }))
               : mergeDeliveryResults(post.deliveryResults, publishDeliveryResults ?? []);
-            const nowDate = new Date().toISOString().slice(0, 10);
-            for (const dest of publishDeliveryResults ?? []) {
-              if (dest.status !== 'PUBLISHED') continue;
-              const topId = `tp-${post.id}-${dest.network}`;
-              if (!fresh.workspace.topPosts.some((tp) => tp.id === topId)) {
-                fresh.workspace.topPosts.unshift(
-                  buildUnmeasuredPostRow(
-                    {
-                      id: topId,
-                      blogId: post.blogId,
-                      network: dest.network,
-                      title: post.text.slice(0, 90),
-                      publishedAt: (dest.attemptedAt || nowDate).slice(0, 10),
-                      format: post.media.length > 0 ? post.media[0].type : 'Post'
-                    },
-                    new Date().toISOString()
-                  )
-                );
-              }
-            }
-            fresh.workspace.topPosts = fresh.workspace.topPosts.slice(0, 100);
+            recordPublishedDeliveries(fresh.workspace, {
+              blogId: post.blogId,
+              plannerPostId: post.id,
+              rowIdStem: `tp-${post.id}`,
+              text: post.text,
+              media: post.media,
+              deliveries: publishDeliveryResults ?? [],
+              fallbackIso: new Date().toISOString()
+            });
           } else {
             if (typeof body.status === 'string' && body.status !== 'PUBLISHED') {
               post.status = body.status;

@@ -252,6 +252,8 @@ export interface NetworkMetricSnapshot {
   providerDay?: { timeZone: string; label: 'period_covered'; relabelledAt: string; rowsMoved: number };
   /** Outcome of the most recent sync, kept apart from the measured values it could not refresh. */
   lastSync?: ChannelSyncStatus;
+  /** Depth of the imported post inventory (ranking coverage). */
+  postInventory?: PostInventoryState;
 }
 
 export interface ChannelSyncStatus {
@@ -286,6 +288,45 @@ export interface EvolutionPostRow {
   /** Provider endpoint the values came from. Absent on rows written before the metric audit. */
   metricsSource?: string;
   observedAt?: string;
+  /** Provider account the post was published on (see metricAccounts). Absent on rows written before. */
+  accountId?: string;
+  /** Provider's own post ID: the identity a planner receipt and a later import share. */
+  providerPostId?: string;
+  /** Publication instant (ISO). `publishedAt` stays the UTC date for rows that only know a date. */
+  publishedTime?: string;
+  /** Planner post whose delivery created this publication, when it was published from the planner. */
+  plannerPostId?: string;
+}
+
+/** What "published posts" of a period is made of. */
+export interface PublicationBreakdown {
+  /** plannerPosts + importedPosts. */
+  posts: number;
+  /** Planner posts with at least one successful delivery in the period (trashed posts included). */
+  plannerPosts: number;
+  /** Successful planner channel deliveries in the period. */
+  plannerDeliveries: number;
+  /** Posts published directly on a connected channel, known from the imported inventory only. */
+  importedPosts: number;
+  /** Distinct channel publications: planner deliveries and imported posts merged by provider post ID. */
+  channelPublications: number;
+  /** Channels whose imported post list does not reach back to the period start yet. */
+  incompleteChannels: Array<{ network: NetworkKey; coveredFrom: string | null }>;
+}
+
+/** How far back the provider's post list has been read for one brand and channel. */
+export interface PostInventoryState {
+  /** Oldest publication instant covered without a gap; null until a page was read. */
+  coveredFrom: string | null;
+  /** Newest publication instant seen, to detect a gap between syncs. */
+  newestSeen: string | null;
+  /** Provider continuation for the next older page; null when none is pending. */
+  cursor: string | null;
+  /** True once the provider reported no further (older) page. */
+  complete: boolean;
+  /** Oldest instant still stored after retention trimmed this channel's rows. */
+  retainedFrom?: string;
+  updatedAt: string;
 }
 
 export interface HashtagTrack {
@@ -345,8 +386,27 @@ export interface ReportArchiveItem {
     reach: number;
     /** null = no account had a known opening balance, so no net change can be stated. */
     followersDelta: number | null;
+    /** Planner posts with a successful delivery + posts published directly on connected channels. */
     postsPublished: number;
   };
+  /** What `postsPublished` is made of, frozen at generation time. Absent on earlier reports. */
+  publications?: PublicationBreakdown;
+  /**
+   * The daily rows exactly as rendered at generation time, frozen together with `summaryMetrics`
+   * from the same calculation. Download renders this snapshot and never re-reads live data.
+   * Absent on reports archived before the snapshot existed: their breakdown cannot be verified
+   * against the stored headline, so it is omitted from the document.
+   */
+  dailyRows?: ReportArchiveDailyRow[];
+}
+
+export interface ReportArchiveDailyRow {
+  date: string;
+  impressions: number;
+  reach: number;
+  /** null = no follower observation behind this day (rendered as n/a). */
+  followers: number | null;
+  clicks: number;
 }
 
 export interface StudioBlock {
@@ -838,6 +898,8 @@ export interface EdgeEnv {
   META_IG_CONFIG_ID?: string;
   META_WEBHOOK_VERIFY_TOKEN?: string;
   META_GRAPH_API_VERSION?: string;
+  /** Optional override for graph.instagram.com (Instagram Login); defaults to META_GRAPH_API_VERSION. */
+  INSTAGRAM_GRAPH_API_VERSION?: string;
   TIKTOK_CLIENT_KEY?: string;
   TIKTOK_CLIENT_SECRET?: string;
   GOOGLE_CLIENT_ID?: string;

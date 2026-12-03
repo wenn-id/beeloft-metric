@@ -613,17 +613,22 @@
             <section class="bm-card bm-posts-card">
               <div class="bm-posts-card__head">
                 <h2>Top performing posts</h2>
+                <span class="bm-posts-basis" title="Posts published inside the selected dates (brand timezone). Their metrics are lifetime totals as of the last sync, not activity limited to the period.">
+                  Published in this period · lifetime metrics
+                </span>
                 <span class="bm-posts-count tabular-nums">
                   {{ summary.topPosts.length }} {{ summary.topPosts.length === 1 ? 'post' : 'posts' }}
                 </span>
               </div>
 
+              <p v-if="summary.topPostsNotice" class="bm-posts-notice" role="status">{{ summary.topPostsNotice }}</p>
+
               <BmStateView
                 v-if="summary.topPosts.length === 0"
                 kind="empty"
-                badge-text="No posts yet"
-                title="No published posts recorded for this channel"
-                description="Schedule or publish content from the Planning workspace to compare post metrics here."
+                badge-text="No posts in this period"
+                title="No posts published in the selected period"
+                description="Only posts published inside the selected dates are listed. Pick a wider period, or schedule or publish content from the Planning workspace."
                 action-label="Open Planning"
                 @action="router.push(`/planner?blogId=${store.activeBlogId}`)"
               />
@@ -1478,7 +1483,14 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
+.bm-posts-notice {
+  margin: 0 0 12px;
+  color: var(--bm-text-muted);
+  font-size: 12px;
+}
+
 .bm-handle-sub,
+.bm-posts-basis,
 .bm-posts-count {
   color: var(--bm-text-muted);
   font-size: 12px;

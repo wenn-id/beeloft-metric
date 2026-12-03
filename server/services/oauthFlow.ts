@@ -5,6 +5,7 @@ import { syncSingleChannel } from './socialSync.js';
 import { importsMetric } from './metricCoverage.js';
 import { beginMetricAccount } from './metricAccounts.js';
 import {
+  getInstagramGraphBase,
   metaGraphUrl,
   recordInitialMetricSnapshot,
   returnedNumber,
@@ -74,6 +75,11 @@ export function buildOAuthPopupBridgeHtml(params: {
 </body>
 </html>`;
 }
+
+const NO_INSTAGRAM_ACCOUNT_ERROR =
+  'No Instagram professional account is linked to the Facebook Pages shared in this login. Link an Instagram Business or Creator account to a Page (or select it in the Meta prompt) and retry.';
+const INSTAGRAM_DISCOVERY_FAILED_ERROR =
+  'Meta did not return the Instagram account for this login, so the channel was not connected. Retry the connection.';
 
 async function discoverUnifiedInstagramAccount(
   accessToken: string,
@@ -453,7 +459,7 @@ export async function exchangeOAuthCallback(params: {
       }
 
       const meRes = await fetchWithTimeout(
-        `https://graph.instagram.com/v21.0/me?fields=id,user_id,username,followers_count&access_token=${encodeURIComponent(rawIgToken)}`
+        `${getInstagramGraphBase(env)}/me?fields=id,user_id,username,followers_count&access_token=${encodeURIComponent(rawIgToken)}`
       );
       if (meRes.ok) {
         const mj = (await meRes.json()) as {
@@ -531,11 +537,11 @@ export async function exchangeOAuthCallback(params: {
               accountId = assigned.id;
               accountHandle = assigned.username ? `@${assigned.username}` : assigned.name || assigned.id;
               initialFollowers = assigned.followersCount;
-            } else if (firstPage) {
-              accountId = firstPage.id;
-              accountHandle = firstPage.name;
-              initialFollowers = returnedNumber(firstPage.fan_count) ?? null;
-              if (firstPage.access_token) accessToken = firstPage.access_token;
+            } else {
+              // A Facebook Page is not an Instagram identity: its ID and fan count are never used
+              // to seed the Instagram channel. Without a discovered Instagram professional account
+              // the channel stays disconnected and its audience unknown.
+              return { error: NO_INSTAGRAM_ACCOUNT_ERROR, popup: isPopup };
             }
           } else if (firstPage) {
             accountId = firstPage.id;
@@ -543,6 +549,15 @@ export async function exchangeOAuthCallback(params: {
             initialFollowers = returnedNumber(firstPage.fan_count) ?? null;
             if (firstPage.access_token) accessToken = firstPage.access_token;
           }
+        } else if (params.network === 'instagram') {
+          // Page discovery failed: only an Instagram account Meta itself assigns to this login counts.
+          const assigned = await discoverUnifiedInstagramAccount(accessToken, env);
+          if (!assigned) {
+            return { error: INSTAGRAM_DISCOVERY_FAILED_ERROR, popup: isPopup };
+          }
+          accountId = assigned.id;
+          accountHandle = assigned.username ? `@${assigned.username}` : assigned.name || assigned.id;
+          initialFollowers = assigned.followersCount;
         }
       }
     } else if (params.network === 'tiktok' || params.network === 'tiktokAds') {

@@ -438,9 +438,9 @@ describe('Audit Remediation Issues #11 through #15 (Real SQLite D1 + API + Worke
     const threadId = wh1.json().threadId as string;
     expect(threadId).toBeTruthy();
 
-    // Flow dispatched real outbound DM to graph.instagram.com/v21.0/me/messages with stripped token
+    // Flow dispatched real outbound DM to graph.instagram.com/v25.0/me/messages with stripped token
     expect(sentRequests).toHaveLength(1);
-    expect(sentRequests[0].url).toBe('https://graph.instagram.com/v21.0/me/messages');
+    expect(sentRequests[0].url).toBe('https://graph.instagram.com/v25.0/me/messages');
     expect(sentRequests[0].body.access_token).toBe('IGQ_REAL_INBOX_TOKEN');
     expect(sentRequests[0].body.recipient).toEqual({ comment_id: 'cmt_meta_001' });
 
@@ -497,7 +497,7 @@ describe('Audit Remediation Issues #11 through #15 (Real SQLite D1 + API + Worke
     });
     expect(replyOk.statusCode).toBe(200);
     expect(replyOk.json().delivery.status).toBe('SENT');
-    expect(sentRequests[1].url).toBe('https://graph.instagram.com/v21.0/cmt_meta_001/replies');
+    expect(sentRequests[1].url).toBe('https://graph.instagram.com/v25.0/cmt_meta_001/replies');
 
     failNextFetch = true;
     const replyFail = await app.inject({

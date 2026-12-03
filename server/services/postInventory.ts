@@ -1,0 +1,649 @@
+import type { BeeloftDatabase, Brand, EvolutionPostRow, NetworkKey, PostDeliveryResult, PostInventoryState } from '../types.js';
+import { connectedAccountKey } from './metricAccounts.js';
+import { getNetworkSnapshot } from './metricSnapshots.js';
+import { buildUnmeasuredPostRow } from './postMetrics.js';
+import { brandDayOfTimestamp, localDateOf } from './reportingDay.js';
+
+/**
+ * Publication inventory: one row per (brand, provider account, network, provider post).
+ *
+ * - A planner delivery receipt and the same post imported later from the provider are ONE row,
+ *   matched by the provider's post ID.
+ * - Rows of different brands never share an identity, even when two brands connect the same account.
+ * - Retention is per brand and channel, never one workspace-wide list, so activity on one brand
+ *   cannot evict another brand's posts.
+ */
+
+/** Networks whose connector imports a dated post inventory. */
+export const POST_INVENTORY_NETWORKS: NetworkKey[] = [
+  'instagram',
+  'facebook',
+  'youtube',
+  'twitter',
+  'tiktok',
+  'bluesky',
+  'threads',
+  'twitch'
+];
+
+/** Rows kept per brand and channel (newest first). */
+export const POST_ROWS_PER_CHANNEL = 60;
+/** How far back a connector pages the provider inventory. */
+export const POST_INVENTORY_LOOKBACK_DAYS = 90;
+/** Continuation pages requested per sync, after the newest page. */
+export const POST_INVENTORY_BACKFILL_PAGES = 2;
+/** Safety ceiling for one workspace document; trimming is spread fairly and never empties a channel. */
+export const POST_ROWS_WORKSPACE_CEILING = 360;
+export const POST_ROWS_CHANNEL_FLOOR = 15;
+
+const EXT_ID = /^ext-[a-z]+-(.+)$/;
+
+/** Provider post ID of a row. Imported rows written before the field existed carry it in their id. */
+export function providerPostIdOf(row: Pick<EvolutionPostRow, 'id' | 'providerPostId'>): string | undefined {
+  if (typeof row.providerPostId === 'string' && row.providerPostId) return row.providerPostId;
+  const m = EXT_ID.exec(row.id);
+  return m ? m[1] : undefined;
+}
+
+/** Publication instant of a row (date-only legacy rows resolve to their UTC midnight). */
+export function postInstant(row: Pick<EvolutionPostRow, 'publishedAt' | 'publishedTime'>): string {
+  if (row.publishedTime && Number.isFinite(Date.parse(row.publishedTime))) return row.publishedTime;
+  return `${row.publishedAt.slice(0, 10)}T00:00:00.000Z`;
+}
+
+/** Publication day in the brand's reporting timezone (legacy date-only rows keep their stored date). */
+export function postLocalDate(
+  row: Pick<EvolutionPostRow, 'publishedAt' | 'publishedTime'>,
+  timeZone?: string | null
+): string {
+  if (row.publishedTime && Number.isFinite(Date.parse(row.publishedTime))) {
+    return localDateOf(Date.parse(row.publishedTime), timeZone);
+  }
+  return row.publishedAt.slice(0, 10);
+}
+
+function sameAccount(a: string | undefined, b: string | undefined): boolean {
+  return !a || !b || a === b;
+}
+
+function isUnmeasuredReceipt(row: EvolutionPostRow): boolean {
+  return row.metricsSource === 'published_not_yet_measured';
+}
+
+function findExistingIndex(rows: EvolutionPostRow[], incoming: EvolutionPostRow): number {
+  const pid = providerPostIdOf(incoming);
+  if (pid) {
+    const byProvider = rows.findIndex(
+      (row) =>
+        row.blogId === incoming.blogId &&
+        row.network === incoming.network &&
+        providerPostIdOf(row) === pid &&
+        sameAccount(row.accountId, incoming.accountId)
+    );
+    if (byProvider >= 0) return byProvider;
+  }
+  return rows.findIndex(
+    (row) =>
+      row.blogId === incoming.blogId &&
+      row.network === incoming.network &&
+      row.id === incoming.id &&
+      sameAccount(row.accountId, incoming.accountId)
+  );
+}
+
+function bucketKey(row: Pick<EvolutionPostRow, 'blogId' | 'network'>): string {
+  return `${row.blogId}|${row.network}`;
+}
+
+/**
+ * Applies the retention bounds and records, per trimmed brand/channel, the oldest instant still
+ * retained, so a ranking over an older window is reported as incomplete instead of silently short.
+ */
+function trimPostRows(workspace: BeeloftDatabase): void {
+  const buckets = new Map<string, EvolutionPostRow[]>();
+  for (const row of workspace.topPosts) {
+    const key = bucketKey(row);
+    const list = buckets.get(key);
+    if (list) list.push(row);
+    else buckets.set(key, [row]);
+  }
+  const trimmed = new Set<string>();
+  let total = 0;
+  for (const [key, list] of buckets) {
+    list.sort((a, b) => postInstant(b).localeCompare(postInstant(a)));
+    if (list.length > POST_ROWS_PER_CHANNEL) {
+      list.length = POST_ROWS_PER_CHANNEL;
+      trimmed.add(key);
+    }
+    total += list.length;
+  }
+  while (total > POST_ROWS_WORKSPACE_CEILING) {
+    let largestKey: string | null = null;
+    let largest = POST_ROWS_CHANNEL_FLOOR;
+    for (const [key, list] of buckets) {
+      if (list.length > largest) {
+        largest = list.length;
+        largestKey = key;
+      }
+    }
+    if (!largestKey) break;
+    buckets.get(largestKey)!.pop();
+    trimmed.add(largestKey);
+    total -= 1;
+  }
+  for (const key of trimmed) {
+    const list = buckets.get(key)!;
+    const oldest = list[list.length - 1];
+    if (!oldest) continue;
+    const state = getPostInventoryState(workspace, oldest.blogId, oldest.network, true)!;
+    const retainedFrom = postInstant(oldest);
+    if (!state.retainedFrom || retainedFrom > state.retainedFrom) state.retainedFrom = retainedFrom;
+  }
+  workspace.topPosts = Array.from(buckets.values())
+    .flat()
+    .sort((a, b) => postInstant(b).localeCompare(postInstant(a)));
+}
+
+/**
+ * Keyed merge of observed posts into the inventory. An imported observation replaces the earlier
+ * row of the same provider post (keeping the planner link); an unmeasured receipt never replaces
+ * measurements that were already imported.
+ */
+export function mergePostRows(workspace: BeeloftDatabase, incoming: EvolutionPostRow[]): void {
+  if (incoming.length === 0) return;
+  const rows = workspace.topPosts;
+  for (const row of incoming) {
+    const idx = findExistingIndex(rows, row);
+    if (idx < 0) {
+      rows.push(row);
+      continue;
+    }
+    const prev = rows[idx];
+    const carried = {
+      plannerPostId: row.plannerPostId ?? prev.plannerPostId,
+      accountId: row.accountId ?? prev.accountId,
+      providerPostId: row.providerPostId ?? prev.providerPostId,
+      publishedTime: row.publishedTime ?? prev.publishedTime
+    };
+    const base = isUnmeasuredReceipt(row) && !isUnmeasuredReceipt(prev) ? prev : row;
+    const merged: EvolutionPostRow = { ...base };
+    for (const [field, value] of Object.entries(carried)) {
+      if (value !== undefined) (merged as unknown as Record<string, unknown>)[field] = value;
+    }
+    rows[idx] = merged;
+  }
+  trimPostRows(workspace);
+}
+
+/** Stamps identity on rows a connector just observed, then merges them. */
+export function storeObservedPosts(
+  workspace: BeeloftDatabase,
+  brand: Brand,
+  network: NetworkKey,
+  rows: EvolutionPostRow[]
+): void {
+  const accountId = connectedAccountKey(brand, network);
+  mergePostRows(
+    workspace,
+    rows.map((row) => {
+      const providerPostId = providerPostIdOf(row);
+      return {
+        ...row,
+        ...(accountId ? { accountId } : {}),
+        ...(providerPostId ? { providerPostId } : {})
+      };
+    })
+  );
+}
+
+/**
+ * Records the successful channel deliveries of one planner post. Each delivery is one inventory
+ * row carrying the provider's post ID from the receipt, so a later import of the same post merges
+ * into it instead of creating a second row.
+ */
+export function recordPublishedDeliveries(
+  workspace: BeeloftDatabase,
+  params: {
+    blogId: number;
+    plannerPostId: string;
+    /** Row id stem; `-<network>` is appended (kept compatible with rows written before). */
+    rowIdStem: string;
+    text: string;
+    media: Array<{ type: string }>;
+    deliveries: PostDeliveryResult[];
+    fallbackIso: string;
+  }
+): void {
+  const published = params.deliveries.filter((d) => d.status === 'PUBLISHED');
+  if (published.length === 0) return;
+  const brand = workspace.brands.find((b) => b.blogId === params.blogId);
+  const observedAt = new Date().toISOString();
+  const rows = published.map((dest) => {
+    const publishedTime = dest.attemptedAt && Number.isFinite(Date.parse(dest.attemptedAt)) ? dest.attemptedAt : params.fallbackIso;
+    const accountId = connectedAccountKey(brand, dest.network);
+    const row = buildUnmeasuredPostRow(
+      {
+        id: `${params.rowIdStem}-${dest.network}`,
+        blogId: params.blogId,
+        network: dest.network,
+        title: params.text.slice(0, 90),
+        publishedAt: publishedTime.slice(0, 10),
+        format: params.media.length > 0 ? params.media[0].type : 'Post'
+      },
+      observedAt
+    );
+    row.publishedTime = publishedTime;
+    row.plannerPostId = params.plannerPostId;
+    if (dest.providerPostId) row.providerPostId = String(dest.providerPostId);
+    if (accountId) row.accountId = accountId;
+    return row;
+  });
+  mergePostRows(workspace, rows);
+}
+
+export function getPostInventoryState(
+  workspace: BeeloftDatabase,
+  blogId: number,
+  network: NetworkKey,
+  create = false
+): PostInventoryState | undefined {
+  if (!create) return workspace.metricSnapshots?.[String(blogId)]?.[network]?.postInventory;
+  const snap = getNetworkSnapshot(workspace, blogId, network);
+  if (!snap.postInventory) {
+    snap.postInventory = { coveredFrom: null, newestSeen: null, cursor: null, complete: false, updatedAt: new Date().toISOString() };
+  }
+  return snap.postInventory;
+}
+
+export interface InventoryPage<T> {
+  items: T[];
+  /** Opaque continuation for the next (older) page; null when the provider has no further page. */
+  next: string | null;
+}
+
+function minIso(values: Array<string | undefined>): string | null {
+  let out: string | null = null;
+  for (const v of values) {
+    if (!v || !Number.isFinite(Date.parse(v))) continue;
+    const iso = new Date(v).toISOString();
+    if (out === null || iso < out) out = iso;
+  }
+  return out;
+}
+
+function maxIso(values: Array<string | undefined>): string | null {
+  let out: string | null = null;
+  for (const v of values) {
+    if (!v || !Number.isFinite(Date.parse(v))) continue;
+    const iso = new Date(v).toISOString();
+    if (out === null || iso > out) out = iso;
+  }
+  return out;
+}
+
+/**
+ * Continues a provider's post list beyond its newest page, in bounded steps across syncs.
+ *
+ * The state carries the continuation cursor and the oldest instant covered without a gap. Each sync
+ * reads the newest page (done by the caller), then at most POST_INVENTORY_BACKFILL_PAGES older
+ * pages, until the list is exhausted, the lookback boundary is reached or the channel's retention
+ * is full. If more than one page of new posts appeared since the previous sync the walk restarts
+ * from the newest page, so coverage never claims a range that has a hole in it.
+ */
+export async function continuePostInventory<T>(params: {
+  workspace: BeeloftDatabase;
+  blogId: number;
+  network: NetworkKey;
+  nowIso: string;
+  firstPage: InventoryPage<T>;
+  fetchPage: (cursor: string) => Promise<InventoryPage<T> | null>;
+  timeOf: (item: T) => string | undefined;
+  idOf: (item: T) => string | undefined;
+}): Promise<T[]> {
+  const { workspace, blogId, network, nowIso, firstPage } = params;
+  const state = getPostInventoryState(workspace, blogId, network, true)!;
+  const firstTimes = firstPage.items.map(params.timeOf);
+  const oldestFirst = minIso(firstTimes);
+  const newestFirst = maxIso(firstTimes);
+
+  const hadCoverage = state.complete || state.coveredFrom !== null;
+  const contiguous =
+    hadCoverage &&
+    (firstPage.next === null ||
+      oldestFirst === null ||
+      (state.newestSeen !== null && oldestFirst <= state.newestSeen));
+
+  const restartFromFirstPage = () => {
+    state.coveredFrom = oldestFirst;
+    state.cursor = firstPage.next;
+    state.complete = firstPage.next === null;
+  };
+
+  if (firstPage.next === null) {
+    // The newest page is the whole list.
+    state.coveredFrom = oldestFirst;
+    state.cursor = null;
+    state.complete = true;
+  } else if (!contiguous) {
+    restartFromFirstPage();
+  } else if (!state.complete && !state.cursor) {
+    // Coverage is known but its continuation was lost: resume from the newest page.
+    restartFromFirstPage();
+  }
+  if (newestFirst && (!state.newestSeen || newestFirst > state.newestSeen)) state.newestSeen = newestFirst;
+
+  const boundary = new Date(Date.parse(nowIso) - POST_INVENTORY_LOOKBACK_DAYS * 86400000).toISOString();
+  // Distinct posts already known for this channel (stored rows plus the newest page just read).
+  const known = new Set<string>();
+  for (const row of workspace.topPosts) {
+    if (row.blogId === blogId && row.network === network) known.add(providerPostIdOf(row) ?? row.id);
+  }
+  for (const item of firstPage.items) {
+    const id = params.idOf(item);
+    if (id) known.add(id);
+  }
+  const older: T[] = [];
+  let pages = 0;
+  while (
+    pages < POST_INVENTORY_BACKFILL_PAGES &&
+    !state.complete &&
+    state.cursor &&
+    (state.coveredFrom === null || state.coveredFrom > boundary) &&
+    known.size + older.length < POST_ROWS_PER_CHANNEL
+  ) {
+    pages += 1;
+    const cursorUsed = state.cursor;
+    const page = await params.fetchPage(cursorUsed).catch(() => null);
+    if (!page) {
+      // A stored continuation can expire. Fall back to the newest page's continuation; coverage is
+      // reduced to what that page proves and the walk resumes on the next sync.
+      if (cursorUsed !== firstPage.next) restartFromFirstPage();
+      break;
+    }
+    older.push(...page.items);
+    const oldest = minIso(page.items.map(params.timeOf));
+    if (oldest && (state.coveredFrom === null || oldest < state.coveredFrom)) state.coveredFrom = oldest;
+    state.cursor = page.next;
+    if (page.next === null) state.complete = true;
+  }
+  state.updatedAt = nowIso;
+  // Stable IDs: an item is returned once, and never when the newest page already carries it.
+  const seen = new Set(firstPage.items.map(params.idOf).filter((id): id is string => Boolean(id)));
+  return older.filter((item) => {
+    const id = params.idOf(item);
+    if (!id || seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
+}
+
+/**
+ * Stored posts of a channel inside the lookback that the current sync did not fetch and whose
+ * per-post insights were never read. They compete for the same bounded insights budget, so a post
+ * found on a continuation page is still measured on a later sync.
+ */
+export function storedPostsAwaitingInsights(
+  workspace: BeeloftDatabase,
+  blogId: number,
+  network: NetworkKey,
+  fetchedProviderIds: Set<string>,
+  insightSource: string,
+  nowIso: string,
+  rowIdPrefix: string
+): Array<{ id: string; rowId: string }> {
+  const boundary = new Date(Date.parse(nowIso) - POST_INVENTORY_LOOKBACK_DAYS * 86400000).toISOString();
+  const out: Array<{ id: string; rowId: string }> = [];
+  for (const row of workspace.topPosts) {
+    if (row.blogId !== blogId || row.network !== network) continue;
+    if (row.metricsSource === insightSource) continue;
+    const pid = providerPostIdOf(row);
+    if (!pid || fetchedProviderIds.has(pid)) continue;
+    if (postInstant(row) < boundary) continue;
+    out.push({ id: pid, rowId: `${rowIdPrefix}${pid}` });
+  }
+  return out;
+}
+
+/** Writes freshly read per-post insights onto a stored row that this sync did not re-list. */
+export function applyStoredPostInsights(
+  workspace: BeeloftDatabase,
+  blogId: number,
+  network: NetworkKey,
+  providerPostId: string,
+  patch: Partial<Pick<EvolutionPostRow, 'reach' | 'impressions' | 'impressionsUnit' | 'interactions'>>,
+  insightSource: string,
+  nowIso: string
+): void {
+  const row = workspace.topPosts.find(
+    (r) => r.blogId === blogId && r.network === network && providerPostIdOf(r) === providerPostId
+  );
+  if (!row) return;
+  Object.assign(row, patch, { metricsSource: insightSource, observedAt: nowIso });
+}
+
+/** Continuation of a Meta-style `paging` object, reduced to its pagination parameters (no token). */
+export function metaPagingCursor(paging: { next?: string; cursors?: { after?: string } } | undefined): string | null {
+  const next = paging?.next?.trim();
+  if (!next) return null;
+  const out = new URLSearchParams();
+  try {
+    const url = new URL(next);
+    for (const key of ['after', 'until', '__paging_token']) {
+      const value = url.searchParams.get(key);
+      if (value) out.set(key, value);
+    }
+  } catch {
+    // fall through to the cursor object
+  }
+  if (!out.has('after') && !out.has('until') && paging?.cursors?.after) out.set('after', paging.cursors.after);
+  const serialized = out.toString();
+  return serialized || null;
+}
+
+export interface PostInventoryCoverage {
+  network: NetworkKey;
+  /**
+   * complete = the provider's list was read back to (before) the window start;
+   * partial = it was read only back to `coveredFrom`; unknown = not read with depth tracking yet.
+   */
+  status: 'complete' | 'partial' | 'unknown';
+  /** First brand-local day whose posts are all in the inventory (null when unknown or exhaustive). */
+  coveredFrom: string | null;
+}
+
+export function describePostInventoryCoverage(
+  workspace: BeeloftDatabase,
+  brand: Brand,
+  networks: NetworkKey[],
+  dateFrom: string
+): PostInventoryCoverage[] {
+  const out: PostInventoryCoverage[] = [];
+  for (const network of networks) {
+    if (!POST_INVENTORY_NETWORKS.includes(network)) continue;
+    if (!brand.connections[network]?.connected) continue;
+    const state = getPostInventoryState(workspace, brand.blogId, network);
+    if (!state || (!state.complete && state.coveredFrom === null)) {
+      out.push({ network, status: 'unknown', coveredFrom: null });
+      continue;
+    }
+    // A day counts as covered only when the list was read back to before that day began.
+    const bounds: string[] = [];
+    if (!state.complete && state.coveredFrom) bounds.push(state.coveredFrom);
+    if (state.retainedFrom) bounds.push(state.retainedFrom);
+    if (bounds.length === 0) {
+      out.push({ network, status: 'complete', coveredFrom: null });
+      continue;
+    }
+    const oldestCovered = bounds.sort().at(-1)!;
+    const partialDay = localDateOf(Date.parse(oldestCovered), brand.timezone);
+    const firstFullDay = new Date(Date.parse(`${partialDay}T00:00:00.000Z`) + 86400000).toISOString().slice(0, 10);
+    out.push({
+      network,
+      status: firstFullDay <= dateFrom ? 'complete' : 'partial',
+      coveredFrom: firstFullDay
+    });
+  }
+  return out;
+}
+
+/** One sentence for the report when the ranking cannot yet cover the whole window; null otherwise. */
+export function postInventoryNotice(brand: Brand, coverage: PostInventoryCoverage[]): string | null {
+  const label = (network: NetworkKey) => brand.connections[network]?.label ?? network;
+  const partial = coverage.filter((c) => c.status === 'partial');
+  const unknown = coverage.filter((c) => c.status === 'unknown');
+  if (partial.length === 0 && unknown.length === 0) return null;
+  const parts: string[] = [];
+  if (partial.length > 0) {
+    parts.push(
+      `${partial.map((c) => `${label(c.network)} posts are imported from ${c.coveredFrom} onward`).join('; ')}; ` +
+        'earlier posts of this period are not ranked yet'
+    );
+  }
+  if (unknown.length > 0) {
+    parts.push(
+      `the post history depth of ${unknown.map((c) => label(c.network)).join(', ')} is not established yet (it is read on the next syncs)`
+    );
+  }
+  return `Post ranking is incomplete for this period: ${parts.join('; ')}.`;
+}
+
+/**
+ * Inventory rows of a brand (optionally one channel) published inside the brand-local window.
+ * Returned copies carry the brand-local publication day in `publishedAt`.
+ */
+export function selectPostsPublishedInWindow(
+  workspace: BeeloftDatabase,
+  brand: Brand,
+  network: NetworkKey | null,
+  dateFrom: string,
+  dateTo: string
+): EvolutionPostRow[] {
+  const out: EvolutionPostRow[] = [];
+  for (const row of workspace.topPosts) {
+    if (row.blogId !== brand.blogId) continue;
+    if (network && row.network !== network) continue;
+    const day = postLocalDate(row, brand.timezone);
+    if (day < dateFrom || day > dateTo) continue;
+    out.push({ ...row, publishedAt: day });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Publication counts
+// ---------------------------------------------------------------------------------------------
+
+export interface PublicationCounts {
+  /** Distinct posts published on connected channels: planner deliveries merged with imported posts. */
+  publications: number;
+  /** Planner posts with at least one successful delivery in the window (trashed posts included). */
+  plannerPosts: number;
+  /** Successful planner channel deliveries in the window (one planner post can have several). */
+  plannerDeliveries: number;
+  /** Publications known only from the provider inventory (published outside the planner). */
+  importedOnly: number;
+}
+
+/**
+ * Counts publications of a brand in a brand-local window from immutable facts: successful delivery
+ * receipts (on live, trashed and revision planner records alike) merged, by provider post ID, with
+ * the dated provider inventory. Moving a planner item between local collections changes nothing.
+ */
+export function countPublicationsInRange(
+  workspace: BeeloftDatabase,
+  blogId: number,
+  dateFrom: string,
+  dateTo: string,
+  timeZone?: string | null
+): PublicationCounts {
+  const inRange = (day: string) => day >= dateFrom && day <= dateTo;
+  // alias -> canonical publication key
+  const alias = new Map<string, string>();
+  const canonicals = new Set<string>();
+  const resolve = (candidates: string[]): { key: string; isNew: boolean } => {
+    for (const c of candidates) {
+      const hit = alias.get(c);
+      if (hit) {
+        for (const other of candidates) alias.set(other, hit);
+        return { key: hit, isNew: false };
+      }
+    }
+    const key = candidates[0];
+    for (const c of candidates) alias.set(c, key);
+    canonicals.add(key);
+    return { key, isNew: true };
+  };
+
+  let plannerPosts = 0;
+  let plannerDeliveries = 0;
+  const records = [...(workspace.plannerPosts ?? []), ...(workspace.deletedPosts ?? [])];
+  const knownPlannerIds = new Set<string>();
+  const receiptOwned = new Set<string>();
+  for (const p of records) {
+    if (p.blogId !== blogId) continue;
+    knownPlannerIds.add(p.id);
+    for (const r of Array.isArray(p.deliveryResults) ? p.deliveryResults : []) {
+      if (r.status !== 'PUBLISHED') continue;
+      receiptOwned.add(`${r.network}|planner:${p.id}`);
+      if (r.providerPostId) receiptOwned.add(`${r.network}|pid:${r.providerPostId}`);
+    }
+    if (p.status === 'PUBLISHED' && !(Array.isArray(p.deliveryResults) && p.deliveryResults.length > 0)) {
+      for (const net of p.networks) receiptOwned.add(`${net}|planner:${p.id}`);
+    }
+    let contributed = false;
+    const receipts = Array.isArray(p.deliveryResults) ? p.deliveryResults : [];
+    if (receipts.length > 0) {
+      for (const r of receipts) {
+        if (r.status !== 'PUBLISHED') continue;
+        if (!inRange(brandDayOfTimestamp(r.attemptedAt, timeZone))) continue;
+        const candidates = [
+          ...(r.providerPostId ? [`${r.network}|pid:${r.providerPostId}`] : []),
+          `${r.network}|at:${r.attemptedAt}`,
+          `${r.network}|planner:${p.id}`
+        ];
+        if (resolve(candidates).isNew) {
+          plannerDeliveries += 1;
+          contributed = true;
+        }
+      }
+    } else if (p.status === 'PUBLISHED' && inRange(brandDayOfTimestamp(p.scheduledAt, timeZone))) {
+      // Published before receipts were recorded: one delivery per targeted channel.
+      const nets = p.networks.length > 0 ? p.networks : (['unknown'] as unknown as NetworkKey[]);
+      for (const net of nets) {
+        if (resolve([`${net}|planner:${p.id}`]).isNew) {
+          plannerDeliveries += 1;
+          contributed = true;
+        }
+      }
+    }
+    if (contributed) plannerPosts += 1;
+  }
+
+  // Rows written by a planner delivery: the receipt is the authority for their date, so a row that
+  // belongs to any recorded receipt (in or out of this window) is never counted a second time.
+  const plannerIdsOfRow = (row: EvolutionPostRow): string[] => {
+    const ids = row.plannerPostId ? [row.plannerPostId] : [];
+    if (row.id.startsWith('tp-')) {
+      for (const id of knownPlannerIds) {
+        if (ids.includes(id)) continue;
+        if (row.id.startsWith(`tp-${id}-`) && row.id.endsWith(`-${row.network}`)) ids.push(id);
+      }
+    }
+    return ids;
+  };
+
+  let importedOnly = 0;
+  for (const row of workspace.topPosts ?? []) {
+    if (row.blogId !== blogId) continue;
+    const pid = providerPostIdOf(row);
+    const receiptKeys = [
+      ...(pid ? [`${row.network}|pid:${pid}`] : []),
+      ...plannerIdsOfRow(row).map((id) => `${row.network}|planner:${id}`)
+    ];
+    if (receiptKeys.some((key) => receiptOwned.has(key))) continue;
+    if (!inRange(postLocalDate(row, timeZone))) continue;
+    if (resolve([...receiptKeys, `${row.network}|row:${row.id}`]).isNew) importedOnly += 1;
+  }
+
+  return { publications: canonicals.size, plannerPosts, plannerDeliveries, importedOnly };
+}

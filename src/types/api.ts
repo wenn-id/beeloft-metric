@@ -107,6 +107,11 @@ export interface EvolutionPostRow {
   engagementDenominator?: number | null;
   metricsSource?: string;
   observedAt?: string;
+  accountId?: string;
+  providerPostId?: string;
+  /** Publication instant (ISO) when known. */
+  publishedTime?: string;
+  plannerPostId?: string;
 }
 
 export interface EvolutionSummaryResponse {
@@ -122,6 +127,12 @@ export interface EvolutionSummaryResponse {
   kpis: EvolutionKpi[];
   series: DailyMetricPoint[];
   topPosts: EvolutionPostRow[];
+  /** What the post list contains: posts published inside the selected dates (brand timezone). */
+  topPostsBasis?: 'published_in_window';
+  /** How far back each channel's post list was imported, against the start of the selected dates. */
+  topPostsCoverage?: Array<{ network: string; status: 'complete' | 'partial' | 'unknown'; coveredFrom: string | null }>;
+  /** Set while the ranking cannot cover the whole period yet. */
+  topPostsNotice?: string | null;
   /** Per-metric import status of the selected channel ('unavailable' = not imported, shown as a dash). */
   metricAvailability?: Record<'impressions' | 'reach' | 'interactions' | 'clicks' | 'followers', 'imported' | 'unavailable'>;
   /** Connected channels whose metrics are excluded from the brand totals. */
@@ -193,6 +204,22 @@ export interface ReportArchiveItem {
     followersDelta: number | null;
     postsPublished: number;
   };
+  /** What postsPublished is made of (planner posts vs posts published directly on a channel). */
+  publications?: {
+    posts: number;
+    plannerPosts: number;
+    plannerDeliveries: number;
+    importedPosts: number;
+    channelPublications: number;
+    incompleteChannels: Array<{ network: string; coveredFrom: string | null }>;
+  };
+  dailyRows?: Array<{
+    date: string;
+    impressions: number;
+    reach: number;
+    followers: number | null;
+    clicks: number;
+  }>;
 }
 
 export interface InboxMessage {

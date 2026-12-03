@@ -1,3 +1,4 @@
+import { mergePostRows, storeObservedPosts } from './postInventory.js';
 import { fetchWithTimeout } from '../security/authGuard.js';
 import { currentAccountKey } from './metricAccounts.js';
 import type {
@@ -148,6 +149,21 @@ export function getMetaGraphBase(env?: EdgeEnv): string {
   return `https://graph.facebook.com/${resolveMetaGraphVersion(env)}`;
 }
 
+/**
+ * Instagram API with Instagram Login (graph.instagram.com) follows the Graph API version scheme.
+ * It uses INSTAGRAM_GRAPH_API_VERSION when set, otherwise the configured Meta Graph version, so a
+ * direct-login token is never pinned to a different version than the rest of the Meta connectors.
+ */
+export function resolveInstagramGraphVersion(env?: EdgeEnv): string {
+  const raw = env?.INSTAGRAM_GRAPH_API_VERSION?.trim();
+  if (raw && /^v\d+\.\d+$/.test(raw)) return raw;
+  return resolveMetaGraphVersion(env);
+}
+
+export function getInstagramGraphBase(env?: EdgeEnv): string {
+  return `https://graph.instagram.com/${resolveInstagramGraphVersion(env)}`;
+}
+
 export function metaGraphUrl(path: string, env?: EdgeEnv): string {
   const clean = path.replace(/^\/+/, '');
   return `${getMetaGraphBase(env)}/${clean}`;
@@ -174,7 +190,7 @@ export function resolveInstagramGraphContext(
 } {
   const isDirectIg = cred.accessToken.startsWith('igdirect:');
   const rawToken = isDirectIg ? cred.accessToken.slice('igdirect:'.length) : cred.accessToken;
-  const graphBase = isDirectIg ? 'https://graph.instagram.com/v21.0' : getMetaGraphBase(env);
+  const graphBase = isDirectIg ? getInstagramGraphBase(env) : getMetaGraphBase(env);
   const targetNode = isDirectIg ? 'me' : encodeURIComponent(cred.accountId || '');
   return { isDirectIg, rawToken, graphBase, targetNode };
 }
@@ -443,19 +459,20 @@ export function upsertDailyPoint(
 
 export function upsertTopPosts(workspace: BeeloftDatabase, incoming: EvolutionPostRow[]): void {
   if (incoming.length === 0) return;
-  const byId = new Map<string, EvolutionPostRow>();
-  for (const row of workspace.topPosts) {
-    byId.set(row.id, row);
-  }
+  // Identity is (brand, account, network, provider post) and retention is per brand and channel:
+  // see postInventory. Ranking happens at read time on a comparable basis (presentPostRows).
+  const groups = new Map<string, EvolutionPostRow[]>();
   for (const row of incoming) {
-    byId.set(row.id, row);
+    const key = `${row.blogId}|${row.network}`;
+    const list = groups.get(key);
+    if (list) list.push(row);
+    else groups.set(key, [row]);
   }
-  // Retention is by recency only: post metrics use different units per network (views, impressions,
-  // unmeasured) and are not comparable, so they must not decide which rows survive. Ranking happens
-  // at read time on a comparable basis (presentPostRows).
-  workspace.topPosts = Array.from(byId.values())
-    .sort((a, b) => b.publishedAt.localeCompare(a.publishedAt))
-    .slice(0, 120);
+  for (const rows of groups.values()) {
+    const brand = workspace.brands.find((b) => b.blogId === rows[0].blogId);
+    if (brand) storeObservedPosts(workspace, brand, rows[0].network, rows);
+    else mergePostRows(workspace, rows);
+  }
 }
 
 /**
