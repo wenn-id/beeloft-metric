@@ -20,6 +20,24 @@ function setStored(key: string, value: string): void {
   }
 }
 
+/**
+ * The browser's one visitor id. Created here when missing so that every producer on the page
+ * (session bootstrap, public SmartLink view and click) reports the same id whichever runs first.
+ */
+export function getOrCreateVisitorId(): string {
+  const existing = getStored(VISITOR_STORAGE_KEY);
+  if (existing) return existing;
+  const bytes = new Uint8Array(8);
+  try {
+    window.crypto.getRandomValues(bytes);
+  } catch {
+    for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  const created = `vis-${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`;
+  setStored(VISITOR_STORAGE_KEY, created);
+  return created;
+}
+
 const SENSITIVE_ROUTE_PREFIXES = [
   '/new-password',
   '/activate-user',
@@ -57,7 +75,7 @@ export async function initAttributionSession(path: string): Promise<{
   cookie: string;
 }> {
   const params = new URLSearchParams(window.location.search);
-  const existingVisitor = getStored(VISITOR_STORAGE_KEY);
+  const existingVisitor = getOrCreateVisitorId();
   const res = await apiRequest<{
     visitorId: string;
     sessionId: string;

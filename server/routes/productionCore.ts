@@ -72,6 +72,7 @@ import {
   buildEmbedTrackerScript,
   recordBrandWebEvent,
   resolveCountryName,
+  resolvePublicPageTracking,
   sanitizeTelemetryPath,
   sanitizeTelemetryReferrer
 } from '../services/trackerScript.js';
@@ -3345,25 +3346,37 @@ export function registerProductionCoreRoutes(
       return { error: 'Public SmartLink profile not found.' };
     }
 
+    // One stable visitor + session identity for this view and its later click, with the landing
+    // UTM tags and navigation referrer the page reports (#132).
+    const tracking = resolvePublicPageTracking({
+      bmCookie: getCookieValue(req, '_bm'),
+      input: (req.query ?? {}) as Record<string, unknown>,
+      pagePath: `/bio/${updated.value.slug}`
+    });
     if (ownerRef.blogId) {
       await recordBrandWebEvent({
         repo,
         blogId: ownerRef.blogId,
-        visitorId: getCookieValue(req, '_bm') || randomToken('vis', 6),
-        sessionId: randomToken('ses', 6),
+        visitorId: tracking.visitorId,
+        sessionId: tracking.sessionId,
         eventType: 'pageview',
         eventName: 'smartlink_view',
         path: `/bio/${updated.value.slug}`,
-        referrer: req.headers?.referer || null,
+        utmSource: tracking.utmSource,
+        utmMedium: tracking.utmMedium,
+        referrer: tracking.referrer,
         countryCode: req.countryCode || req.headers?.['cf-ipcountry'] || null
       });
     }
-    return { data: updated.value };
+    return {
+      data: updated.value,
+      tracking: { visitorId: tracking.visitorId, sessionId: tracking.sessionId }
+    };
   });
 
   app.post('/api/v2/public/smart-links/:slug/click', async (req, reply) => {
     const { slug } = req.params as { slug: string };
-    const body = (req.body ?? {}) as { buttonId?: string };
+    const body = (req.body ?? {}) as { buttonId?: string } & Record<string, unknown>;
     const ownerRef = await repo.getPublicSmartLinkOwner(slug.trim().toLowerCase());
     if (!ownerRef) {
       reply.code(404);
@@ -3396,15 +3409,23 @@ export function registerProductionCoreRoutes(
     }
 
     if (updated.value.label && ownerRef.blogId) {
+      // Same identity and landing attribution as the view that preceded this click.
+      const tracking = resolvePublicPageTracking({
+        bmCookie: getCookieValue(req, '_bm'),
+        input: body,
+        pagePath: `/bio/${updated.value.slug}`
+      });
       await recordBrandWebEvent({
         repo,
         blogId: ownerRef.blogId,
-        visitorId: getCookieValue(req, '_bm') || randomToken('vis', 6),
-        sessionId: randomToken('ses', 6),
+        visitorId: tracking.visitorId,
+        sessionId: tracking.sessionId,
         eventType: 'smartlink_click',
         eventName: `click:${updated.value.label.slice(0, 40)}`,
         path: `/bio/${updated.value.slug}`,
-        referrer: req.headers?.referer || null,
+        utmSource: tracking.utmSource,
+        utmMedium: tracking.utmMedium,
+        referrer: tracking.referrer,
         countryCode: req.countryCode || req.headers?.['cf-ipcountry'] || null
       });
     }

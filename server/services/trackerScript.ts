@@ -129,6 +129,81 @@ export function sanitizeTelemetryReferrer(raw: unknown): string | null {
   }
 }
 
+const TRACKING_ID_RE = /^[A-Za-z0-9._:-]{1,64}$/;
+
+function cleanTrackingId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().slice(0, 64);
+  return TRACKING_ID_RE.test(trimmed) ? trimmed : null;
+}
+
+/**
+ * The stable visitor component of the first-party `_bm` cookie (`BM1$t<issued>$u<uid>$p1$v<visitor>$l<last>`).
+ * The cookie as a whole changes every time it is reissued, so it must never be used as a visitor id.
+ */
+export function visitorIdFromBmCookie(rawCookie: unknown): string | null {
+  if (typeof rawCookie !== 'string' || !rawCookie) return null;
+  let value = rawCookie;
+  try {
+    value = decodeURIComponent(rawCookie);
+  } catch {
+    value = rawCookie;
+  }
+  if (!value.startsWith('BM1$')) return null;
+  for (const part of value.split('$').slice(1)) {
+    if (part.startsWith('v')) return cleanTrackingId(part.slice(1));
+  }
+  return null;
+}
+
+/** Campaign tag as sent by a public page: printable, single line, bounded. Empty = not tagged. */
+export function sanitizeUtmValue(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 80).trim();
+  return cleaned || null;
+}
+
+export interface PublicPageTracking {
+  visitorId: string;
+  sessionId: string;
+  utmSource: string | null;
+  utmMedium: string | null;
+  referrer: string | null;
+}
+
+/**
+ * One visitor and session identity plus landing attribution for the public SmartLink requests.
+ * Identity: the `_bm` cookie's visitor component, else the id the page already holds, else a new
+ * one that is returned to the page so its click reuses it. The referring page is the navigation
+ * referrer reported by the page; the API request's own Referer header is the bio page itself.
+ */
+export function resolvePublicPageTracking(params: {
+  bmCookie: unknown;
+  input: Record<string, unknown>;
+  pagePath: string;
+}): PublicPageTracking {
+  const { input } = params;
+  const visitorId =
+    visitorIdFromBmCookie(params.bmCookie) || cleanTrackingId(input.visitorId) || randomToken('vis', 6);
+  const sessionId = cleanTrackingId(input.sessionId) || randomToken('ses', 6);
+  let referrer = sanitizeTelemetryReferrer(input.ref ?? input.referrer);
+  if (referrer) {
+    try {
+      // A referrer that is this bio page is a reload or an in-page request, not a traffic source.
+      if (new URL(referrer).pathname.replace(/\/+$/, '') === params.pagePath.replace(/\/+$/, '')) referrer = null;
+    } catch {
+      // Keep non-URL referrers as sanitized above.
+    }
+  }
+  return {
+    visitorId,
+    sessionId,
+    utmSource: sanitizeUtmValue(input.utm_source ?? input.utmSource),
+    utmMedium: sanitizeUtmValue(input.utm_medium ?? input.utmMedium),
+    referrer
+  };
+}
+
 export function buildEmbedTrackerScript(origin: string): string {
   const endpoint = `${origin.replace(/\/+$/, '')}/s/collect`;
   return `(function(){
