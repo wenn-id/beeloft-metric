@@ -511,6 +511,14 @@
           <template v-else-if="summary">
             <div v-if="syncFeedback" class="bm-sync-banner" role="status">
               <span>{{ syncFeedback }}</span>
+              <button
+                type="button"
+                class="bm-sync-banner__close"
+                aria-label="Dismiss notification"
+                @click="clearSyncFeedback"
+              >
+                ✕
+              </button>
             </div>
             <div v-if="unverifiedChannels.length > 0 && activeSection === 'brandSummary'" class="bm-auth-notice" role="status">
               <div>
@@ -863,10 +871,34 @@ function openQuickConnect(net: NetworkKey): void {
   oauthModal.value?.openChannel(net, channelLabel(net));
 }
 
+let syncFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearSyncFeedback(): void {
+  if (syncFeedbackTimer) {
+    clearTimeout(syncFeedbackTimer);
+    syncFeedbackTimer = null;
+  }
+  syncFeedback.value = '';
+}
+
+function showSyncFeedback(message: string, autoDismissMs = 6000): void {
+  clearSyncFeedback();
+  syncFeedback.value = message;
+  if (autoDismissMs > 0) {
+    syncFeedbackTimer = setTimeout(() => {
+      syncFeedback.value = '';
+      syncFeedbackTimer = null;
+    }, autoDismissMs);
+  }
+}
+
 async function onChannelConnected(payload: { network: NetworkKey; detail?: string }): Promise<void> {
-  syncFeedback.value = payload.detail
-    ? `${channelLabel(payload.network)} connected (${payload.detail}).`
-    : `${channelLabel(payload.network)} connected and synced.`;
+  const cleanDetail = payload.detail?.replace(/^Connected\s+/i, '').trim();
+  showSyncFeedback(
+    cleanDetail
+      ? `${channelLabel(payload.network)} connected (${cleanDetail}).`
+      : `${channelLabel(payload.network)} connected and synced.`
+  );
   await loadSummary();
 }
 
@@ -885,7 +917,7 @@ async function handleEmptyAction(): Promise<void> {
 async function syncLiveNow(): Promise<void> {
   if (!store.activeBlogId || syncingLive.value) return;
   syncingLive.value = true;
-  syncFeedback.value = '';
+  clearSyncFeedback();
   try {
     const res = await apiRequest<{
       data: { syncedNetworks: string[]; skippedNetworks: string[]; details?: Record<string, string> };
@@ -895,10 +927,11 @@ async function syncLiveNow(): Promise<void> {
     const synced = res.data.syncedNetworks;
     if (synced.length > 0) {
       const notes = synced.map((n) => (res.data.details?.[n] ? `${n}: ${res.data.details[n]}` : n)).join(' | ');
-      syncFeedback.value = `Live sync completed (${notes}).`;
+      showSyncFeedback(`Live sync completed (${notes}).`);
     } else {
-      syncFeedback.value =
-        'No verified OAuth2 or live tracker channels synced yet. Authenticate your real accounts in Brand Connections.';
+      showSyncFeedback(
+        'No verified OAuth2 or live tracker channels synced yet. Authenticate your real accounts in Brand Connections.'
+      );
     }
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : 'Unable to sync live metrics.';
@@ -926,6 +959,7 @@ let rtTimer: ReturnType<typeof setInterval> | null = null;
 
 watch([() => store.activeBlogId, activeSection], () => {
   latestSummaryRequest += 1;
+  clearSyncFeedback();
   summary.value = null;
   return loadSummary();
 }, { immediate: true });
@@ -938,6 +972,7 @@ onMounted(() => {
 });
 onUnmounted(() => {
   if (rtTimer) clearInterval(rtTimer);
+  clearSyncFeedback();
 });
 </script>
 
@@ -1511,6 +1546,10 @@ onUnmounted(() => {
 }
 
 .bm-sync-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
   padding: 0.75rem 1rem;
   border-radius: var(--bm-radius-md);
   background: var(--bm-success-bg);
@@ -1518,6 +1557,24 @@ onUnmounted(() => {
   border: 1px solid var(--bm-success-border);
   font-size: 0.875rem;
   font-weight: 500;
+}
+
+.bm-sync-banner__close {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 0.875rem;
+  line-height: 1;
+  padding: 0.25rem 0.4rem;
+  border-radius: var(--bm-radius-sm);
+  cursor: pointer;
+  opacity: 0.75;
+}
+
+.bm-sync-banner__close:hover,
+.bm-sync-banner__close:focus-visible {
+  opacity: 1;
+  background: rgba(0, 0, 0, 0.08);
 }
 
 .bm-auth-notice {

@@ -537,7 +537,7 @@ async function onWindowMessage(event: MessageEvent): Promise<void> {
     open.value = false;
     emit('connected', {
       network: data.network,
-      detail: data.accountHandle ? `Connected ${data.accountHandle}` : undefined
+      detail: data.accountHandle || undefined
     });
   } else {
     const msg = data.error || 'Authorization was cancelled.';
