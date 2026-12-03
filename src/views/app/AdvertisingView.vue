@@ -97,7 +97,7 @@
           </div>
           <div class="bm-kpi-card">
             <dt class="bm-kpi-card__label">Blended ROAS</dt>
-            <dd class="bm-kpi-card__value tabular-nums">{{ blendedRoas }}x</dd>
+            <dd class="bm-kpi-card__value tabular-nums">{{ blendedRoas }}</dd>
           </div>
         </dl>
 
@@ -147,9 +147,9 @@
                   <td class="tabular-nums">{{ formatAdMoney(c.dailyBudget, c.currency) }}</td>
                   <td class="tabular-nums">{{ formatAdMoney(c.spend, c.currency) }}</td>
                   <td class="tabular-nums">{{ c.clicks.toLocaleString() }}</td>
-                  <td class="tabular-nums">{{ c.conversions }}</td>
+                  <td class="tabular-nums" :title="c.conversionDefinition || undefined">{{ c.conversions ?? '—' }}</td>
                   <td class="tabular-nums">
-                    {{ c.spend > 0 ? (c.revenue / c.spend).toFixed(2) : '0.00' }}x
+                    {{ c.revenue === null ? '—' : `${c.spend > 0 ? (c.revenue / c.spend).toFixed(2) : '0.00'}x` }}
                   </td>
                   <td>
                     <a
@@ -287,6 +287,7 @@
                 <tr>
                   <th>Keyword</th>
                   <th>Match Type</th>
+                  <th>Target CPC</th>
                   <th>Avg CPC</th>
                   <th>Impressions</th>
                   <th>Clicks</th>
@@ -298,14 +299,18 @@
                 <tr v-for="kw in keywords" :key="kw.id">
                   <td><strong>{{ kw.keyword }}</strong></td>
                   <td><BmBadge tone="neutral">{{ kw.matchType }}</BmBadge></td>
-                  <td class="tabular-nums">{{ formatAdMoney(kw.cpc, defaultBrandCurrency) }}</td>
-                  <td class="tabular-nums">{{ kw.impressions.toLocaleString() }}</td>
-                  <td class="tabular-nums">{{ kw.clicks.toLocaleString() }}</td>
-                  <td class="tabular-nums">{{ kw.conversions }}</td>
-                  <td class="tabular-nums">{{ kw.qualityScore }} / 10</td>
+                  <td class="tabular-nums">{{ kw.targetCpc === null ? '—' : formatAdMoney(kw.targetCpc, defaultBrandCurrency) }}</td>
+                  <td class="tabular-nums">{{ kw.avgCpc === null ? '—' : formatAdMoney(kw.avgCpc, defaultBrandCurrency) }}</td>
+                  <td class="tabular-nums">{{ kw.impressions === null ? '—' : kw.impressions.toLocaleString() }}</td>
+                  <td class="tabular-nums">{{ kw.clicks === null ? '—' : kw.clicks.toLocaleString() }}</td>
+                  <td class="tabular-nums">{{ kw.conversions ?? '—' }}</td>
+                  <td class="tabular-nums">{{ kw.qualityScore === null ? '—' : `${kw.qualityScore} / 10` }}</td>
                 </tr>
               </tbody>
             </table>
+            <p v-if="keywords.some((kw) => kw.metricsSource !== 'provider')" class="bm-chart-period">
+              Target CPC is the bid you entered. Avg CPC, impressions, clicks, conversions and Quality Score come from the ad platform's keyword report and show — until that report is imported.
+            </p>
           </div>
         </template>
 
@@ -418,7 +423,7 @@
             </div>
             <div>
               <label for="kw-cpc" class="bm-label">Target CPC ({{ defaultBrandCurrency }})</label>
-              <input id="kw-cpc" v-model.number="kwForm.cpc" type="number" step="0.01" min="0.05" class="bm-input" required />
+              <input id="kw-cpc" v-model.number="kwForm.targetCpc" type="number" step="0.01" min="0.05" class="bm-input" required />
             </div>
           </div>
           <div class="bm-modal-actions">
@@ -544,7 +549,7 @@ const groupForm = ref({
 const kwForm = ref({
   keyword: '',
   matchType: 'PHRASE' as AdKeyword['matchType'],
-  cpc: 0.45
+  targetCpc: 0.45
 });
 
 const totals = computed(() => {
@@ -553,10 +558,15 @@ const totals = computed(() => {
       acc.spend += c.spend;
       acc.impressions += c.impressions;
       acc.clicks += c.clicks;
-      acc.revenue += c.revenue;
+      // ROAS only over campaigns whose purchase value was reported; the others are not zero revenue.
+      if (c.revenue !== null) {
+        acc.revenue += c.revenue;
+        acc.revenueSpend += c.spend;
+        acc.revenueCampaigns += 1;
+      }
       return acc;
     },
-    { spend: 0, impressions: 0, clicks: 0, revenue: 0 }
+    { spend: 0, impressions: 0, clicks: 0, revenue: 0, revenueSpend: 0, revenueCampaigns: 0 }
   );
 });
 
@@ -603,9 +613,10 @@ const avgCpcDisplay = computed(() => {
   return formatAdMoney(cpc, campaignCurrencies.value[0]);
 });
 
-const blendedRoas = computed(() =>
-  totals.value.spend > 0 ? (totals.value.revenue / totals.value.spend).toFixed(2) : '0.00'
-);
+const blendedRoas = computed(() => {
+  if (campaigns.value.length > 0 && totals.value.revenueCampaigns === 0) return '—';
+  return `${totals.value.revenueSpend > 0 ? (totals.value.revenue / totals.value.revenueSpend).toFixed(2) : '0.00'}x`;
+});
 
 async function loadAds(): Promise<void> {
   loading.value = true;

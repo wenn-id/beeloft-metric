@@ -114,6 +114,12 @@ export interface EvolutionSummaryResponse {
   kpis: EvolutionKpi[];
   series: DailyMetricPoint[];
   topPosts: EvolutionPostRow[];
+  /** Per-metric import status of the selected channel ('unavailable' = not imported, shown as a dash). */
+  metricAvailability?: Record<'impressions' | 'reach' | 'interactions' | 'clicks' | 'followers', 'imported' | 'unavailable'>;
+  /** Connected channels whose metrics are excluded from the brand totals. */
+  unavailableChannels?: Array<{ network: string; label: string; metrics: string[]; reason: string }>;
+  /** Why some figures are unavailable; null when everything shown is imported. */
+  analyticsNotice?: string | null;
 }
 
 export interface HashtagTrack {
@@ -258,8 +264,9 @@ export interface AdCampaign {
   spend: number;
   impressions: number;
   clicks: number;
-  conversions: number;
-  revenue: number;
+  conversions: number | null;
+  revenue: number | null;
+  conversionDefinition?: string;
   externalId?: string;
   source?: 'imported' | 'local';
   providerManageUrl?: string;
@@ -422,11 +429,14 @@ export interface AdKeyword {
   blogId: number;
   keyword: string;
   matchType: 'EXACT' | 'PHRASE' | 'BROAD';
-  cpc: number;
-  impressions: number;
-  clicks: number;
-  conversions: number;
-  qualityScore: number;
+  targetCpc: number | null;
+  avgCpc: number | null;
+  impressions: number | null;
+  clicks: number | null;
+  conversions: number | null;
+  qualityScore: number | null;
+  metricsSource: 'local' | 'provider';
+  observedAt?: string;
 }
 
 export interface AdRecommendation {

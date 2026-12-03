@@ -176,3 +176,34 @@ export function describeCoverage(result: CounterDeltaResult, noun: string, limit
   }
   return `daily change observed on ${result.objectsCovered} of ${scope}`;
 }
+
+/**
+ * Pre-audit syncs copied the profile count read at sync time onto every historical row of the
+ * reporting window. Those values are not observations of their dates: flag them once so they are
+ * neither a growth baseline nor a latest audience. The numbers stay in storage.
+ */
+export function invalidateBackfilledFollowers(
+  workspace: BeeloftDatabase,
+  blogId: number,
+  network: NetworkKey,
+  today: string,
+  nowIso: string
+): void {
+  const snap = getNetworkSnapshot(workspace, blogId, network);
+  if (snap.followersBackfillInvalidatedAt) return;
+  snap.followersBackfillInvalidatedAt = nowIso;
+  for (const row of workspace.metricsSeries[String(blogId)]?.[network] ?? []) {
+    if (row.date < today && row.followersObserved === undefined) row.followersObserved = false;
+  }
+}
+
+/** Records what the latest sync could not refresh, separately from the values it left untouched. */
+export function recordSyncStatus(snap: NetworkMetricSnapshot, nowIso: string, unavailable: string[]): void {
+  const unique = Array.from(new Set(unavailable));
+  snap.lastSync = { at: nowIso, status: unique.length > 0 ? 'partial' : 'complete', unavailable: unique };
+}
+
+export function partialNote(unavailable: string[]): string {
+  const unique = Array.from(new Set(unavailable));
+  return unique.length > 0 ? ` [partial sync: ${unique.join(', ')} not returned; earlier values kept]` : '';
+}

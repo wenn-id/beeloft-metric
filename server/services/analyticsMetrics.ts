@@ -5,6 +5,7 @@ import type {
   NetworkKey,
   PlatformRepository
 } from '../types.js';
+import { analyticsImportReason, importsMetric, unavailableFields, type CoverageField } from './metricCoverage.js';
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -153,10 +154,22 @@ export function withoutInvalidFields(pt: DailyMetricPoint): DailyMetricPoint {
     interactions: pt.interactions,
     clicks: pt.clicks
   };
+  if (pt.followersObserved !== undefined) clean.followersObserved = pt.followersObserved;
   for (const field of pt.invalid) {
     clean[field] = 0;
   }
   return clean;
+}
+
+/**
+ * Whether a row carries a profile count that was observed on its own date. Rows written before the
+ * flag existed count as observed only when positive: their zero is indistinguishable from the
+ * "unknown" a pre-audit sync stored as 0.
+ */
+export function hasObservedFollowers(pt: DailyMetricPoint): boolean {
+  if (pt.followersObserved === true) return true;
+  if (pt.followersObserved === false) return false;
+  return pt.followers > 0;
 }
 
 export interface CanonicalBrandMetrics {
@@ -172,6 +185,13 @@ export interface CanonicalBrandMetrics {
   clicks: number;
   latestFollowers: number;
   followersDelta: number;
+  /** At least one selected channel has an observed audience count in the window. */
+  followersObserved: boolean;
+  /**
+   * At least one selected channel has two observed counts on different dates in the window.
+   * Without it `followersDelta` is 0 because no comparable baseline exists, not because nothing changed.
+   */
+  followersDeltaAvailable: boolean;
   hasSocialChannels: boolean;
   socialReach: number;
   socialInteractions: number;
@@ -179,6 +199,11 @@ export interface CanonicalBrandMetrics {
   socialMissingReachForInteractions: boolean;
   postsPublished: number;
   deliveriesPublished: number;
+  /**
+   * Selected channels whose connection imports no (or only part of a) daily analytics series.
+   * The listed metrics of those channels are excluded from every total above.
+   */
+  unavailable: Array<{ network: NetworkKey; metrics: CoverageField[]; reason: string }>;
 }
 
 export async function computeCanonicalBrandMetrics(params: {
@@ -224,13 +249,16 @@ export async function computeCanonicalBrandMetrics(params: {
         clicks: 0,
         latestFollowers: 0,
         followersDelta: 0,
+        followersObserved: false,
+        followersDeltaAvailable: false,
         hasSocialChannels: false,
         socialReach: 0,
         socialInteractions: 0,
         socialFollowers: 0,
         socialMissingReachForInteractions: false,
         postsPublished,
-        deliveriesPublished
+        deliveriesPublished,
+        unavailable: []
       };
     }
     selectedNetworks = connectedNetworks;
@@ -251,13 +279,16 @@ export async function computeCanonicalBrandMetrics(params: {
         clicks: 0,
         latestFollowers: 0,
         followersDelta: 0,
+        followersObserved: false,
+        followersDeltaAvailable: false,
         hasSocialChannels: false,
         socialReach: 0,
         socialInteractions: 0,
         socialFollowers: 0,
         socialMissingReachForInteractions: false,
         postsPublished,
-        deliveriesPublished
+        deliveriesPublished,
+        unavailable: []
       };
     }
     selectedNetworks = [network as NetworkKey];
@@ -284,13 +315,20 @@ export async function computeCanonicalBrandMetrics(params: {
 
   let latestFollowers = 0;
   let followersDelta = 0;
+  let followersObserved = false;
+  let followersDeltaAvailable = false;
   let hasSocialChannels = false;
   let socialReach = 0;
   let socialInteractions = 0;
   let socialFollowers = 0;
   let socialMissingReachForInteractions = false;
+  const unavailable: CanonicalBrandMetrics['unavailable'] = [];
 
   for (const net of selectedNetworks) {
+    const missing = unavailableFields(net);
+    if (missing.length > 0) {
+      unavailable.push({ network: net, metrics: missing, reason: analyticsImportReason(net) ?? '' });
+    }
     const rawPts = net === 'web' ? liveWebSeries : (brandSeriesMap[net] ?? []);
     const inWindow = rawPts
       .filter((pt) => pt.date >= dateFrom && pt.date <= dateTo)
@@ -301,19 +339,44 @@ export async function computeCanonicalBrandMetrics(params: {
     // are not measurements of that day and never enter a sum.
     const perChannelByDate = new Map<string, DailyMetricPoint>();
     for (const pt of inWindow) {
-      perChannelByDate.set(pt.date, withoutInvalidFields(pt));
+      const clean = withoutInvalidFields(pt);
+      if (missing.length === 0) {
+        perChannelByDate.set(pt.date, clean);
+        continue;
+      }
+      // Metrics this connection does not import are not measurements, whatever a row may hold
+      // (zero-filled days, or an identity-time follower count seeded on an ad channel).
+      const masked: DailyMetricPoint = { ...clean };
+      for (const field of missing) {
+        if (field === 'followers') {
+          masked.followers = 0;
+          masked.followersObserved = false;
+        } else {
+          masked[field] = 0;
+        }
+      }
+      perChannelByDate.set(pt.date, masked);
     }
     const cleanChannelPts = Array.from(perChannelByDate.values()).sort((a, b) =>
       a.date.localeCompare(b.date)
     );
 
+    // Audience size and net change use only rows whose count was observed on that date. A row that
+    // merely carries other metrics (or an unknown count stored as 0) is neither the latest audience
+    // nor a growth baseline, so a failed or first-ever profile read cannot appear as a loss or gain.
+    // Web rows are first-party daily visitor counts and are always measurements of their day.
     let chanLatestFollowers = 0;
-    if (cleanChannelPts.length > 0) {
-      const firstPt = cleanChannelPts[0];
-      const lastPt = cleanChannelPts[cleanChannelPts.length - 1];
+    const followerPts = net === 'web' ? cleanChannelPts : cleanChannelPts.filter(hasObservedFollowers);
+    if (followerPts.length > 0) {
+      const firstPt = followerPts[0];
+      const lastPt = followerPts[followerPts.length - 1];
       chanLatestFollowers = lastPt.followers;
       latestFollowers += lastPt.followers;
-      followersDelta += lastPt.followers - firstPt.followers;
+      followersObserved = true;
+      if (followerPts.length > 1) {
+        followersDelta += lastPt.followers - firstPt.followers;
+        followersDeltaAvailable = true;
+      }
     }
 
     let chanReach = 0;
@@ -333,7 +396,7 @@ export async function computeCanonicalBrandMetrics(params: {
       }
     }
 
-    if (net !== 'web') {
+    if (net !== 'web' && (importsMetric(net, 'interactions') || importsMetric(net, 'reach') || importsMetric(net, 'followers'))) {
       hasSocialChannels = true;
       socialReach += chanReach;
       socialInteractions += chanInteractions;
@@ -363,12 +426,15 @@ export async function computeCanonicalBrandMetrics(params: {
     clicks,
     latestFollowers,
     followersDelta,
+    followersObserved,
+    followersDeltaAvailable,
     hasSocialChannels,
     socialReach,
     socialInteractions,
     socialFollowers,
     socialMissingReachForInteractions,
     postsPublished,
-    deliveriesPublished
+    deliveriesPublished,
+    unavailable
   };
 }

@@ -95,6 +95,31 @@ export interface RedirectHttpPayload {
   __redirectUrl: string;
 }
 
+/**
+ * Keywords are created locally and no provider keyword report is imported, so a row without
+ * metricsSource 'provider' carries no measurement. Rows stored before audit #120 hold a constant
+ * qualityScore 8, zero counters and the entered bid in `cpc`: those are presented as a target bid
+ * with every observed metric unavailable.
+ */
+export function presentAdKeyword(k: AdKeyword) {
+  const measured = k.metricsSource === 'provider';
+  const legacyBid = typeof k.cpc === 'number' && Number.isFinite(k.cpc) && k.cpc > 0 ? k.cpc : null;
+  return {
+    id: k.id,
+    blogId: k.blogId,
+    keyword: k.keyword,
+    matchType: k.matchType,
+    targetCpc: k.targetCpc ?? legacyBid,
+    avgCpc: measured ? (k.avgCpc ?? null) : null,
+    impressions: measured ? (k.impressions ?? null) : null,
+    clicks: measured ? (k.clicks ?? null) : null,
+    conversions: measured ? (k.conversions ?? null) : null,
+    qualityScore: measured ? (k.qualityScore ?? null) : null,
+    metricsSource: measured ? ('provider' as const) : ('local' as const),
+    ...(measured && k.observedAt ? { observedAt: k.observedAt } : {})
+  };
+}
+
 export function isRedirectHttpPayload(val: unknown): val is RedirectHttpPayload {
   return Boolean(val && typeof val === 'object' && typeof (val as RedirectHttpPayload).__redirectUrl === 'string');
 }
@@ -2081,7 +2106,9 @@ export function registerProductionExtraRoutes(
       reply.code(access.status);
       return { error: access.error };
     }
-    return { data: access.owner.workspace.adKeywords.filter((k) => k.blogId === access.brand.blogId) };
+    return {
+      data: access.owner.workspace.adKeywords.filter((k) => k.blogId === access.brand.blogId).map(presentAdKeyword)
+    };
   });
 
   app.post('/api/v2/advertising/keywords', async (req, reply) => {
@@ -2097,20 +2124,24 @@ export function registerProductionExtraRoutes(
       reply.code(access.status);
       return { error: access.error };
     }
+    // `cpc` is still accepted as the bid for older clients; it is stored as the target only.
+    const bid = Number(body.targetCpc ?? body.cpc);
     const kw: AdKeyword = {
       id: randomToken('kw', 4),
       blogId: access.brand.blogId,
       keyword: body.keyword.trim(),
       matchType: body.matchType || 'PHRASE',
-      cpc: Number(body.cpc) || 0.35,
-      impressions: 0,
-      clicks: 0,
-      conversions: 0,
-      qualityScore: 8
+      targetCpc: Number.isFinite(bid) && bid > 0 ? bid : null,
+      avgCpc: null,
+      impressions: null,
+      clicks: null,
+      conversions: null,
+      qualityScore: null,
+      metricsSource: 'local'
     };
     access.owner.workspace.adKeywords.unshift(kw);
     await repo.saveUser(access.owner);
-    return { data: kw };
+    return { data: presentAdKeyword(kw) };
   });
 
   app.get('/api/v2/advertising/recommendations', async (req, reply) => {

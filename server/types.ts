@@ -130,6 +130,14 @@ export interface DailyMetricPoint {
   interactions: number;
   clicks: number;
   /**
+   * Whether `followers` is a profile count the provider returned on this row's date.
+   * true = observed on this date (a measured zero included); false = known not to be an observation
+   * of this date (unknown at connect time, or a later count copied back by a pre-audit sync).
+   * Absent on rows written before this flag existed: a positive value is then taken as observed and
+   * zero as unknown.
+   */
+  followersObserved?: boolean;
+  /**
    * Fields of this row whose stored value is known not to be a measurement of that day
    * (written by a pre-audit sync that stamped lifetime, rolling or estimated totals on a date).
    * Invalid fields are excluded from every sum until a real dated measurement overwrites them.
@@ -189,6 +197,18 @@ export interface NetworkMetricSnapshot {
   coverage?: MetricCoverageNote;
   /** Set once the pre-audit daily rows of this network were flagged invalid. */
   legacyInvalidatedAt?: string;
+  /** Set once follower counts a pre-audit sync copied onto historical dates were flagged unobserved. */
+  followersBackfillInvalidatedAt?: string;
+  /** Outcome of the most recent sync, kept apart from the measured values it could not refresh. */
+  lastSync?: ChannelSyncStatus;
+}
+
+export interface ChannelSyncStatus {
+  at: string;
+  /** partial = at least one requested measurement was not returned; earlier values were kept. */
+  status: 'complete' | 'partial';
+  /** Measurements the provider did not return in this sync (e.g. 'followers', 'views'). */
+  unavailable: string[];
 }
 
 export interface EvolutionPostRow {
@@ -491,8 +511,12 @@ export interface AdCampaign {
   spend: number;
   impressions: number;
   clicks: number;
-  conversions: number;
-  revenue: number;
+  /** Purchases under `conversionDefinition`; null = the provider did not report conversions. */
+  conversions: number | null;
+  /** Purchase value in the campaign currency's major units; null = not reported. */
+  revenue: number | null;
+  /** Which single action type and window `conversions`/`revenue` were read from (imported rows). */
+  conversionDefinition?: string;
   externalId?: string;
   source?: 'imported' | 'local';
   providerManageUrl?: string;
@@ -538,11 +562,22 @@ export interface AdKeyword {
   blogId: number;
   keyword: string;
   matchType: 'EXACT' | 'PHRASE' | 'BROAD';
-  cpc: number;
-  impressions: number;
-  clicks: number;
-  conversions: number;
-  qualityScore: number;
+  /** The bid the user entered. A plan, not a measurement; null when none was entered. */
+  targetCpc: number | null;
+  /**
+   * Observed performance. Only a provider keyword report may fill these (metricsSource
+   * 'provider'); until then they are null: nothing was measured.
+   */
+  avgCpc: number | null;
+  impressions: number | null;
+  clicks: number | null;
+  conversions: number | null;
+  qualityScore: number | null;
+  /** 'local' = created in Beeloft, no provider metrics. 'provider' = metrics from a keyword report. */
+  metricsSource?: 'local' | 'provider';
+  observedAt?: string;
+  /** Legacy field (pre audit #120): the user-entered bid, formerly shown as "Avg CPC". */
+  cpc?: number;
 }
 
 export interface AdRecommendation {

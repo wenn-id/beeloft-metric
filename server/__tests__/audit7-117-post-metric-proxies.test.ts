@@ -79,7 +79,7 @@ describe('audit #117: post metrics are measured or null, never proxies', () => {
     setToday('2026-12-03T10:00:00.000Z');
     const h = await createSyncHarness('a117-fb@beeloft.id', 'facebook');
     await h.sync((url) => {
-      if (url.includes('fields=fan_count,name')) return { fan_count: 900, name: 'Page' };
+      if (url.includes('fields=followers_count,fan_count,name')) return { followers_count: 900, fan_count: 900, name: 'Page' };
       if (url.includes('/insights?metric=')) return { data: [] };
       if (url.includes('/posts?fields=')) return { data: [{ id: 'p1', message: 'hi', created_time: '2026-12-01T00:00:00+0000', shares: { count: 3 } }] };
       return undefined;

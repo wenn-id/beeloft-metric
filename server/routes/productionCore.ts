@@ -1539,6 +1539,14 @@ export function registerProductionCoreRoutes(
         fillMissingDates: false
       });
 
+      // Channels that are connected but import no daily analytics are named, not counted as zeros.
+      const unavailableChannels = current.unavailable.map((u) => ({
+        network: u.network,
+        label: brand.connections[u.network]?.label ?? u.network,
+        metrics: u.metrics,
+        reason: u.reason
+      }));
+      const excludedChannels = unavailableChannels.filter((u) => u.metrics.length >= 5);
       const prevImpr = previous.impressions;
       const imprPct =
         prevImpr > 0 ? (((current.impressions - prevImpr) / prevImpr) * 100).toFixed(1) : '0.0';
@@ -1580,13 +1588,19 @@ export function registerProductionCoreRoutes(
               id: 'reach',
               label: 'Total Reach',
               value: current.reach,
-              deltaText: `Across ${current.connectedNetworks.length} connected channel(s)`
+              deltaText: `Across ${current.connectedNetworks.length} connected channel(s)${
+                excludedChannels.length > 0
+                  ? ` · excludes ${excludedChannels.length} without an analytics import`
+                  : ''
+              }`
             },
             {
               id: 'followers',
               label: 'Audience / Visitors',
               value: current.latestFollowers,
-              deltaText: `${current.followersDelta >= 0 ? '+' : ''}${current.followersDelta} net in ${hasCustomRange ? 'window' : `last ${days} days`}`
+              deltaText: current.followersDeltaAvailable
+                ? `${current.followersDelta >= 0 ? '+' : ''}${current.followersDelta} net in ${hasCustomRange ? 'window' : `last ${days} days`}`
+                : 'Net change unavailable until a second observation in this window'
             },
             {
               id: 'engagement',
@@ -1596,6 +1610,13 @@ export function registerProductionCoreRoutes(
             }
           ],
           series: current.series,
+          unavailableChannels,
+          analyticsNotice:
+            unavailableChannels.length > 0
+              ? `Not included in these totals: ${unavailableChannels
+                  .map((u) => `${u.label} (${u.metrics.length >= 5 ? 'no analytics import' : u.metrics.join(', ')})`)
+                  .join('; ')}.`
+              : null,
           topPosts: presentPostRows(
             workspace.topPosts.filter((p) => p.blogId === brand.blogId),
             brand.engagementRatioMode
@@ -1621,6 +1642,20 @@ export function registerProductionCoreRoutes(
         }
       };
     }
+
+    const channelGap = current.unavailable.find((u) => u.network === network);
+    const notImported = (field: 'impressions' | 'reach' | 'interactions' | 'clicks' | 'followers') =>
+      Boolean(channelGap?.metrics.includes(field));
+    const notImportedText = `Not imported for ${targetConn.label}`;
+    const metricAvailability = {
+      impressions: notImported('impressions') ? 'unavailable' : 'imported',
+      reach: notImported('reach') ? 'unavailable' : 'imported',
+      interactions: notImported('interactions') ? 'unavailable' : 'imported',
+      clicks: notImported('clicks') ? 'unavailable' : 'imported',
+      followers: notImported('followers') ? 'unavailable' : 'imported'
+    };
+    const noDailySeries =
+      notImported('impressions') && notImported('reach') && notImported('interactions') && notImported('clicks');
 
     const channelDenominator =
       network === 'web'
@@ -1649,29 +1684,41 @@ export function registerProductionCoreRoutes(
           {
             id: 'impressions',
             label: `${targetConn.label} Impressions`,
-            value: current.impressions,
-            deltaText: hasCustomRange ? `${dateFrom} to ${dateTo}` : `Last ${days} days`
+            value: notImported('impressions') ? '—' : current.impressions,
+            deltaText: notImported('impressions')
+              ? notImportedText
+              : hasCustomRange
+                ? `${dateFrom} to ${dateTo}`
+                : `Last ${days} days`
           },
           {
             id: 'reach',
             label: network === 'web' ? 'Unique Visitors' : 'Accounts Reached',
-            value: current.reach,
-            deltaText: `${targetConn.accountHandle}`
+            value: notImported('reach') ? '—' : current.reach,
+            deltaText: notImported('reach') ? notImportedText : `${targetConn.accountHandle}`
           },
           {
             id: 'followers',
             label: network === 'web' ? 'Tracked Visitors' : 'Followers',
-            value: current.latestFollowers,
-            deltaText: `${current.followersDelta >= 0 ? '+' : ''}${current.followersDelta} net · synced ${targetConn.lastSync?.slice(0, 10) ?? 'today'}`
+            value: network !== 'web' && !current.followersObserved ? '—' : current.latestFollowers,
+            deltaText: notImported('followers')
+              ? notImportedText
+              : network !== 'web' && !current.followersObserved
+                ? 'Not returned by the provider yet'
+                : current.followersDeltaAvailable
+                  ? `${current.followersDelta >= 0 ? '+' : ''}${current.followersDelta} net · synced ${targetConn.lastSync?.slice(0, 10) ?? 'today'}`
+                  : `Net change unavailable until a second observation · synced ${targetConn.lastSync?.slice(0, 10) ?? 'today'}`
           },
           {
             id: 'engagement',
             label: 'Engagement Rate',
-            value: `${engagementRate}%`,
-            deltaText: `${current.interactions} interactions`
+            value: notImported('interactions') ? '—' : `${engagementRate}%`,
+            deltaText: notImported('interactions') ? notImportedText : `${current.interactions} interactions`
           }
         ],
-        series: current.series,
+        series: noDailySeries ? [] : current.series,
+        metricAvailability,
+        analyticsNotice: channelGap ? channelGap.reason : null,
         topPosts: presentPostRows(
           workspace.topPosts.filter((p) => p.blogId === brand.blogId && p.network === network),
           brand.engagementRatioMode
@@ -3194,8 +3241,12 @@ export function registerProductionCoreRoutes(
       .filter((c) => c.blogId === blogId)
       .map((c) => {
         const imported = isImportedAdCampaign(c);
+        // Meta rows imported before conversions were requested carry hard-coded zeros, not
+        // measurements: they are unavailable until the next sync reads the purchase actions.
+        const unmeasuredConversions = imported && c.platform === 'metaAds' && !c.conversionDefinition;
         return {
           ...c,
+          ...(unmeasuredConversions ? { conversions: null, revenue: null } : {}),
           source: c.source ?? (imported ? 'imported' : 'local'),
           providerManageUrl: imported
             ? c.providerManageUrl || getProviderManageUrl(c.platform)
