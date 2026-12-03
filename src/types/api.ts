@@ -410,6 +410,12 @@ export interface AdCampaign {
    * were stored; local = a local plan with no provider metrics.
    */
   metricsStatus?: 'current' | 'pending' | 'stale' | 'window_unknown' | 'local';
+  /** Spend per click of this row; null = no click recorded. */
+  cpc?: number | null;
+  /** Spend per conversion of this row; null = conversions not reported or zero. */
+  cpa?: number | null;
+  /** Revenue per unit of spend of this row; null = no purchase value reported or nothing spent. */
+  roas?: number | null;
 }
 
 export interface AdCampaignTotals {
@@ -417,12 +423,20 @@ export interface AdCampaignTotals {
     /** null = the provider did not return a currency; never the brand's currency. */
     currency: string | null;
     spend: number;
+    /** Clicks of the campaigns whose spend is in this row. */
+    clicks: number;
+    /** null = no click recorded for this spend. */
+    cpc: number | null;
     revenue: number | null;
     roas: number | null;
     campaigns: number;
   }>;
   impressions: number;
   clicks: number;
+  /** null when there are no clicks, or amounts of different currencies or windows would be divided. */
+  avgCpc: number | null;
+  avgCpcCurrency: string | null;
+  avgCpcNote: string | null;
   /** null when amounts in different currencies or from different windows would be divided. */
   blendedRoas: number | null;
   blendedRoasNote: string | null;
@@ -574,7 +588,10 @@ export interface AdGroup {
   dailyBudget: number;
   spend: number;
   clicks: number;
-  cpa: number;
+  /** null = no acquisitions measured for this group yet. */
+  cpa: number | null;
+  /** Currency of the group's amounts (its parent campaign's); null = unknown. */
+  currency: string | null;
   status: 'ACTIVE' | 'PAUSED';
 }
 

@@ -1,3 +1,6 @@
+import type { WebEventRow } from '../types.js';
+import { isWebClickEvent, isWebInteractionEvent, isWebPageviewEvent } from './webEventProducers.js';
+
 /**
  * Retention of website history. Raw web events are kept for a bounded time; before a raw event is
  * removed its additive facts (pageviews, interactions, clicks) are materialised into a UTC
@@ -49,12 +52,11 @@ export const FACT_BUCKET_SQL =
   "(substr(created_at, 1, 14) || printf('%02d', (CAST(substr(created_at, 15, 2) AS INTEGER) / 15) * 15) || ':00.000Z')";
 
 /** Additive facts of one event; the same classification as the live daily aggregate. */
-export function factsOfEvent(ev: { eventType: string; eventName: string }): WebFactTotals {
-  const isClick = ev.eventType === 'smartlink_click' || ev.eventName.toLowerCase().includes('click');
+export function factsOfEvent(ev: Pick<WebEventRow, 'eventType' | 'eventName'>): WebFactTotals {
   return {
-    impressions: ev.eventType === 'pageview' ? 1 : 0,
-    interactions: isClick || ev.eventType === 'event' ? 1 : 0,
-    clicks: isClick ? 1 : 0
+    impressions: isWebPageviewEvent(ev) ? 1 : 0,
+    interactions: isWebInteractionEvent(ev) ? 1 : 0,
+    clicks: isWebClickEvent(ev) ? 1 : 0
   };
 }
 

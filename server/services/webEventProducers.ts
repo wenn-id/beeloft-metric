@@ -9,7 +9,8 @@ import type { WebEventRow } from '../types.js';
  * as `telemetry`. The public collector can only write `pageview`, `session`, `event` or `telemetry`,
  * so an external site's event is never mistaken for dashboard traffic because of its name. A beacon
  * from a positively identified automated client is stored as `machine`: kept, never counted as a
- * visitor, and never deleted by a heuristic.
+ * visitor, and never deleted by a heuristic. `click` is a site event whose measured action is a
+ * click (see `isWebClickEvent`).
  */
 export type WebEventProducer = 'site' | 'smartlink' | 'dashboard' | 'verification' | 'telemetry' | 'machine';
 
@@ -52,7 +53,7 @@ export function isBrandTrafficEvent(ev: Pick<WebEventRow, 'eventType' | 'eventNa
  * The same selector as `isBrandTrafficEvent`, for SQL over `web_events`. Keep the two in step:
  * every aggregate in both repositories must use one of them and nothing else.
  */
-export const BRAND_TRAFFIC_SQL = `event_type IN ('pageview', 'session', 'event', 'smartlink_click')
+export const BRAND_TRAFFIC_SQL = `event_type IN ('pageview', 'session', 'event', 'click', 'smartlink_click')
   AND NOT (lower(event_name) = '${LEGACY_PING_NAME}' AND path = '${LEGACY_PING_PATH}')
   AND NOT (
     lower(event_name) IN (${LEGACY_DASHBOARD_NAMES.map((n) => `'${n}'`).join(', ')})
@@ -80,6 +81,39 @@ export function isWebPageviewEvent(ev: Pick<WebEventRow, 'eventType'>): boolean 
 export const WEB_PAGEVIEW_SQL = `event_type = 'pageview'`;
 
 const LEGACY_OUTBOUND_NAME = 'outbound_click';
+
+/**
+ * A click is an event whose measured action is a click, never an event whose name merely contains
+ * the word. Three exact cases:
+ *   - `smartlink_click`: a click on a public SmartLink button;
+ *   - `click`: the typed action the embed records for an outbound link, and the explicit mapping a
+ *     site uses for its own click conversions (`BeeloftTracker.track(name, { click: true })`);
+ *   - an `event` named exactly `outbound_click` (optionally followed by `:` and its destination):
+ *     the action name the embed sent for outbound links before the typed action existed. This is
+ *     how stored history is read, so no stored row has to be rewritten.
+ * A custom event such as `nonclick_impression` or `button_click` is an interaction, not a click.
+ */
+export function isWebClickEvent(ev: Pick<WebEventRow, 'eventType' | 'eventName'>): boolean {
+  if (ev.eventType === 'smartlink_click' || ev.eventType === 'click') return true;
+  if (ev.eventType !== 'event') return false;
+  const name = ev.eventName.toLowerCase();
+  return name === LEGACY_OUTBOUND_NAME || name.startsWith(`${LEGACY_OUTBOUND_NAME}:`);
+}
+
+/** SQL twin of `isWebClickEvent`. */
+export const WEB_CLICK_SQL = `(event_type IN ('smartlink_click', 'click')
+  OR (event_type = 'event' AND (
+    lower(event_name) = '${LEGACY_OUTBOUND_NAME}'
+    OR substr(lower(event_name), 1, ${LEGACY_OUTBOUND_NAME.length + 1}) = '${LEGACY_OUTBOUND_NAME}:'
+  )))`;
+
+/** An interaction is a click or any custom event the site reported. */
+export function isWebInteractionEvent(ev: Pick<WebEventRow, 'eventType' | 'eventName'>): boolean {
+  return ev.eventType === 'event' || isWebClickEvent(ev);
+}
+
+/** SQL twin of `isWebInteractionEvent`. */
+export const WEB_INTERACTION_SQL = `(event_type = 'event' OR ${WEB_CLICK_SQL})`;
 
 /**
  * Whether an event's `path` is the page the visitor was on. The embed used to send an outbound

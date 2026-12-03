@@ -5,6 +5,8 @@ import {
   BRAND_TRAFFIC_SQL,
   SOURCE_PAGE_PATH_SQL,
   UNKNOWN_COUNTRY_CODE,
+  WEB_CLICK_SQL,
+  WEB_INTERACTION_SQL,
   WEB_PAGEVIEW_SQL
 } from '../services/webEventProducers.js';
 import { COLLECT_DROP_RETENTION_DAYS, collectDropKey, collectDropPrefix, foldCollectDrops } from '../services/collectDrops.js';
@@ -3436,8 +3438,8 @@ export class D1PlatformRepository implements PlatformRepository {
            COALESCE(SUM(CASE WHEN ${WEB_PAGEVIEW_SQL} THEN 1 ELSE 0 END), 0) AS impressions,
            COUNT(DISTINCT visitor_id) AS reach,
            COUNT(DISTINCT visitor_id) AS followers,
-           COALESCE(SUM(CASE WHEN event_type = 'smartlink_click' OR instr(lower(event_name), 'click') > 0 OR event_type = 'event' THEN 1 ELSE 0 END), 0) AS interactions,
-           COALESCE(SUM(CASE WHEN event_type = 'smartlink_click' OR instr(lower(event_name), 'click') > 0 THEN 1 ELSE 0 END), 0) AS clicks
+           COALESCE(SUM(CASE WHEN ${WEB_INTERACTION_SQL} THEN 1 ELSE 0 END), 0) AS interactions,
+           COALESCE(SUM(CASE WHEN ${WEB_CLICK_SQL} THEN 1 ELSE 0 END), 0) AS clicks
          FROM web_events
          WHERE blog_id = ? AND created_at >= ? AND created_at <= ?
            AND ${BRAND_TRAFFIC_SQL}
@@ -5041,8 +5043,8 @@ export class D1PlatformRepository implements PlatformRepository {
            SELECT blog_id,
                   ${FACT_BUCKET_SQL} AS bucket,
                   COALESCE(SUM(CASE WHEN ${WEB_PAGEVIEW_SQL} THEN 1 ELSE 0 END), 0),
-                  COALESCE(SUM(CASE WHEN event_type = 'smartlink_click' OR instr(lower(event_name), 'click') > 0 OR event_type = 'event' THEN 1 ELSE 0 END), 0),
-                  COALESCE(SUM(CASE WHEN event_type = 'smartlink_click' OR instr(lower(event_name), 'click') > 0 THEN 1 ELSE 0 END), 0),
+                  COALESCE(SUM(CASE WHEN ${WEB_INTERACTION_SQL} THEN 1 ELSE 0 END), 0),
+                  COALESCE(SUM(CASE WHEN ${WEB_CLICK_SQL} THEN 1 ELSE 0 END), 0),
                   ?
            FROM web_events
            WHERE created_at < ? AND ${BRAND_TRAFFIC_SQL}

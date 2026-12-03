@@ -149,9 +149,7 @@
                   <td class="tabular-nums">{{ formatCampaignMoney(c.spend, c.currency) }}</td>
                   <td class="tabular-nums">{{ c.clicks.toLocaleString() }}</td>
                   <td class="tabular-nums" :title="c.conversionDefinition || undefined">{{ c.conversions ?? '—' }}</td>
-                  <td class="tabular-nums">
-                    {{ c.revenue === null ? '—' : `${c.spend > 0 ? (c.revenue / c.spend).toFixed(2) : '0.00'}x` }}
-                  </td>
+                  <td class="tabular-nums">{{ formatRoas(c.roas) }}</td>
                   <td>
                     <a
                       v-if="isImportedCampaign(c) && c.platform !== 'metaAds'"
@@ -208,9 +206,9 @@
                   <td>
                     <BmBadge :tone="g.status === 'ACTIVE' ? 'success' : 'warning'">{{ g.status }}</BmBadge>
                   </td>
-                  <td class="tabular-nums">{{ formatAdMoney(g.dailyBudget, defaultBrandCurrency) }}</td>
-                  <td class="tabular-nums">{{ formatAdMoney(g.spend, defaultBrandCurrency) }}</td>
-                  <td class="tabular-nums">{{ formatAdMoney(g.cpa, defaultBrandCurrency) }}</td>
+                  <td class="tabular-nums">{{ formatCampaignMoney(g.dailyBudget, g.currency) }}</td>
+                  <td class="tabular-nums">{{ formatCampaignMoney(g.spend, g.currency) }}</td>
+                  <td class="tabular-nums">{{ g.cpa === null ? '—' : formatCampaignMoney(g.cpa, g.currency) }}</td>
                   <td>
                     <BmButton variant="secondary" size="sm" @click="toggleAdGroup(g)">
                       {{ g.status === 'ACTIVE' ? 'Pause' : 'Resume' }}
@@ -396,7 +394,7 @@
               </select>
             </div>
             <div>
-              <label for="ag-budget" class="bm-label">Daily budget ({{ defaultBrandCurrency }})</label>
+              <label for="ag-budget" class="bm-label">Daily budget ({{ newGroupCurrencyLabel }})</label>
               <input id="ag-budget" v-model.number="groupForm.dailyBudget" type="number" min="1" class="bm-input" required />
             </div>
           </div>
@@ -455,6 +453,7 @@ import NetworkBadge from '@/components/common/designSystem/atoms/NetworkBadge.vu
 import SocialOAuthModal from '@/components/common/SocialOAuthModal.vue';
 import { useAppStore } from '@/stores/appStore';
 import { apiRequest } from '@/services/api';
+import { createLatestRequestGuard } from '@/utils/latestRequest';
 import type {
   AdCampaign,
   AdCampaignTotals,
@@ -592,12 +591,26 @@ const totalSpendDisplay = computed(() => {
   return rows.map((r) => formatCampaignMoney(r.spend, r.currency)).join(' + ');
 });
 
+// The server divides only matching spend and clicks (one currency, one date window); null = unavailable.
 const avgCpcDisplay = computed(() => {
-  const rows = adTotals.value?.spendByCurrency ?? [];
-  if (rows.length > 1) return 'Mixed';
-  if (rows.length === 0 || totals.value.clicks <= 0) return '—';
-  return formatCampaignMoney(rows[0].spend / totals.value.clicks, rows[0].currency);
+  const t = adTotals.value;
+  if (!t) return '—';
+  if (t.avgCpc !== null) return formatCampaignMoney(t.avgCpc, t.avgCpcCurrency);
+  const perCurrency = t.spendByCurrency.filter((r) => r.currency && r.cpc !== null);
+  if (t.spendByCurrency.length > 1 && perCurrency.length > 0) {
+    return perCurrency.map((r) => formatCampaignMoney(r.cpc!, r.currency)).join(' · ');
+  }
+  return '—';
 });
+
+/** A return that could not be computed is unavailable, never 0.00x. */
+function formatRoas(roas: number | null | undefined): string {
+  return typeof roas === 'number' && Number.isFinite(roas) ? `${roas.toFixed(2)}x` : '—';
+}
+
+// A new ad group is attached to the brand's first campaign and its amounts are in that campaign's
+// currency; without a campaign the currency is unknown, not the brand's.
+const newGroupCurrencyLabel = computed(() => campaigns.value[0]?.currency?.trim().toUpperCase() || 'currency unknown');
 
 // One ratio only when every amount is in one verified currency and one date window.
 const blendedRoas = computed(() => {
@@ -635,6 +648,7 @@ const metricsWindowNotes = computed(() => {
   if (t.excluded.stale > 0) {
     notes.push(`${t.excluded.stale} campaign(s) were not returned by the latest completed import and are not in the totals.`);
   }
+  if (t.avgCpcNote) notes.push(`Average CPC: ${t.avgCpcNote}`);
   if (t.blendedRoasNote) notes.push(`Blended ROAS: ${t.blendedRoasNote}`);
   return notes;
 });
@@ -649,7 +663,25 @@ function campaignWindowLabel(c: AdCampaign): string {
   return c.metricsStatus === 'current' ? 'Last 30 days' : '';
 }
 
+// Advertising responses are applied only for the brand on screen (#149).
+const adRequests = createLatestRequestGuard();
+
+function clearAds(): void {
+  connectedPlatforms.value = [];
+  campaigns.value = [];
+  adTotals.value = null;
+  adGroups.value = [];
+  adCreatives.value = [];
+  keywords.value = [];
+  recommendations.value = [];
+}
+
 async function loadAds(): Promise<void> {
+  // The brand this load is for. All five results are applied together, and only while that brand
+  // is still the one on screen: a slow answer for another brand must never replace these figures.
+  const blogId = store.activeBlogId;
+  const ticket = adRequests.begin(String(blogId));
+  if (ticket.scopeChanged) clearAds();
   loading.value = true;
   errorMsg.value = '';
   try {
@@ -657,15 +689,16 @@ async function loadAds(): Promise<void> {
       apiRequest<{
         data: { connectedPlatforms: AdCampaign['platform'][]; campaigns: AdCampaign[]; totals?: AdCampaignTotals };
       }>(
-        `/api/v2/advertising/campaigns?blogId=${store.activeBlogId}`
+        `/api/v2/advertising/campaigns?blogId=${blogId}`
       ),
-      apiRequest<{ data: AdGroup[] }>(`/api/v2/advertising/adgroups?blogId=${store.activeBlogId}`),
-      apiRequest<{ data: AdCreative[] }>(`/api/v2/advertising/ads?blogId=${store.activeBlogId}`),
-      apiRequest<{ data: AdKeyword[] }>(`/api/v2/advertising/keywords?blogId=${store.activeBlogId}`),
+      apiRequest<{ data: AdGroup[] }>(`/api/v2/advertising/adgroups?blogId=${blogId}`),
+      apiRequest<{ data: AdCreative[] }>(`/api/v2/advertising/ads?blogId=${blogId}`),
+      apiRequest<{ data: AdKeyword[] }>(`/api/v2/advertising/keywords?blogId=${blogId}`),
       apiRequest<{ data: AdRecommendation[] }>(
-        `/api/v2/advertising/recommendations?blogId=${store.activeBlogId}`
+        `/api/v2/advertising/recommendations?blogId=${blogId}`
       )
     ]);
+    if (!ticket.accept()) return;
     connectedPlatforms.value = cmpRes.data.connectedPlatforms;
     campaigns.value = cmpRes.data.campaigns;
     adTotals.value = cmpRes.data.totals ?? null;
@@ -673,9 +706,10 @@ async function loadAds(): Promise<void> {
     adCreatives.value = adRes.data;
     keywords.value = kwRes.data;
     recommendations.value = recRes.data;
+    loading.value = false;
   } catch (err) {
+    if (!ticket.isCurrent()) return;
     errorMsg.value = err instanceof Error ? err.message : 'Unable to load advertising data.';
-  } finally {
     loading.value = false;
   }
 }

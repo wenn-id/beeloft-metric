@@ -720,7 +720,13 @@ export interface AdGroup {
   dailyBudget: number;
   spend: number;
   clicks: number;
-  cpa: number;
+  /** Acquisitions measured for this group; absent or null = not measured. */
+  conversions?: number | null;
+  /**
+   * Stored value is not a measurement (rows were created with a literal 0). The API derives cost
+   * per acquisition from spend and `conversions`; see services/adRatios.ts.
+   */
+  cpa: number | null;
   status: 'ACTIVE' | 'PAUSED';
 }
 
@@ -1064,11 +1070,21 @@ export interface WebEventRow {
   sessionId: string;
   /**
    * Also records the producer: `dashboard` = the app's own SPA telemetry, `verification` = the
-   * Connections test beacon, `telemetry` = product telemetry. Only `pageview`, `session`, `event`
-   * and `smartlink_click` are production traffic (see services/webEventProducers.ts).
+   * Connections test beacon, `telemetry` = product telemetry. Only `pageview`, `session`, `event`,
+   * `click` and `smartlink_click` are production traffic (see services/webEventProducers.ts).
    */
   /** `machine` = a positively identified automated client; stored, never brand traffic. */
-  eventType: 'session' | 'pageview' | 'event' | 'telemetry' | 'smartlink_click' | 'dashboard' | 'verification' | 'machine';
+  /** `click` = a site event whose measured action is a click (outbound link, or a mapped conversion). */
+  eventType:
+    | 'session'
+    | 'pageview'
+    | 'event'
+    | 'click'
+    | 'telemetry'
+    | 'smartlink_click'
+    | 'dashboard'
+    | 'verification'
+    | 'machine';
   path: string;
   eventName: string;
   utmSource: string | null;

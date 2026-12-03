@@ -59,9 +59,9 @@
           <rect
             v-if="pt.impressions !== null"
             :x="barX(idx)"
-            :y="valY(pt.impressions)"
+            :y="bar(pt.impressions).y"
             :width="barWidth"
-            :height="Math.max(2, plotBottom - valY(pt.impressions))"
+            :height="bar(pt.impressions).height"
             :fill="highlightedIndex === idx ? 'var(--bm-chart-bar)' : 'var(--bm-chart-bar-muted)'"
             rx="2"
             class="bm-ic-bar"
@@ -140,6 +140,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { DailyMetricPoint } from '@/types/api';
+import { barGeometry, chartAxisMax, type BarGeometry } from '@/utils/metricChartGeometry';
 
 const props = defineProps<{
   series: DailyMetricPoint[];
@@ -188,10 +189,13 @@ function selectDay(event: Event): void {
   activeIdx.value = null;
 }
 
-const maxVal = computed(() => {
-  const mx = Math.max(100, ...props.series.map((p) => Math.max(p.impressions ?? 0, p.reach ?? 0)));
-  return Math.ceil(mx * 1.12);
-});
+// One axis for bars and line, scaled from the values shown (fallback only for an all-zero range).
+const maxVal = computed(() => chartAxisMax(props.series.flatMap((p) => [p.impressions, p.reach])));
+
+/** Impressions bar: its scaled height only. Zero is height 0 on the baseline, never a 2px stub. */
+function bar(value: number): BarGeometry {
+  return barGeometry(value, maxVal.value, plotTop, plotBottom.value);
+}
 
 const slotStep = computed(() => {
   const n = Math.max(1, props.series.length);
