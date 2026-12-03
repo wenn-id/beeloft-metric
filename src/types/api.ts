@@ -166,6 +166,11 @@ export interface EvolutionSummaryResponse {
     retainedFrom: string | null;
     rawRetentionDays: number;
   } | null;
+  /**
+   * Tracking requests the collector rejected by rate limit in the range (a lower bound, counted in
+   * UTC days). Above zero means the website totals are incomplete.
+   */
+  webCollection?: { rejectedRequests: number; days: number } | null;
   /** Ad-network delivery, reported next to (never inside) the platform totals of the brand summary. */
   paidTotals?: { networks: string[]; impressions: number; reach: number; interactions: number; clicks: number } | null;
 }

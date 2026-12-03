@@ -263,14 +263,31 @@ export function buildEmbedTrackerScript(origin: string): string {
       // Always deliver through fetch with credentials omitted. navigator.sendBeacon with a JSON Blob is a
       // credentialed CORS request, which Chrome rejects against the public collector's wildcard
       // Access-Control-Allow-Origin preflight, silently dropping every cross-origin pageview (#114).
-      fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: payload,
-        keepalive: true,
-        mode: 'cors',
-        credentials: 'omit'
-      }).catch(function(){});
+      deliver(payload, 1);
+    }
+    // Bounded retry: at most 3 attempts per event, only for a rate-limited (429), failed (5xx) or
+    // unsent request. Every attempt carries the same event id, so a retry can never double count.
+    function deliver(payload, attempt) {
+      function again(waitSeconds) {
+        if (attempt >= 3) return;
+        var wait = waitSeconds > 0 ? Math.min(waitSeconds, 60) : attempt * 2;
+        setTimeout(function(){ deliver(payload, attempt + 1); }, wait * 1000 + Math.floor(Math.random() * 500));
+      }
+      try {
+        fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+          keepalive: true,
+          mode: 'cors',
+          credentials: 'omit'
+        }).then(function(res) {
+          if (!res || (res.status !== 429 && !(res.status >= 500))) return;
+          var after = 0;
+          try { after = parseInt(res.headers.get('Retry-After') || '0', 10) || 0; } catch (_) {}
+          again(after);
+        }).catch(function(){ again(0); });
+      } catch (_) { again(0); }
     }
     send('pageview', 'page_view');
     var origPush = history.pushState;

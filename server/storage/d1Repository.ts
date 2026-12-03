@@ -6,6 +6,8 @@ import {
   UNKNOWN_COUNTRY_CODE,
   WEB_PAGEVIEW_SQL
 } from '../services/webEventProducers.js';
+import { COLLECT_DROP_RETENTION_DAYS, collectDropKey, collectDropPrefix, foldCollectDrops } from '../services/collectDrops.js';
+import type { CollectDropDay } from '../types.js';
 import {
   decryptAtRest,
   decryptAtRestWithStatus,
@@ -4927,8 +4929,39 @@ export class D1PlatformRepository implements PlatformRepository {
     return {
       allowed: count <= maxHits,
       remaining: Math.max(0, maxHits - count),
-      resetAtMs
+      resetAtMs,
+      count
     };
+  }
+
+  // Aggregate drop telemetry lives in `rate_limits` as one counter row per brand, UTC day and
+  // reason. The row's `reset_at` is its expiry, so the existing prune removes it with the raw
+  // event retention; no schema change is needed.
+  async recordCollectDrops(blogId: number, day: string, reason: 'ip' | 'key', count: number): Promise<void> {
+    if (!(count > 0)) return;
+    await this.ensureReady();
+    const expiresAtMs = Date.parse(`${day}T00:00:00.000Z`) + COLLECT_DROP_RETENTION_DAYS * 86400000;
+    await this.db
+      .prepare(
+        `INSERT INTO rate_limits (bucket_key, count, reset_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(bucket_key) DO UPDATE SET count = rate_limits.count + excluded.count`
+      )
+      .bind(collectDropKey(blogId, day, reason), Math.floor(count), expiresAtMs)
+      .run();
+  }
+
+  async listCollectDrops(blogId: number, dayFrom: string, dayTo: string): Promise<CollectDropDay[]> {
+    await this.ensureReady();
+    const res = await this.db
+      .prepare(
+        `SELECT bucket_key, count FROM rate_limits
+         WHERE bucket_key >= ? AND bucket_key <= ?
+         ORDER BY bucket_key ASC`
+      )
+      .bind(`${collectDropPrefix(blogId)}${dayFrom}`, `${collectDropPrefix(blogId)}${dayTo}:~`)
+      .all<{ bucket_key: string; count: number }>();
+    return foldCollectDrops((res.results ?? []).map((r) => ({ key: String(r.bucket_key), count: Number(r.count ?? 0) })));
   }
 
   async getRetentionPruneState(): Promise<{ lastPruneAt: string | null; deferredTicks: number }> {

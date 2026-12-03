@@ -84,6 +84,7 @@ import {
   sanitizeTelemetryReferrer
 } from '../services/trackerScript.js';
 import { isAutomatedClient, webEventRowId } from '../services/webEventProducers.js';
+import { noteCollectDrop, summarizeCollectDrops } from '../services/collectDrops.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import {
   applyAdminEntitlements,
@@ -158,13 +159,18 @@ export function registerProductionCoreRoutes(
 
   app.post('/s/collect', async (req, reply) => {
     reply.header('Access-Control-Allow-Origin', '*');
+    // Lets the embed read how long to wait before its bounded retry (#142).
+    reply.header('Access-Control-Expose-Headers', 'Retry-After');
     const ipLimit = await enforceRateLimit({
       repo,
       reply,
       bucketKey: `rl:collect:ip:${getClientIp(req)}`,
       maxHits: 120,
       windowSeconds: 60,
-      message: 'Too many tracking events from this IP. Please slow down.'
+      message: 'Too many tracking events from this IP. Please slow down.',
+      // The request is still rejected; the brand only learns that its coverage is partial.
+      onRejected: (overBy) =>
+        noteCollectDrop({ repo, overBy, reason: 'ip', trackingKey: (req.body as Record<string, unknown> | null)?.trackingKey })
     });
     if (ipLimit) return ipLimit;
 
@@ -181,7 +187,8 @@ export function registerProductionCoreRoutes(
       bucketKey: `rl:collect:key:${trackingKey}`,
       maxHits: 600,
       windowSeconds: 60,
-      message: 'Tracking key ingestion rate limit reached. Please retry shortly.'
+      message: 'Tracking key ingestion rate limit reached. Please retry shortly.',
+      onRejected: (overBy) => noteCollectDrop({ repo, overBy, reason: 'key', trackingKey })
     });
     if (keyLimit) return keyLimit;
 
@@ -1711,6 +1718,15 @@ export function registerProductionCoreRoutes(
             .filter(Boolean)
             .join(' ')
         : null;
+    // Collector requests rejected by a rate limit in this range: the website totals are a lower bound.
+    const webCollection =
+      network === 'brandSummary' || network === 'web'
+        ? summarizeCollectDrops(await repo.listCollectDrops(brand.blogId, dateFrom, dateTo))
+        : null;
+    const webDropNotice =
+      webCollection && webCollection.rejectedRequests > 0
+        ? `Website: coverage is partial. At least ${webCollection.rejectedRequests} tracking request(s) were rejected by the collector's rate limit on ${webCollection.days} day(s) in this range, so website totals are a lower bound.`
+        : null;
     const historyNotice =
       formerAccounts.length > 0
         ? `Includes stored history measured for accounts that are no longer connected: ${formerAccounts
@@ -1833,10 +1849,12 @@ export function registerProductionCoreRoutes(
                     .join('; ')}.`
                 : null,
               historyNotice,
-              webHistoryNotice
+              webHistoryNotice,
+              webDropNotice
             ]
               .filter(Boolean)
               .join(' ') || null,
+          webCollection,
           topPostsBasis: 'published_in_window' as const,
           topPostsCoverage: brandPostCoverage,
           topPostsNotice: postInventoryNotice(brand, brandPostCoverage),
@@ -1967,7 +1985,8 @@ export function registerProductionCoreRoutes(
         webCoverage: current.webCoverage,
         webUniqueVisitors: current.webUniqueVisitors,
         metricAvailability,
-        analyticsNotice: [channelGap ? channelGap.reason : null, historyNotice, webHistoryNotice].filter(Boolean).join(' ') || null,
+        analyticsNotice: [channelGap ? channelGap.reason : null, historyNotice, webHistoryNotice, webDropNotice].filter(Boolean).join(' ') || null,
+        webCollection,
         topPostsBasis: 'published_in_window' as const,
         topPostsCoverage: channelPostCoverage,
         topPostsNotice: postInventoryNotice(brand, channelPostCoverage),

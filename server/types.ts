@@ -1102,6 +1102,18 @@ export interface RateLimitResult {
   allowed: boolean;
   remaining: number;
   resetAtMs: number;
+  /** Hits counted in the current window, rejected ones included. */
+  count: number;
+}
+
+/** Collector requests rejected by a rate limit on one UTC day, as recorded by sparse checkpoints. */
+export interface CollectDropDay {
+  /** UTC calendar day, YYYY-MM-DD. */
+  day: string;
+  /** Lower bound of requests rejected by the per-IP limit. */
+  ipLimited: number;
+  /** Lower bound of requests rejected by the per-tracking-key limit. */
+  keyLimited: number;
 }
 
 export interface PruneSummary {
@@ -1439,6 +1451,13 @@ export interface PlatformRepository {
   saveGlobalMeta(meta: PlatformGlobalMeta): Promise<void>;
   incrementApiCallCounter(): Promise<number>;
   checkRateLimit(bucketKey: string, maxHits: number, windowSeconds: number): Promise<RateLimitResult>;
+  /**
+   * Adds `count` rate-limited collector requests to a brand's aggregate for one UTC day. Called at
+   * sparse checkpoints only, never once per rejected beacon.
+   */
+  recordCollectDrops(blogId: number, day: string, reason: 'ip' | 'key', count: number): Promise<void>;
+  /** Aggregated rate-limited collector requests of a brand for UTC days `dayFrom`..`dayTo` inclusive. */
+  listCollectDrops(blogId: number, dayFrom: string, dayTo: string): Promise<CollectDropDay[]>;
   getRetentionPruneState(): Promise<{ lastPruneAt: string | null; deferredTicks: number }>;
   recordRetentionPruneDeferred(): Promise<void>;
   pruneExpiredRecords(webEventRetentionDays?: number): Promise<PruneSummary>;

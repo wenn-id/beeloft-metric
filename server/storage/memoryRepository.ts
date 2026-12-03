@@ -12,6 +12,8 @@ import {
   isBrandTrafficEvent,
   isWebPageviewEvent
 } from '../services/webEventProducers.js';
+import { COLLECT_DROP_RETENTION_DAYS, collectDropKey, collectDropPrefix, foldCollectDrops } from '../services/collectDrops.js';
+import type { CollectDropDay } from '../types.js';
 import { randomToken, sha256Hex } from '../security/crypto.js';
 import { zonedLocalToUtcIso } from '../services/timezone.js';
 import {
@@ -1782,15 +1784,42 @@ export class MemoryPlatformRepository implements PlatformRepository {
       return {
         allowed: 1 <= maxHits,
         remaining: Math.max(0, maxHits - 1),
-        resetAtMs: next.resetAtMs
+        resetAtMs: next.resetAtMs,
+        count: 1
       };
     }
     existing.count += 1;
     return {
       allowed: existing.count <= maxHits,
       remaining: Math.max(0, maxHits - existing.count),
-      resetAtMs: existing.resetAtMs
+      resetAtMs: existing.resetAtMs,
+      count: existing.count
     };
+  }
+
+  // Same storage as D1: a counter per brand, UTC day and reason whose reset time is its expiry.
+  async recordCollectDrops(blogId: number, day: string, reason: 'ip' | 'key', count: number): Promise<void> {
+    if (!(count > 0)) return;
+    const key = collectDropKey(blogId, day, reason);
+    const existing = this.rateLimits.get(key);
+    if (existing) {
+      existing.count += Math.floor(count);
+      return;
+    }
+    this.rateLimits.set(key, {
+      count: Math.floor(count),
+      resetAtMs: Date.parse(`${day}T00:00:00.000Z`) + COLLECT_DROP_RETENTION_DAYS * 86400000
+    });
+  }
+
+  async listCollectDrops(blogId: number, dayFrom: string, dayTo: string): Promise<CollectDropDay[]> {
+    const from = `${collectDropPrefix(blogId)}${dayFrom}`;
+    const to = `${collectDropPrefix(blogId)}${dayTo}:~`;
+    const rows: Array<{ key: string; count: number }> = [];
+    for (const [key, value] of this.rateLimits.entries()) {
+      if (key >= from && key <= to) rows.push({ key, count: value.count });
+    }
+    return foldCollectDrops(rows.sort((a, b) => a.key.localeCompare(b.key)));
   }
 
   private retentionPruneState: { lastPruneAt: string | null; deferredTicks: number } = {
