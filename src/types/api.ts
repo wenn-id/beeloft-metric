@@ -131,6 +131,26 @@ export interface EvolutionSummaryResponse {
   series: DailyMetricPoint[];
   /** Days of the interval with / without a stored observation. */
   dayCoverage?: { days: number; measuredDays: number; unmeasuredDays: number } | null;
+  /**
+   * Impressions against the previous period, like for like: only channel-days measured in both
+   * periods are compared. `subset` = the periods are not equally covered; `unavailable` = nothing comparable.
+   */
+  comparison?: {
+    metric: 'impressions';
+    basis: 'full' | 'subset' | 'unavailable';
+    changePct: number | null;
+    currentValue: number;
+    previousValue: number;
+    comparedChannelDays: number;
+    observedChannelDays: number;
+    comparedDays: number;
+    periodDays: number;
+    currentOnlyChannelDays: number;
+    previousOnlyChannelDays: number;
+    channels: number;
+    previousDateFrom: string;
+    previousDateTo: string;
+  };
   /** The resolved interval (inclusive calendar days) every figure of this response covers. */
   interval?: { dateFrom: string; dateTo: string; days: number };
   topPosts: EvolutionPostRow[];

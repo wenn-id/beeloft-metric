@@ -59,6 +59,7 @@ import {
   type EngagementSet,
   isPaidNetwork,
   computeCanonicalBrandMetrics,
+  comparePeriodsLikeForLike,
   presentDailySeries,
   summarizeDayCoverage
 } from '../services/analyticsMetrics.js';
@@ -1774,9 +1775,32 @@ export function registerProductionCoreRoutes(
       const paidText = current.paid
         ? ` · paid delivery reported separately: ${current.paid.impressions.toLocaleString('en-US')} impressions, ${current.paid.reach.toLocaleString('en-US')} daily reach`
         : '';
-      const prevImpr = previous.impressions;
-      const imprPct =
-        prevImpr > 0 ? (((current.impressions - prevImpr) / prevImpr) * 100).toFixed(1) : '0.0';
+      // Like for like (#146): a day is compared only when the same channel was measured on the
+      // matching day of both periods, so a partly imported previous period cannot inflate growth.
+      const comparison = comparePeriodsLikeForLike(current, previous, rangeDays);
+      const periodText = hasCustomRange ? `${dateFrom} to ${dateTo}` : `last ${days} days`;
+      let comparisonText: string;
+      if (comparison.basis === 'unavailable') {
+        // No previous measurement at all reads as before; a previous period that exists but shares
+        // no measured day (or sums to zero) is said to be not comparable, never shown as a change.
+        comparisonText =
+          comparison.previousOnlyChannelDays + comparison.comparedChannelDays > 0
+            ? `Recorded over ${periodText} · no like-for-like comparison with the previous ${rangeDays} days (no shared measured days, or a zero baseline)`
+            : `Recorded over ${periodText}`;
+      } else {
+        const pct = comparison.changePct!.toFixed(1);
+        const signed = `${Number(pct) >= 0 ? '+' : ''}${pct}%`;
+        if (comparison.basis === 'full') {
+          comparisonText = `${signed} vs previous ${rangeDays} days`;
+        } else {
+          const unit = comparison.channels > 1 ? 'channel-days' : 'days';
+          const [done, all] =
+            comparison.channels > 1
+              ? [comparison.comparedChannelDays, comparison.observedChannelDays]
+              : [comparison.comparedDays, comparison.periodDays];
+          comparisonText = `${signed} vs previous ${rangeDays} days, like for like on the ${done} of ${all} ${unit} measured in both periods (${comparison.currentValue.toLocaleString('en-US')} vs ${comparison.previousValue.toLocaleString('en-US')}); the rest is not comparable`;
+        }
+      }
       const engagementKpi = buildEngagementKpi(current.engagement, 'brand');
 
       return {
@@ -1793,11 +1817,7 @@ export function registerProductionCoreRoutes(
               id: 'impressions',
               label: 'Total Impressions',
               value: current.impressions,
-              deltaText: `${
-                prevImpr > 0
-                  ? `${Number(imprPct) >= 0 ? '+' : ''}${imprPct}% vs previous ${rangeDays} days`
-                  : `Recorded over ${hasCustomRange ? `${dateFrom} to ${dateTo}` : `last ${days} days`}`
-              }${current.paid ? ' · platform totals; ad networks excluded to avoid counting paid exposure twice' : ''}`
+              deltaText: `${comparisonText}${current.paid ? ' · platform totals; ad networks excluded to avoid counting paid exposure twice' : ''}`
             },
             {
               id: 'reach',
@@ -1833,6 +1853,7 @@ export function registerProductionCoreRoutes(
           series: presentDailySeries(current.series),
           dayCoverage: summarizeDayCoverage(current.series),
           interval: { dateFrom, dateTo, days: rangeDays },
+          comparison: { ...comparison, previousDateFrom: prevDateFrom, previousDateTo: prevDateTo },
           reachBasis: current.reachBasis,
           dayConvention: current.dayConvention,
           webCoverage: current.webCoverage,
