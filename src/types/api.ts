@@ -70,6 +70,12 @@ export interface DailyMetricPoint {
   followers: number;
   interactions: number;
   clicks: number;
+  /** False when no selected account has a known audience count as of this date. */
+  followersObserved?: boolean;
+  /** Oldest observation date behind the carried-forward audience stock; null = unknown. */
+  followersAsOf?: string | null;
+  /** Website visitors observed on this day (a daily count, not an audience stock). */
+  visitors?: number;
 }
 
 export interface EvolutionKpi {
@@ -167,7 +173,7 @@ export interface ReportArchiveItem {
   summaryMetrics: {
     impressions: number;
     reach: number;
-    followersDelta: number;
+    followersDelta: number | null;
     postsPublished: number;
   };
 }

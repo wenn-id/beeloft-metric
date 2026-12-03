@@ -138,6 +138,13 @@ export interface DailyMetricPoint {
    */
   followersObserved?: boolean;
   /**
+   * Report output only: the oldest observation date behind a carried-forward `followers` stock
+   * (null when no selected account has a known count as of this row's date).
+   */
+  followersAsOf?: string | null;
+  /** Report output only: website visitors observed on this day (a daily count, never a stock). */
+  visitors?: number;
+  /**
    * Provider account this row was measured for. Rows are keyed by brand, network, account and date.
    * Absent on rows written before attribution existed (see metricAccounts.ts) and on website rows.
    */
@@ -306,7 +313,8 @@ export interface ReportArchiveItem {
   summaryMetrics: {
     impressions: number;
     reach: number;
-    followersDelta: number;
+    /** null = no account had a known opening balance, so no net change can be stated. */
+    followersDelta: number | null;
     postsPublished: number;
   };
 }

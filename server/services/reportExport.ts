@@ -204,7 +204,9 @@ export function buildReportPdfBytes(params: {
     ['Total Reach', report.summaryMetrics.reach.toLocaleString('en-US')],
     [
       'Audience Net Change',
-      `${report.summaryMetrics.followersDelta >= 0 ? '+' : ''}${report.summaryMetrics.followersDelta.toLocaleString('en-US')}`
+      report.summaryMetrics.followersDelta === null
+        ? 'n/a (no opening balance)'
+        : `${report.summaryMetrics.followersDelta >= 0 ? '+' : ''}${report.summaryMetrics.followersDelta.toLocaleString('en-US')}`
     ],
     ['Published Posts', report.summaryMetrics.postsPublished.toLocaleString('en-US')]
   ];
@@ -247,7 +249,7 @@ export function buildReportPdfBytes(params: {
     for (const pt of series) {
       lines.push('0.094 0.086 0.082 rg');
       lines.push(
-        `BT /F1 9 Tf 48 ${y} Td ${encodeWinAnsiLiteral(sanitizeControlChars(pt.date))} Tj 120 0 Td ${encodeWinAnsiLiteral(String(pt.impressions))} Tj 110 0 Td ${encodeWinAnsiLiteral(String(pt.reach))} Tj 100 0 Td ${encodeWinAnsiLiteral(String(pt.followers))} Tj 100 0 Td ${encodeWinAnsiLiteral(String(pt.clicks))} Tj ET`
+        `BT /F1 9 Tf 48 ${y} Td ${encodeWinAnsiLiteral(sanitizeControlChars(pt.date))} Tj 120 0 Td ${encodeWinAnsiLiteral(String(pt.impressions))} Tj 110 0 Td ${encodeWinAnsiLiteral(String(pt.reach))} Tj 100 0 Td ${encodeWinAnsiLiteral(pt.followersObserved === false ? 'n/a' : String(pt.followers))} Tj 100 0 Td ${encodeWinAnsiLiteral(String(pt.clicks))} Tj ET`
       );
       y -= 18;
     }
@@ -364,7 +366,7 @@ export function buildMetricsCsv(params: {
   accounts?: Array<{ accountId: string; handle: string | null; ambiguous: boolean; series: DailyMetricPoint[] }>;
 }): string {
   const rows = [
-    ['date', 'brand', 'channel', 'impressions', 'reach', 'followers', 'interactions', 'clicks', 'account'].join(',')
+    ['date', 'brand', 'channel', 'impressions', 'reach', 'followers', 'interactions', 'clicks', 'account', 'followers_as_of', 'web_visitors'].join(',')
   ];
   const blocks: Array<{ account: string; series: DailyMetricPoint[] }> = params.accounts
     ? params.accounts.map((a) => ({
@@ -385,10 +387,13 @@ export function buildMetricsCsv(params: {
         escapeCsvCell(params.network),
         pt.impressions,
         pt.reach,
-        pt.followers,
+        // An unknown audience is an empty cell, never a zero.
+        pt.followersObserved === false ? '' : pt.followers,
         pt.interactions,
         pt.clicks,
-        escapeCsvCell(account)
+        escapeCsvCell(account),
+        escapeCsvCell(pt.followersAsOf ?? ''),
+        typeof pt.visitors === 'number' ? pt.visitors : ''
       ].join(',')
     );
   }

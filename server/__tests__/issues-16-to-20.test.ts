@@ -563,8 +563,8 @@ describe('Issues #16-#20 Hardening & Analytics Accuracy', () => {
       // Expected canonical totals across Instagram + live Web + stored Facebook history:
       // impressions = 700 + 12 + 99999 = 100711
       // reach = 450 + 5 + 88888 = 89343
-      // latestFollowers = 920 + 2 = 922
-      // followersDelta = (920 - 1000) + (2 - 3) = -81
+      // latestFollowers = 920 (Instagram stock; website visitors are a daily count, audit #127)
+      // followersDelta = 920 - 1200 (opening balance observed on 2026-11-05, before the window) = -280
       // postsPublished = 2
       const summaryRes = await app.inject({
         method: 'GET',
@@ -578,8 +578,8 @@ describe('Issues #16-#20 Hardening & Analytics Accuracy', () => {
       );
       expect(kpiById.impressions.value).toBe(100711);
       expect(kpiById.reach.value).toBe(89343);
-      expect(kpiById.followers.value).toBe(922);
-      expect(kpiById.followers.deltaText).toContain('-81 net');
+      expect(kpiById.followers.value).toBe(920);
+      expect(kpiById.followers.deltaText).toContain('-280 net');
 
       // 2. CSV export matches canonical impressions and reach identically
       const csvRes = await app.inject({
@@ -613,7 +613,7 @@ describe('Issues #16-#20 Hardening & Analytics Accuracy', () => {
       expect(report.summaryMetrics).toEqual({
         impressions: 100711,
         reach: 89343,
-        followersDelta: -81,
+        followersDelta: -280,
         postsPublished: 2
       });
 
@@ -629,7 +629,7 @@ describe('Issues #16-#20 Hardening & Analytics Accuracy', () => {
       expect(pdfText.startsWith('%PDF-1.4')).toBe(true);
       expect(pdfText).toContain('(100,711)');
       expect(pdfText).toContain('(89,343)');
-      expect(pdfText).toContain('(-81)');
+      expect(pdfText).toContain('(-280)');
       expect(pdfText).toContain('(100404)'); // Day 1 combined impressions (400 + 5 + 99999)
       expect(pdfText).toContain('(307)'); // Day 2 combined impressions (300 + 7)
     } finally {

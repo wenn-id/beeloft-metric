@@ -1620,11 +1620,21 @@ export function registerProductionCoreRoutes(
             },
             {
               id: 'followers',
-              label: 'Audience / Visitors',
-              value: current.latestFollowers,
-              deltaText: current.followersDeltaAvailable
-                ? `${current.followersDelta >= 0 ? '+' : ''}${current.followersDelta} net in ${hasCustomRange ? 'window' : `last ${days} days`}`
-                : 'Net change unavailable until a second observation in this window'
+              label: 'Audience',
+              // A stock: every account's last known count as of the end of the window. Website
+              // visitors are a daily count and are reported on the Website channel, not here.
+              value: current.followersObserved ? current.latestFollowers : '—',
+              deltaText: !current.followersObserved
+                ? 'No connected channel has reported an audience count yet'
+                : `${
+                    current.followersDeltaAvailable
+                      ? `${current.followersDelta >= 0 ? '+' : ''}${current.followersDelta} net in ${hasCustomRange ? 'window' : `last ${days} days`}${
+                          current.followersDeltaAccounts < current.followersAccounts
+                            ? ` (${current.followersDeltaAccounts} of ${current.followersAccounts} accounts have a baseline)`
+                            : ''
+                        }`
+                      : 'Net change unavailable: no opening balance and no second observation in this window'
+                  } · as of ${current.followersAsOf}`
             },
             {
               id: 'engagement',
@@ -1735,15 +1745,27 @@ export function registerProductionCoreRoutes(
           },
           {
             id: 'followers',
-            label: network === 'web' ? 'Tracked Visitors' : 'Followers',
-            value: network !== 'web' && !current.followersObserved ? '—' : current.latestFollowers,
-            deltaText: notImported('followers')
-              ? notImportedText
-              : network !== 'web' && !current.followersObserved
-                ? 'Not returned by the provider yet'
-                : current.followersDeltaAvailable
-                  ? `${current.followersDelta >= 0 ? '+' : ''}${current.followersDelta} net · synced ${targetConn.lastSync?.slice(0, 10) ?? 'today'}`
-                  : `Net change unavailable until a second observation · synced ${targetConn.lastSync?.slice(0, 10) ?? 'today'}`
+            label: network === 'web' ? 'Visitors (latest day)' : 'Followers',
+            value:
+              network === 'web'
+                ? (current.webVisitorsLatestDay?.visitors ?? '—')
+                : !current.followersObserved
+                  ? '—'
+                  : current.latestFollowers,
+            deltaText:
+              network === 'web'
+                ? current.webVisitorsLatestDay
+                  ? `Visitors on ${current.webVisitorsLatestDay.date} · a daily count, not an audience`
+                  : 'No visitors recorded in this window'
+                : notImported('followers')
+                  ? notImportedText
+                  : !current.followersObserved
+                    ? 'Not returned by the provider yet'
+                    : `${
+                        current.followersDeltaAvailable
+                          ? `${current.followersDelta >= 0 ? '+' : ''}${current.followersDelta} net`
+                          : 'Net change unavailable: no opening balance and no second observation'
+                      } · as of ${current.followersAsOf} · synced ${targetConn.lastSync?.slice(0, 10) ?? 'never'}`
           },
           {
             id: 'engagement',
@@ -1922,7 +1944,7 @@ export function registerProductionCoreRoutes(
       summaryMetrics: {
         impressions: metrics.impressions,
         reach: metrics.reach,
-        followersDelta: metrics.followersDelta,
+        followersDelta: metrics.followersDeltaAvailable ? metrics.followersDelta : null,
         postsPublished: metrics.postsPublished
       }
     };

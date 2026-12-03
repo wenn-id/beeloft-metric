@@ -185,15 +185,29 @@ export interface CanonicalBrandMetrics {
   reach: number;
   interactions: number;
   clicks: number;
+  /**
+   * Audience stock at the end of the window: each account's last known count on or before `dateTo`
+   * (carried forward from before the window when nothing newer was observed). Website visitors are
+   * a daily count, not a stock, and are never part of it.
+   */
   latestFollowers: number;
+  /** Oldest observation date among the counts in `latestFollowers`; null when none is known. */
+  followersAsOf: string | null;
+  /** Sum of (last known count - opening balance) over accounts whose baseline is known. */
   followersDelta: number;
-  /** At least one selected channel has an observed audience count in the window. */
+  /** At least one selected account has a known audience count as of the end of the window. */
   followersObserved: boolean;
   /**
-   * At least one selected channel has two observed counts on different dates in the window.
-   * Without it `followersDelta` is 0 because no comparable baseline exists, not because nothing changed.
+   * At least one selected account has a baseline (its last count before the window, or its first
+   * count inside it) and a later count inside the window. Without it `followersDelta` is 0 because
+   * no comparable baseline exists, not because nothing changed.
    */
   followersDeltaAvailable: boolean;
+  /** Accounts contributing to `latestFollowers`, and how many of them have a known baseline. */
+  followersAccounts: number;
+  followersDeltaAccounts: number;
+  /** Website visitors on the latest observed day of the window (daily count), when web is selected. */
+  webVisitorsLatestDay: { date: string; visitors: number } | null;
   hasSocialChannels: boolean;
   socialReach: number;
   socialInteractions: number;
@@ -292,9 +306,13 @@ export async function computeCanonicalBrandMetrics(params: {
         interactions: 0,
         clicks: 0,
         latestFollowers: 0,
+        followersAsOf: null,
         followersDelta: 0,
         followersObserved: false,
         followersDeltaAvailable: false,
+        followersAccounts: 0,
+        followersDeltaAccounts: 0,
+        webVisitorsLatestDay: null,
         hasSocialChannels: false,
         socialReach: 0,
         socialInteractions: 0,
@@ -326,9 +344,13 @@ export async function computeCanonicalBrandMetrics(params: {
         interactions: 0,
         clicks: 0,
         latestFollowers: 0,
+        followersAsOf: null,
         followersDelta: 0,
         followersObserved: false,
         followersDeltaAvailable: false,
+        followersAccounts: 0,
+        followersDeltaAccounts: 0,
+        webVisitorsLatestDay: null,
         hasSocialChannels: false,
         socialReach: 0,
         socialInteractions: 0,
@@ -364,6 +386,13 @@ export async function computeCanonicalBrandMetrics(params: {
   }
 
   let latestFollowers = 0;
+  let followersAsOf: string | null = null;
+  let followersAccounts = 0;
+  let followersDeltaAccounts = 0;
+  let webVisitorsLatestDay: { date: string; visitors: number } | null = null;
+  // Carried-forward audience stock per account: observations (date ascending) and the last day the
+  // account still had an audience for this brand.
+  const stocks: Array<{ obs: Array<{ date: string; value: number }>; endedDate: string | null }> = [];
   let followersDelta = 0;
   let followersObserved = false;
   let followersDeltaAvailable = false;
@@ -383,10 +412,21 @@ export async function computeCanonicalBrandMetrics(params: {
     const rawPts = net === 'web' ? liveWebSeries : (brandSeriesMap[net] ?? []);
     const currentKey = connectedAccountKey(brand, net);
     const accountRecords = listMetricAccounts(workspace, brand.blogId, net);
-    const inWindow = rawPts
-      .filter((pt) => pt.date >= dateFrom && pt.date <= dateTo)
+    const scopedPts = rawPts
+      .filter((pt) => pt.date <= dateTo)
       .filter((pt) => !accountFilter || net === 'web' || rowAccountKey(pt, currentKey, net) === accountFilter)
       .sort((a, b) => a.date.localeCompare(b.date));
+    const inWindow = scopedPts.filter((pt) => pt.date >= dateFrom);
+    // Observations before the window are only read for the opening audience balance of each account.
+    const openingByAccount = new Map<string, { date: string; value: number }>();
+    if (net !== 'web' && !missing.includes('followers')) {
+      for (const pt of scopedPts) {
+        if (pt.date >= dateFrom) break;
+        if (hasObservedFollowers(pt)) {
+          openingByAccount.set(rowAccountKey(pt, currentKey, net), { date: pt.date, value: pt.followers });
+        }
+      }
+    }
 
     // One series per provider account. Within an account, same-date snapshots are deduplicated by
     // keeping the latest entry. Values flagged invalid (pre-audit lifetime/rolling/estimated totals
@@ -416,6 +456,10 @@ export async function computeCanonicalBrandMetrics(params: {
 
     const cleanChannelPts: DailyMetricPoint[] = [];
     let chanLatestFollowers = 0;
+    // An account with a known opening balance but no row inside the window still has an audience.
+    for (const accountKey of openingByAccount.keys()) {
+      if (!perAccount.has(accountKey)) perAccount.set(accountKey, new Map());
+    }
     for (const [accountKey, byAccountDate] of perAccount) {
       const accountPts = Array.from(byAccountDate.values()).sort((a, b) => a.date.localeCompare(b.date));
       cleanChannelPts.push(...accountPts);
@@ -424,7 +468,8 @@ export async function computeCanonicalBrandMetrics(params: {
       const isCurrent =
         net === 'web' ||
         (Boolean(brand.connections[net]?.connected) && accountKey === (currentKey ?? UNATTRIBUTED_ACCOUNT));
-      if (net !== 'web') {
+      const opening = openingByAccount.get(accountKey) ?? null;
+      if (net !== 'web' && accountPts.length > 0) {
         accounts.push({
           network: net,
           accountId: accountKey,
@@ -438,29 +483,44 @@ export async function computeCanonicalBrandMetrics(params: {
         });
       }
 
-      // Audience size and net change use only rows whose count was observed on that date. A row that
-      // merely carries other metrics (or an unknown count stored as 0) is neither the latest audience
-      // nor a growth baseline, so a failed or first-ever profile read cannot appear as a loss or gain.
-      // Web rows are first-party daily visitor counts and are always measurements of their day.
-      // An account that was disconnected or replaced inside the window no longer has an audience at
-      // the end of it: its count is not added to the account that took its place.
+      if (net === 'web') {
+        // Daily unique visitors are a count of one day. They are neither an audience stock nor
+        // something to subtract between days (10 visitors then 2 is not a loss of 8 followers).
+        const lastDay = accountPts[accountPts.length - 1];
+        if (lastDay) webVisitorsLatestDay = { date: lastDay.date, visitors: lastDay.followers };
+        continue;
+      }
+
+      // Audience is a stock. Each account is seeded from its last known count before the window and
+      // carried forward with its as-of date; only rows whose count was observed on their own date
+      // are observations (a row carrying other metrics, or an unknown stored as 0, is not).
+      // An account that was disconnected or replaced no longer has an audience after it ended: its
+      // count is not added to the account that took its place.
+      const inWindowObs = accountPts.filter(hasObservedFollowers).map((pt) => ({ date: pt.date, value: pt.followers }));
+      const obs = opening ? [opening, ...inWindowObs] : inWindowObs;
+      if (obs.length === 0) continue;
       const endedDate = isCurrent
         ? null
         : record?.endedAt
           ? record.endedAt.slice(0, 10)
-          : accountPts[accountPts.length - 1].date;
-      const liveAtWindowEnd = endedDate === null || endedDate > dateTo;
-      const followerPts = net === 'web' ? accountPts : accountPts.filter(hasObservedFollowers);
-      if (followerPts.length > 0 && liveAtWindowEnd) {
-        const firstPt = followerPts[0];
-        const lastPt = followerPts[followerPts.length - 1];
-        chanLatestFollowers += lastPt.followers;
-        latestFollowers += lastPt.followers;
-        followersObserved = true;
-        if (followerPts.length > 1) {
-          followersDelta += lastPt.followers - firstPt.followers;
-          followersDeltaAvailable = true;
-        }
+          : obs[obs.length - 1].date > (accountPts[accountPts.length - 1]?.date ?? '')
+            ? obs[obs.length - 1].date
+            : accountPts[accountPts.length - 1].date;
+      stocks.push({ obs, endedDate });
+      if (endedDate !== null && endedDate < dateTo) continue;
+      const last = obs[obs.length - 1];
+      chanLatestFollowers += last.value;
+      latestFollowers += last.value;
+      followersObserved = true;
+      followersAccounts += 1;
+      if (followersAsOf === null || last.date < followersAsOf) followersAsOf = last.date;
+      // Net change = last known count minus the opening balance. Without a count before the window
+      // the first count inside it is the baseline; with no baseline at all the change is unknown.
+      const baseline = opening ?? (inWindowObs.length > 1 ? inWindowObs[0] : null);
+      if (baseline && inWindowObs.length > 0) {
+        followersDelta += last.value - baseline.value;
+        followersDeltaAvailable = true;
+        followersDeltaAccounts += 1;
       }
     }
     cleanChannelPts.sort((a, b) => a.date.localeCompare(b.date));
@@ -474,12 +534,12 @@ export async function computeCanonicalBrandMetrics(params: {
       if (existing) {
         existing.impressions += pt.impressions;
         existing.reach += pt.reach;
-        existing.followers += pt.followers;
+        if (net === 'web') existing.visitors = (existing.visitors ?? 0) + pt.followers;
         existing.interactions += pt.interactions;
         existing.clicks += pt.clicks;
       } else {
-        const { accountId: _account, ...rest } = pt;
-        byDate.set(pt.date, { ...rest });
+        const { accountId: _account, followersObserved: _observed, ...rest } = pt;
+        byDate.set(pt.date, { ...rest, followers: 0, ...(net === 'web' ? { visitors: pt.followers } : {}) });
       }
     }
 
@@ -495,6 +555,27 @@ export async function computeCanonicalBrandMetrics(params: {
   }
 
   const series = Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
+  // The chart, the CSV and the PDF all receive this one stock series: for every reported date, the
+  // sum of each account's last known count as of that date. A date on which no account has a known
+  // count is unknown (followersObserved false, followersAsOf null), not an audience of zero.
+  for (const pt of series) {
+    let total = 0;
+    let asOf: string | null = null;
+    for (const stock of stocks) {
+      if (stock.endedDate !== null && pt.date > stock.endedDate) continue;
+      let known: { date: string; value: number } | null = null;
+      for (const o of stock.obs) {
+        if (o.date > pt.date) break;
+        known = o;
+      }
+      if (!known) continue;
+      total += known.value;
+      if (asOf === null || known.date < asOf) asOf = known.date;
+    }
+    pt.followers = total;
+    pt.followersObserved = asOf !== null;
+    pt.followersAsOf = asOf;
+  }
   const impressions = series.reduce((sum, pt) => sum + pt.impressions, 0);
   const reach = series.reduce((sum, pt) => sum + pt.reach, 0);
   const interactions = series.reduce((sum, pt) => sum + pt.interactions, 0);
@@ -512,9 +593,13 @@ export async function computeCanonicalBrandMetrics(params: {
     interactions,
     clicks,
     latestFollowers,
+    followersAsOf,
     followersDelta,
     followersObserved,
     followersDeltaAvailable,
+    followersAccounts,
+    followersDeltaAccounts,
+    webVisitorsLatestDay,
     hasSocialChannels,
     socialReach,
     socialInteractions,
