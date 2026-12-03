@@ -1,4 +1,10 @@
-import { recordPublishedDeliveries, selectPostsPublishedInWindow } from '../services/postInventory.js';
+import {
+  POST_INVENTORY_NETWORKS,
+  describePostInventoryCoverage,
+  postInventoryNotice,
+  recordPublishedDeliveries,
+  selectPostsPublishedInWindow
+} from '../services/postInventory.js';
 import { presentPostRows } from '../services/postMetrics.js';
 import {
   destroyUserSession,
@@ -1643,6 +1649,10 @@ export function registerProductionCoreRoutes(
       ? new Date(Date.parse(`${dateFrom}T00:00:00.000Z`) - rangeDays * 86400000).toISOString().slice(0, 10)
       : rolling.prevDateFrom;
 
+    // How far back each channel's post list has been read, against the start of this window.
+    const brandPostCoverage = describePostInventoryCoverage(workspace, brand, POST_INVENTORY_NETWORKS, dateFrom);
+    const channelPostCoverage = brandPostCoverage.filter((c) => c.network === network);
+
     const current = await computeCanonicalBrandMetrics({
       repo,
       workspace,
@@ -1811,6 +1821,8 @@ export function registerProductionCoreRoutes(
               .filter(Boolean)
               .join(' ') || null,
           topPostsBasis: 'published_in_window' as const,
+          topPostsCoverage: brandPostCoverage,
+          topPostsNotice: postInventoryNotice(brand, brandPostCoverage),
           topPosts: presentPostRows(
             selectPostsPublishedInWindow(workspace, brand, null, dateFrom, dateTo),
             brand.engagementRatioMode
@@ -1940,6 +1952,8 @@ export function registerProductionCoreRoutes(
         metricAvailability,
         analyticsNotice: [channelGap ? channelGap.reason : null, historyNotice, webHistoryNotice].filter(Boolean).join(' ') || null,
         topPostsBasis: 'published_in_window' as const,
+        topPostsCoverage: channelPostCoverage,
+        topPostsNotice: postInventoryNotice(brand, channelPostCoverage),
         topPosts: presentPostRows(
           selectPostsPublishedInWindow(workspace, brand, network as NetworkKey, dateFrom, dateTo),
           brand.engagementRatioMode

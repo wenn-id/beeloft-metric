@@ -621,6 +621,8 @@
                 </span>
               </div>
 
+              <p v-if="summary.topPostsNotice" class="bm-posts-notice" role="status">{{ summary.topPostsNotice }}</p>
+
               <BmStateView
                 v-if="summary.topPosts.length === 0"
                 kind="empty"
@@ -1479,6 +1481,12 @@ onUnmounted(() => {
 
 .bm-posts-table td:nth-child(3) {
   white-space: nowrap;
+}
+
+.bm-posts-notice {
+  margin: 0 0 12px;
+  color: var(--bm-text-muted);
+  font-size: 12px;
 }
 
 .bm-handle-sub,

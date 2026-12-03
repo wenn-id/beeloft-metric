@@ -129,6 +129,10 @@ export interface EvolutionSummaryResponse {
   topPosts: EvolutionPostRow[];
   /** What the post list contains: posts published inside the selected dates (brand timezone). */
   topPostsBasis?: 'published_in_window';
+  /** How far back each channel's post list was imported, against the start of the selected dates. */
+  topPostsCoverage?: Array<{ network: string; status: 'complete' | 'partial' | 'unknown'; coveredFrom: string | null }>;
+  /** Set while the ranking cannot cover the whole period yet. */
+  topPostsNotice?: string | null;
   /** Per-metric import status of the selected channel ('unavailable' = not imported, shown as a dash). */
   metricAvailability?: Record<'impressions' | 'reach' | 'interactions' | 'clicks' | 'followers', 'imported' | 'unavailable'>;
   /** Connected channels whose metrics are excluded from the brand totals. */

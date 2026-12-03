@@ -1,3 +1,4 @@
+import { applyStoredPostInsights, continuePostInventory, metaPagingCursor, storedPostsAwaitingInsights } from './postInventory.js';
 import { isBrandTrafficEvent } from './webEventProducers.js';
 import { META_REPORTING_TIME_ZONE, localDateOf, providerDayClosedBy } from './reportingDay.js';
 import { fetchWithTimeout, sanitizePublicHttpsUrl } from '../security/authGuard.js';
@@ -233,11 +234,21 @@ export async function syncSingleChannel(params: {
       const igDaily: { followers?: number; interactions?: number } = {};
       if (followers !== undefined) igDaily.followers = followers;
       let igInteractionNote = 'interactions unavailable';
-      const mediaRes = await fetchWithTimeout(
-        `${graphBase}/${targetNode}/media?fields=id,caption,media_type,timestamp,like_count,comments_count&limit=15&access_token=${encodeURIComponent(rawToken)}`
-      );
+      const igMediaUrl = `${graphBase}/${targetNode}/media?fields=id,caption,media_type,timestamp,like_count,comments_count&limit=15&access_token=${encodeURIComponent(rawToken)}`;
+      const mediaRes = await fetchWithTimeout(igMediaUrl);
       if (mediaRes.ok) {
-        const mj = (await mediaRes.json()) as {
+        type IgMediaPage = {
+          data?: Array<{
+            id: string;
+            caption?: string;
+            media_type?: string;
+            timestamp?: string;
+            like_count?: number;
+            comments_count?: number;
+          }>;
+          paging?: { next?: string; cursors?: { after?: string } };
+        };
+        const mj = (await mediaRes.json()) as IgMediaPage & {
           data?: Array<{
             id: string;
             caption?: string;
@@ -248,21 +259,51 @@ export async function syncSingleChannel(params: {
           }>;
         };
         const igReadings: Array<{ id: string; values: { interactions: number } }> = [];
-        const mediaItems = (mj.data ?? []).map((m) => ({ ...m, rowId: `ext-ig-${m.id}` }));
+        // The newest page feeds the counter readings below. Older pages are read in bounded steps
+        // across syncs (cursor + oldest-covered instant in the snapshot) so ranking is not limited
+        // to the 15 newest posts.
+        const igFirstPage = mj.data ?? [];
+        const igFirstPageIds = new Set(igFirstPage.map((m) => m.id));
+        const igOlder = await continuePostInventory({
+          workspace,
+          blogId: brand.blogId,
+          network: 'instagram',
+          nowIso,
+          firstPage: { items: igFirstPage, next: metaPagingCursor(mj.paging) },
+          fetchPage: async (cursor) => {
+            const res = await fetchWithTimeout(`${igMediaUrl}&${cursor}`);
+            if (!res.ok) return null;
+            const page = (await res.json()) as IgMediaPage;
+            return { items: page.data ?? [], next: metaPagingCursor(page.paging) };
+          },
+          timeOf: (m) => m.timestamp,
+          idOf: (m) => m.id
+        });
+        const mediaItems = [...igFirstPage, ...igOlder].map((m) => ({ ...m, rowId: `ext-ig-${m.id}` }));
         // Reach and views of a post only exist in GET /{media-id}/insights. A bounded number of posts
         // is measured per sync (never-measured first, then stalest); the others keep their last
         // measured insight values, or stay unavailable. Likes/comments are never used as reach.
         const IG_MEDIA_INSIGHT_SOURCE = 'instagram:/{media-id}/insights';
         const IG_MEDIA_INSIGHT_BUDGET = 8;
+        // Stored posts this sync did not list again still compete for the insights budget.
+        const igStoredOnly = storedPostsAwaitingInsights(
+          workspace,
+          brand.blogId,
+          'instagram',
+          new Set(mediaItems.map((m) => m.id)),
+          IG_MEDIA_INSIGHT_SOURCE,
+          nowIso,
+          'ext-ig-'
+        );
         const insightTargets = pickInsightTargets(
-          mediaItems,
+          [...mediaItems, ...igStoredOnly],
           (rowId) => findStoredPost(workspace, brand.blogId, 'instagram', rowId),
           IG_MEDIA_INSIGHT_SOURCE,
           IG_MEDIA_INSIGHT_BUDGET
         );
         const mediaInsights = new Map<string, { reach: number | null; views: number | null }>();
         await Promise.all(
-          mediaItems
+          [...mediaItems, ...igStoredOnly]
             .filter((m) => insightTargets.has(m.rowId))
             .map(async (m) => {
               const call = (metrics: string) =>
@@ -287,7 +328,7 @@ export async function syncSingleChannel(params: {
           const likes = Number(m.like_count || 0);
           const comments = Number(m.comments_count || 0);
           const inter = likes + comments;
-          igReadings.push({ id: `media:${m.id}`, values: { interactions: inter } });
+          if (igFirstPageIds.has(m.id)) igReadings.push({ id: `media:${m.id}`, values: { interactions: inter } });
           const fresh = mediaInsights.get(m.rowId);
           const prev = findStoredPost(workspace, brand.blogId, 'instagram', m.rowId);
           const carried = !fresh && prev?.metricsSource === IG_MEDIA_INSIGHT_SOURCE ? prev : null;
@@ -314,8 +355,21 @@ export async function syncSingleChannel(params: {
             }
           );
         });
-        postCount = posts.length;
+        postCount = igFirstPage.length;
         upsertTopPosts(workspace, posts);
+        for (const stored of igStoredOnly) {
+          const fresh = mediaInsights.get(stored.rowId);
+          if (!fresh) continue;
+          applyStoredPostInsights(
+            workspace,
+            brand.blogId,
+            'instagram',
+            stored.id,
+            { reach: fresh.reach, impressions: fresh.views, impressionsUnit: fresh.views === null ? null : 'views' },
+            IG_MEDIA_INSIGHT_SOURCE,
+            nowIso
+          );
+        }
         // like/comment counts are lifetime totals of each post: they are kept as per-post snapshots and
         // never stamped on the sync date. Dated account insights (total_interactions per provider day,
         // written above) are the daily source; only when the account does not return them is the
@@ -470,20 +524,37 @@ export async function syncSingleChannel(params: {
         `${engagementMetric ? engagementMetric.values.size : 'no'} days of post engagements`;
       const fbInsightsDenied = !viewsMetric && !uniqueMetric && !engagementMetric;
 
-      const postsRes = await fetchWithTimeout(
-        metaGraphUrl(
-          `${encodeURIComponent(cred.accountId)}/posts?fields=id,message,created_time,shares&limit=10&access_token=${encodeURIComponent(cred.accessToken)}`,
-          params.env
-        )
+      const fbPostsUrl = metaGraphUrl(
+        `${encodeURIComponent(cred.accountId)}/posts?fields=id,message,created_time,shares&limit=10&access_token=${encodeURIComponent(cred.accessToken)}`,
+        params.env
       );
+      const postsRes = await fetchWithTimeout(fbPostsUrl);
       if (postsRes.ok) {
-        const poJson = (await postsRes.json()) as {
+        type FbPostsPage = {
           data?: Array<{ id: string; message?: string; created_time?: string; shares?: { count?: number } }>;
+          paging?: { next?: string; cursors?: { after?: string } };
         };
+        const poJson = (await postsRes.json()) as FbPostsPage;
+        const fbFirstPage = poJson.data ?? [];
+        const fbOlder = await continuePostInventory({
+          workspace,
+          blogId: brand.blogId,
+          network: 'facebook',
+          nowIso,
+          firstPage: { items: fbFirstPage, next: metaPagingCursor(poJson.paging) },
+          fetchPage: async (cursor) => {
+            const res = await fetchWithTimeout(`${fbPostsUrl}&${cursor}`);
+            if (!res.ok) return null;
+            const page = (await res.json()) as FbPostsPage;
+            return { items: page.data ?? [], next: metaPagingCursor(page.paging) };
+          },
+          timeOf: (p) => p.created_time,
+          idOf: (p) => p.id
+        });
         // The posts edge only returns a share count. Shares are neither reach nor impressions, and a
         // share count alone is not the post's total interactions, so every metric stays unavailable
         // until post insights are imported.
-        const rows: EvolutionPostRow[] = (poJson.data ?? []).map((p) =>
+        const rows: EvolutionPostRow[] = [...fbFirstPage, ...fbOlder].map((p) =>
           buildPostRow(
             {
               id: `ext-fb-${p.id}`,
@@ -902,10 +973,29 @@ export async function syncSingleChannel(params: {
           : `https://www.googleapis.com/youtube/v3/playlistItems?part=contentDetails&playlistId=${encodeURIComponent(uploadsPlaylistId)}&maxResults=12`;
         const plRes = await fetchWithTimeout(plUrl, { headers: chHeaders });
         if (plRes.ok) {
-          const plj = (await plRes.json()) as {
-            items?: Array<{ contentDetails?: { videoId?: string } }>;
+          type YtPlaylistPage = {
+            items?: Array<{ contentDetails?: { videoId?: string; videoPublishedAt?: string } }>;
+            nextPageToken?: string;
           };
-          const ids = (plj.items ?? [])
+          const plj = (await plRes.json()) as YtPlaylistPage;
+          const ytFirstPage = plj.items ?? [];
+          const ytFirstPageIds = new Set(ytFirstPage.map((i) => i.contentDetails?.videoId));
+          const ytOlder = await continuePostInventory({
+            workspace,
+            blogId: brand.blogId,
+            network: 'youtube',
+            nowIso,
+            firstPage: { items: ytFirstPage, next: plj.nextPageToken || null },
+            fetchPage: async (cursor) => {
+              const res = await fetchWithTimeout(`${plUrl}&pageToken=${encodeURIComponent(cursor)}`, { headers: chHeaders });
+              if (!res.ok) return null;
+              const page = (await res.json()) as YtPlaylistPage;
+              return { items: page.items ?? [], next: page.nextPageToken || null };
+            },
+            timeOf: (i) => i.contentDetails?.videoPublishedAt,
+            idOf: (i) => i.contentDetails?.videoId
+          });
+          const ids = [...ytFirstPage, ...ytOlder]
             .map((i) => i.contentDetails?.videoId)
             .filter((v): v is string => Boolean(v));
           if (ids.length > 0) {
@@ -926,7 +1016,7 @@ export async function syncSingleChannel(params: {
                 const likes = Number(v.statistics?.likeCount || 0);
                 const comments = Number(v.statistics?.commentCount || 0);
                 const inter = likes + comments;
-                videoReadings.push({ id: `video:${v.id}`, values: { interactions: inter } });
+                if (ytFirstPageIds.has(v.id)) videoReadings.push({ id: `video:${v.id}`, values: { interactions: inter } });
                 const pubDate = (v.snippet?.publishedAt || nowIso).slice(0, 10);
                 return buildPostRow({
                   id: `ext-yt-${v.id}`,
@@ -1012,12 +1102,12 @@ export async function syncSingleChannel(params: {
       if (followers !== undefined) bskyDaily.followers = followers;
       let bskyCoverageNote = '';
 
-      const feedRes = await fetchWithTimeout(
-        `https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=${encodeURIComponent(actor)}&limit=15`
-      );
+      const bskyFeedUrl = `https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=${encodeURIComponent(actor)}&limit=15`;
+      const feedRes = await fetchWithTimeout(bskyFeedUrl);
       let postCount = 0;
       if (feedRes.ok) {
         const fj = (await feedRes.json()) as {
+          cursor?: string;
           feed?: Array<{
             reason?: { $type?: string };
             post: {
@@ -1034,7 +1124,24 @@ export async function syncSingleChannel(params: {
         // their engagement belongs to the original author. Only posts authored by the connected
         // account count, identified by their full canonical at:// URI (an rkey alone is not unique).
         const actorHandle = (pj.handle || '').toLowerCase();
-        const ownItems = (fj.feed ?? []).filter((item) => {
+        const bskyFirstPage = fj.feed ?? [];
+        const bskyFirstPageUris = new Set(bskyFirstPage.map((item) => item.post?.uri));
+        const bskyOlder = await continuePostInventory({
+          workspace,
+          blogId: brand.blogId,
+          network: 'bluesky',
+          nowIso,
+          firstPage: { items: bskyFirstPage, next: fj.cursor || null },
+          fetchPage: async (cursor) => {
+            const res = await fetchWithTimeout(`${bskyFeedUrl}&cursor=${encodeURIComponent(cursor)}`);
+            if (!res.ok) return null;
+            const page = (await res.json()) as typeof fj;
+            return { items: page.feed ?? [], next: page.cursor || null };
+          },
+          timeOf: (item) => item.post?.record?.createdAt,
+          idOf: (item) => item.post?.uri
+        });
+        const ownItems = [...bskyFirstPage, ...bskyOlder].filter((item) => {
           if (item.reason) return false;
           if (!item.post?.uri?.startsWith('at://')) return false;
           const author = item.post.author;
@@ -1114,12 +1221,12 @@ export async function syncSingleChannel(params: {
       if (followers !== undefined) xDaily.followers = followers;
       let xCoverageNote = '';
       if (uid) {
-        const tRes = await fetchWithTimeout(
-          `https://api.twitter.com/2/users/${encodeURIComponent(uid)}/tweets?tweet.fields=public_metrics,created_at&max_results=15`,
-          { headers: { Authorization: `Bearer ${cred.accessToken}` } }
-        );
+        const xTweetsUrl = `https://api.twitter.com/2/users/${encodeURIComponent(uid)}/tweets?tweet.fields=public_metrics,created_at&max_results=15`;
+        const xHeaders = { headers: { Authorization: `Bearer ${cred.accessToken}` } };
+        const tRes = await fetchWithTimeout(xTweetsUrl, xHeaders);
         if (tRes.ok) {
           const tj = (await tRes.json()) as {
+            meta?: { next_token?: string };
             data?: Array<{
               id: string;
               text: string;
@@ -1133,14 +1240,31 @@ export async function syncSingleChannel(params: {
             }>;
           };
           const xReadings: Array<{ id: string; values: { impressions?: number; interactions: number } }> = [];
-          const posts: EvolutionPostRow[] = (tj.data ?? []).map((tw) => {
+          const xFirstPage = tj.data ?? [];
+          const xFirstPageIds = new Set(xFirstPage.map((tw) => tw.id));
+          const xOlder = await continuePostInventory({
+            workspace,
+            blogId: brand.blogId,
+            network: 'twitter',
+            nowIso,
+            firstPage: { items: xFirstPage, next: tj.meta?.next_token || null },
+            fetchPage: async (cursor) => {
+              const res = await fetchWithTimeout(`${xTweetsUrl}&pagination_token=${encodeURIComponent(cursor)}`, xHeaders);
+              if (!res.ok) return null;
+              const page = (await res.json()) as typeof tj;
+              return { items: page.data ?? [], next: page.meta?.next_token || null };
+            },
+            timeOf: (tw) => tw.created_at,
+            idOf: (tw) => tw.id
+          });
+          const posts: EvolutionPostRow[] = [...xFirstPage, ...xOlder].map((tw) => {
             const impr = Number(tw.public_metrics?.impression_count || 0);
             const inter =
               Number(tw.public_metrics?.like_count || 0) +
               Number(tw.public_metrics?.retweet_count || 0) +
               Number(tw.public_metrics?.reply_count || 0);
             const d = (tw.created_at || nowIso).slice(0, 10);
-            xReadings.push({
+            if (xFirstPageIds.has(tw.id)) xReadings.push({
               id: `post:${tw.id}`,
               values: {
                 interactions: inter,
@@ -1168,7 +1292,7 @@ export async function syncSingleChannel(params: {
               observedAt: nowIso
             });
           });
-          postCount = posts.length;
+          postCount = xFirstPage.length;
           upsertTopPosts(workspace, posts);
           // public_metrics are cumulative per post: the creation date never receives later activity.
           // The observation day gets one aggregated upsert with the change since yesterday's sync.
@@ -1206,20 +1330,25 @@ export async function syncSingleChannel(params: {
       if (followers !== undefined) ttDaily.followers = followers;
       let ttCoverageNote = '';
 
-      const vRes = await fetchWithTimeout(
-        'https://open.tiktokapis.com/v2/video/list/?fields=id,title,create_time,view_count,like_count,comment_count,share_count',
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${cred.accessToken}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({ max_count: 15 }) // TIKTOK_RECENT_VIDEO_LIMIT
-        }
-      );
+      const ttListVideos = (cursor?: string) =>
+        fetchWithTimeout(
+          'https://open.tiktokapis.com/v2/video/list/?fields=id,title,create_time,view_count,like_count,comment_count,share_count',
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${cred.accessToken}`,
+              'Content-Type': 'application/json'
+            },
+            // TIKTOK_RECENT_VIDEO_LIMIT per page; `cursor` continues an earlier page
+            body: JSON.stringify(cursor ? { max_count: 15, cursor: Number(cursor) } : { max_count: 15 })
+          }
+        );
+      const vRes = await ttListVideos();
       if (vRes.ok) {
         const vj = (await vRes.json()) as {
           data?: {
+            cursor?: number;
+            has_more?: boolean;
             videos?: Array<{
               id: string;
               title?: string;
@@ -1232,10 +1361,29 @@ export async function syncSingleChannel(params: {
           };
         };
         const ttReadings: Array<{ id: string; values: { views: number; interactions: number } }> = [];
-        const posts: EvolutionPostRow[] = (vj.data?.videos ?? []).map((v) => {
+        const ttNext = (page: typeof vj) =>
+          page.data?.has_more && typeof page.data.cursor === 'number' ? String(page.data.cursor) : null;
+        const ttFirstPage = vj.data?.videos ?? [];
+        const ttFirstPageIds = new Set(ttFirstPage.map((v) => v.id));
+        const ttOlder = await continuePostInventory({
+          workspace,
+          blogId: brand.blogId,
+          network: 'tiktok',
+          nowIso,
+          firstPage: { items: ttFirstPage, next: ttNext(vj) },
+          fetchPage: async (cursor) => {
+            const res = await ttListVideos(cursor);
+            if (!res.ok) return null;
+            const page = (await res.json()) as typeof vj;
+            return { items: page.data?.videos ?? [], next: ttNext(page) };
+          },
+          timeOf: (v) => (v.create_time ? new Date(v.create_time * 1000).toISOString() : undefined),
+          idOf: (v) => v.id
+        });
+        const posts: EvolutionPostRow[] = [...ttFirstPage, ...ttOlder].map((v) => {
           const views = Number(v.view_count || 0);
           const inter = Number(v.like_count || 0) + Number(v.comment_count || 0) + Number(v.share_count || 0);
-          ttReadings.push({ id: `video:${v.id}`, values: { views, interactions: inter } });
+          if (ttFirstPageIds.has(v.id)) ttReadings.push({ id: `video:${v.id}`, values: { views, interactions: inter } });
           const pubDate = v.create_time ? new Date(v.create_time * 1000).toISOString().slice(0, 10) : today;
           return buildPostRow({
             id: `ext-tt-${v.id}`,
@@ -1258,7 +1406,7 @@ export async function syncSingleChannel(params: {
             observedAt: nowIso
           });
         });
-        postCount = posts.length;
+        postCount = ttFirstPage.length;
         upsertTopPosts(workspace, posts);
         const ttDelta = observeCounters(ttSnap, today, nowIso, ttReadings);
         recordCoverage(ttSnap, 'recent_objects', TIKTOK_RECENT_VIDEO_LIMIT, ttDelta, nowIso);
@@ -1275,11 +1423,11 @@ export async function syncSingleChannel(params: {
     }
 
     if (network === 'threads') {
-      const r = await fetchWithTimeout(
-        `https://graph.threads.net/v1.0/me/threads?fields=id,text,media_type,timestamp&limit=12&access_token=${encodeURIComponent(cred.accessToken)}`
-      );
+      const thListUrl = `https://graph.threads.net/v1.0/me/threads?fields=id,text,media_type,timestamp&limit=12&access_token=${encodeURIComponent(cred.accessToken)}`;
+      const r = await fetchWithTimeout(thListUrl);
       if (!r.ok) return null;
       const tj = (await r.json()) as {
+        paging?: { next?: string; cursors?: { after?: string } };
         data?: Array<{ id: string; text?: string; media_type?: string; timestamp?: string }>;
       };
       // Post metrics only exist in GET /{threads-media-id}/insights (threads_manage_insights, already
@@ -1287,16 +1435,41 @@ export async function syncSingleChannel(params: {
       // measured values or stay unavailable. Literal zeroes are never written for unmeasured posts.
       const TH_INSIGHT_SOURCE = 'threads:/{threads-media-id}/insights';
       const TH_INSIGHT_BUDGET = 8;
-      const thItems = (tj.data ?? []).map((p) => ({ ...p, rowId: `ext-th-${p.id}` }));
+      const thFirstPage = tj.data ?? [];
+      const thOlder = await continuePostInventory({
+        workspace,
+        blogId: brand.blogId,
+        network: 'threads',
+        nowIso,
+        firstPage: { items: thFirstPage, next: metaPagingCursor(tj.paging) },
+        fetchPage: async (cursor) => {
+          const res = await fetchWithTimeout(`${thListUrl}&${cursor}`);
+          if (!res.ok) return null;
+          const page = (await res.json()) as typeof tj;
+          return { items: page.data ?? [], next: metaPagingCursor(page.paging) };
+        },
+        timeOf: (p) => p.timestamp,
+        idOf: (p) => p.id
+      });
+      const thItems = [...thFirstPage, ...thOlder].map((p) => ({ ...p, rowId: `ext-th-${p.id}` }));
+      const thStoredOnly = storedPostsAwaitingInsights(
+        workspace,
+        brand.blogId,
+        'threads',
+        new Set(thItems.map((p) => p.id)),
+        TH_INSIGHT_SOURCE,
+        nowIso,
+        'ext-th-'
+      );
       const thTargets = pickInsightTargets(
-        thItems,
+        [...thItems, ...thStoredOnly],
         (rowId) => findStoredPost(workspace, brand.blogId, 'threads', rowId),
         TH_INSIGHT_SOURCE,
         TH_INSIGHT_BUDGET
       );
       const thInsights = new Map<string, { views: number | null; interactions: number | null }>();
       await Promise.all(
-        thItems
+        [...thItems, ...thStoredOnly]
           .filter((p) => thTargets.has(p.rowId))
           .map(async (p) => {
             const res = await fetchWithTimeout(
@@ -1345,6 +1518,19 @@ export async function syncSingleChannel(params: {
         );
       });
       upsertTopPosts(workspace, posts);
+      for (const stored of thStoredOnly) {
+        const fresh = thInsights.get(stored.rowId);
+        if (!fresh) continue;
+        applyStoredPostInsights(
+          workspace,
+          brand.blogId,
+          'threads',
+          stored.id,
+          { impressions: fresh.views, impressionsUnit: fresh.views === null ? null : 'views', interactions: fresh.interactions },
+          TH_INSIGHT_SOURCE,
+          nowIso
+        );
+      }
 
       // Account insights (threads_manage_insights): `views` is a dated daily series; follower_count
       // is a current total. Each is requested on its own. Reach, daily interactions and clicks are
@@ -1485,10 +1671,8 @@ export async function syncSingleChannel(params: {
         followers = returnedNumber(fj.total);
       }
       if (followers === undefined) unavailable.push('followers');
-      const vRes = await fetchWithTimeout(
-        `https://api.twitch.tv/helix/videos?user_id=${encodeURIComponent(cred.accountId)}&first=10`,
-        { headers }
-      );
+      const twVideosUrl = `https://api.twitch.tv/helix/videos?user_id=${encodeURIComponent(cred.accountId)}&first=10`;
+      const vRes = await fetchWithTimeout(twVideosUrl, { headers });
       let viewsSum = 0;
       const TWITCH_RECENT_VOD_LIMIT = 10;
       // VOD view_count is a lifetime counter per video: snapshot it and expose only observed changes.
@@ -1500,9 +1684,28 @@ export async function syncSingleChannel(params: {
       if (vRes.ok) {
         const vj = (await vRes.json()) as {
           data?: Array<{ id: string; title: string; created_at: string; view_count: number }>;
+          pagination?: { cursor?: string };
         };
-        const posts: EvolutionPostRow[] = (vj.data ?? []).map((v) => {
-          viewsSum += Number(v.view_count || 0);
+        const twFirstPage = vj.data ?? [];
+        const twFirstPageIds = new Set(twFirstPage.map((v) => v.id));
+        const twOlder = await continuePostInventory({
+          workspace,
+          blogId: brand.blogId,
+          network: 'twitch',
+          nowIso,
+          firstPage: { items: twFirstPage, next: vj.pagination?.cursor || null },
+          fetchPage: async (cursor) => {
+            const res = await fetchWithTimeout(`${twVideosUrl}&after=${encodeURIComponent(cursor)}`, { headers });
+            if (!res.ok) return null;
+            const page = (await res.json()) as typeof vj;
+            return { items: page.data ?? [], next: page.pagination?.cursor || null };
+          },
+          timeOf: (v) => v.created_at,
+          idOf: (v) => v.id
+        });
+        const posts: EvolutionPostRow[] = [...twFirstPage, ...twOlder].map((v) => {
+          // the lifetime-views total stays the sum of the newest page (recent VODs), as before
+          if (twFirstPageIds.has(v.id)) viewsSum += Number(v.view_count || 0);
           return buildPostRow(
             {
               id: `ext-tw-${v.id}`,

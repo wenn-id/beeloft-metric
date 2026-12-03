@@ -28,6 +28,10 @@ export const POST_INVENTORY_NETWORKS: NetworkKey[] = [
 
 /** Rows kept per brand and channel (newest first). */
 export const POST_ROWS_PER_CHANNEL = 60;
+/** How far back a connector pages the provider inventory. */
+export const POST_INVENTORY_LOOKBACK_DAYS = 90;
+/** Continuation pages requested per sync, after the newest page. */
+export const POST_INVENTORY_BACKFILL_PAGES = 2;
 /** Safety ceiling for one workspace document; trimming is spread fairly and never empties a channel. */
 export const POST_ROWS_WORKSPACE_CEILING = 360;
 export const POST_ROWS_CHANNEL_FLOOR = 15;
@@ -249,6 +253,258 @@ export function getPostInventoryState(
     snap.postInventory = { coveredFrom: null, newestSeen: null, cursor: null, complete: false, updatedAt: new Date().toISOString() };
   }
   return snap.postInventory;
+}
+
+export interface InventoryPage<T> {
+  items: T[];
+  /** Opaque continuation for the next (older) page; null when the provider has no further page. */
+  next: string | null;
+}
+
+function minIso(values: Array<string | undefined>): string | null {
+  let out: string | null = null;
+  for (const v of values) {
+    if (!v || !Number.isFinite(Date.parse(v))) continue;
+    const iso = new Date(v).toISOString();
+    if (out === null || iso < out) out = iso;
+  }
+  return out;
+}
+
+function maxIso(values: Array<string | undefined>): string | null {
+  let out: string | null = null;
+  for (const v of values) {
+    if (!v || !Number.isFinite(Date.parse(v))) continue;
+    const iso = new Date(v).toISOString();
+    if (out === null || iso > out) out = iso;
+  }
+  return out;
+}
+
+/**
+ * Continues a provider's post list beyond its newest page, in bounded steps across syncs.
+ *
+ * The state carries the continuation cursor and the oldest instant covered without a gap. Each sync
+ * reads the newest page (done by the caller), then at most POST_INVENTORY_BACKFILL_PAGES older
+ * pages, until the list is exhausted, the lookback boundary is reached or the channel's retention
+ * is full. If more than one page of new posts appeared since the previous sync the walk restarts
+ * from the newest page, so coverage never claims a range that has a hole in it.
+ */
+export async function continuePostInventory<T>(params: {
+  workspace: BeeloftDatabase;
+  blogId: number;
+  network: NetworkKey;
+  nowIso: string;
+  firstPage: InventoryPage<T>;
+  fetchPage: (cursor: string) => Promise<InventoryPage<T> | null>;
+  timeOf: (item: T) => string | undefined;
+  idOf: (item: T) => string | undefined;
+}): Promise<T[]> {
+  const { workspace, blogId, network, nowIso, firstPage } = params;
+  const state = getPostInventoryState(workspace, blogId, network, true)!;
+  const firstTimes = firstPage.items.map(params.timeOf);
+  const oldestFirst = minIso(firstTimes);
+  const newestFirst = maxIso(firstTimes);
+
+  const hadCoverage = state.complete || state.coveredFrom !== null;
+  const contiguous =
+    hadCoverage &&
+    (firstPage.next === null ||
+      oldestFirst === null ||
+      (state.newestSeen !== null && oldestFirst <= state.newestSeen));
+
+  const restartFromFirstPage = () => {
+    state.coveredFrom = oldestFirst;
+    state.cursor = firstPage.next;
+    state.complete = firstPage.next === null;
+  };
+
+  if (firstPage.next === null) {
+    // The newest page is the whole list.
+    state.coveredFrom = oldestFirst;
+    state.cursor = null;
+    state.complete = true;
+  } else if (!contiguous) {
+    restartFromFirstPage();
+  } else if (!state.complete && !state.cursor) {
+    // Coverage is known but its continuation was lost: resume from the newest page.
+    restartFromFirstPage();
+  }
+  if (newestFirst && (!state.newestSeen || newestFirst > state.newestSeen)) state.newestSeen = newestFirst;
+
+  const boundary = new Date(Date.parse(nowIso) - POST_INVENTORY_LOOKBACK_DAYS * 86400000).toISOString();
+  // Distinct posts already known for this channel (stored rows plus the newest page just read).
+  const known = new Set<string>();
+  for (const row of workspace.topPosts) {
+    if (row.blogId === blogId && row.network === network) known.add(providerPostIdOf(row) ?? row.id);
+  }
+  for (const item of firstPage.items) {
+    const id = params.idOf(item);
+    if (id) known.add(id);
+  }
+  const older: T[] = [];
+  let pages = 0;
+  while (
+    pages < POST_INVENTORY_BACKFILL_PAGES &&
+    !state.complete &&
+    state.cursor &&
+    (state.coveredFrom === null || state.coveredFrom > boundary) &&
+    known.size + older.length < POST_ROWS_PER_CHANNEL
+  ) {
+    pages += 1;
+    const cursorUsed = state.cursor;
+    const page = await params.fetchPage(cursorUsed).catch(() => null);
+    if (!page) {
+      // A stored continuation can expire. Fall back to the newest page's continuation; coverage is
+      // reduced to what that page proves and the walk resumes on the next sync.
+      if (cursorUsed !== firstPage.next) restartFromFirstPage();
+      break;
+    }
+    older.push(...page.items);
+    const oldest = minIso(page.items.map(params.timeOf));
+    if (oldest && (state.coveredFrom === null || oldest < state.coveredFrom)) state.coveredFrom = oldest;
+    state.cursor = page.next;
+    if (page.next === null) state.complete = true;
+  }
+  state.updatedAt = nowIso;
+  // Stable IDs: an item is returned once, and never when the newest page already carries it.
+  const seen = new Set(firstPage.items.map(params.idOf).filter((id): id is string => Boolean(id)));
+  return older.filter((item) => {
+    const id = params.idOf(item);
+    if (!id || seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
+}
+
+/**
+ * Stored posts of a channel inside the lookback that the current sync did not fetch and whose
+ * per-post insights were never read. They compete for the same bounded insights budget, so a post
+ * found on a continuation page is still measured on a later sync.
+ */
+export function storedPostsAwaitingInsights(
+  workspace: BeeloftDatabase,
+  blogId: number,
+  network: NetworkKey,
+  fetchedProviderIds: Set<string>,
+  insightSource: string,
+  nowIso: string,
+  rowIdPrefix: string
+): Array<{ id: string; rowId: string }> {
+  const boundary = new Date(Date.parse(nowIso) - POST_INVENTORY_LOOKBACK_DAYS * 86400000).toISOString();
+  const out: Array<{ id: string; rowId: string }> = [];
+  for (const row of workspace.topPosts) {
+    if (row.blogId !== blogId || row.network !== network) continue;
+    if (row.metricsSource === insightSource) continue;
+    const pid = providerPostIdOf(row);
+    if (!pid || fetchedProviderIds.has(pid)) continue;
+    if (postInstant(row) < boundary) continue;
+    out.push({ id: pid, rowId: `${rowIdPrefix}${pid}` });
+  }
+  return out;
+}
+
+/** Writes freshly read per-post insights onto a stored row that this sync did not re-list. */
+export function applyStoredPostInsights(
+  workspace: BeeloftDatabase,
+  blogId: number,
+  network: NetworkKey,
+  providerPostId: string,
+  patch: Partial<Pick<EvolutionPostRow, 'reach' | 'impressions' | 'impressionsUnit' | 'interactions'>>,
+  insightSource: string,
+  nowIso: string
+): void {
+  const row = workspace.topPosts.find(
+    (r) => r.blogId === blogId && r.network === network && providerPostIdOf(r) === providerPostId
+  );
+  if (!row) return;
+  Object.assign(row, patch, { metricsSource: insightSource, observedAt: nowIso });
+}
+
+/** Continuation of a Meta-style `paging` object, reduced to its pagination parameters (no token). */
+export function metaPagingCursor(paging: { next?: string; cursors?: { after?: string } } | undefined): string | null {
+  const next = paging?.next?.trim();
+  if (!next) return null;
+  const out = new URLSearchParams();
+  try {
+    const url = new URL(next);
+    for (const key of ['after', 'until', '__paging_token']) {
+      const value = url.searchParams.get(key);
+      if (value) out.set(key, value);
+    }
+  } catch {
+    // fall through to the cursor object
+  }
+  if (!out.has('after') && !out.has('until') && paging?.cursors?.after) out.set('after', paging.cursors.after);
+  const serialized = out.toString();
+  return serialized || null;
+}
+
+export interface PostInventoryCoverage {
+  network: NetworkKey;
+  /**
+   * complete = the provider's list was read back to (before) the window start;
+   * partial = it was read only back to `coveredFrom`; unknown = not read with depth tracking yet.
+   */
+  status: 'complete' | 'partial' | 'unknown';
+  /** First brand-local day whose posts are all in the inventory (null when unknown or exhaustive). */
+  coveredFrom: string | null;
+}
+
+export function describePostInventoryCoverage(
+  workspace: BeeloftDatabase,
+  brand: Brand,
+  networks: NetworkKey[],
+  dateFrom: string
+): PostInventoryCoverage[] {
+  const out: PostInventoryCoverage[] = [];
+  for (const network of networks) {
+    if (!POST_INVENTORY_NETWORKS.includes(network)) continue;
+    if (!brand.connections[network]?.connected) continue;
+    const state = getPostInventoryState(workspace, brand.blogId, network);
+    if (!state || (!state.complete && state.coveredFrom === null)) {
+      out.push({ network, status: 'unknown', coveredFrom: null });
+      continue;
+    }
+    // A day counts as covered only when the list was read back to before that day began.
+    const bounds: string[] = [];
+    if (!state.complete && state.coveredFrom) bounds.push(state.coveredFrom);
+    if (state.retainedFrom) bounds.push(state.retainedFrom);
+    if (bounds.length === 0) {
+      out.push({ network, status: 'complete', coveredFrom: null });
+      continue;
+    }
+    const oldestCovered = bounds.sort().at(-1)!;
+    const partialDay = localDateOf(Date.parse(oldestCovered), brand.timezone);
+    const firstFullDay = new Date(Date.parse(`${partialDay}T00:00:00.000Z`) + 86400000).toISOString().slice(0, 10);
+    out.push({
+      network,
+      status: firstFullDay <= dateFrom ? 'complete' : 'partial',
+      coveredFrom: firstFullDay
+    });
+  }
+  return out;
+}
+
+/** One sentence for the report when the ranking cannot yet cover the whole window; null otherwise. */
+export function postInventoryNotice(brand: Brand, coverage: PostInventoryCoverage[]): string | null {
+  const label = (network: NetworkKey) => brand.connections[network]?.label ?? network;
+  const partial = coverage.filter((c) => c.status === 'partial');
+  const unknown = coverage.filter((c) => c.status === 'unknown');
+  if (partial.length === 0 && unknown.length === 0) return null;
+  const parts: string[] = [];
+  if (partial.length > 0) {
+    parts.push(
+      `${partial.map((c) => `${label(c.network)} posts are imported from ${c.coveredFrom} onward`).join('; ')}; ` +
+        'earlier posts of this period are not ranked yet'
+    );
+  }
+  if (unknown.length > 0) {
+    parts.push(
+      `the post history depth of ${unknown.map((c) => label(c.network)).join(', ')} is not established yet (it is read on the next syncs)`
+    );
+  }
+  return `Post ranking is incomplete for this period: ${parts.join('; ')}.`;
 }
 
 /**
