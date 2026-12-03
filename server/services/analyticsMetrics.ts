@@ -5,6 +5,7 @@ import type {
   NetworkKey,
   PlatformRepository
 } from '../types.js';
+import { analyticsImportReason, importsMetric, unavailableFields, type CoverageField } from './metricCoverage.js';
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -198,6 +199,11 @@ export interface CanonicalBrandMetrics {
   socialMissingReachForInteractions: boolean;
   postsPublished: number;
   deliveriesPublished: number;
+  /**
+   * Selected channels whose connection imports no (or only part of a) daily analytics series.
+   * The listed metrics of those channels are excluded from every total above.
+   */
+  unavailable: Array<{ network: NetworkKey; metrics: CoverageField[]; reason: string }>;
 }
 
 export async function computeCanonicalBrandMetrics(params: {
@@ -251,7 +257,8 @@ export async function computeCanonicalBrandMetrics(params: {
         socialFollowers: 0,
         socialMissingReachForInteractions: false,
         postsPublished,
-        deliveriesPublished
+        deliveriesPublished,
+        unavailable: []
       };
     }
     selectedNetworks = connectedNetworks;
@@ -280,7 +287,8 @@ export async function computeCanonicalBrandMetrics(params: {
         socialFollowers: 0,
         socialMissingReachForInteractions: false,
         postsPublished,
-        deliveriesPublished
+        deliveriesPublished,
+        unavailable: []
       };
     }
     selectedNetworks = [network as NetworkKey];
@@ -314,8 +322,13 @@ export async function computeCanonicalBrandMetrics(params: {
   let socialInteractions = 0;
   let socialFollowers = 0;
   let socialMissingReachForInteractions = false;
+  const unavailable: CanonicalBrandMetrics['unavailable'] = [];
 
   for (const net of selectedNetworks) {
+    const missing = unavailableFields(net);
+    if (missing.length > 0) {
+      unavailable.push({ network: net, metrics: missing, reason: analyticsImportReason(net) ?? '' });
+    }
     const rawPts = net === 'web' ? liveWebSeries : (brandSeriesMap[net] ?? []);
     const inWindow = rawPts
       .filter((pt) => pt.date >= dateFrom && pt.date <= dateTo)
@@ -326,7 +339,23 @@ export async function computeCanonicalBrandMetrics(params: {
     // are not measurements of that day and never enter a sum.
     const perChannelByDate = new Map<string, DailyMetricPoint>();
     for (const pt of inWindow) {
-      perChannelByDate.set(pt.date, withoutInvalidFields(pt));
+      const clean = withoutInvalidFields(pt);
+      if (missing.length === 0) {
+        perChannelByDate.set(pt.date, clean);
+        continue;
+      }
+      // Metrics this connection does not import are not measurements, whatever a row may hold
+      // (zero-filled days, or an identity-time follower count seeded on an ad channel).
+      const masked: DailyMetricPoint = { ...clean };
+      for (const field of missing) {
+        if (field === 'followers') {
+          masked.followers = 0;
+          masked.followersObserved = false;
+        } else {
+          masked[field] = 0;
+        }
+      }
+      perChannelByDate.set(pt.date, masked);
     }
     const cleanChannelPts = Array.from(perChannelByDate.values()).sort((a, b) =>
       a.date.localeCompare(b.date)
@@ -367,7 +396,7 @@ export async function computeCanonicalBrandMetrics(params: {
       }
     }
 
-    if (net !== 'web') {
+    if (net !== 'web' && (importsMetric(net, 'interactions') || importsMetric(net, 'reach') || importsMetric(net, 'followers'))) {
       hasSocialChannels = true;
       socialReach += chanReach;
       socialInteractions += chanInteractions;
@@ -405,6 +434,7 @@ export async function computeCanonicalBrandMetrics(params: {
     socialFollowers,
     socialMissingReachForInteractions,
     postsPublished,
-    deliveriesPublished
+    deliveriesPublished,
+    unavailable
   };
 }

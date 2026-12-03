@@ -114,6 +114,12 @@ export interface EvolutionSummaryResponse {
   kpis: EvolutionKpi[];
   series: DailyMetricPoint[];
   topPosts: EvolutionPostRow[];
+  /** Per-metric import status of the selected channel ('unavailable' = not imported, shown as a dash). */
+  metricAvailability?: Record<'impressions' | 'reach' | 'interactions' | 'clicks' | 'followers', 'imported' | 'unavailable'>;
+  /** Connected channels whose metrics are excluded from the brand totals. */
+  unavailableChannels?: Array<{ network: string; label: string; metrics: string[]; reason: string }>;
+  /** Why some figures are unavailable; null when everything shown is imported. */
+  analyticsNotice?: string | null;
 }
 
 export interface HashtagTrack {

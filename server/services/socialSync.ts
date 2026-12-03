@@ -24,6 +24,7 @@ import {
   recordMetricTotal,
   recordSyncStatus
 } from './metricSnapshots.js';
+import { analyticsImportReason, hasNoAnalyticsImport } from './metricCoverage.js';
 import type {
   BeeloftDatabase,
   Brand,
@@ -1172,7 +1173,49 @@ export async function syncSingleChannel(params: {
         );
       });
       upsertTopPosts(workspace, posts);
-      return `${posts.length} Threads synced`;
+
+      // Account insights (threads_manage_insights): `views` is a dated daily series; follower_count
+      // is a current total. Each is requested on its own. Reach, daily interactions and clicks are
+      // not provided per day and stay unavailable (see metricCoverage).
+      const thSnap = getNetworkSnapshot(workspace, brand.blogId, 'threads');
+      const thUntilSec = Math.floor(Date.now() / 1000);
+      const thSinceSec = thUntilSec - 28 * 86400;
+      const [thViewsRes, thFollowersRes] = await Promise.all([
+        fetchWithTimeout(
+          `https://graph.threads.net/v1.0/me/threads_insights?metric=views&since=${thSinceSec}&until=${thUntilSec}&access_token=${encodeURIComponent(cred.accessToken)}`
+        ).catch(() => null),
+        fetchWithTimeout(
+          `https://graph.threads.net/v1.0/me/threads_insights?metric=followers_count&access_token=${encodeURIComponent(cred.accessToken)}`
+        ).catch(() => null)
+      ]);
+      let thViewDays = 0;
+      if (thViewsRes?.ok) {
+        const vj = (await thViewsRes.json().catch(() => ({}))) as {
+          data?: Array<{ name: string; values?: Array<{ value?: unknown; end_time?: string }> }>;
+        };
+        const viewSeries = (vj.data ?? []).find((m) => m.name === 'views');
+        if (!viewSeries) unavailable.push('daily views');
+        for (const v of viewSeries?.values ?? []) {
+          const value = returnedNumber(v.value);
+          if (value === undefined || !v.end_time || !Number.isFinite(Date.parse(v.end_time))) continue;
+          upsertDailyPoint(workspace, brand.blogId, 'threads', v.end_time.slice(0, 10), { impressions: value });
+          thViewDays += 1;
+        }
+      } else {
+        unavailable.push('daily views');
+      }
+      let thFollowers: number | undefined;
+      if (thFollowersRes?.ok) {
+        const fj = (await thFollowersRes.json().catch(() => ({}))) as {
+          data?: Array<{ name: string; total_value?: { value?: unknown } }>;
+        };
+        thFollowers = returnedNumber((fj.data ?? []).find((m) => m.name === 'followers_count')?.total_value?.value);
+      }
+      if (thFollowers === undefined) unavailable.push('followers');
+      else upsertDailyPoint(workspace, brand.blogId, 'threads', today, { followers: thFollowers });
+      recordCoverage(thSnap, 'dated_provider_report', null, { objectsObserved: thViewDays, objectsCovered: thViewDays }, nowIso);
+      recordSyncStatus(thSnap, nowIso, unavailable);
+      return `${posts.length} Threads posts; ${thViewDays} days of account views imported, ${count(thFollowers, 'followers')} (reach, daily interactions and clicks are not provided)${partialNote(unavailable)}`;
     }
 
     if (network === 'pinterest') {
@@ -1336,7 +1379,10 @@ export async function syncSingleChannel(params: {
         headers: { Authorization: `Bearer ${cred.accessToken}` }
       });
       if (!r.ok) return null;
-      return 'LinkedIn profile verified';
+      // /v2/userinfo proves the member identity only; it carries no analytics.
+      const liUnavailable = ['impressions', 'reach', 'interactions', 'clicks', 'followers'];
+      recordSyncStatus(getNetworkSnapshot(workspace, brand.blogId, 'linkedin'), nowIso, liUnavailable);
+      return `LinkedIn profile verified; analytics unavailable (${analyticsImportReason('linkedin')})`;
     }
   } catch {
     return null;
@@ -1374,6 +1420,13 @@ export async function syncBrandChannelMetrics(params: {
       syncedNetworks.push('web');
       details.web = `${hits.length} live D1 web events (30d)`;
       conn.lastSync = nowIso;
+      continue;
+    }
+
+    if (hasNoAnalyticsImport(conn.network) && conn.network !== 'linkedin') {
+      // No sync branch exists for these channels: say so instead of implying a provider failure.
+      skippedNetworks.push(conn.network);
+      details[conn.network] = `Analytics unavailable: ${analyticsImportReason(conn.network)}`;
       continue;
     }
 

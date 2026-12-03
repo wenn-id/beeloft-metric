@@ -534,6 +534,12 @@
                 Sign in with OAuth
               </router-link>
             </div>
+            <div v-if="summary.analyticsNotice" class="bm-auth-notice" role="status">
+              <div>
+                <strong>Some metrics are unavailable</strong>
+                <p>{{ summary.analyticsNotice }}</p>
+              </div>
+            </div>
             <div v-if="errorMsg" class="bm-date-error">
               <p role="alert">Could not update analytics. Showing {{ summary.periodLabel.toLowerCase() }}.</p>
               <BmButton variant="secondary" size="sm" @click="loadSummary">Retry</BmButton>

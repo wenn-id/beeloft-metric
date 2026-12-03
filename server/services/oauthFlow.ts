@@ -2,6 +2,7 @@ import { fetchWithTimeout } from '../security/authGuard.js';
 import { randomToken, sha256Base64Url } from '../security/crypto.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { syncSingleChannel } from './socialSync.js';
+import { importsMetric } from './metricCoverage.js';
 import {
   metaGraphUrl,
   recordInitialMetricSnapshot,
@@ -831,7 +832,14 @@ export async function exchangeOAuthCallback(params: {
     brand.connections[params.network].accountId = accountId;
     brand.connections[params.network].accountHandle = accountHandle;
     brand.connections[params.network].lastSync = nowIso;
-    recordInitialMetricSnapshot(user.workspace, brand, params.network, initialFollowers);
+    // An identity-time profile count is only an audience for channels that import followers
+    // (TikTok Ads signs in with the consumer TikTok profile: its followers are not an ad audience).
+    recordInitialMetricSnapshot(
+      user.workspace,
+      brand,
+      params.network,
+      importsMetric(params.network, 'followers') ? initialFollowers : null
+    );
     await syncSingleChannel({
       repo: params.repo,
       env,
@@ -1280,7 +1288,7 @@ export async function verifyAndConnectRealChannel(params: {
   conn.accountHandle = verifiedHandle;
   conn.lastSync = nowIso;
 
-  recordInitialMetricSnapshot(workspace, brand, network, initialFollowers);
+  recordInitialMetricSnapshot(workspace, brand, network, importsMetric(network, 'followers') ? initialFollowers : null);
   const syncDetail = await syncSingleChannel({
     repo,
     env,
