@@ -44,6 +44,8 @@ export interface WebsiteVerificationResult {
 export interface ChannelSyncSummary {
   syncedNetworks: string[];
   skippedNetworks: string[];
+  /** Synced networks whose provider did not return every requested measurement (see details). */
+  partialNetworks?: string[];
   details: Record<string, string>;
 }
 

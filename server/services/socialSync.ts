@@ -315,51 +315,131 @@ export async function syncSingleChannel(params: {
     }
 
     if (network === 'facebook' && cred.accountId) {
+      // followers_count is the Page's follower total. fan_count counts Page likes, which is a
+      // different audience on Pages where Meta does not alias the two, so it is kept only as a
+      // named snapshot and never used for the follower KPI.
       const profRes = await fetchWithTimeout(
         metaGraphUrl(
-          `${encodeURIComponent(cred.accountId)}?fields=fan_count,name&access_token=${encodeURIComponent(cred.accessToken)}`,
+          `${encodeURIComponent(cred.accountId)}?fields=followers_count,fan_count,name&access_token=${encodeURIComponent(cred.accessToken)}`,
           params.env
         )
       );
       if (!profRes.ok) return null;
-      const pj = (await profRes.json()) as { fan_count?: number; name?: string };
-      const followers = returnedNumber(pj.fan_count);
+      const pj = (await profRes.json()) as { followers_count?: number; fan_count?: number; name?: string };
+      const followers = returnedNumber(pj.followers_count);
       if (followers === undefined) unavailable.push('followers');
       invalidateBackfilledFollowers(workspace, brand.blogId, 'facebook', today, nowIso);
       const fbSnap = getNetworkSnapshot(workspace, brand.blogId, 'facebook');
-
-      const insRes = await fetchWithTimeout(
-        metaGraphUrl(
-          `${encodeURIComponent(cred.accountId)}/insights?metric=page_media_view,page_impressions_unique,page_post_engagements&period=day&access_token=${encodeURIComponent(cred.accessToken)}`,
-          params.env
-        )
-      );
-      if (insRes.ok) {
-        const ij = (await insRes.json()) as {
-          data?: Array<{ name: string; values?: Array<{ value: number; end_time: string }> }>;
-        };
-        // Sparse per-day patches: a field is only present when the provider returned a value for it
-        // (measured zero included). The profile count is never copied onto these historical days.
-        const daily = new Map<string, { impressions?: number; reach?: number; interactions?: number }>();
-        for (const metric of ij.data ?? []) {
-          for (const v of metric.values ?? []) {
-            const value = returnedNumber(v.value);
-            if (value === undefined || !v.end_time) continue;
-            const d = v.end_time.slice(0, 10);
-            const cur = daily.get(d) ?? {};
-            if (metric.name === 'page_impressions' || metric.name === 'page_media_view') cur.impressions = value;
-            if (metric.name === 'page_impressions_unique') cur.reach = value;
-            if (metric.name === 'page_post_engagements') cur.interactions = value;
-            daily.set(d, cur);
-          }
-        }
-        for (const [d, vals] of daily.entries()) {
-          upsertDailyPoint(workspace, brand.blogId, 'facebook', d, vals);
-        }
-      } else {
-        unavailable.push('page insights');
+      const pageLikes = returnedNumber(pj.fan_count);
+      if (pageLikes !== undefined) {
+        recordMetricTotal(fbSnap, 'page_likes', {
+          metric: 'page.fan_count',
+          value: pageLikes,
+          unit: 'page likes',
+          kind: 'lifetime',
+          intervalStart: null,
+          intervalEnd: nowIso,
+          observedAt: nowIso
+        });
       }
-      if (followers !== undefined) upsertDailyPoint(workspace, brand.blogId, 'facebook', today, { followers });
+
+      // Page Insights (needs read_insights + pages_read_engagement on a Page token). Each metric is
+      // requested on its own for an explicit interval, so one rejected or deprecated metric cannot
+      // take the others down with it, and a denied request is reported instead of read as zeros.
+      const FB_INSIGHT_DAYS = 28;
+      const FB_INSIGHT_MAX_PAGES = 4;
+      const fbUntilSec = Math.floor(Date.now() / 1000);
+      const fbSinceSec = fbUntilSec - FB_INSIGHT_DAYS * 86400;
+      const fetchPageMetric = async (
+        metric: string
+      ): Promise<{ values: Map<string, number>; complete: boolean } | null> => {
+        const values = new Map<string, number>();
+        let url: string | null = metaGraphUrl(
+          `${encodeURIComponent(cred.accountId!)}/insights?metric=${metric}&period=day&since=${fbSinceSec}&until=${fbUntilSec}&access_token=${encodeURIComponent(cred.accessToken)}`,
+          params.env
+        );
+        let pages = 0;
+        while (url && pages < FB_INSIGHT_MAX_PAGES) {
+          const res: Response | null = await fetchWithTimeout(url).catch(() => null);
+          // A failure on a later page keeps the days already read; the metric is then incomplete.
+          if (!res?.ok) return pages === 0 ? null : { values, complete: false };
+          const body = (await res.json().catch(() => ({}))) as {
+            data?: Array<{ name: string; values?: Array<{ value?: unknown; end_time?: string }> }>;
+            paging?: { next?: string };
+          };
+          const series = (body.data ?? []).find((m) => m.name === metric);
+          // An empty data array means the metric was not returned at all (not that it measured zero).
+          if (!series) return pages === 0 ? null : { values, complete: true };
+          let inRange = 0;
+          for (const v of series.values ?? []) {
+            const endSec = Math.floor(Date.parse(v.end_time || '') / 1000);
+            const value = returnedNumber(v.value);
+            if (!Number.isFinite(endSec) || value === undefined) continue;
+            if (endSec <= fbSinceSec || endSec > fbUntilSec + 86400) continue;
+            values.set(v.end_time!.slice(0, 10), value);
+            inRange += 1;
+          }
+          pages += 1;
+          // Insights paging walks time windows: stop once a page no longer intersects the interval.
+          url = inRange > 0 && body.paging?.next ? body.paging.next : null;
+        }
+        return { values, complete: url === null };
+      };
+
+      const [viewsMetric, engagementMetric] = await Promise.all([
+        fetchPageMetric('page_media_view'),
+        fetchPageMetric('page_post_engagements')
+      ]);
+      // Unique viewers: page_total_media_view_unique replaces the deprecated page_impressions_unique.
+      // Which one an account still serves depends on its API version, so the older name is only tried
+      // when the current one is rejected; the metric actually used is recorded.
+      let uniqueMetricName = 'page_total_media_view_unique';
+      let uniqueMetric = await fetchPageMetric(uniqueMetricName);
+      if (!uniqueMetric) {
+        const legacy = await fetchPageMetric('page_impressions_unique');
+        if (legacy) {
+          uniqueMetric = legacy;
+          uniqueMetricName = 'page_impressions_unique';
+        }
+      }
+
+      const fbDaily = new Map<string, { impressions?: number; reach?: number; interactions?: number }>();
+      const mergeMetric = (
+        result: { values: Map<string, number>; complete: boolean } | null,
+        field: 'impressions' | 'reach' | 'interactions',
+        label: string
+      ) => {
+        if (!result) {
+          unavailable.push(label);
+          return;
+        }
+        if (!result.complete) unavailable.push(`${label} (interval incomplete)`);
+        for (const [d, value] of result.values.entries()) {
+          const cur = fbDaily.get(d) ?? {};
+          cur[field] = value;
+          fbDaily.set(d, cur);
+        }
+      };
+      mergeMetric(viewsMetric, 'impressions', 'media views');
+      mergeMetric(uniqueMetric, 'reach', 'unique media viewers');
+      mergeMetric(engagementMetric, 'interactions', 'post engagements');
+      // One merged write per day; the profile count belongs to today only.
+      if (followers !== undefined) fbDaily.set(today, { ...(fbDaily.get(today) ?? {}) });
+      for (const [d, vals] of fbDaily.entries()) {
+        upsertDailyPoint(workspace, brand.blogId, 'facebook', d, d === today && followers !== undefined ? { ...vals, followers } : vals);
+      }
+      recordCoverage(
+        fbSnap,
+        'dated_provider_report',
+        null,
+        { objectsObserved: FB_INSIGHT_DAYS, objectsCovered: Math.max(viewsMetric?.values.size ?? 0, uniqueMetric?.values.size ?? 0, engagementMetric?.values.size ?? 0) },
+        nowIso
+      );
+      const fbInsightNote =
+        `${viewsMetric ? viewsMetric.values.size : 'no'} days of media views (page_media_view), ` +
+        `${uniqueMetric ? `${uniqueMetric.values.size} days of unique viewers (${uniqueMetricName})` : 'unique viewers unavailable'}, ` +
+        `${engagementMetric ? engagementMetric.values.size : 'no'} days of post engagements`;
+      const fbInsightsDenied = !viewsMetric && !uniqueMetric && !engagementMetric;
 
       const postsRes = await fetchWithTimeout(
         metaGraphUrl(
@@ -396,7 +476,9 @@ export async function syncSingleChannel(params: {
         unavailable.push('posts');
       }
       recordSyncStatus(fbSnap, nowIso, unavailable);
-      return `${count(followers, 'fans')} synced${partialNote(unavailable)}`;
+      return fbInsightsDenied
+        ? `${count(followers, 'followers')}; Page Insights were not returned (reconnect Facebook to grant read_insights, then sync again)${partialNote(unavailable)}`
+        : `${count(followers, 'followers')}; ${fbInsightNote}${partialNote(unavailable)}`;
     }
 
     if (network === 'metaAds' && cred.accountId) {
@@ -1271,6 +1353,7 @@ export async function syncBrandChannelMetrics(params: {
 }): Promise<ChannelSyncSummary> {
   const syncedNetworks: string[] = [];
   const skippedNetworks: string[] = [];
+  const partialNetworks: string[] = [];
   const details: Record<string, string> = {};
   const nowIso = new Date().toISOString();
 
@@ -1317,13 +1400,15 @@ export async function syncBrandChannelMetrics(params: {
       conn.lastSync = nowIso;
       syncedNetworks.push(conn.network);
       details[conn.network] = resultDetail;
+      const status = params.workspace.metricSnapshots?.[String(params.brand.blogId)]?.[conn.network]?.lastSync;
+      if (status && status.at >= nowIso && status.status === 'partial') partialNetworks.push(conn.network);
     } else {
       skippedNetworks.push(conn.network);
       details[conn.network] = 'Upstream API did not return stats (check token scope or expiry).';
     }
   }
 
-  return { syncedNetworks, skippedNetworks, details };
+  return { syncedNetworks, skippedNetworks, partialNetworks, details };
 }
 
 export async function verifyLiveWebsiteTracker(params: {
