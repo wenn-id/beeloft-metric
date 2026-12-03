@@ -1571,6 +1571,11 @@ export function registerProductionCoreRoutes(
         reason: u.reason
       }));
       const excludedChannels = unavailableChannels.filter((u) => u.metrics.length >= 5);
+      const platformChannelCount =
+        current.connectedNetworks.length + current.historicalNetworks.length - (current.paid?.networks.length ?? 0);
+      const paidText = current.paid
+        ? ` · paid delivery reported separately: ${current.paid.impressions.toLocaleString('en-US')} impressions, ${current.paid.reach.toLocaleString('en-US')} daily reach`
+        : '';
       const prevImpr = previous.impressions;
       const imprPct =
         prevImpr > 0 ? (((current.impressions - prevImpr) / prevImpr) * 100).toFixed(1) : '0.0';
@@ -1603,20 +1608,22 @@ export function registerProductionCoreRoutes(
               id: 'impressions',
               label: 'Total Impressions',
               value: current.impressions,
-              deltaText:
+              deltaText: `${
                 prevImpr > 0
                   ? `${Number(imprPct) >= 0 ? '+' : ''}${imprPct}% vs previous ${rangeDays} days`
                   : `Recorded over ${hasCustomRange ? `${dateFrom} to ${dateTo}` : `last ${days} days`}`
+              }${current.paid ? ' · platform totals; ad networks excluded to avoid counting paid exposure twice' : ''}`
             },
             {
               id: 'reach',
-              label: 'Total Reach',
+              // Additive: one person reached on two days or two channels is counted twice.
+              label: 'Daily Reach (summed)',
               value: current.reach,
-              deltaText: `Across ${current.connectedNetworks.length} connected channel(s)${
+              deltaText: `Sum of daily reach across ${platformChannelCount} channel(s); not unique people for the period${
                 excludedChannels.length > 0
                   ? ` · excludes ${excludedChannels.length} without an analytics import`
                   : ''
-              }`
+              }${paidText}`
             },
             {
               id: 'followers',
@@ -1644,6 +1651,9 @@ export function registerProductionCoreRoutes(
             }
           ],
           series: current.series,
+          reachBasis: current.reachBasis,
+          webUniqueVisitors: current.webUniqueVisitors,
+          paidTotals: current.paid,
           unavailableChannels,
           accounts: accountsInWindow,
           historicalNetworks: current.historicalNetworks,
@@ -1737,11 +1747,26 @@ export function registerProductionCoreRoutes(
           },
           {
             id: 'reach',
-            label: network === 'web' ? 'Unique Visitors' : 'Accounts Reached',
-            value: notImported('reach') ? '—' : current.reach,
+            // Website: distinct visitors over the whole window when raw events cover it.
+            // Social and paid: the provider's daily reach added up, which is not period-unique.
+            label:
+              network === 'web'
+                ? current.webUniqueVisitors?.basis === 'period_distinct'
+                  ? 'Unique Visitors'
+                  : 'Daily Visitors (summed)'
+                : 'Daily Reach (summed)',
+            value: notImported('reach')
+              ? '—'
+              : network === 'web' && current.webUniqueVisitors
+                ? current.webUniqueVisitors.value
+                : current.reach,
             deltaText: notImported('reach')
               ? notImportedText
-              : `${targetConn.accountHandle ?? (accountsInWindow.map(describeAccount).join(', ') || 'stored history')}`
+              : network === 'web'
+                ? current.webUniqueVisitors?.basis === 'period_distinct'
+                  ? `Distinct visitors over the whole period · ${targetConn.accountHandle ?? 'website'}`
+                  : `Sum of daily visitor counts (raw events no longer cover the period) · ${targetConn.accountHandle ?? 'website'}`
+                : `Sum of daily reach; not unique people for the period · ${targetConn.accountHandle ?? (accountsInWindow.map(describeAccount).join(', ') || 'stored history')}`
           },
           {
             id: 'followers',
@@ -1775,6 +1800,8 @@ export function registerProductionCoreRoutes(
           }
         ],
         series: noDailySeries ? [] : current.series,
+        reachBasis: current.reachBasis,
+        webUniqueVisitors: current.webUniqueVisitors,
         metricAvailability,
         analyticsNotice: [channelGap ? channelGap.reason : null, historyNotice].filter(Boolean).join(' ') || null,
         topPosts: presentPostRows(

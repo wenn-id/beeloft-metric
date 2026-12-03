@@ -201,7 +201,7 @@ export function buildReportPdfBytes(params: {
 
   const kpis: Array<[string, string]> = [
     ['Total Impressions', report.summaryMetrics.impressions.toLocaleString('en-US')],
-    ['Total Reach', report.summaryMetrics.reach.toLocaleString('en-US')],
+    ['Daily Reach (summed)', report.summaryMetrics.reach.toLocaleString('en-US')],
     [
       'Audience Net Change',
       report.summaryMetrics.followersDelta === null

@@ -1126,6 +1126,8 @@ export interface PlatformRepository {
   ): Promise<DailyMetricPoint[]>;
   listRecentBrandEvents(blogIds: number[], limit?: number): Promise<WebEventRow[]>;
   countUniqueVisitorsSince(blogId: number, sinceIso: string): Promise<number>;
+  /** Distinct visitors over the whole interval (one aggregate), same event filter as the daily series. */
+  countUniqueVisitorsInRange(blogId: number, sinceIso: string, untilIso: string): Promise<number>;
   listVisitorEvents(blogIds: number[], visitorId: string, limit?: number): Promise<WebEventRow[]>;
 
   saveOAuthState(row: OAuthStateRow): Promise<void>;

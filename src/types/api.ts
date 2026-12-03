@@ -140,6 +140,11 @@ export interface EvolutionSummaryResponse {
   }>;
   accountFilter?: string | null;
   historicalNetworks?: string[];
+  /** Reach totals are daily reach added up, not unique people for the period. */
+  reachBasis?: 'daily_sum';
+  webUniqueVisitors?: { value: number; basis: 'period_distinct' | 'daily_sum' } | null;
+  /** Ad-network delivery, reported next to (never inside) the platform totals of the brand summary. */
+  paidTotals?: { networks: string[]; impressions: number; reach: number; interactions: number; clicks: number } | null;
 }
 
 export interface HashtagTrack {

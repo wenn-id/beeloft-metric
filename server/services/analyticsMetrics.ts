@@ -52,6 +52,20 @@ export async function buildLiveWebDailySeries(params: {
   dateFrom: string;
   dateTo: string;
 }): Promise<DailyMetricPoint[]> {
+  return (await buildLiveWebDaily(params)).series;
+}
+
+/**
+ * Daily website rows plus whether the raw events cover every reported visitor day of the window.
+ * Only raw events carry visitor ids, so only a fully covered window can be deduplicated across days.
+ */
+export async function buildLiveWebDaily(params: {
+  repo: PlatformRepository;
+  workspace: BeeloftDatabase;
+  blogId: number;
+  dateFrom: string;
+  dateTo: string;
+}): Promise<{ series: DailyMetricPoint[]; rawCoversWindow: boolean }> {
   const { repo, workspace, blogId, dateFrom, dateTo } = params;
   const stored = (workspace.metricsSeries[String(blogId)]?.web ?? []).filter(
     (pt) => pt.date >= dateFrom && pt.date <= dateTo
@@ -66,6 +80,9 @@ export async function buildLiveWebDailySeries(params: {
     `${dateFrom}T00:00:00.000Z`,
     `${dateTo}T23:59:59.999Z`
   );
+  const liveReachByDate = new Map(liveDays.map((d) => [d.date, d.reach]));
+  // A stored day whose visitors exceed what the retained raw events show is not covered by them.
+  const rawCoversWindow = stored.every((pt) => pt.reach <= (liveReachByDate.get(pt.date) ?? 0));
 
   for (const live of liveDays) {
     if (live.date < dateFrom || live.date > dateTo) continue;
@@ -85,7 +102,17 @@ export async function buildLiveWebDailySeries(params: {
     byDate.set(live.date, existing);
   }
 
-  return Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
+  return {
+    series: Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date)),
+    rawCoversWindow
+  };
+}
+
+/** Networks whose rows are paid delivery. Platform totals may already include that delivery. */
+export const PAID_NETWORKS: NetworkKey[] = ['metaAds', 'googleAds', 'tiktokAds'];
+
+export function isPaidNetwork(network: NetworkKey): boolean {
+  return PAID_NETWORKS.includes(network);
 }
 
 export function countPublishedPostsInRange(
@@ -206,6 +233,23 @@ export interface CanonicalBrandMetrics {
   /** Accounts contributing to `latestFollowers`, and how many of them have a known baseline. */
   followersAccounts: number;
   followersDeltaAccounts: number;
+  /**
+   * `reach` is additive: daily reach summed over dates and channels. The same person reached on two
+   * days or on two channels is counted twice, so it is not a count of unique people for the period.
+   */
+  reachBasis: 'daily_sum';
+  /**
+   * Website visitors of the window. `period_distinct` = one COUNT(DISTINCT visitor) over the whole
+   * interval; `daily_sum` = retained raw events do not cover the window, so only daily counts exist.
+   * null when the website is not part of the selection.
+   */
+  webUniqueVisitors: { value: number; basis: 'period_distinct' | 'daily_sum' } | null;
+  /**
+   * Paid delivery (ad networks), kept apart from the platform totals above in the brand summary:
+   * a platform's own figures can already include paid distribution, so adding both counts one
+   * exposure twice. null when no ad network is selected or a single ad network is being viewed.
+   */
+  paid: { networks: NetworkKey[]; impressions: number; reach: number; interactions: number; clicks: number } | null;
   /** Website visitors on the latest observed day of the window (daily count), when web is selected. */
   webVisitorsLatestDay: { date: string; visitors: number } | null;
   hasSocialChannels: boolean;
@@ -312,6 +356,9 @@ export async function computeCanonicalBrandMetrics(params: {
         followersDeltaAvailable: false,
         followersAccounts: 0,
         followersDeltaAccounts: 0,
+        reachBasis: 'daily_sum',
+        webUniqueVisitors: null,
+        paid: null,
         webVisitorsLatestDay: null,
         hasSocialChannels: false,
         socialReach: 0,
@@ -350,6 +397,9 @@ export async function computeCanonicalBrandMetrics(params: {
         followersDeltaAvailable: false,
         followersAccounts: 0,
         followersDeltaAccounts: 0,
+        reachBasis: 'daily_sum',
+        webUniqueVisitors: null,
+        paid: null,
         webVisitorsLatestDay: null,
         hasSocialChannels: false,
         socialReach: 0,
@@ -368,15 +418,35 @@ export async function computeCanonicalBrandMetrics(params: {
 
   const brandSeriesMap = workspace.metricsSeries[String(brand.blogId)] ?? {};
   const needsWeb = selectedNetworks.includes('web');
-  const liveWebSeries = needsWeb
-    ? await buildLiveWebDailySeries({
-        repo,
-        workspace,
-        blogId: brand.blogId,
-        dateFrom,
-        dateTo
-      })
-    : [];
+  const liveWeb = needsWeb
+    ? await buildLiveWebDaily({ repo, workspace, blogId: brand.blogId, dateFrom, dateTo })
+    : { series: [], rawCoversWindow: true };
+  const liveWebSeries = liveWeb.series;
+  // Raw web events carry visitor ids: the period figure is one distinct count over the whole
+  // interval, not the sum of each day's distinct count (one visitor on two days is one visitor).
+  let webUniqueVisitors: CanonicalBrandMetrics['webUniqueVisitors'] = null;
+  if (needsWeb) {
+    webUniqueVisitors = liveWeb.rawCoversWindow
+      ? {
+          value: await repo.countUniqueVisitorsInRange(
+            brand.blogId,
+            `${dateFrom}T00:00:00.000Z`,
+            `${dateTo}T23:59:59.999Z`
+          ),
+          basis: 'period_distinct'
+        }
+      : { value: liveWebSeries.reduce((sum, pt) => sum + pt.reach, 0), basis: 'daily_sum' };
+  }
+  // In the brand rollup, ad networks are reported next to the platform totals, never inside them.
+  const separatePaid = network === 'brandSummary';
+  const paidNetworks = separatePaid ? selectedNetworks.filter(isPaidNetwork) : [];
+  const paid: NonNullable<CanonicalBrandMetrics['paid']> = {
+    networks: paidNetworks,
+    impressions: 0,
+    reach: 0,
+    interactions: 0,
+    clicks: 0
+  };
 
   const byDate = new Map<string, DailyMetricPoint>();
   if (fillMissingDates) {
@@ -527,6 +597,15 @@ export async function computeCanonicalBrandMetrics(params: {
 
     let chanReach = 0;
     let chanInteractions = 0;
+    if (separatePaid && isPaidNetwork(net)) {
+      for (const pt of cleanChannelPts) {
+        paid.impressions += pt.impressions;
+        paid.reach += pt.reach;
+        paid.interactions += pt.interactions;
+        paid.clicks += pt.clicks;
+      }
+      continue;
+    }
     for (const pt of cleanChannelPts) {
       chanReach += pt.reach;
       chanInteractions += pt.interactions;
@@ -599,6 +678,9 @@ export async function computeCanonicalBrandMetrics(params: {
     followersDeltaAvailable,
     followersAccounts,
     followersDeltaAccounts,
+    reachBasis: 'daily_sum',
+    webUniqueVisitors,
+    paid: paidNetworks.length > 0 ? paid : null,
     webVisitorsLatestDay,
     hasSocialChannels,
     socialReach,
