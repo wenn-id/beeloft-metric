@@ -258,7 +258,7 @@ describe('Issues #26-#31 Final Hardening, Modularity & Scale Suite', () => {
       updatedAt: new Date().toISOString()
     });
     expect(directCtx.isDirectIg).toBe(true);
-    expect(directCtx.graphBase).toBe('https://graph.instagram.com/v21.0');
+    expect(directCtx.graphBase).toBe('https://graph.instagram.com/v25.0');
     expect(directCtx.targetNode).toBe('me');
     expect(directCtx.rawToken).toBe('tok_123');
   });

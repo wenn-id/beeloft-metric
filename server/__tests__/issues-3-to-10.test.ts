@@ -710,7 +710,7 @@ describe('Audit Remediation Issues #3 through #10 (Real SQLite D1 + API + Servic
     await app.close();
   });
 
-  it('Issue #8: strips igdirect: prefix and dispatches to graph.instagram.com/v21.0/me while keeping Facebook-linked IG on graph.facebook.com', async () => {
+  it('Issue #8: strips igdirect: prefix and dispatches to graph.instagram.com/v25.0/me while keeping Facebook-linked IG on graph.facebook.com', async () => {
     const { db } = createSqliteD1Adapter();
     const repo = new D1PlatformRepository(db);
     const app = await buildApp(repo);
@@ -767,9 +767,9 @@ describe('Audit Remediation Issues #3 through #10 (Real SQLite D1 + API + Servic
     });
     expect(directRes.allSucceeded).toBe(true);
     expect(capturedCalls).toHaveLength(2);
-    expect(capturedCalls[0].url).toBe('https://graph.instagram.com/v21.0/me/media');
+    expect(capturedCalls[0].url).toBe('https://graph.instagram.com/v25.0/me/media');
     expect(capturedCalls[0].body.access_token).toBe('IGQ_SECRET_TOKEN_XYZ');
-    expect(capturedCalls[1].url).toBe('https://graph.instagram.com/v21.0/me/media_publish');
+    expect(capturedCalls[1].url).toBe('https://graph.instagram.com/v25.0/me/media_publish');
     expect(capturedCalls[1].body.access_token).toBe('IGQ_SECRET_TOKEN_XYZ');
 
     // 2. Facebook-linked Instagram token (no igdirect: prefix)

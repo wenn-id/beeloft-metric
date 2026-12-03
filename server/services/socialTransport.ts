@@ -148,6 +148,21 @@ export function getMetaGraphBase(env?: EdgeEnv): string {
   return `https://graph.facebook.com/${resolveMetaGraphVersion(env)}`;
 }
 
+/**
+ * Instagram API with Instagram Login (graph.instagram.com) follows the Graph API version scheme.
+ * It uses INSTAGRAM_GRAPH_API_VERSION when set, otherwise the configured Meta Graph version, so a
+ * direct-login token is never pinned to a different version than the rest of the Meta connectors.
+ */
+export function resolveInstagramGraphVersion(env?: EdgeEnv): string {
+  const raw = env?.INSTAGRAM_GRAPH_API_VERSION?.trim();
+  if (raw && /^v\d+\.\d+$/.test(raw)) return raw;
+  return resolveMetaGraphVersion(env);
+}
+
+export function getInstagramGraphBase(env?: EdgeEnv): string {
+  return `https://graph.instagram.com/${resolveInstagramGraphVersion(env)}`;
+}
+
 export function metaGraphUrl(path: string, env?: EdgeEnv): string {
   const clean = path.replace(/^\/+/, '');
   return `${getMetaGraphBase(env)}/${clean}`;
@@ -174,7 +189,7 @@ export function resolveInstagramGraphContext(
 } {
   const isDirectIg = cred.accessToken.startsWith('igdirect:');
   const rawToken = isDirectIg ? cred.accessToken.slice('igdirect:'.length) : cred.accessToken;
-  const graphBase = isDirectIg ? 'https://graph.instagram.com/v21.0' : getMetaGraphBase(env);
+  const graphBase = isDirectIg ? getInstagramGraphBase(env) : getMetaGraphBase(env);
   const targetNode = isDirectIg ? 'me' : encodeURIComponent(cred.accountId || '');
   return { isDirectIg, rawToken, graphBase, targetNode };
 }

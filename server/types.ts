@@ -854,6 +854,8 @@ export interface EdgeEnv {
   META_IG_CONFIG_ID?: string;
   META_WEBHOOK_VERIFY_TOKEN?: string;
   META_GRAPH_API_VERSION?: string;
+  /** Optional override for graph.instagram.com (Instagram Login); defaults to META_GRAPH_API_VERSION. */
+  INSTAGRAM_GRAPH_API_VERSION?: string;
   TIKTOK_CLIENT_KEY?: string;
   TIKTOK_CLIENT_SECRET?: string;
   GOOGLE_CLIENT_ID?: string;
