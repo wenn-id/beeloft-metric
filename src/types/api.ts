@@ -147,6 +147,14 @@ export interface EvolutionSummaryResponse {
   /** Calendar of the daily rows: brand timezone, plus channels reported in the provider's own days. */
   dayConvention?: { timeZone: string; providerDays: Array<{ network: string; timeZone: string; note: string }> };
   webUniqueVisitors?: { value: number; basis: 'period_distinct' | 'daily_sum' } | null;
+  /** Where the website days come from (raw events, materialised facts, legacy snapshot) and what is not retained. */
+  webCoverage?: {
+    sources: { raw: number; finalized: number; partial: number; legacy_snapshot: number };
+    reachUnavailableDays: number;
+    unretainedDays: number;
+    retainedFrom: string | null;
+    rawRetentionDays: number;
+  } | null;
   /** Ad-network delivery, reported next to (never inside) the platform totals of the brand summary. */
   paidTotals?: { networks: string[]; impressions: number; reach: number; interactions: number; clicks: number } | null;
 }

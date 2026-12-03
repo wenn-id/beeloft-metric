@@ -1,3 +1,4 @@
+import { WEB_EVENT_RETENTION_DAYS } from '../services/webEventFacts.js';
 import { buildUnmeasuredPostRow } from '../services/postMetrics.js';
 import { randomToken } from '../security/crypto.js';
 import { computeNextAutoListRunIso } from '../services/autolistSchedule.js';
@@ -64,9 +65,9 @@ export async function runScheduledJobs(
       !Number.isFinite(lastMs) ||
       nowMs - lastMs >= RETENTION_PRUNE_MAX_INTERVAL_MS ||
       pruneState.deferredTicks >= RETENTION_PRUNE_MAX_DEFERRED_TICKS;
-    if (pruneOverdue && estStmts + 10 <= stmtBudget) {
-      prunedRecords = await repo.pruneExpiredRecords(90);
-      estStmts += 10;
+    if (pruneOverdue && estStmts + 11 <= stmtBudget) {
+      prunedRecords = await repo.pruneExpiredRecords(WEB_EVENT_RETENTION_DAYS);
+      estStmts += 11;
     }
   }
 
@@ -474,9 +475,9 @@ export async function runScheduledJobs(
   estStmts += 3 + flowSummary.attempted * 10;
 
   if (options.pruneExpired && !prunedRecords) {
-    if (estStmts + 10 <= stmtBudget) {
-      prunedRecords = await repo.pruneExpiredRecords(90);
-      estStmts += 10;
+    if (estStmts + 11 <= stmtBudget) {
+      prunedRecords = await repo.pruneExpiredRecords(WEB_EVENT_RETENTION_DAYS);
+      estStmts += 11;
     } else {
       await repo.recordRetentionPruneDeferred();
       estStmts += 2;

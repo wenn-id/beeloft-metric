@@ -1665,6 +1665,24 @@ export function registerProductionCoreRoutes(
     const describeAccount = (a: { handle: string | null; accountId: string; ambiguous: boolean }) =>
       a.ambiguous ? 'an earlier account that can no longer be identified' : a.handle || a.accountId;
     const formerAccounts = accountsInWindow.filter((a) => !a.current);
+    // Website history that is not (fully) retained is labelled, never shown as a measured zero.
+    const webCov = current.webCoverage;
+    const webHistoryNotice =
+      webCov && (webCov.unretainedDays > 0 || webCov.reachUnavailableDays > 0 || webCov.sources.legacy_snapshot > 0)
+        ? [
+            webCov.unretainedDays > 0
+              ? `Website: ${webCov.unretainedDays} day(s) before ${webCov.retainedFrom} have no retained history (unknown, not zero).`
+              : null,
+            webCov.reachUnavailableDays > 0
+              ? `Website: unique visitors are unavailable for ${webCov.reachUnavailableDays} day(s) older than the ${webCov.rawRetentionDays}-day raw event retention; pageviews and interactions of those days are kept.`
+              : null,
+            webCov.sources.legacy_snapshot > 0
+              ? `Website: ${webCov.sources.legacy_snapshot} day(s) come from an older stored snapshot without event coverage.`
+              : null
+          ]
+            .filter(Boolean)
+            .join(' ')
+        : null;
     const historyNotice =
       formerAccounts.length > 0
         ? `Includes stored history measured for accounts that are no longer connected: ${formerAccounts
@@ -1772,6 +1790,7 @@ export function registerProductionCoreRoutes(
           series: current.series,
           reachBasis: current.reachBasis,
           dayConvention: current.dayConvention,
+          webCoverage: current.webCoverage,
           webUniqueVisitors: current.webUniqueVisitors,
           paidTotals: current.paid,
           engagement: current.engagement,
@@ -1785,7 +1804,8 @@ export function registerProductionCoreRoutes(
                     .map((u) => `${u.label} (${u.metrics.length >= 5 ? 'no analytics import' : u.metrics.join(', ')})`)
                     .join('; ')}.`
                 : null,
-              historyNotice
+              historyNotice,
+              webHistoryNotice
             ]
               .filter(Boolean)
               .join(' ') || null,
@@ -1913,9 +1933,10 @@ export function registerProductionCoreRoutes(
         engagement: current.engagement,
         reachBasis: current.reachBasis,
         dayConvention: current.dayConvention,
+        webCoverage: current.webCoverage,
         webUniqueVisitors: current.webUniqueVisitors,
         metricAvailability,
-        analyticsNotice: [channelGap ? channelGap.reason : null, historyNotice].filter(Boolean).join(' ') || null,
+        analyticsNotice: [channelGap ? channelGap.reason : null, historyNotice, webHistoryNotice].filter(Boolean).join(' ') || null,
         topPosts: presentPostRows(
           workspace.topPosts.filter((p) => p.blogId === brand.blogId && p.network === network),
           brand.engagementRatioMode

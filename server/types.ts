@@ -162,6 +162,14 @@ export interface DailyMetricPoint {
   /** Report output only: website visitors observed on this day (a daily count, never a stock). */
   visitors?: number;
   /**
+   * Report output only (website rows): where the day's figures come from. raw = retained events;
+   * finalized = facts materialised before the raw events were removed; partial = both, over disjoint
+   * parts of the day; legacy_snapshot = an older stored row with no event coverage behind it.
+   */
+  webSource?: 'raw' | 'finalized' | 'partial' | 'legacy_snapshot';
+  /** Report output only: distinct visitors cannot be computed for this day (identities not retained). */
+  reachUnavailable?: boolean;
+  /**
    * Provider account this row was measured for. Rows are keyed by brand, network, account and date.
    * Absent on rows written before attribution existed (see metricAccounts.ts) and on website rows.
    */
@@ -1020,6 +1028,10 @@ export interface PruneSummary {
   deletedOAuthStates: number;
   deletedWebEvents: number;
   deletedRateLimits: number;
+  /** Raw web events before this instant were materialised into daily-reconstructable facts, then removed. */
+  webEventsFinalizedBefore?: string;
+  /** More raw history is past retention than one bounded batch covers; the next run continues. */
+  webRetentionBacklog?: boolean;
 }
 
 export interface ScheduledPostIndexRow {
@@ -1167,6 +1179,18 @@ export interface PlatformRepository {
     untilIso: string,
     daySegments?: Array<{ untilIso: string | null; offsetMinutes: number }>
   ): Promise<DailyMetricPoint[]>;
+  /**
+   * Additive website facts materialised before their raw events were removed, per calendar day of
+   * [sinceIso, untilExclusiveIso) under the same day mapping as `aggregateWebDailyMetrics`.
+   */
+  aggregateWebEventFacts(
+    blogId: number,
+    sinceIso: string,
+    untilExclusiveIso: string,
+    daySegments?: Array<{ untilIso: string | null; offsetMinutes: number }>
+  ): Promise<Array<{ date: string; impressions: number; interactions: number; clicks: number }>>;
+  /** Since when website history is retained (raw or materialised). */
+  getWebHistoryCoverage(): Promise<{ retainedFromIso: string | null }>;
   listRecentBrandEvents(blogIds: number[], limit?: number): Promise<WebEventRow[]>;
   countUniqueVisitorsSince(blogId: number, sinceIso: string): Promise<number>;
   /** Distinct visitors over the whole interval (one aggregate), same event filter as the daily series. */
