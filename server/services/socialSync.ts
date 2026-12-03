@@ -186,6 +186,9 @@ export async function syncSingleChannel(params: {
 
       // Real recent media posts
       let postCount = 0;
+      const IG_RECENT_MEDIA_LIMIT = 15;
+      const igDaily: { followers: number; interactions?: number } = { followers };
+      let igInteractionNote = 'interactions unavailable';
       const mediaRes = await fetchWithTimeout(
         `${graphBase}/${targetNode}/media?fields=id,caption,media_type,timestamp,like_count,comments_count&limit=15&access_token=${encodeURIComponent(rawToken)}`
       );
@@ -200,12 +203,12 @@ export async function syncSingleChannel(params: {
             comments_count?: number;
           }>;
         };
-        let totalInter = 0;
+        const igReadings: Array<{ id: string; values: { interactions: number } }> = [];
         const posts: EvolutionPostRow[] = (mj.data ?? []).map((m) => {
           const likes = Number(m.like_count || 0);
           const comments = Number(m.comments_count || 0);
           const inter = likes + comments;
-          totalInter += inter;
+          igReadings.push({ id: `media:${m.id}`, values: { interactions: inter } });
           const eng = followers > 0 ? Number(((inter / followers) * 100).toFixed(2)) : 0;
           return {
             id: `ext-ig-${m.id}`,
@@ -222,14 +225,23 @@ export async function syncSingleChannel(params: {
         });
         postCount = posts.length;
         upsertTopPosts(workspace, posts);
-        upsertDailyPoint(workspace, brand.blogId, 'instagram', today, {
-          followers,
-          interactions: totalInter
-        });
-      } else {
-        upsertDailyPoint(workspace, brand.blogId, 'instagram', today, { followers });
+        // like/comment counts are lifetime totals of each post: they are kept as per-post snapshots and
+        // never stamped on the sync date. Dated account insights (total_interactions per provider day,
+        // written above) are the daily source; only when the account does not return them is the
+        // observed day-over-day change of the recent posts used instead.
+        const igDelta = observeCounters(igSnap, today, nowIso, igReadings);
+        const hasDatedInteractions = Object.entries(igSnap.totals).some(
+          ([key, total]) => key.startsWith('day:') && total.metric.includes('total_interactions')
+        );
+        if (!hasDatedInteractions && typeof igDelta.delta.interactions === 'number') {
+          igDaily.interactions = igDelta.delta.interactions;
+        }
+        igInteractionNote = hasDatedInteractions
+          ? 'interactions from dated account insights'
+          : `interactions: ${describeCoverage(igDelta, 'posts', IG_RECENT_MEDIA_LIMIT)}`;
       }
-      return `${followers.toLocaleString()} followers, ${postCount} posts`;
+      upsertDailyPoint(workspace, brand.blogId, 'instagram', today, igDaily);
+      return `${followers.toLocaleString()} followers, ${postCount} posts (${daysMeasured} day totals imported, ${daysPending} pending; ${igInteractionNote})`;
     }
 
     if (network === 'facebook' && cred.accountId) {
@@ -640,20 +652,26 @@ export async function syncSingleChannel(params: {
         `https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor=${encodeURIComponent(actor)}`
       );
       if (!profRes.ok) return null;
-      const pj = (await profRes.json()) as { handle?: string; followersCount?: number };
+      const pj = (await profRes.json()) as { did?: string; handle?: string; followersCount?: number };
       const followers = Number(pj.followersCount || 0);
       if (pj.handle) brand.connections.bluesky.accountHandle = `@${pj.handle}`;
+      const BSKY_RECENT_POST_LIMIT = 15;
+      invalidateLegacyDailyFields(workspace, brand.blogId, 'bluesky', ['impressions', 'reach', 'interactions'], nowIso);
+      const bskySnap = getNetworkSnapshot(workspace, brand.blogId, 'bluesky');
+      const bskyDaily: { followers: number; interactions?: number } = { followers };
+      let bskyCoverageNote = '';
 
       const feedRes = await fetchWithTimeout(
         `https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=${encodeURIComponent(actor)}&limit=15`
       );
       let postCount = 0;
-      let totalInter = 0;
       if (feedRes.ok) {
         const fj = (await feedRes.json()) as {
           feed?: Array<{
+            reason?: { $type?: string };
             post: {
               uri: string;
+              author?: { did?: string; handle?: string };
               record?: { text?: string; createdAt?: string };
               likeCount?: number;
               repostCount?: number;
@@ -661,20 +679,32 @@ export async function syncSingleChannel(params: {
             };
           }>;
         };
-        const dateMap = new Map<string, { inter: number; posts: number }>();
-        const posts: EvolutionPostRow[] = (fj.feed ?? []).map((item) => {
+        // The author feed also returns reposts of other accounts' posts (marked with `reason`) and
+        // their engagement belongs to the original author. Only posts authored by the connected
+        // account count, identified by their full canonical at:// URI (an rkey alone is not unique).
+        const actorHandle = (pj.handle || '').toLowerCase();
+        const ownItems = (fj.feed ?? []).filter((item) => {
+          if (item.reason) return false;
+          if (!item.post?.uri?.startsWith('at://')) return false;
+          const author = item.post.author;
+          if (pj.did) return author?.did === pj.did;
+          if (actor.startsWith('did:')) return author?.did === actor;
+          return Boolean(author?.handle) && author?.handle?.toLowerCase() === (actorHandle || actor.toLowerCase());
+        });
+        const bskyReadings: Array<{ id: string; values: { interactions: number } }> = [];
+        // Rows saved under the old rkey-only identity cannot be matched to a canonical post URI.
+        workspace.topPosts = workspace.topPosts.filter(
+          (row) => !(row.blogId === brand.blogId && row.network === 'bluesky' && row.id.startsWith('ext-bsky-') && !row.id.startsWith('ext-bsky-at://'))
+        );
+        const posts: EvolutionPostRow[] = ownItems.map((item) => {
           const likes = Number(item.post.likeCount || 0);
           const reposts = Number(item.post.repostCount || 0);
           const replies = Number(item.post.replyCount || 0);
           const inter = likes + reposts + replies;
-          totalInter += inter;
+          bskyReadings.push({ id: `post:${item.post.uri}`, values: { interactions: inter } });
           const pubDate = (item.post.record?.createdAt || nowIso).slice(0, 10);
-          const cur = dateMap.get(pubDate) ?? { inter: 0, posts: 0 };
-          cur.inter += inter;
-          cur.posts += 1;
-          dateMap.set(pubDate, cur);
           return {
-            id: `ext-bsky-${item.post.uri.split('/').pop() || randomToken('p', 4)}`,
+            id: `ext-bsky-${item.post.uri}`,
             blogId: brand.blogId,
             network: 'bluesky',
             title: (item.post.record?.text || 'Bluesky post').slice(0, 96),
@@ -688,20 +718,15 @@ export async function syncSingleChannel(params: {
         });
         postCount = posts.length;
         upsertTopPosts(workspace, posts);
-        for (const [d, agg] of dateMap.entries()) {
-          upsertDailyPoint(workspace, brand.blogId, 'bluesky', d, {
-            impressions: Math.max(agg.inter, agg.posts * Math.max(1, Math.round(followers * 0.25))),
-            reach: Math.max(agg.inter, followers),
-            interactions: agg.inter,
-            followers
-          });
-        }
+        // Bluesky exposes no impressions or reach and no dated account insights: the only daily fact
+        // is the observed change of the authored posts' lifetime counters between two daily syncs.
+        const bskyDelta = observeCounters(bskySnap, today, nowIso, bskyReadings);
+        recordCoverage(bskySnap, 'recent_objects', BSKY_RECENT_POST_LIMIT, bskyDelta, nowIso);
+        if (typeof bskyDelta.delta.interactions === 'number') bskyDaily.interactions = bskyDelta.delta.interactions;
+        bskyCoverageNote = ` (${describeCoverage(bskyDelta, 'authored posts', BSKY_RECENT_POST_LIMIT)})`;
       }
-      upsertDailyPoint(workspace, brand.blogId, 'bluesky', today, {
-        followers,
-        interactions: totalInter
-      });
-      return `${followers.toLocaleString()} followers, ${postCount} posts`;
+      upsertDailyPoint(workspace, brand.blogId, 'bluesky', today, bskyDaily);
+      return `${followers.toLocaleString()} followers, ${postCount} posts${bskyCoverageNote}`;
     }
 
     if (network === 'twitter') {
@@ -720,6 +745,11 @@ export async function syncSingleChannel(params: {
       const followers = Number(uj.data?.public_metrics?.followers_count || 0);
 
       let postCount = 0;
+      const X_RECENT_POST_LIMIT = 15;
+      invalidateLegacyDailyFields(workspace, brand.blogId, 'twitter', ['impressions', 'reach', 'interactions'], nowIso);
+      const xSnap = getNetworkSnapshot(workspace, brand.blogId, 'twitter');
+      const xDaily: { followers: number; impressions?: number; interactions?: number } = { followers };
+      let xCoverageNote = '';
       if (uid) {
         const tRes = await fetchWithTimeout(
           `https://api.twitter.com/2/users/${encodeURIComponent(uid)}/tweets?tweet.fields=public_metrics,created_at&max_results=15`,
@@ -739,7 +769,7 @@ export async function syncSingleChannel(params: {
               };
             }>;
           };
-          const dateAgg = new Map<string, { impr: number; inter: number }>();
+          const xReadings: Array<{ id: string; values: { impressions?: number; interactions: number } }> = [];
           const posts: EvolutionPostRow[] = (tj.data ?? []).map((tw) => {
             const impr = Number(tw.public_metrics?.impression_count || 0);
             const inter =
@@ -747,10 +777,13 @@ export async function syncSingleChannel(params: {
               Number(tw.public_metrics?.retweet_count || 0) +
               Number(tw.public_metrics?.reply_count || 0);
             const d = (tw.created_at || nowIso).slice(0, 10);
-            const cur = dateAgg.get(d) ?? { impr: 0, inter: 0 };
-            cur.impr += impr;
-            cur.inter += inter;
-            dateAgg.set(d, cur);
+            xReadings.push({
+              id: `post:${tw.id}`,
+              values: {
+                interactions: inter,
+                ...(typeof tw.public_metrics?.impression_count === 'number' ? { impressions: impr } : {})
+              }
+            });
             return {
               id: `ext-x-${tw.id}`,
               blogId: brand.blogId,
@@ -766,18 +799,17 @@ export async function syncSingleChannel(params: {
           });
           postCount = posts.length;
           upsertTopPosts(workspace, posts);
-          for (const [d, agg] of dateAgg.entries()) {
-            upsertDailyPoint(workspace, brand.blogId, 'twitter', d, {
-              impressions: agg.impr,
-              reach: agg.impr,
-              interactions: agg.inter,
-              followers
-            });
-          }
+          // public_metrics are cumulative per post: the creation date never receives later activity.
+          // The observation day gets one aggregated upsert with the change since yesterday's sync.
+          const xDelta = observeCounters(xSnap, today, nowIso, xReadings);
+          recordCoverage(xSnap, 'recent_objects', X_RECENT_POST_LIMIT, xDelta, nowIso);
+          if (typeof xDelta.delta.impressions === 'number') xDaily.impressions = xDelta.delta.impressions;
+          if (typeof xDelta.delta.interactions === 'number') xDaily.interactions = xDelta.delta.interactions;
+          xCoverageNote = ` (${describeCoverage(xDelta, 'posts', X_RECENT_POST_LIMIT)})`;
         }
       }
-      upsertDailyPoint(workspace, brand.blogId, 'twitter', today, { followers });
-      return `${followers.toLocaleString()} followers, ${postCount} posts`;
+      upsertDailyPoint(workspace, brand.blogId, 'twitter', today, xDaily);
+      return `${followers.toLocaleString()} followers, ${postCount} posts${xCoverageNote}`;
     }
 
     if (network === 'tiktok') {
