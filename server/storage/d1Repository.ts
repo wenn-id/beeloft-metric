@@ -1,3 +1,4 @@
+import { referrerHostSql } from '../services/referrerHost.js';
 import { FACT_BUCKET_SQL, factBucketOf, resolveRetentionWindow } from '../services/webEventFacts.js';
 import { localDaySqlExpr } from '../services/reportingDay.js';
 import {
@@ -3335,12 +3336,8 @@ export class D1PlatformRepository implements PlatformRepository {
                CASE
                  WHEN is_utm = 1 THEN raw_source
                  WHEN raw_source IS NULL OR raw_source = '' THEN 'Direct / None'
-                 ELSE lower(
-                   CASE
-                     WHEN instr(host_and_port, ':') > 0 THEN substr(host_and_port, 1, instr(host_and_port, ':') - 1)
-                     ELSE host_and_port
-                   END
-                 )
+                 WHEN ${referrerHostSql('host_and_port')} = '' THEN 'Direct / None'
+                 ELSE ${referrerHostSql('host_and_port')}
                END AS source
              FROM (
                SELECT
@@ -3364,7 +3361,8 @@ export class D1PlatformRepository implements PlatformRepository {
                        THEN trim(utm_source)
                      WHEN referrer IS NOT NULL AND trim(referrer) != ''
                        THEN CASE
-                         WHEN instr(referrer, '://') > 0 THEN substr(referrer, instr(referrer, '://') + 3)
+                         WHEN instr(trim(referrer), '://') > 0
+                           THEN substr(trim(referrer), instr(trim(referrer), '://') + 3)
                          ELSE trim(referrer)
                        END
                      ELSE NULL

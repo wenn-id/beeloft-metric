@@ -1,3 +1,4 @@
+import { referrerHostLabel } from '../services/referrerHost.js';
 import {
   WEB_FACT_BUCKET_MS,
   factBucketOf,
@@ -665,14 +666,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
       if (utm && utm.toLowerCase() !== 'direct') {
         refLabel = utm;
       } else if (ev.referrer?.trim()) {
-        try {
-          refLabel = (new URL(ev.referrer).hostname || ev.referrer).toLowerCase();
-        } catch {
-          const clean = ev.referrer.trim();
-          const noScheme = clean.includes('://') ? clean.slice(clean.indexOf('://') + 3) : clean;
-          const hostAndPort = noScheme.split('/')[0] || clean;
-          refLabel = (hostAndPort.split(':')[0] || hostAndPort).toLowerCase();
-        }
+        // Same host rule as the D1 query (see referrerHostLabel), so both stores bucket alike.
+        refLabel = referrerHostLabel(ev.referrer) || 'Direct / None';
       }
       if (!referrerVisitors.has(refLabel)) referrerVisitors.set(refLabel, new Set());
       referrerVisitors.get(refLabel)!.add(ev.visitorId);
@@ -692,7 +687,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
     const topReferrers = Array.from(referrerVisitors.entries())
       .map(([source, set]) => ({ source, visitors: set.size }))
-      .sort((a, b) => b.visitors - a.visitors || a.source.localeCompare(b.source))
+      // Ties in byte order, as the D1 query's ORDER BY does, so the eight-row cut keeps the same hosts.
+      .sort((a, b) => b.visitors - a.visitors || (a.source < b.source ? -1 : a.source > b.source ? 1 : 0))
       .slice(0, 8);
 
     // Cardinality is taken before the list is capped at eight rows.
