@@ -412,7 +412,11 @@ export function upsertDailyPoint(
     pt.reach = Math.max(0, Math.round(patch.reach));
     measured.push('reach');
   }
-  if (typeof patch.followers === 'number') pt.followers = Math.max(0, Math.round(patch.followers));
+  if (typeof patch.followers === 'number' && Number.isFinite(patch.followers)) {
+    // A profile count is an observation of the day it was read, measured zero included.
+    pt.followers = Math.max(0, Math.round(patch.followers));
+    pt.followersObserved = true;
+  }
   if (typeof patch.interactions === 'number') {
     pt.interactions = Math.max(0, Math.round(patch.interactions));
     measured.push('interactions');
@@ -447,19 +451,41 @@ export function upsertTopPosts(workspace: BeeloftDatabase, incoming: EvolutionPo
     .slice(0, 120);
 }
 
+/**
+ * Seeds the connect-day row. `followersCount` is the profile count the provider returned during
+ * the connect flow, or null when it returned none: an unknown count is never stored as zero, so the
+ * first measured count cannot later be read as audience growth.
+ */
 export function recordInitialMetricSnapshot(
   workspace: BeeloftDatabase,
   brand: Brand,
   network: NetworkKey,
-  followersCount = 0
+  followersCount: number | null = null
 ): void {
   const today = new Date().toISOString().slice(0, 10);
-  const blogKey = String(brand.blogId);
-  if (!workspace.metricsSeries[blogKey]?.[network]?.length) {
-    upsertDailyPoint(workspace, brand.blogId, network, today, { followers: followersCount });
-  } else if (followersCount > 0) {
-    upsertDailyPoint(workspace, brand.blogId, network, today, { followers: followersCount });
+  if (network !== 'web' && (followersCount === null || !Number.isFinite(followersCount))) {
+    upsertDailyPoint(workspace, brand.blogId, network, today, {});
+    const pt = workspace.metricsSeries[String(brand.blogId)]?.[network]?.find((item) => item.date === today);
+    if (pt && pt.followersObserved !== true) pt.followersObserved = false;
+    return;
   }
+  const blogKey = String(brand.blogId);
+  const count = followersCount ?? 0;
+  if (!workspace.metricsSeries[blogKey]?.[network]?.length) {
+    upsertDailyPoint(workspace, brand.blogId, network, today, { followers: count });
+  } else if (count > 0) {
+    upsertDailyPoint(workspace, brand.blogId, network, today, { followers: count });
+  }
+}
+
+/** A provider number, or undefined when the field was not returned (never coerced to zero). */
+export function returnedNumber(value: unknown): number | undefined {
+  if (typeof value === 'number') return Number.isFinite(value) && value >= 0 ? value : undefined;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const n = Number(value);
+    return Number.isFinite(n) && n >= 0 ? n : undefined;
+  }
+  return undefined;
 }
 
 export async function ensureFreshOAuthCredential(params: {

@@ -153,10 +153,22 @@ export function withoutInvalidFields(pt: DailyMetricPoint): DailyMetricPoint {
     interactions: pt.interactions,
     clicks: pt.clicks
   };
+  if (pt.followersObserved !== undefined) clean.followersObserved = pt.followersObserved;
   for (const field of pt.invalid) {
     clean[field] = 0;
   }
   return clean;
+}
+
+/**
+ * Whether a row carries a profile count that was observed on its own date. Rows written before the
+ * flag existed count as observed only when positive: their zero is indistinguishable from the
+ * "unknown" a pre-audit sync stored as 0.
+ */
+export function hasObservedFollowers(pt: DailyMetricPoint): boolean {
+  if (pt.followersObserved === true) return true;
+  if (pt.followersObserved === false) return false;
+  return pt.followers > 0;
 }
 
 export interface CanonicalBrandMetrics {
@@ -172,6 +184,13 @@ export interface CanonicalBrandMetrics {
   clicks: number;
   latestFollowers: number;
   followersDelta: number;
+  /** At least one selected channel has an observed audience count in the window. */
+  followersObserved: boolean;
+  /**
+   * At least one selected channel has two observed counts on different dates in the window.
+   * Without it `followersDelta` is 0 because no comparable baseline exists, not because nothing changed.
+   */
+  followersDeltaAvailable: boolean;
   hasSocialChannels: boolean;
   socialReach: number;
   socialInteractions: number;
@@ -224,6 +243,8 @@ export async function computeCanonicalBrandMetrics(params: {
         clicks: 0,
         latestFollowers: 0,
         followersDelta: 0,
+        followersObserved: false,
+        followersDeltaAvailable: false,
         hasSocialChannels: false,
         socialReach: 0,
         socialInteractions: 0,
@@ -251,6 +272,8 @@ export async function computeCanonicalBrandMetrics(params: {
         clicks: 0,
         latestFollowers: 0,
         followersDelta: 0,
+        followersObserved: false,
+        followersDeltaAvailable: false,
         hasSocialChannels: false,
         socialReach: 0,
         socialInteractions: 0,
@@ -284,6 +307,8 @@ export async function computeCanonicalBrandMetrics(params: {
 
   let latestFollowers = 0;
   let followersDelta = 0;
+  let followersObserved = false;
+  let followersDeltaAvailable = false;
   let hasSocialChannels = false;
   let socialReach = 0;
   let socialInteractions = 0;
@@ -307,13 +332,22 @@ export async function computeCanonicalBrandMetrics(params: {
       a.date.localeCompare(b.date)
     );
 
+    // Audience size and net change use only rows whose count was observed on that date. A row that
+    // merely carries other metrics (or an unknown count stored as 0) is neither the latest audience
+    // nor a growth baseline, so a failed or first-ever profile read cannot appear as a loss or gain.
+    // Web rows are first-party daily visitor counts and are always measurements of their day.
     let chanLatestFollowers = 0;
-    if (cleanChannelPts.length > 0) {
-      const firstPt = cleanChannelPts[0];
-      const lastPt = cleanChannelPts[cleanChannelPts.length - 1];
+    const followerPts = net === 'web' ? cleanChannelPts : cleanChannelPts.filter(hasObservedFollowers);
+    if (followerPts.length > 0) {
+      const firstPt = followerPts[0];
+      const lastPt = followerPts[followerPts.length - 1];
       chanLatestFollowers = lastPt.followers;
       latestFollowers += lastPt.followers;
-      followersDelta += lastPt.followers - firstPt.followers;
+      followersObserved = true;
+      if (followerPts.length > 1) {
+        followersDelta += lastPt.followers - firstPt.followers;
+        followersDeltaAvailable = true;
+      }
     }
 
     let chanReach = 0;
@@ -363,6 +397,8 @@ export async function computeCanonicalBrandMetrics(params: {
     clicks,
     latestFollowers,
     followersDelta,
+    followersObserved,
+    followersDeltaAvailable,
     hasSocialChannels,
     socialReach,
     socialInteractions,

@@ -1586,7 +1586,9 @@ export function registerProductionCoreRoutes(
               id: 'followers',
               label: 'Audience / Visitors',
               value: current.latestFollowers,
-              deltaText: `${current.followersDelta >= 0 ? '+' : ''}${current.followersDelta} net in ${hasCustomRange ? 'window' : `last ${days} days`}`
+              deltaText: current.followersDeltaAvailable
+                ? `${current.followersDelta >= 0 ? '+' : ''}${current.followersDelta} net in ${hasCustomRange ? 'window' : `last ${days} days`}`
+                : 'Net change unavailable until a second observation in this window'
             },
             {
               id: 'engagement',
@@ -1661,8 +1663,13 @@ export function registerProductionCoreRoutes(
           {
             id: 'followers',
             label: network === 'web' ? 'Tracked Visitors' : 'Followers',
-            value: current.latestFollowers,
-            deltaText: `${current.followersDelta >= 0 ? '+' : ''}${current.followersDelta} net · synced ${targetConn.lastSync?.slice(0, 10) ?? 'today'}`
+            value: network !== 'web' && !current.followersObserved ? '—' : current.latestFollowers,
+            deltaText:
+              network !== 'web' && !current.followersObserved
+                ? 'Not returned by the provider yet'
+                : current.followersDeltaAvailable
+                  ? `${current.followersDelta >= 0 ? '+' : ''}${current.followersDelta} net · synced ${targetConn.lastSync?.slice(0, 10) ?? 'today'}`
+                  : `Net change unavailable until a second observation · synced ${targetConn.lastSync?.slice(0, 10) ?? 'today'}`
           },
           {
             id: 'engagement',

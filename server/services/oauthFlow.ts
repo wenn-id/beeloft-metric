@@ -5,6 +5,7 @@ import { syncSingleChannel } from './socialSync.js';
 import {
   metaGraphUrl,
   recordInitialMetricSnapshot,
+  returnedNumber,
   resolveMetaGraphVersion,
   resolveMetaInstagramUnifiedConfigId,
   resolveProviderCredentials
@@ -75,7 +76,7 @@ export function buildOAuthPopupBridgeHtml(params: {
 async function discoverUnifiedInstagramAccount(
   accessToken: string,
   env?: EdgeEnv
-): Promise<{ id: string; username?: string; name?: string; followersCount: number } | null> {
+): Promise<{ id: string; username?: string; name?: string; followersCount: number | null } | null> {
   const res = await fetchWithTimeout(
     metaGraphUrl('me/assigned_instagram_accounts?fields=id,username,name,followers_count', env),
     { headers: { Authorization: `Bearer ${accessToken}` } }
@@ -88,8 +89,8 @@ async function discoverUnifiedInstagramAccount(
   if (!first?.id) return null;
 
   let username = first.username;
-  let followersCount = Number(first.followers_count || 0);
-  if (!username || followersCount === 0) {
+  let followersCount: number | null = returnedNumber(first.followers_count) ?? null;
+  if (!username || followersCount === null) {
     const detailRes = await fetchWithTimeout(
       metaGraphUrl(`${encodeURIComponent(first.id)}?fields=id,username,followers_count`, env),
       { headers: { Authorization: `Bearer ${accessToken}` } }
@@ -354,7 +355,7 @@ export async function exchangeOAuthCallback(params: {
   let expiresInSec: number | null = 3600;
   let accountId = `${params.network}-${Date.now()}`;
   let accountHandle = `@${params.network}_connected`;
-  let initialFollowers = 0;
+  let initialFollowers: number | null = null;
 
   try {
     if (params.network === 'instagram' && isIgUnified) {
@@ -409,7 +410,7 @@ export async function exchangeOAuthCallback(params: {
         }
         accountId = match.instagram_business_account.id;
         accountHandle = `@${match.instagram_business_account.username || match.name}`;
-        initialFollowers = Number(match.instagram_business_account.followers_count || 0);
+        initialFollowers = returnedNumber(match.instagram_business_account.followers_count) ?? null;
         if (match.access_token) accessToken = match.access_token;
       }
     } else if (params.network === 'instagram' && isIgDirect) {
@@ -461,7 +462,7 @@ export async function exchangeOAuthCallback(params: {
         };
         if (mj.user_id || mj.id) accountId = String(mj.user_id || mj.id);
         if (mj.username) accountHandle = `@${mj.username}`;
-        initialFollowers = Number(mj.followers_count || 0);
+        initialFollowers = returnedNumber(mj.followers_count) ?? null;
       }
       accessToken = `igdirect:${rawIgToken}`;
     } else if (
@@ -520,7 +521,7 @@ export async function exchangeOAuthCallback(params: {
           if (params.network === 'instagram' && igPage?.instagram_business_account) {
             accountId = igPage.instagram_business_account.id;
             accountHandle = `@${igPage.instagram_business_account.username || igPage.name}`;
-            initialFollowers = Number(igPage.instagram_business_account.followers_count || 0);
+            initialFollowers = returnedNumber(igPage.instagram_business_account.followers_count) ?? null;
             if (igPage.access_token) accessToken = igPage.access_token;
           } else if (params.network === 'instagram') {
             const assigned = await discoverUnifiedInstagramAccount(accessToken, env);
@@ -531,13 +532,13 @@ export async function exchangeOAuthCallback(params: {
             } else if (firstPage) {
               accountId = firstPage.id;
               accountHandle = firstPage.name;
-              initialFollowers = Number(firstPage.fan_count || 0);
+              initialFollowers = returnedNumber(firstPage.fan_count) ?? null;
               if (firstPage.access_token) accessToken = firstPage.access_token;
             }
           } else if (firstPage) {
             accountId = firstPage.id;
             accountHandle = firstPage.name;
-            initialFollowers = Number(firstPage.fan_count || 0);
+            initialFollowers = returnedNumber(firstPage.fan_count) ?? null;
             if (firstPage.access_token) accessToken = firstPage.access_token;
           }
         }
@@ -568,7 +569,7 @@ export async function exchangeOAuthCallback(params: {
       if (uRes.ok) {
         const uJson = (await uRes.json()) as { data?: { user?: { display_name?: string; follower_count?: number } } };
         if (uJson.data?.user?.display_name) accountHandle = `@${uJson.data.user.display_name}`;
-        initialFollowers = Number(uJson.data?.user?.follower_count || 0);
+        initialFollowers = returnedNumber(uJson.data?.user?.follower_count) ?? null;
       }
     } else if (params.network === 'youtube' || params.network === 'gmb' || params.network === 'googleAds') {
       const gg = resolveProviderCredentials('google', env, globalMeta);
@@ -601,7 +602,7 @@ export async function exchangeOAuthCallback(params: {
           if (ch) {
             accountId = ch.id;
             accountHandle = ch.snippet?.customUrl || ch.snippet?.title || accountHandle;
-            initialFollowers = Number(ch.statistics?.subscriberCount || 0);
+            initialFollowers = returnedNumber(ch.statistics?.subscriberCount) ?? null;
           }
         }
       } else {
@@ -646,7 +647,7 @@ export async function exchangeOAuthCallback(params: {
         if (meJson.data) {
           accountId = meJson.data.id;
           accountHandle = `@${meJson.data.username}`;
-          initialFollowers = Number(meJson.data.public_metrics?.followers_count || 0);
+          initialFollowers = returnedNumber(meJson.data.public_metrics?.followers_count) ?? null;
         }
       }
     } else if (params.network === 'linkedin') {
@@ -753,7 +754,7 @@ export async function exchangeOAuthCallback(params: {
           accountId = uj.username;
           accountHandle = `@${uj.username}`;
         }
-        initialFollowers = Number(uj.follower_count || 0);
+        initialFollowers = returnedNumber(uj.follower_count) ?? null;
       }
     } else if (params.network === 'twitch') {
       const tv = resolveProviderCredentials('twitch', env, globalMeta);
@@ -872,7 +873,7 @@ export async function verifyAndConnectRealChannel(params: {
   let storedToken = rawToken;
   let storedRefresh: string | null = null;
   let authMode: Brand['connections'][NetworkKey]['authMode'] = 'token';
-  let initialFollowers = 0;
+  let initialFollowers: number | null = null;
 
   try {
     if (network === 'bluesky') {
@@ -926,7 +927,7 @@ export async function verifyAndConnectRealChannel(params: {
         verifiedHandle = `@${profJson.handle || actor}`;
         storedToken = `public:${profJson.did}`;
         authMode = 'public_handle';
-        initialFollowers = Number(profJson.followersCount || 0);
+        initialFollowers = returnedNumber(profJson.followersCount) ?? null;
       }
     } else if (network === 'youtube') {
       const apiKey = rawToken.startsWith('AIza') ? rawToken : (!rawToken && env?.YOUTUBE_API_KEY ? env.YOUTUBE_API_KEY : '');
@@ -959,7 +960,7 @@ export async function verifyAndConnectRealChannel(params: {
         verifiedHandle = ch.snippet?.customUrl || ch.snippet?.title || rawHandle;
         storedToken = `apikey:${apiKey}`;
         authMode = 'api_key';
-        initialFollowers = Number(ch.statistics?.subscriberCount || 0);
+        initialFollowers = returnedNumber(ch.statistics?.subscriberCount) ?? null;
       } else if (rawToken) {
         const chRes = await fetchWithTimeout('https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics,contentDetails&mine=true', {
           headers: { Authorization: `Bearer ${rawToken}` }
@@ -979,7 +980,7 @@ export async function verifyAndConnectRealChannel(params: {
         verifiedHandle = ch.snippet?.customUrl || ch.snippet?.title || rawHandle;
         storedToken = rawToken;
         authMode = 'token';
-        initialFollowers = Number(ch.statistics?.subscriberCount || 0);
+        initialFollowers = returnedNumber(ch.statistics?.subscriberCount) ?? null;
       } else {
         return {
           ok: false,
@@ -1006,7 +1007,7 @@ export async function verifyAndConnectRealChannel(params: {
         }
         verifiedAccountId = j.id;
         verifiedHandle = j.username ? `@${j.username}` : rawHandle || j.id;
-        initialFollowers = Number(j.followers_count || 0);
+        initialFollowers = returnedNumber(j.followers_count) ?? null;
       } else {
         const r = await fetchWithTimeout(
           metaGraphUrl(
@@ -1037,7 +1038,7 @@ export async function verifyAndConnectRealChannel(params: {
           if (match?.instagram_business_account) {
             verifiedAccountId = match.instagram_business_account.id;
             verifiedHandle = `@${match.instagram_business_account.username || match.name}`;
-            initialFollowers = Number(match.instagram_business_account.followers_count || 0);
+            initialFollowers = returnedNumber(match.instagram_business_account.followers_count) ?? null;
             if (match.access_token) storedToken = match.access_token;
           } else {
             const assigned = await discoverUnifiedInstagramAccount(rawToken, env);
@@ -1071,7 +1072,7 @@ export async function verifyAndConnectRealChannel(params: {
         }
         verifiedAccountId = j.id;
         verifiedHandle = j.name || rawHandle || j.id;
-        initialFollowers = Number(j.fan_count || 0);
+        initialFollowers = returnedNumber(j.fan_count) ?? null;
       } else {
         const r = await fetchWithTimeout(
           metaGraphUrl(
@@ -1092,7 +1093,7 @@ export async function verifyAndConnectRealChannel(params: {
         }
         verifiedAccountId = firstPage.id;
         verifiedHandle = firstPage.name;
-        initialFollowers = Number(firstPage.fan_count || 0);
+        initialFollowers = returnedNumber(firstPage.fan_count) ?? null;
         if (firstPage.access_token) storedToken = firstPage.access_token;
       }
     } else if (network === 'metaAds') {
@@ -1153,7 +1154,7 @@ export async function verifyAndConnectRealChannel(params: {
       }
       verifiedAccountId = j.data.user.open_id;
       verifiedHandle = j.data.user.display_name ? `@${j.data.user.display_name}` : rawHandle || verifiedAccountId;
-      initialFollowers = Number(j.data.user.follower_count || 0);
+      initialFollowers = returnedNumber(j.data.user.follower_count) ?? null;
     } else if (network === 'twitter') {
       if (!rawToken) {
         return { ok: false, error: 'Real X (Twitter) connection requires X OAuth2 or a valid X API v2 Bearer/User Token.' };
@@ -1168,7 +1169,7 @@ export async function verifyAndConnectRealChannel(params: {
         if (j.data) {
           verifiedAccountId = j.data.id;
           verifiedHandle = `@${j.data.username}`;
-          initialFollowers = Number(j.data.public_metrics?.followers_count || 0);
+          initialFollowers = returnedNumber(j.data.public_metrics?.followers_count) ?? null;
         }
       } else {
         const cleanUser = rawHandle.replace(/^@/, '').trim();
@@ -1188,7 +1189,7 @@ export async function verifyAndConnectRealChannel(params: {
         }
         verifiedAccountId = bj.data.id;
         verifiedHandle = `@${bj.data.username}`;
-        initialFollowers = Number(bj.data.public_metrics?.followers_count || 0);
+        initialFollowers = returnedNumber(bj.data.public_metrics?.followers_count) ?? null;
       }
     } else if (network === 'linkedin') {
       if (!rawToken) {
@@ -1216,7 +1217,7 @@ export async function verifyAndConnectRealChannel(params: {
       }
       verifiedAccountId = j.username;
       verifiedHandle = `@${j.username}`;
-      initialFollowers = Number(j.follower_count || 0);
+      initialFollowers = returnedNumber(j.follower_count) ?? null;
     } else if (network === 'twitch') {
       if (!rawToken || !rawToken.includes(':')) {
         return { ok: false, error: 'Real Twitch connection requires credentials formatted as clientId:accessToken.' };
