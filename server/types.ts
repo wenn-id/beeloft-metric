@@ -339,16 +339,29 @@ export interface HashtagTrack {
   trackedAt: string;
 }
 
+/**
+ * A tracked competitor profile. No connector measures competitor profiles, so every metric is
+ * nullable: `null` means "no observation", never zero. A stored number (zero included) is a value
+ * someone entered or a provider reported, and carries its source, as-of date and window.
+ */
 export interface CompetitorProfile {
   id: string;
   blogId: number;
   network: NetworkKey;
   handle: string;
   name: string;
-  followers: number;
-  postsCount: number;
-  likesPerPost: number;
-  engagementRate: number;
+  followers: number | null;
+  postsCount: number | null;
+  likesPerPost: number | null;
+  engagementRate: number | null;
+  /** `pending` = no observation exists; `manual` = entered by a user; `measured` = provider import. */
+  status?: 'pending' | 'manual' | 'measured';
+  source?: 'manual' | 'provider' | null;
+  /** Calendar date (YYYY-MM-DD) the values were observed; null when unknown or pending. */
+  asOf?: string | null;
+  /** Window in days behind postsCount, likesPerPost and engagementRate; null when unknown or pending. */
+  windowDays?: number | null;
+  createdAt?: string;
 }
 
 export interface RealtimeOverview {

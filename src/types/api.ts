@@ -399,10 +399,15 @@ export interface CompetitorProfile {
   network: NetworkKey;
   handle: string;
   name: string;
-  followers: number;
-  postsCount: number;
-  likesPerPost: number;
-  engagementRate: number;
+  /** null = not measured (no observation), never a measured zero. */
+  followers: number | null;
+  postsCount: number | null;
+  likesPerPost: number | null;
+  engagementRate: number | null;
+  status: 'pending' | 'manual' | 'measured';
+  source: 'manual' | 'provider' | null;
+  asOf: string | null;
+  windowDays: number | null;
 }
 
 export interface RealtimeOverview {

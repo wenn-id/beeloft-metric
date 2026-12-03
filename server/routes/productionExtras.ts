@@ -124,6 +124,51 @@ export function isRedirectHttpPayload(val: unknown): val is RedirectHttpPayload 
   return Boolean(val && typeof val === 'object' && typeof (val as RedirectHttpPayload).__redirectUrl === 'string');
 }
 
+/** Window behind a competitor's post count, average likes and engagement rate when none is given. */
+const COMPETITOR_DEFAULT_WINDOW_DAYS = 30;
+
+/** `null` = not supplied (unknown); a finite non-negative number, zero included, is a real value. */
+function parseCompetitorMetric(raw: unknown): number | null | 'invalid' {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw !== 'number' && typeof raw !== 'string') return 'invalid';
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : 'invalid';
+}
+
+/**
+ * The competitor row as the API reports it. Rows stored before observations carried a status were
+ * written with 0 for every metric the caller did not supply, and nothing ever measured the profile,
+ * so a legacy zero is "not measured". A legacy non-zero value was typed in by a user: it is kept as a
+ * manual value whose observation date is unknown.
+ */
+export function presentCompetitor(c: CompetitorProfile): CompetitorProfile & {
+  status: 'pending' | 'manual' | 'measured';
+  source: 'manual' | 'provider' | null;
+  asOf: string | null;
+  windowDays: number | null;
+} {
+  if (c.status) {
+    return { ...c, status: c.status, source: c.source ?? null, asOf: c.asOf ?? null, windowDays: c.windowDays ?? null };
+  }
+  const legacy = (v: number | null | undefined) => (typeof v === 'number' && v > 0 ? v : null);
+  const followers = legacy(c.followers);
+  const postsCount = legacy(c.postsCount);
+  const likesPerPost = legacy(c.likesPerPost);
+  const engagementRate = legacy(c.engagementRate);
+  const any = [followers, postsCount, likesPerPost, engagementRate].some((v) => v !== null);
+  return {
+    ...c,
+    followers,
+    postsCount,
+    likesPerPost,
+    engagementRate,
+    status: any ? 'manual' : 'pending',
+    source: any ? 'manual' : null,
+    asOf: null,
+    windowDays: null
+  };
+}
+
 export function registerProductionExtraRoutes(
   app: RouteRegistry,
   repo: PlatformRepository
@@ -421,7 +466,7 @@ export function registerProductionExtraRoutes(
     if (q.network && q.network !== 'ALL') {
       list = list.filter((c) => c.network === q.network);
     }
-    return { data: list };
+    return { data: list.map(presentCompetitor) };
   });
 
   app.post('/api/v2/evolution/competitors', async (req, reply) => {
@@ -432,20 +477,42 @@ export function registerProductionExtraRoutes(
       network?: NetworkKey;
       handle?: string;
       name?: string;
-      followers?: number;
-      postsCount?: number;
-      likesPerPost?: number;
-      engagementRate?: number;
+      followers?: unknown;
+      postsCount?: unknown;
+      likesPerPost?: unknown;
+      engagementRate?: unknown;
+      asOf?: unknown;
+      windowDays?: unknown;
     };
     if (!body.handle?.trim()) {
       reply.code(400);
       return { error: 'Competitor handle is required.' };
+    }
+    // A metric that was not supplied is unknown, not zero. A supplied zero is kept as a real zero.
+    const metrics = {
+      followers: parseCompetitorMetric(body.followers),
+      postsCount: parseCompetitorMetric(body.postsCount),
+      likesPerPost: parseCompetitorMetric(body.likesPerPost),
+      engagementRate: parseCompetitorMetric(body.engagementRate)
+    };
+    if (Object.values(metrics).some((m) => m === 'invalid')) {
+      reply.code(400);
+      return { error: 'Competitor metrics must be non-negative numbers, or omitted when not measured.' };
     }
     const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
     if (!access.ok) {
       reply.code(access.status);
       return { error: access.error };
     }
+    const nowIso = new Date().toISOString();
+    const supplied = Object.values(metrics).some((m) => typeof m === 'number');
+    const asOfRaw = typeof body.asOf === 'string' ? body.asOf.trim() : '';
+    if (supplied && asOfRaw && (!/^\d{4}-\d{2}-\d{2}$/.test(asOfRaw) || Number.isNaN(Date.parse(`${asOfRaw}T00:00:00.000Z`)) || asOfRaw > nowIso.slice(0, 10))) {
+      reply.code(400);
+      return { error: 'asOf must be a past or current date in YYYY-MM-DD format.' };
+    }
+    const windowRaw = Number(body.windowDays);
+    const windowed = [metrics.postsCount, metrics.likesPerPost, metrics.engagementRate].some((m) => typeof m === 'number');
     const handle = body.handle.trim().startsWith('@') ? body.handle.trim() : `@${body.handle.trim()}`;
     const item: CompetitorProfile = {
       id: randomToken('comp', 4),
@@ -453,14 +520,24 @@ export function registerProductionExtraRoutes(
       network: body.network || 'instagram',
       handle,
       name: body.name?.trim() || handle,
-      followers: Math.max(0, Number(body.followers) || 0),
-      postsCount: Math.max(0, Number(body.postsCount) || 0),
-      likesPerPost: Math.max(0, Number(body.likesPerPost) || 0),
-      engagementRate: Math.max(0, Number(body.engagementRate) || 0)
+      followers: metrics.followers as number | null,
+      postsCount: metrics.postsCount as number | null,
+      likesPerPost: metrics.likesPerPost as number | null,
+      engagementRate: metrics.engagementRate as number | null,
+      // No connector measures competitor profiles: without supplied values the row stays pending.
+      status: supplied ? 'manual' : 'pending',
+      source: supplied ? 'manual' : null,
+      asOf: supplied ? asOfRaw || nowIso.slice(0, 10) : null,
+      windowDays: supplied && windowed
+        ? Number.isInteger(windowRaw) && windowRaw >= 1 && windowRaw <= 365
+          ? windowRaw
+          : COMPETITOR_DEFAULT_WINDOW_DAYS
+        : null,
+      createdAt: nowIso
     };
     access.owner.workspace.competitors.unshift(item);
     await repo.saveUser(access.owner);
-    return { data: item };
+    return { data: presentCompetitor(item) };
   });
 
   app.delete('/api/v2/evolution/competitors/:id', async (req, reply) => {
