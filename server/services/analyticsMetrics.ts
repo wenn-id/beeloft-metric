@@ -1,10 +1,5 @@
-import type {
-  BeeloftDatabase,
-  Brand,
-  DailyMetricPoint,
-  NetworkKey,
-  PlatformRepository
-} from '../types.js';
+import { POST_INVENTORY_NETWORKS, countPublicationsInRange, describePostInventoryCoverage } from './postInventory.js';
+import type { BeeloftDatabase, Brand, DailyMetricPoint, NetworkKey, PlatformRepository, PublicationBreakdown } from '../types.js';
 import { analyticsImportReason, importsMetric, unavailableFields, type CoverageField } from './metricCoverage.js';
 import { UNATTRIBUTED_ACCOUNT, connectedAccountKey, listMetricAccounts, rowAccountKey } from './metricAccounts.js';
 import {
@@ -205,6 +200,10 @@ export function isPaidNetwork(network: NetworkKey): boolean {
   return PAID_NETWORKS.includes(network);
 }
 
+/**
+ * Planner posts with at least one successful delivery in the window. Counted from delivery
+ * receipts on live, trashed and revision records alike (see countPublicationsInRange).
+ */
 export function countPublishedPostsInRange(
   workspace: BeeloftDatabase,
   blogId: number,
@@ -212,28 +211,10 @@ export function countPublishedPostsInRange(
   dateTo: string,
   timeZone?: string | null
 ): number {
-  let postsCount = 0;
-  for (const p of workspace.plannerPosts) {
-    if (p.blogId !== blogId) continue;
-    const receipts = Array.isArray(p.deliveryResults) ? p.deliveryResults : [];
-    if (receipts.length > 0) {
-      const hasDeliveredInRange = receipts.some((r) => {
-        if (r.status !== 'PUBLISHED') return false;
-        const deliveredDay = brandDayOfTimestamp(r.attemptedAt, timeZone);
-        return deliveredDay >= dateFrom && deliveredDay <= dateTo;
-      });
-      if (hasDeliveredInRange) postsCount += 1;
-      continue;
-    }
-    if (p.status !== 'PUBLISHED') continue;
-    const fallbackDay = brandDayOfTimestamp(p.scheduledAt, timeZone);
-    if (fallbackDay >= dateFrom && fallbackDay <= dateTo) {
-      postsCount += 1;
-    }
-  }
-  return postsCount;
+  return countPublicationsInRange(workspace, blogId, dateFrom, dateTo, timeZone).plannerPosts;
 }
 
+/** Successful planner channel deliveries in the window (deduplicated receipts, trash included). */
 export function countPublishedDeliveriesInRange(
   workspace: BeeloftDatabase,
   blogId: number,
@@ -241,27 +222,7 @@ export function countPublishedDeliveriesInRange(
   dateTo: string,
   timeZone?: string | null
 ): number {
-  let deliveriesCount = 0;
-  for (const p of workspace.plannerPosts) {
-    if (p.blogId !== blogId) continue;
-    const receipts = Array.isArray(p.deliveryResults) ? p.deliveryResults : [];
-    if (receipts.length > 0) {
-      for (const r of receipts) {
-        if (r.status !== 'PUBLISHED') continue;
-        const deliveredDay = brandDayOfTimestamp(r.attemptedAt, timeZone);
-        if (deliveredDay >= dateFrom && deliveredDay <= dateTo) {
-          deliveriesCount += 1;
-        }
-      }
-      continue;
-    }
-    if (p.status !== 'PUBLISHED') continue;
-    const fallbackDay = brandDayOfTimestamp(p.scheduledAt, timeZone);
-    if (fallbackDay >= dateFrom && fallbackDay <= dateTo) {
-      deliveriesCount += Math.max(1, p.networks.length);
-    }
-  }
-  return deliveriesCount;
+  return countPublicationsInRange(workspace, blogId, dateFrom, dateTo, timeZone).plannerDeliveries;
 }
 
 export function withoutInvalidFields(pt: DailyMetricPoint): DailyMetricPoint {
@@ -361,8 +322,11 @@ export interface CanonicalBrandMetrics {
   socialInteractions: number;
   socialFollowers: number;
   socialMissingReachForInteractions: boolean;
+  /** Planner posts with a successful delivery + posts published directly on connected channels. */
   postsPublished: number;
+  /** Successful planner channel deliveries (one planner post can have several). */
   deliveriesPublished: number;
+  publications: PublicationBreakdown;
   /**
    * Selected channels whose connection imports no (or only part of a) daily analytics series.
    * The listed metrics of those channels are excluded from every total above.
@@ -479,14 +443,23 @@ export async function computeCanonicalBrandMetrics(params: {
   );
   const historicalNetworks = historyNetworks.filter((net) => !connectedNetworks.includes(net));
   const accountFilter = (params.accountId || '').trim() || null;
-  const postsPublished = countPublishedPostsInRange(workspace, brand.blogId, dateFrom, dateTo, brand.timezone);
-  const deliveriesPublished = countPublishedDeliveriesInRange(
-    workspace,
-    brand.blogId,
-    dateFrom,
-    dateTo,
-    brand.timezone
+  // Publications are immutable facts: successful delivery receipts (trash included) merged, by
+  // provider post ID, with the dated provider inventory. A post published natively on a connected
+  // channel counts; moving a planner item to trash changes nothing.
+  const publicationCounts = countPublicationsInRange(workspace, brand.blogId, dateFrom, dateTo, brand.timezone);
+  const postsPublished = publicationCounts.plannerPosts + publicationCounts.importedOnly;
+  const deliveriesPublished = publicationCounts.plannerDeliveries;
+  const publicationCoverage = describePostInventoryCoverage(workspace, brand, POST_INVENTORY_NETWORKS, dateFrom).filter(
+    (c) => c.status !== 'complete'
   );
+  const publications: PublicationBreakdown = {
+    posts: postsPublished,
+    plannerPosts: publicationCounts.plannerPosts,
+    plannerDeliveries: publicationCounts.plannerDeliveries,
+    importedPosts: publicationCounts.importedOnly,
+    channelPublications: publicationCounts.publications,
+    incompleteChannels: publicationCoverage.map((c) => ({ network: c.network, coveredFrom: c.coveredFrom }))
+  };
 
   let selectedNetworks: NetworkKey[];
   if (network === 'brandSummary') {
@@ -526,6 +499,7 @@ export async function computeCanonicalBrandMetrics(params: {
         socialMissingReachForInteractions: false,
         postsPublished,
         deliveriesPublished,
+        publications,
         unavailable: [],
         accounts: [],
         historicalNetworks: [],
@@ -575,6 +549,7 @@ export async function computeCanonicalBrandMetrics(params: {
         socialMissingReachForInteractions: false,
         postsPublished,
         deliveriesPublished,
+        publications,
         unavailable: [],
         accounts: [],
         historicalNetworks: [],
@@ -942,6 +917,7 @@ export async function computeCanonicalBrandMetrics(params: {
     socialMissingReachForInteractions,
     postsPublished,
     deliveriesPublished,
+    publications,
     unavailable,
     accounts,
     historicalNetworks: historicalNetworks.filter((net) => selectedNetworks.includes(net)),

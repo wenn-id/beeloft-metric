@@ -238,6 +238,39 @@ export function buildReportPdfBytes(params: {
     lines.push(drawTextLine({ font: 'F2', size: 13, x, y: y - 4, text: val }));
   });
 
+  // What "Published Posts" counts: one planner post can have several channel deliveries, and posts
+  // published directly on a connected channel are known from the imported post list only.
+  const pub = report.publications;
+  if (pub) {
+    const plural = (n: number, one: string, many: string) => `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`;
+    lines.push('0.353 0.333 0.314 rg');
+    lines.push(
+      drawTextLine({
+        font: 'F1',
+        size: 8,
+        x: 64,
+        y: 516,
+        text:
+          `Published posts = ${plural(pub.plannerPosts, 'planner post', 'planner posts')} ` +
+          `(${plural(pub.plannerDeliveries, 'channel delivery', 'channel deliveries')}, trash included) + ` +
+          `${pub.importedPosts.toLocaleString('en-US')} published directly on connected channels.`
+      })
+    );
+    if (pub.incompleteChannels.length > 0) {
+      lines.push(
+        drawTextLine({
+          font: 'F1',
+          size: 8,
+          x: 64,
+          y: 506,
+          text:
+            'Posts published outside the planner may be missing: the imported post list of ' +
+            `${pub.incompleteChannels.map((c) => (c.coveredFrom ? `${c.network} starts ${c.coveredFrom}` : `${c.network} is not read yet`)).join(', ')}.`
+        })
+      );
+    }
+  }
+
   // Daily trend section
   // Only the rows archived at generation time are rendered. A report archived without them has no
   // breakdown that can be verified against its stored headline, so none is drawn from live data.

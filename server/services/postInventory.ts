@@ -2,7 +2,7 @@ import type { BeeloftDatabase, Brand, EvolutionPostRow, NetworkKey, PostDelivery
 import { connectedAccountKey } from './metricAccounts.js';
 import { getNetworkSnapshot } from './metricSnapshots.js';
 import { buildUnmeasuredPostRow } from './postMetrics.js';
-import { localDateOf } from './reportingDay.js';
+import { brandDayOfTimestamp, localDateOf } from './reportingDay.js';
 
 /**
  * Publication inventory: one row per (brand, provider account, network, provider post).
@@ -527,4 +527,123 @@ export function selectPostsPublishedInWindow(
     out.push({ ...row, publishedAt: day });
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Publication counts
+// ---------------------------------------------------------------------------------------------
+
+export interface PublicationCounts {
+  /** Distinct posts published on connected channels: planner deliveries merged with imported posts. */
+  publications: number;
+  /** Planner posts with at least one successful delivery in the window (trashed posts included). */
+  plannerPosts: number;
+  /** Successful planner channel deliveries in the window (one planner post can have several). */
+  plannerDeliveries: number;
+  /** Publications known only from the provider inventory (published outside the planner). */
+  importedOnly: number;
+}
+
+/**
+ * Counts publications of a brand in a brand-local window from immutable facts: successful delivery
+ * receipts (on live, trashed and revision planner records alike) merged, by provider post ID, with
+ * the dated provider inventory. Moving a planner item between local collections changes nothing.
+ */
+export function countPublicationsInRange(
+  workspace: BeeloftDatabase,
+  blogId: number,
+  dateFrom: string,
+  dateTo: string,
+  timeZone?: string | null
+): PublicationCounts {
+  const inRange = (day: string) => day >= dateFrom && day <= dateTo;
+  // alias -> canonical publication key
+  const alias = new Map<string, string>();
+  const canonicals = new Set<string>();
+  const resolve = (candidates: string[]): { key: string; isNew: boolean } => {
+    for (const c of candidates) {
+      const hit = alias.get(c);
+      if (hit) {
+        for (const other of candidates) alias.set(other, hit);
+        return { key: hit, isNew: false };
+      }
+    }
+    const key = candidates[0];
+    for (const c of candidates) alias.set(c, key);
+    canonicals.add(key);
+    return { key, isNew: true };
+  };
+
+  let plannerPosts = 0;
+  let plannerDeliveries = 0;
+  const records = [...(workspace.plannerPosts ?? []), ...(workspace.deletedPosts ?? [])];
+  const knownPlannerIds = new Set<string>();
+  const receiptOwned = new Set<string>();
+  for (const p of records) {
+    if (p.blogId !== blogId) continue;
+    knownPlannerIds.add(p.id);
+    for (const r of Array.isArray(p.deliveryResults) ? p.deliveryResults : []) {
+      if (r.status !== 'PUBLISHED') continue;
+      receiptOwned.add(`${r.network}|planner:${p.id}`);
+      if (r.providerPostId) receiptOwned.add(`${r.network}|pid:${r.providerPostId}`);
+    }
+    if (p.status === 'PUBLISHED' && !(Array.isArray(p.deliveryResults) && p.deliveryResults.length > 0)) {
+      for (const net of p.networks) receiptOwned.add(`${net}|planner:${p.id}`);
+    }
+    let contributed = false;
+    const receipts = Array.isArray(p.deliveryResults) ? p.deliveryResults : [];
+    if (receipts.length > 0) {
+      for (const r of receipts) {
+        if (r.status !== 'PUBLISHED') continue;
+        if (!inRange(brandDayOfTimestamp(r.attemptedAt, timeZone))) continue;
+        const candidates = [
+          ...(r.providerPostId ? [`${r.network}|pid:${r.providerPostId}`] : []),
+          `${r.network}|at:${r.attemptedAt}`,
+          `${r.network}|planner:${p.id}`
+        ];
+        if (resolve(candidates).isNew) {
+          plannerDeliveries += 1;
+          contributed = true;
+        }
+      }
+    } else if (p.status === 'PUBLISHED' && inRange(brandDayOfTimestamp(p.scheduledAt, timeZone))) {
+      // Published before receipts were recorded: one delivery per targeted channel.
+      const nets = p.networks.length > 0 ? p.networks : (['unknown'] as unknown as NetworkKey[]);
+      for (const net of nets) {
+        if (resolve([`${net}|planner:${p.id}`]).isNew) {
+          plannerDeliveries += 1;
+          contributed = true;
+        }
+      }
+    }
+    if (contributed) plannerPosts += 1;
+  }
+
+  // Rows written by a planner delivery: the receipt is the authority for their date, so a row that
+  // belongs to any recorded receipt (in or out of this window) is never counted a second time.
+  const plannerIdsOfRow = (row: EvolutionPostRow): string[] => {
+    const ids = row.plannerPostId ? [row.plannerPostId] : [];
+    if (row.id.startsWith('tp-')) {
+      for (const id of knownPlannerIds) {
+        if (ids.includes(id)) continue;
+        if (row.id.startsWith(`tp-${id}-`) && row.id.endsWith(`-${row.network}`)) ids.push(id);
+      }
+    }
+    return ids;
+  };
+
+  let importedOnly = 0;
+  for (const row of workspace.topPosts ?? []) {
+    if (row.blogId !== blogId) continue;
+    const pid = providerPostIdOf(row);
+    const receiptKeys = [
+      ...(pid ? [`${row.network}|pid:${pid}`] : []),
+      ...plannerIdsOfRow(row).map((id) => `${row.network}|planner:${id}`)
+    ];
+    if (receiptKeys.some((key) => receiptOwned.has(key))) continue;
+    if (!inRange(postLocalDate(row, timeZone))) continue;
+    if (resolve([...receiptKeys, `${row.network}|row:${row.id}`]).isNew) importedOnly += 1;
+  }
+
+  return { publications: canonicals.size, plannerPosts, plannerDeliveries, importedOnly };
 }

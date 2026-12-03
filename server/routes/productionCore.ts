@@ -2126,6 +2126,7 @@ export function registerProductionCoreRoutes(
         followersDelta: metrics.followersDeltaAvailable ? metrics.followersDelta : null,
         postsPublished: metrics.postsPublished
       },
+      publications: metrics.publications,
       // Frozen from the same calculation as the headline: download renders exactly these rows.
       dailyRows: snapshotReportDailyRows(metrics.series)
     };

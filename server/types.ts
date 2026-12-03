@@ -298,6 +298,22 @@ export interface EvolutionPostRow {
   plannerPostId?: string;
 }
 
+/** What "published posts" of a period is made of. */
+export interface PublicationBreakdown {
+  /** plannerPosts + importedPosts. */
+  posts: number;
+  /** Planner posts with at least one successful delivery in the period (trashed posts included). */
+  plannerPosts: number;
+  /** Successful planner channel deliveries in the period. */
+  plannerDeliveries: number;
+  /** Posts published directly on a connected channel, known from the imported inventory only. */
+  importedPosts: number;
+  /** Distinct channel publications: planner deliveries and imported posts merged by provider post ID. */
+  channelPublications: number;
+  /** Channels whose imported post list does not reach back to the period start yet. */
+  incompleteChannels: Array<{ network: NetworkKey; coveredFrom: string | null }>;
+}
+
 /** How far back the provider's post list has been read for one brand and channel. */
 export interface PostInventoryState {
   /** Oldest publication instant covered without a gap; null until a page was read. */
@@ -370,8 +386,11 @@ export interface ReportArchiveItem {
     reach: number;
     /** null = no account had a known opening balance, so no net change can be stated. */
     followersDelta: number | null;
+    /** Planner posts with a successful delivery + posts published directly on connected channels. */
     postsPublished: number;
   };
+  /** What `postsPublished` is made of, frozen at generation time. Absent on earlier reports. */
+  publications?: PublicationBreakdown;
   /**
    * The daily rows exactly as rendered at generation time, frozen together with `summaryMetrics`
    * from the same calculation. Download renders this snapshot and never re-reads live data.

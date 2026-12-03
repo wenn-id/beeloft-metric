@@ -204,6 +204,15 @@ export interface ReportArchiveItem {
     followersDelta: number | null;
     postsPublished: number;
   };
+  /** What postsPublished is made of (planner posts vs posts published directly on a channel). */
+  publications?: {
+    posts: number;
+    plannerPosts: number;
+    plannerDeliveries: number;
+    importedPosts: number;
+    channelPublications: number;
+    incompleteChannels: Array<{ network: string; coveredFrom: string | null }>;
+  };
   dailyRows?: Array<{
     date: string;
     impressions: number;
