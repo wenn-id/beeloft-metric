@@ -511,8 +511,12 @@ export interface AdCampaign {
   spend: number;
   impressions: number;
   clicks: number;
-  conversions: number;
-  revenue: number;
+  /** Purchases under `conversionDefinition`; null = the provider did not report conversions. */
+  conversions: number | null;
+  /** Purchase value in the campaign currency's major units; null = not reported. */
+  revenue: number | null;
+  /** Which single action type and window `conversions`/`revenue` were read from (imported rows). */
+  conversionDefinition?: string;
   externalId?: string;
   source?: 'imported' | 'local';
   providerManageUrl?: string;

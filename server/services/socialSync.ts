@@ -35,6 +35,9 @@ import type {
   PlatformRepository
 } from '../types.js';
 
+/** Purchase action types in order of preference; they overlap, so only one is ever used. */
+const META_PURCHASE_ACTION_TYPES = ['omni_purchase', 'purchase', 'offsite_conversion.fb_pixel_purchase'];
+
 export async function syncSingleChannel(params: {
   repo: PlatformRepository;
   env?: EdgeEnv;
@@ -504,38 +507,75 @@ export async function syncSingleChannel(params: {
         )
       );
       if (!insRes.ok) return null;
-      const ij = (await insRes.json()) as {
+      type MetaAccountInsightsPage = {
         data?: Array<{
-          date_start: string;
+          date_start?: string;
           impressions?: string;
           reach?: string;
           clicks?: string;
           spend?: string;
           account_currency?: string;
         }>;
+        paging?: { next?: string };
       };
+      // The daily account series is paged (one row per day): every page is followed through
+      // paging.next, independently of the campaign loop. Days are written as each page arrives, so a
+      // failure on a later page keeps the days already read and the sync is reported as incomplete.
+      const MAX_META_INSIGHT_PAGES = 10;
+      const metaSnap = getNetworkSnapshot(workspace, brand.blogId, 'metaAds');
       let totalImpr = 0;
-      for (const row of ij.data ?? []) {
-        if (!accountCurrency && row.account_currency) {
-          accountCurrency = row.account_currency.trim().toUpperCase();
+      let insightDays = 0;
+      let insightPages = 0;
+      let insightsComplete = false;
+      let insightPage: MetaAccountInsightsPage | null = (await insRes.json().catch(() => null)) as MetaAccountInsightsPage | null;
+      while (insightPage) {
+        insightPages += 1;
+        for (const row of insightPage.data ?? []) {
+          if (!accountCurrency && row.account_currency) {
+            accountCurrency = row.account_currency.trim().toUpperCase();
+          }
+          if (!row.date_start) continue;
+          // Sparse patch: only fields the provider returned for the day (measured zero included).
+          const patch: { impressions?: number; reach?: number; clicks?: number; interactions?: number } = {};
+          const impr = returnedNumber(row.impressions);
+          const reach = returnedNumber(row.reach);
+          const clicks = returnedNumber(row.clicks);
+          if (impr !== undefined) patch.impressions = impr;
+          if (reach !== undefined) patch.reach = reach;
+          if (clicks !== undefined) {
+            patch.clicks = clicks;
+            patch.interactions = clicks;
+          }
+          totalImpr += impr ?? 0;
+          insightDays += 1;
+          upsertDailyPoint(workspace, brand.blogId, 'metaAds', row.date_start.slice(0, 10), patch);
         }
-        const impr = Number(row.impressions || 0);
-        const reach = Number(row.reach || 0);
-        const clicks = Number(row.clicks || 0);
-        totalImpr += impr;
-        upsertDailyPoint(workspace, brand.blogId, 'metaAds', (row.date_start || nowIso).slice(0, 10), {
-          impressions: impr,
-          reach,
-          clicks,
-          interactions: clicks
-        });
+        const nextInsightUrl = insightPage.paging?.next?.trim() || null;
+        if (!nextInsightUrl) {
+          insightsComplete = true;
+          break;
+        }
+        if (insightPages >= MAX_META_INSIGHT_PAGES) break;
+        const nextRes = await fetchWithTimeout(nextInsightUrl).catch(() => null);
+        insightPage = nextRes?.ok ? ((await nextRes.json().catch(() => null)) as MetaAccountInsightsPage | null) : null;
       }
+      if (!insightsComplete) unavailable.push('account daily insights (later pages)');
+      recordCoverage(
+        metaSnap,
+        'dated_provider_report',
+        null,
+        { objectsObserved: insightDays, objectsCovered: insightDays },
+        nowIso
+      );
+      const insightNote = insightsComplete
+        ? `${insightDays} days, ${insightPages} page(s), complete`
+        : `${insightDays} days from ${insightPages} page(s), INCOMPLETE: a later page was not returned`;
 
       const MAX_META_CAMPAIGN_PAGES = 10;
       const savedCursor = brand.metaAdsSyncCursor ?? null;
       const resumedFromCursor = Boolean(savedCursor?.nextUrl || savedCursor?.after);
       const campaignsSyncedPrior = resumedFromCursor ? Number(savedCursor?.syncedSoFar || 0) : 0;
-      const baseCampaignsPath = `${encodeURIComponent(cred.accountId)}/campaigns?fields=id,name,status,objective,daily_budget,insights.date_preset(last_30d){impressions,clicks,spend,account_currency}&limit=50&access_token=${encodeURIComponent(cred.accessToken)}`;
+      const baseCampaignsPath = `${encodeURIComponent(cred.accountId)}/campaigns?fields=id,name,status,objective,daily_budget,insights.date_preset(last_30d){impressions,clicks,spend,account_currency,actions,action_values}&limit=50&access_token=${encodeURIComponent(cred.accessToken)}`;
       let nextCampUrl: string | null = savedCursor?.nextUrl
         ? savedCursor.nextUrl
         : savedCursor?.after
@@ -577,6 +617,8 @@ export async function syncSingleChannel(params: {
                 clicks?: string;
                 spend?: string;
                 account_currency?: string;
+                actions?: Array<{ action_type?: string; value?: string }>;
+                action_values?: Array<{ action_type?: string; value?: string }>;
               }>;
             };
           }>;
@@ -597,6 +639,30 @@ export async function syncSingleChannel(params: {
           const clicks = Number(stats?.clicks || 0);
           const impressions = Number(stats?.impressions || 0);
           const rawBudget = Number(c.daily_budget || 0);
+          // Conversions = purchases, under exactly one action type. Meta reports the same purchase
+          // under overlapping types (omni_purchase already contains purchase and the pixel purchase),
+          // so the first available one is used for both the count and the value, never a sum.
+          // No insights row or no `actions` field means purchases were not reported: unavailable.
+          // An `actions` list without a purchase type is a measured zero (Meta omits zero actions).
+          let conversions: number | null = null;
+          let revenue: number | null = null;
+          let conversionDefinition: string | undefined;
+          if (stats && Array.isArray(stats.actions)) {
+            const purchaseType = META_PURCHASE_ACTION_TYPES.find((t) =>
+              stats.actions!.some((a) => a.action_type === t)
+            );
+            if (purchaseType) {
+              conversions = returnedNumber(stats.actions.find((a) => a.action_type === purchaseType)?.value) ?? null;
+              const valueRow = (stats.action_values ?? []).find((a) => a.action_type === purchaseType);
+              // Reported in the account currency's major units, like spend (no minor-unit offset).
+              revenue = returnedNumber(valueRow?.value) ?? null;
+              conversionDefinition = `${purchaseType} (provider default attribution window, last 30 days)`;
+            } else {
+              conversions = 0;
+              revenue = 0;
+              conversionDefinition = 'purchases (none reported, last 30 days)';
+            }
+          }
           // Scope campaign identity strictly to (blogId, platform, externalId) so two brands sharing
           // one Meta Ad Account never overwrite or steal each other's imported campaign rows.
           const scopedId = `meta-${brand.blogId}-${c.id}`;
@@ -635,8 +701,9 @@ export async function syncSingleChannel(params: {
             spend,
             impressions,
             clicks,
-            conversions: 0,
-            revenue: 0
+            conversions,
+            revenue,
+            ...(conversionDefinition ? { conversionDefinition } : {})
           };
           if (idx >= 0) workspace.adCampaigns[idx] = record;
           else workspace.adCampaigns.unshift(record);
@@ -670,6 +737,10 @@ export async function syncSingleChannel(params: {
           ? `, ${unverifiedCurrencyCount} with unverified account currency`
           : '';
 
+      recordSyncStatus(metaSnap, nowIso, [
+        ...unavailable,
+        ...(campaignsError ? ['campaigns'] : hasMoreCampaigns && nextCampUrl ? ['campaigns (more pages remaining)'] : [])
+      ]);
       if (campaignsError) {
         brand.metaAdsSyncCursor = nextCampUrl
           ? {
@@ -679,7 +750,7 @@ export async function syncSingleChannel(params: {
               updatedAt: nowIso
             }
           : null;
-        return `${totalImpr.toLocaleString()} ad impressions (30d), ${campaignsSynced} campaigns synced (partial: campaign sync failed with ${campaignsError}${currencyNote})`;
+        return `${totalImpr.toLocaleString()} ad impressions (30d: ${insightNote}), ${campaignsSynced} campaigns synced (partial: campaign sync failed with ${campaignsError}${currencyNote})`;
       }
       if (hasMoreCampaigns && nextCampUrl) {
         brand.metaAdsSyncCursor = {
@@ -688,10 +759,10 @@ export async function syncSingleChannel(params: {
           syncedSoFar: totalSyncedAcrossBatches,
           updatedAt: nowIso
         };
-        return `${totalImpr.toLocaleString()} ad impressions (30d), ${campaignsSynced} campaigns synced (${totalSyncedAcrossBatches} total; partial: more pages remaining${currencyNote})`;
+        return `${totalImpr.toLocaleString()} ad impressions (30d: ${insightNote}), ${campaignsSynced} campaigns synced (${totalSyncedAcrossBatches} total; partial: more pages remaining${currencyNote})`;
       }
       brand.metaAdsSyncCursor = null;
-      return `${totalImpr.toLocaleString()} ad impressions (30d), ${totalSyncedAcrossBatches} campaigns synced${currencyNote}`;
+      return `${totalImpr.toLocaleString()} ad impressions (30d: ${insightNote}), ${totalSyncedAcrossBatches} campaigns synced${currencyNote}`;
     }
 
     if (network === 'youtube') {

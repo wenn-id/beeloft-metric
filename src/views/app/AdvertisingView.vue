@@ -97,7 +97,7 @@
           </div>
           <div class="bm-kpi-card">
             <dt class="bm-kpi-card__label">Blended ROAS</dt>
-            <dd class="bm-kpi-card__value tabular-nums">{{ blendedRoas }}x</dd>
+            <dd class="bm-kpi-card__value tabular-nums">{{ blendedRoas }}</dd>
           </div>
         </dl>
 
@@ -147,9 +147,9 @@
                   <td class="tabular-nums">{{ formatAdMoney(c.dailyBudget, c.currency) }}</td>
                   <td class="tabular-nums">{{ formatAdMoney(c.spend, c.currency) }}</td>
                   <td class="tabular-nums">{{ c.clicks.toLocaleString() }}</td>
-                  <td class="tabular-nums">{{ c.conversions }}</td>
+                  <td class="tabular-nums" :title="c.conversionDefinition || undefined">{{ c.conversions ?? '—' }}</td>
                   <td class="tabular-nums">
-                    {{ c.spend > 0 ? (c.revenue / c.spend).toFixed(2) : '0.00' }}x
+                    {{ c.revenue === null ? '—' : `${c.spend > 0 ? (c.revenue / c.spend).toFixed(2) : '0.00'}x` }}
                   </td>
                   <td>
                     <a
@@ -553,10 +553,15 @@ const totals = computed(() => {
       acc.spend += c.spend;
       acc.impressions += c.impressions;
       acc.clicks += c.clicks;
-      acc.revenue += c.revenue;
+      // ROAS only over campaigns whose purchase value was reported; the others are not zero revenue.
+      if (c.revenue !== null) {
+        acc.revenue += c.revenue;
+        acc.revenueSpend += c.spend;
+        acc.revenueCampaigns += 1;
+      }
       return acc;
     },
-    { spend: 0, impressions: 0, clicks: 0, revenue: 0 }
+    { spend: 0, impressions: 0, clicks: 0, revenue: 0, revenueSpend: 0, revenueCampaigns: 0 }
   );
 });
 
@@ -603,9 +608,10 @@ const avgCpcDisplay = computed(() => {
   return formatAdMoney(cpc, campaignCurrencies.value[0]);
 });
 
-const blendedRoas = computed(() =>
-  totals.value.spend > 0 ? (totals.value.revenue / totals.value.spend).toFixed(2) : '0.00'
-);
+const blendedRoas = computed(() => {
+  if (campaigns.value.length > 0 && totals.value.revenueCampaigns === 0) return '—';
+  return `${totals.value.revenueSpend > 0 ? (totals.value.revenue / totals.value.revenueSpend).toFixed(2) : '0.00'}x`;
+});
 
 async function loadAds(): Promise<void> {
   loading.value = true;

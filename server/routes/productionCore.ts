@@ -3241,8 +3241,12 @@ export function registerProductionCoreRoutes(
       .filter((c) => c.blogId === blogId)
       .map((c) => {
         const imported = isImportedAdCampaign(c);
+        // Meta rows imported before conversions were requested carry hard-coded zeros, not
+        // measurements: they are unavailable until the next sync reads the purchase actions.
+        const unmeasuredConversions = imported && c.platform === 'metaAds' && !c.conversionDefinition;
         return {
           ...c,
+          ...(unmeasuredConversions ? { conversions: null, revenue: null } : {}),
           source: c.source ?? (imported ? 'imported' : 'local'),
           providerManageUrl: imported
             ? c.providerManageUrl || getProviderManageUrl(c.platform)

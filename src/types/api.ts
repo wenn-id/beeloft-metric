@@ -264,8 +264,9 @@ export interface AdCampaign {
   spend: number;
   impressions: number;
   clicks: number;
-  conversions: number;
-  revenue: number;
+  conversions: number | null;
+  revenue: number | null;
+  conversionDefinition?: string;
   externalId?: string;
   source?: 'imported' | 'local';
   providerManageUrl?: string;
