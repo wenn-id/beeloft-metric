@@ -65,7 +65,13 @@ export async function syncSingleChannel(params: {
       // Real 28-day daily insights (Meta Graph API v22+ / v25.0: reach time_series + views total_value)
       const untilSec = Math.floor(Date.now() / 1000);
       const sinceSec = untilSec - 28 * 86400;
-      const daily = new Map<string, { impressions: number; reach: number }>();
+      // Reach is a dated time series (one provider bucket per day). Views are only available as a
+      // total_value for a requested interval, so the 28-day total is kept as an explicitly named
+      // range snapshot and daily views are fetched as a separate total_value for each exact provider
+      // day. No daily value is ever derived by spreading a range total across days.
+      invalidateLegacyDailyFields(workspace, brand.blogId, 'instagram', ['impressions', 'interactions'], nowIso);
+      const igSnap = getNetworkSnapshot(workspace, brand.blogId, 'instagram');
+      const reachBuckets = new Map<string, { reach: number; endSec: number }>();
 
       const [reachRes, viewsRes] = await Promise.all([
         fetchWithTimeout(
@@ -81,88 +87,102 @@ export async function syncSingleChannel(params: {
           data?: Array<{
             name: string;
             values?: Array<{ value: number; end_time: string }>;
-            total_value?: { value?: number };
           }>;
         };
         for (const metric of rj.data ?? []) {
-          if (metric.name !== 'reach') continue;
-          if (Array.isArray(metric.values) && metric.values.length > 0) {
-            for (const v of metric.values) {
-              const d = (v.end_time || today).slice(0, 10);
-              const cur = daily.get(d) ?? { impressions: 0, reach: 0 };
-              cur.reach = Number(v.value || 0);
-              daily.set(d, cur);
-            }
-          } else if (typeof metric.total_value?.value === 'number' && metric.total_value.value > 0) {
-            const cur = daily.get(today) ?? { impressions: 0, reach: 0 };
-            cur.reach = Number(metric.total_value.value);
-            daily.set(today, cur);
+          if (metric.name !== 'reach' || !Array.isArray(metric.values)) continue;
+          for (const v of metric.values) {
+            const endMs = Date.parse(v.end_time || '');
+            if (!Number.isFinite(endMs)) continue;
+            reachBuckets.set(v.end_time.slice(0, 10), { reach: Number(v.value || 0), endSec: Math.floor(endMs / 1000) });
           }
         }
       }
 
-      let totalViewsScalar = 0;
       if (viewsRes?.ok) {
         const vj = (await viewsRes.json().catch(() => ({}))) as {
-          data?: Array<{
-            name: string;
-            values?: Array<{ value: number; end_time: string }>;
-            total_value?: { value?: number };
-          }>;
+          data?: Array<{ name: string; total_value?: { value?: number } }>;
         };
-        for (const metric of vj.data ?? []) {
-          if (metric.name !== 'views' && metric.name !== 'impressions') continue;
-          if (Array.isArray(metric.values) && metric.values.length > 0) {
-            for (const v of metric.values) {
-              const d = (v.end_time || today).slice(0, 10);
-              const cur = daily.get(d) ?? { impressions: 0, reach: 0 };
-              cur.impressions = Number(v.value || 0);
-              daily.set(d, cur);
-            }
-          } else if (typeof metric.total_value?.value === 'number' && metric.total_value.value > 0) {
-            totalViewsScalar = Number(metric.total_value.value);
-          }
-        }
-      }
-
-      if (totalViewsScalar > 0) {
-        const daysWithReach = Array.from(daily.entries())
-          .filter(([, vals]) => vals.reach > 0)
-          .sort(([a], [b]) => a.localeCompare(b));
-        const reachSum = daysWithReach.reduce((sum, [, vals]) => sum + vals.reach, 0);
-        if (reachSum > 0) {
-          let assigned = 0;
-          const allocations = daysWithReach.map(([d, vals]) => {
-            const exact = (totalViewsScalar * vals.reach) / reachSum;
-            const floorVal = Math.floor(exact);
-            assigned += floorVal;
-            return { d, floorVal, frac: exact - floorVal };
+        const total = (vj.data ?? []).find((m) => m.name === 'views')?.total_value?.value;
+        if (typeof total === 'number' && Number.isFinite(total)) {
+          recordMetricTotal(igSnap, 'views_28d', {
+            metric: 'insights.views (total_value)',
+            value: total,
+            unit: 'views',
+            kind: 'range_total',
+            intervalStart: new Date(sinceSec * 1000).toISOString(),
+            intervalEnd: new Date(untilSec * 1000).toISOString(),
+            observedAt: nowIso
           });
-          let remainder = totalViewsScalar - assigned;
-          for (const a of allocations.slice().sort((x, y) => y.frac - x.frac)) {
-            if (remainder <= 0) break;
-            a.floorVal += 1;
-            remainder -= 1;
-          }
-          for (const a of allocations) {
-            const cur = daily.get(a.d) ?? { impressions: 0, reach: 0 };
-            cur.impressions = a.floorVal;
-            daily.set(a.d, cur);
-          }
-        } else {
-          const cur = daily.get(today) ?? { impressions: 0, reach: 0 };
-          cur.impressions = totalViewsScalar;
-          daily.set(today, cur);
         }
       }
 
-      for (const [d, vals] of daily.entries()) {
-        upsertDailyPoint(workspace, brand.blogId, 'instagram', d, {
-          impressions: vals.impressions,
-          reach: vals.reach,
-          followers
-        });
+      for (const [d, bucket] of reachBuckets.entries()) {
+        upsertDailyPoint(workspace, brand.blogId, 'instagram', d, { reach: bucket.reach, followers });
       }
+
+      // Exact per-day totals, newest first, a bounded batch per invocation; older days are backfilled
+      // by later syncs. Each fetched day is stored with its interval so it is requested only once.
+      const IG_DAY_TOTAL_BUDGET = 6;
+      const pendingDays = Array.from(reachBuckets.entries())
+        .filter(([d]) => !igSnap.totals[`day:${d}`])
+        .sort(([a], [b]) => b.localeCompare(a))
+        .slice(0, IG_DAY_TOTAL_BUDGET);
+      let dayMetricList = 'views,total_interactions';
+      const fetchDayTotal = async ([d, bucket]: [string, { reach: number; endSec: number }]) => {
+        const range = `since=${bucket.endSec - 86400}&until=${bucket.endSec}`;
+        const call = (metrics: string) =>
+          fetchWithTimeout(
+            `${graphBase}/${targetNode}/insights?metric=${metrics}&period=day&metric_type=total_value&${range}&access_token=${encodeURIComponent(rawToken)}`
+          ).catch(() => null);
+        const requested = dayMetricList;
+        let res = await call(requested);
+        if (res && !res.ok && requested !== 'views') {
+          // Some accounts/API versions reject the combination; views alone is always permitted.
+          dayMetricList = 'views';
+          res = await call('views');
+        }
+        if (!res?.ok) return null;
+        const dj = (await res.json().catch(() => ({}))) as {
+          data?: Array<{ name: string; total_value?: { value?: number } }>;
+        };
+        const pick = (name: string) => {
+          const value = (dj.data ?? []).find((m) => m.name === name)?.total_value?.value;
+          return typeof value === 'number' && Number.isFinite(value) ? value : null;
+        };
+        return { d, bucket, views: pick('views'), interactions: pick('total_interactions') };
+      };
+      // The first day settles which metric list the account accepts; the rest run in parallel.
+      const dayResults = pendingDays.length > 0 ? [await fetchDayTotal(pendingDays[0])] : [];
+      dayResults.push(...(await Promise.all(pendingDays.slice(1).map(fetchDayTotal))));
+      let daysMeasured = 0;
+      for (const row of dayResults) {
+        if (!row || row.views === null) continue;
+        const patch: { impressions: number; interactions?: number } = { impressions: row.views };
+        if (row.interactions !== null) patch.interactions = row.interactions;
+        upsertDailyPoint(workspace, brand.blogId, 'instagram', row.d, patch);
+        recordMetricTotal(igSnap, `day:${row.d}`, {
+          metric: row.interactions !== null ? 'insights.views,total_interactions (total_value)' : 'insights.views (total_value)',
+          value: row.views,
+          unit: 'views',
+          kind: 'range_total',
+          intervalStart: new Date((row.bucket.endSec - 86400) * 1000).toISOString(),
+          intervalEnd: new Date(row.bucket.endSec * 1000).toISOString(),
+          observedAt: nowIso
+        });
+        daysMeasured += 1;
+      }
+      // Keep the per-day ledger bounded to the reporting horizon.
+      const dayKeys = Object.keys(igSnap.totals).filter((k) => k.startsWith('day:')).sort();
+      for (const stale of dayKeys.slice(0, Math.max(0, dayKeys.length - 90))) delete igSnap.totals[stale];
+      const daysPending = Array.from(reachBuckets.keys()).filter((d) => !igSnap.totals[`day:${d}`]).length;
+      recordCoverage(
+        igSnap,
+        'dated_provider_report',
+        null,
+        { objectsObserved: reachBuckets.size, objectsCovered: reachBuckets.size - daysPending },
+        nowIso
+      );
 
       // Real recent media posts
       let postCount = 0;
