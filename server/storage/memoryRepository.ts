@@ -1,3 +1,4 @@
+import { isBrandTrafficEvent } from '../services/webEventProducers.js';
 import { randomToken, sha256Hex } from '../security/crypto.js';
 import { zonedLocalToUtcIso } from '../services/timezone.js';
 import {
@@ -515,9 +516,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
   }
 
   private isExternalBrandWebEvent(ev: WebEventRow): boolean {
-    if (ev.eventType === 'telemetry') return false;
-    const name = ev.eventName.toLowerCase();
-    return name !== 'route_view' && name !== 'session_init' && name !== 'login_success' && name !== 'register_success';
+    return isBrandTrafficEvent(ev);
   }
 
   async hasBrandWebEvents(blogId: number): Promise<boolean> {

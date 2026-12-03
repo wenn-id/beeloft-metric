@@ -37,6 +37,8 @@ export interface BrandConnection {
   accountId: string | null;
   accountHandle: string | null;
   lastSync: string | null;
+  /** Website only: when the last Connections test beacon was accepted. Not traffic; never counted. */
+  lastTestAt?: string | null;
 }
 
 export interface UserStatus {

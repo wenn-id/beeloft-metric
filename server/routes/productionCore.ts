@@ -234,7 +234,8 @@ export function registerProductionCoreRoutes(
       blogId: activeBrand?.blogId ?? 0,
       visitorId,
       sessionId,
-      eventType: 'session',
+      // Producer = dashboard: the app's own session bootstrap, never brand traffic (#130).
+      eventType: 'dashboard',
       eventName: 'session_init',
       path: safePath,
       utmSource: typeof body.utmSource === 'string' ? body.utmSource.slice(0, 80) : 'direct',
@@ -278,7 +279,8 @@ export function registerProductionCoreRoutes(
       blogId: activeBrand?.blogId ?? 0,
       visitorId,
       sessionId,
-      eventType: 'event',
+      // Producer = dashboard: SPA route/login/register telemetry, whatever its event name (#130).
+      eventType: 'dashboard',
       eventName: typeof body.eventName === 'string' ? body.eventName.slice(0, 80) : 'route_view',
       path: safePath,
       utmSource: typeof body.utmSource === 'string' ? body.utmSource.slice(0, 80) : null,
@@ -372,7 +374,7 @@ export function registerProductionCoreRoutes(
         visitorId: r.visitorId,
         sessionId: r.sessionId,
         type:
-          r.eventType === 'session'
+          r.eventType === 'session' || (r.eventType === 'dashboard' && r.eventName === 'session_init')
             ? ('session' as const)
             : r.eventType === 'telemetry'
               ? ('telemetry' as const)
@@ -1310,6 +1312,52 @@ export function registerProductionCoreRoutes(
     }
 
     return { data: result };
+  });
+
+  // Website tracker self-test. The test is recorded as a `verification` event and as a timestamp on
+  // the connection; it is not a visitor page load and is never aggregated into analytics (#130).
+  app.post('/api/v2/settings/brands/connections/web/test', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const body = (req.body ?? {}) as { blogId?: number | string };
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const blogId = access.brand.blogId;
+    // Exercise the same path a real beacon takes: tracking key -> brand -> event store.
+    const indexed = access.brand.trackingKey ? await repo.getBrandByTrackingKey(access.brand.trackingKey) : null;
+    if (!indexed || indexed.blogId !== blogId) {
+      reply.code(409);
+      return { error: 'This brand\'s tracking key is not registered with the collector yet. Save the brand and retry.' };
+    }
+    const recorded = await recordBrandWebEvent({
+      repo,
+      blogId,
+      visitorId: 'verification',
+      sessionId: 'verification',
+      eventType: 'verification',
+      eventName: 'verification_ping',
+      path: '/verification-test',
+      countryCode: req.countryCode || req.headers?.['cf-ipcountry'] || null
+    });
+    const updated = await runAtomicUserMutation(
+      repo,
+      access.owner.userId,
+      (owner) => {
+        const conn = owner.workspace.brands.find((b) => b.blogId === blogId && !b.deleted)?.connections.web;
+        if (!conn) return { save: false, value: null };
+        conn.lastTestAt = recorded.createdAt;
+        return { save: true, value: recorded.createdAt };
+      },
+      { initialUser: access.owner }
+    );
+    if (!updated?.value) {
+      reply.code(404);
+      return { error: 'Brand not found.' };
+    }
+    return { data: { ok: true, eventId: recorded.id, lastTestAt: updated.value } };
   });
 
   app.get('/api/v2/settings/brands/connections', async (req, reply) => {

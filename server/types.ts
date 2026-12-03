@@ -42,6 +42,8 @@ export interface BrandConnection {
   accountId: string | null;
   accountHandle: string | null;
   lastSync: string | null;
+  /** Website only: when the last Connections test beacon was accepted. Not traffic; never counted. */
+  lastTestAt?: string | null;
 }
 
 export interface BrandWhiteLabel {
@@ -927,7 +929,12 @@ export interface WebEventRow {
   blogId: number;
   visitorId: string;
   sessionId: string;
-  eventType: 'session' | 'pageview' | 'event' | 'telemetry' | 'smartlink_click';
+  /**
+   * Also records the producer: `dashboard` = the app's own SPA telemetry, `verification` = the
+   * Connections test beacon, `telemetry` = product telemetry. Only `pageview`, `session`, `event`
+   * and `smartlink_click` are production traffic (see services/webEventProducers.ts).
+   */
+  eventType: 'session' | 'pageview' | 'event' | 'telemetry' | 'smartlink_click' | 'dashboard' | 'verification';
   path: string;
   eventName: string;
   utmSource: string | null;

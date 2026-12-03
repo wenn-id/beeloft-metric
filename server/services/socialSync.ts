@@ -1,3 +1,4 @@
+import { isBrandTrafficEvent } from './webEventProducers.js';
 import { fetchWithTimeout, sanitizePublicHttpsUrl } from '../security/authGuard.js';
 import { randomToken } from '../security/crypto.js';
 import {
@@ -1553,11 +1554,7 @@ export async function syncBrandChannelMetrics(params: {
           new Date(Date.now() - 30 * 86400000).toISOString(),
           2000
         )
-      ).filter((ev) => {
-        if (ev.eventType === 'telemetry') return false;
-        const name = ev.eventName.toLowerCase();
-        return name !== 'route_view' && name !== 'session_init' && name !== 'login_success' && name !== 'register_success';
-      });
+      ).filter((ev) => isBrandTrafficEvent(ev));
       syncedNetworks.push('web');
       details.web = `${hits.length} live D1 web events (30d)`;
       conn.lastSync = nowIso;
