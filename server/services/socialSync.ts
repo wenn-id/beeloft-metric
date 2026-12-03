@@ -938,7 +938,7 @@ export async function syncBrandChannelMetrics(params: {
       ).filter((ev) => {
         if (ev.eventType === 'telemetry') return false;
         const name = ev.eventName.toLowerCase();
-        return name !== 'route_view' && name !== 'session_init';
+        return name !== 'route_view' && name !== 'session_init' && name !== 'login_success' && name !== 'register_success';
       });
       syncedNetworks.push('web');
       details.web = `${hits.length} live D1 web events (30d)`;

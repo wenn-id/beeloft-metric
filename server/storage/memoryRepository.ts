@@ -517,7 +517,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
   private isExternalBrandWebEvent(ev: WebEventRow): boolean {
     if (ev.eventType === 'telemetry') return false;
     const name = ev.eventName.toLowerCase();
-    return name !== 'route_view' && name !== 'session_init';
+    return name !== 'route_view' && name !== 'session_init' && name !== 'login_success' && name !== 'register_success';
   }
 
   async hasBrandWebEvents(blogId: number): Promise<boolean> {

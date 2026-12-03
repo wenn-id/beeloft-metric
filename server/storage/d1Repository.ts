@@ -3211,7 +3211,7 @@ export class D1PlatformRepository implements PlatformRepository {
         `SELECT 1 AS hit FROM web_events
          WHERE blog_id = ?
            AND event_type != 'telemetry'
-           AND lower(event_name) NOT IN ('route_view', 'session_init')
+           AND lower(event_name) NOT IN ('route_view', 'session_init', 'login_success', 'register_success')
          LIMIT 1`
       )
       .bind(blogId)
@@ -3245,7 +3245,7 @@ export class D1PlatformRepository implements PlatformRepository {
            FROM web_events
            WHERE blog_id = ? AND created_at >= ?
              AND event_type != 'telemetry'
-             AND lower(event_name) NOT IN ('route_view', 'session_init')`
+             AND lower(event_name) NOT IN ('route_view', 'session_init', 'login_success', 'register_success')`
         )
         .bind(since5mIso, blogId, since30mIso),
       this.db
@@ -3256,7 +3256,7 @@ export class D1PlatformRepository implements PlatformRepository {
            FROM web_events
            WHERE blog_id = ? AND created_at >= ?
              AND event_type != 'telemetry'
-             AND lower(event_name) NOT IN ('route_view', 'session_init')
+             AND lower(event_name) NOT IN ('route_view', 'session_init', 'login_success', 'register_success')
            GROUP BY COALESCE(NULLIF(path, ''), '/')
            ORDER BY visitors DESC, path ASC
            LIMIT 8`
@@ -3308,7 +3308,7 @@ export class D1PlatformRepository implements PlatformRepository {
                  FROM web_events
                  WHERE blog_id = ? AND created_at >= ?
                    AND event_type != 'telemetry'
-                   AND lower(event_name) NOT IN ('route_view', 'session_init')
+                   AND lower(event_name) NOT IN ('route_view', 'session_init', 'login_success', 'register_success')
                )
              )
            )
@@ -3326,7 +3326,7 @@ export class D1PlatformRepository implements PlatformRepository {
            FROM web_events
            WHERE blog_id = ? AND created_at >= ?
              AND event_type != 'telemetry'
-             AND lower(event_name) NOT IN ('route_view', 'session_init')
+             AND lower(event_name) NOT IN ('route_view', 'session_init', 'login_success', 'register_success')
            GROUP BY COALESCE(NULLIF(country_code, ''), 'UN')
            ORDER BY visitors DESC, code ASC
            LIMIT 8`
@@ -3377,7 +3377,7 @@ export class D1PlatformRepository implements PlatformRepository {
          FROM web_events
          WHERE blog_id = ? AND created_at >= ? AND created_at <= ?
            AND event_type != 'telemetry'
-           AND lower(event_name) NOT IN ('route_view', 'session_init')
+           AND lower(event_name) NOT IN ('route_view', 'session_init', 'login_success', 'register_success')
          GROUP BY substr(created_at, 1, 10)
          ORDER BY date ASC`
       )
@@ -3428,7 +3428,7 @@ export class D1PlatformRepository implements PlatformRepository {
         `SELECT COUNT(DISTINCT visitor_id) as cnt FROM web_events
          WHERE blog_id = ? AND created_at >= ?
            AND event_type != 'telemetry'
-           AND lower(event_name) NOT IN ('route_view', 'session_init')`
+           AND lower(event_name) NOT IN ('route_view', 'session_init', 'login_success', 'register_success')`
       )
       .bind(blogId, sinceIso)
       .first<{ cnt: number }>();
