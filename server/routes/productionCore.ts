@@ -205,13 +205,22 @@ export function registerProductionCoreRoutes(
     const eventType =
       rawType === 'session' || rawType === 'event' || rawType === 'telemetry' ? rawType : 'pageview';
 
+    // `path` is the page the visitor was on. A link destination travels separately as `target` and
+    // is kept with the event name, so it can never become an "active page" the tracker never saw.
+    const baseName = typeof body.eventName === 'string' ? body.eventName.slice(0, 80) : 'page_view';
+    const target =
+      typeof body.target === 'string' && /^https?:\/\//i.test(body.target.trim())
+        ? sanitizeTelemetryPath(body.target)
+        : '';
+    const eventName = target ? `${baseName}:${target}`.slice(0, 200) : baseName;
+
     const recorded = await recordBrandWebEvent({
       repo,
       blogId: brand.blogId,
       visitorId,
       sessionId,
       eventType,
-      eventName: typeof body.eventName === 'string' ? body.eventName.slice(0, 80) : 'page_view',
+      eventName,
       path: sanitizeTelemetryPath(body.path),
       utmSource: typeof body.utmSource === 'string' ? body.utmSource.slice(0, 80) : null,
       utmMedium: typeof body.utmMedium === 'string' ? body.utmMedium.slice(0, 80) : null,

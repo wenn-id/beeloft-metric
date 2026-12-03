@@ -274,27 +274,32 @@
                 <p class="bm-kpi-card__value tabular-nums">
                   <AnimatedNumber :value="realtime.activeVisitors" />
                 </p>
-                <p class="bm-kpi-card__delta">Unique visitors in last 5 minutes</p>
+                <p class="bm-kpi-card__delta">Unique visitors in last {{ realtime.activeWindowMinutes }} minutes</p>
               </TiltSurface>
               <TiltSurface class="bm-card bm-kpi-card">
-                <p class="bm-kpi-card__label">Page Views (30m)</p>
+                <p class="bm-kpi-card__label">Page Views ({{ realtime.listWindowMinutes }}m)</p>
                 <p class="bm-kpi-card__value tabular-nums">
                   <AnimatedNumber :value="realtime.pageViewsLast30m" />
                 </p>
-                <p class="bm-kpi-card__delta">First-party tracker.js & SmartLink hits</p>
+                <p class="bm-kpi-card__delta">Page loads from tracker.js and SmartLink pages; clicks are not page views</p>
               </TiltSurface>
             </div>
 
-            <RealtimeGlobe3D :countries="realtime.countries" :theme="store.theme" />
+            <RealtimeGlobe3D
+              :countries="realtime.countries"
+              :country-count="realtime.activeCountries"
+              :window-minutes="realtime.listWindowMinutes"
+              :theme="store.theme"
+            />
 
             <div class="bm-rt-grid">
               <section class="bm-card bm-posts-card">
-                <h2>Top Active Pages</h2>
+                <h2>Top Pages (last {{ realtime.listWindowMinutes }} min)</h2>
                 <table class="bm-table bm-table--realtime">
                   <thead>
                     <tr>
                       <th>Path</th>
-                      <th>Active Visitors</th>
+                      <th>Visitors ({{ realtime.listWindowMinutes }} min)</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -306,12 +311,12 @@
                 </table>
               </section>
               <section class="bm-card bm-posts-card">
-                <h2>Referrers & Countries</h2>
+                <h2>Referrers & Countries (last {{ realtime.listWindowMinutes }} min)</h2>
                 <table class="bm-table bm-table--realtime">
                   <thead>
                     <tr>
                       <th>Source / Country</th>
-                      <th>Visitors</th>
+                      <th>Visitors ({{ realtime.listWindowMinutes }} min)</th>
                     </tr>
                   </thead>
                   <tbody>

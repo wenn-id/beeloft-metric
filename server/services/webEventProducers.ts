@@ -62,3 +62,36 @@ export const BRAND_TRAFFIC_SQL = `event_type IN ('pageview', 'session', 'event',
       )
     )
   )`;
+
+/**
+ * A pageview is a page load reported by the tracker or a public SmartLink page view. This is the one
+ * definition behind the daily impressions, the materialised facts and the real-time pageview card,
+ * so the same visit can never count once on one surface and twice on another. A SmartLink click, a
+ * custom event and a `session` beacon are not page loads.
+ */
+export function isWebPageviewEvent(ev: Pick<WebEventRow, 'eventType'>): boolean {
+  return ev.eventType === 'pageview';
+}
+
+/** SQL twin of `isWebPageviewEvent`. */
+export const WEB_PAGEVIEW_SQL = `event_type = 'pageview'`;
+
+const LEGACY_OUTBOUND_NAME = 'outbound_click';
+
+/**
+ * Whether an event's `path` is the page the visitor was on. The embed used to send an outbound
+ * link's destination as the path of its click event (stored as exactly `outbound_click` with an
+ * absolute URL), and an event whose source page is unknown is stored with an empty path. Neither
+ * names a page of the site, so neither may appear as an active page.
+ */
+export function hasSourcePagePath(ev: Pick<WebEventRow, 'eventName' | 'path'>): boolean {
+  if (!ev.path) return false;
+  return !(ev.eventName.toLowerCase() === LEGACY_OUTBOUND_NAME && /^https?:\/\//i.test(ev.path));
+}
+
+/** SQL twin of `hasSourcePagePath`. */
+export const SOURCE_PAGE_PATH_SQL = `path != ''
+  AND NOT (lower(event_name) = '${LEGACY_OUTBOUND_NAME}' AND (lower(path) LIKE 'http://%' OR lower(path) LIKE 'https://%'))`;
+
+/** Country code stored for a visitor whose country the edge did not report. */
+export const UNKNOWN_COUNTRY_CODE = 'UN';

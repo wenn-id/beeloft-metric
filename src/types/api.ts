@@ -420,6 +420,12 @@ export interface RealtimeOverview {
   topActivePages: Array<{ path: string; visitors: number }>;
   topReferrers: Array<{ source: string; visitors: number }>;
   countries: Array<{ country: string; code: string; visitors: number }>;
+  /** Distinct known countries in the list window; `countries` is capped at eight rows. */
+  activeCountries: number;
+  /** Window of `activeVisitors`, in minutes. */
+  activeWindowMinutes: number;
+  /** Window of the pageview count, the lists and `activeCountries`, in minutes. */
+  listWindowMinutes: number;
 }
 
 export interface LibraryPostTemplate {

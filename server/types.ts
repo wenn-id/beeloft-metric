@@ -374,6 +374,12 @@ export interface RealtimeOverview {
   topActivePages: Array<{ path: string; visitors: number }>;
   topReferrers: Array<{ source: string; visitors: number }>;
   countries: Array<{ country: string; code: string; visitors: number }>;
+  /** Distinct known countries in the list window; the `countries` list is capped at eight. */
+  activeCountries: number;
+  /** Window of `activeVisitors`, in minutes. */
+  activeWindowMinutes: number;
+  /** Window of `pageViewsLast30m`, the three lists and `activeCountries`, in minutes. */
+  listWindowMinutes: number;
 }
 
 export interface ReportTemplate {
@@ -1180,11 +1186,16 @@ export interface MaintenanceStepSummary {
 }
 
 export interface RealtimeAggregation {
+  /** Distinct visitors in the active window (five minutes). */
   activeVisitors: number;
+  /** Page loads in the list window (30 minutes); same pageview definition as the daily series. */
   pageViewsLast30m: number;
+  /** Top eight lists over the list window (30 minutes). */
   topActivePages: Array<{ path: string; visitors: number }>;
   topReferrers: Array<{ source: string; visitors: number }>;
   countries: Array<{ country: string; code: string; visitors: number }>;
+  /** Distinct known countries in the list window, counted independently of the top-eight list. */
+  activeCountries: number;
 }
 
 export type ChunkedCollectionKey =

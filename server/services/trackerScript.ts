@@ -229,7 +229,7 @@ export function buildEmbedTrackerScript(origin: string): string {
       vid = 'vis_anon';
       sid = 'ses_anon';
     }
-    function send(eventType, eventName, extraPath) {
+    function send(eventType, eventName, target) {
       var q = new URLSearchParams(location.search);
       var ref = null;
       if (document.referrer) {
@@ -241,7 +241,8 @@ export function buildEmbedTrackerScript(origin: string): string {
         sessionId: sid,
         eventType: eventType,
         eventName: eventName,
-        path: extraPath || location.pathname,
+        path: location.pathname,
+        target: target || null,
         utmSource: q.get('utm_source'),
         utmMedium: q.get('utm_medium'),
         referrer: ref
@@ -314,6 +315,11 @@ export async function recordBrandWebEvent(params: {
   return row;
 }
 
+/** "Active right now" counts visitors of the last five minutes. */
+export const REALTIME_ACTIVE_WINDOW_MINUTES = 5;
+/** Pageviews, the page / referrer / country lists and the country count cover the last 30 minutes. */
+export const REALTIME_LIST_WINDOW_MINUTES = 30;
+
 export async function computeRealtimeAnalytics(
   repo: PlatformRepository,
   blogId: number,
@@ -327,13 +333,16 @@ export async function computeRealtimeAnalytics(
       pageViewsLast30m: 0,
       topActivePages: [],
       topReferrers: [],
-      countries: []
+      countries: [],
+      activeCountries: 0,
+      activeWindowMinutes: REALTIME_ACTIVE_WINDOW_MINUTES,
+      listWindowMinutes: REALTIME_LIST_WINDOW_MINUTES
     };
   }
 
   const nowMs = Date.now();
-  const since30mIso = new Date(nowMs - 30 * 60 * 1000).toISOString();
-  const since5mIso = new Date(nowMs - 5 * 60 * 1000).toISOString();
+  const since30mIso = new Date(nowMs - REALTIME_LIST_WINDOW_MINUTES * 60 * 1000).toISOString();
+  const since5mIso = new Date(nowMs - REALTIME_ACTIVE_WINDOW_MINUTES * 60 * 1000).toISOString();
 
   const aggregated = await repo.aggregateRealtimeWebEvents(blogId, since30mIso, since5mIso);
 
@@ -344,6 +353,9 @@ export async function computeRealtimeAnalytics(
     pageViewsLast30m: aggregated.pageViewsLast30m,
     topActivePages: aggregated.topActivePages,
     topReferrers: aggregated.topReferrers,
-    countries: aggregated.countries
+    countries: aggregated.countries,
+    activeCountries: aggregated.activeCountries,
+    activeWindowMinutes: REALTIME_ACTIVE_WINDOW_MINUTES,
+    listWindowMinutes: REALTIME_LIST_WINDOW_MINUTES
   };
 }

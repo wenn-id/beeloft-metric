@@ -6,7 +6,12 @@ import {
   resolveRetentionWindow
 } from '../services/webEventFacts.js';
 import { localDayFromSegments } from '../services/reportingDay.js';
-import { isBrandTrafficEvent } from '../services/webEventProducers.js';
+import {
+  UNKNOWN_COUNTRY_CODE,
+  hasSourcePagePath,
+  isBrandTrafficEvent,
+  isWebPageviewEvent
+} from '../services/webEventProducers.js';
 import { randomToken, sha256Hex } from '../security/crypto.js';
 import { zonedLocalToUtcIso } from '../services/timezone.js';
 import {
@@ -635,13 +640,16 @@ export class MemoryPlatformRepository implements PlatformRepository {
       if (ev.createdAt >= since5mIso) {
         activeSet5m.add(ev.visitorId);
       }
-      if (ev.eventType === 'pageview' || ev.eventType === 'session' || ev.eventType === 'smartlink_click') {
+      if (isWebPageviewEvent(ev)) {
         pageViewsLast30m += 1;
       }
 
-      const p = ev.path || '/';
-      if (!pageVisitors.has(p)) pageVisitors.set(p, new Set());
-      pageVisitors.get(p)!.add(ev.visitorId);
+      // Only a path that names the page the visitor was on can be an active page.
+      if (hasSourcePagePath(ev)) {
+        const p = ev.path || '/';
+        if (!pageVisitors.has(p)) pageVisitors.set(p, new Set());
+        pageVisitors.get(p)!.add(ev.visitorId);
+      }
 
       let refLabel = 'Direct / None';
       const utm = ev.utmSource?.trim() || '';
@@ -678,6 +686,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
       .sort((a, b) => b.visitors - a.visitors || a.source.localeCompare(b.source))
       .slice(0, 8);
 
+    // Cardinality is taken before the list is capped at eight rows.
+    const activeCountries = Array.from(countryVisitors.keys()).filter((code) => code !== UNKNOWN_COUNTRY_CODE).length;
     const countries = Array.from(countryVisitors.values())
       .map((c) => ({ country: c.country, code: c.code, visitors: c.set.size }))
       .sort((a, b) => b.visitors - a.visitors || a.code.localeCompare(b.code))
@@ -688,7 +698,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
       pageViewsLast30m,
       topActivePages,
       topReferrers,
-      countries
+      countries,
+      activeCountries
     };
   }
 
@@ -711,7 +722,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
       if (!dayVisitors.has(d)) dayVisitors.set(d, new Set());
       dayVisitors.get(d)!.add(ev.visitorId);
       const cur = dayHits.get(d) ?? { impressions: 0, clicks: 0, interactions: 0 };
-      if (ev.eventType === 'pageview' || ev.eventType === 'session') {
+      if (isWebPageviewEvent(ev)) {
         cur.impressions += 1;
       }
       if (ev.eventType === 'smartlink_click' || ev.eventName.toLowerCase().includes('click')) {
