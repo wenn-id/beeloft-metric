@@ -347,6 +347,22 @@ export interface ReportArchiveItem {
     followersDelta: number | null;
     postsPublished: number;
   };
+  /**
+   * The daily rows exactly as rendered at generation time, frozen together with `summaryMetrics`
+   * from the same calculation. Download renders this snapshot and never re-reads live data.
+   * Absent on reports archived before the snapshot existed: their breakdown cannot be verified
+   * against the stored headline, so it is omitted from the document.
+   */
+  dailyRows?: ReportArchiveDailyRow[];
+}
+
+export interface ReportArchiveDailyRow {
+  date: string;
+  impressions: number;
+  reach: number;
+  /** null = no follower observation behind this day (rendered as n/a). */
+  followers: number | null;
+  clicks: number;
 }
 
 export interface StudioBlock {

@@ -193,6 +193,13 @@ export interface ReportArchiveItem {
     followersDelta: number | null;
     postsPublished: number;
   };
+  dailyRows?: Array<{
+    date: string;
+    impressions: number;
+    reach: number;
+    followers: number | null;
+    clicks: number;
+  }>;
 }
 
 export interface InboxMessage {

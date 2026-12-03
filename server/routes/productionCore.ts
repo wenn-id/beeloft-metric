@@ -62,7 +62,7 @@ import {
   computePlannerPostRevision,
   postToRevisionInput
 } from '../services/plannerRevision.js';
-import { buildMetricsCsv, buildReportPdfBytes } from '../services/reportExport.js';
+import { buildMetricsCsv, buildReportPdfBytes, snapshotReportDailyRows } from '../services/reportExport.js';
 import {
   resolveZonedLocalDateTime,
   zonedLocalToUtcIso,
@@ -2041,8 +2041,10 @@ export function registerProductionCoreRoutes(
     return {
       data: access.owner.workspace.reportsHistory
         .filter((r) => r.blogId === access.brand.blogId)
-        .map((r) => ({
+        .map(({ dailyRows, ...r }) => ({
           ...r,
+          // The archived rows stay server-side; the list only says whether a breakdown was archived.
+          hasArchivedBreakdown: Array.isArray(dailyRows),
           format: 'PDF' as const
         }))
     };
@@ -2106,7 +2108,9 @@ export function registerProductionCoreRoutes(
         reach: metrics.reach,
         followersDelta: metrics.followersDeltaAvailable ? metrics.followersDelta : null,
         postsPublished: metrics.postsPublished
-      }
+      },
+      // Frozen from the same calculation as the headline: download renders exactly these rows.
+      dailyRows: snapshotReportDailyRows(metrics.series)
     };
     access.owner.workspace.reportsHistory.unshift(report);
     await repo.saveUser(access.owner);
@@ -2127,24 +2131,12 @@ export function registerProductionCoreRoutes(
     }
     const report = found.item;
     const brand = found.owner.workspace.brands.find((b) => b.blogId === report.blogId);
-    const recentSeries = brand
-      ? (
-          await computeCanonicalBrandMetrics({
-            repo,
-            workspace: found.owner.workspace,
-            brand,
-            network: 'brandSummary',
-            dateFrom: report.dateFrom,
-            dateTo: report.dateTo,
-            fillMissingDates: false
-          })
-        ).series
-      : [];
 
+    // The document is rendered from the archived snapshot only (headline + daily rows captured by
+    // one calculation at generation). Live metrics are not read here.
     const pdfBytes = buildReportPdfBytes({
       report: { ...report, format: 'PDF' },
-      brand,
-      recentSeries
+      brand
     });
     const safeFilename = `${report.id.replace(/[^a-zA-Z0-9_-]/g, '')}.pdf`;
     reply.header('Content-Type', 'application/pdf');
