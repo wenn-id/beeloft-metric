@@ -1,6 +1,13 @@
 import { FACT_BUCKET_SQL, factBucketOf, resolveRetentionWindow } from '../services/webEventFacts.js';
 import { localDaySqlExpr } from '../services/reportingDay.js';
-import { BRAND_TRAFFIC_SQL } from '../services/webEventProducers.js';
+import {
+  BRAND_TRAFFIC_SQL,
+  SOURCE_PAGE_PATH_SQL,
+  UNKNOWN_COUNTRY_CODE,
+  WEB_PAGEVIEW_SQL
+} from '../services/webEventProducers.js';
+import { COLLECT_DROP_RETENTION_DAYS, collectDropKey, collectDropPrefix, foldCollectDrops } from '../services/collectDrops.js';
+import type { CollectDropDay } from '../types.js';
 import {
   decryptAtRest,
   decryptAtRestWithStatus,
@@ -3217,6 +3224,36 @@ export class D1PlatformRepository implements PlatformRepository {
       .run();
   }
 
+  async insertWebEventOnce(ev: WebEventRow): Promise<boolean> {
+    await this.ensureReady();
+    const inserted = await this.db
+      .prepare(
+        `INSERT INTO web_events (
+          id, blog_id, visitor_id, session_id, event_type, path, event_name,
+          utm_source, utm_medium, referrer, country_code, country_name, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO NOTHING
+        RETURNING id`
+      )
+      .bind(
+        ev.id,
+        ev.blogId,
+        ev.visitorId,
+        ev.sessionId,
+        ev.eventType,
+        ev.path,
+        ev.eventName,
+        ev.utmSource,
+        ev.utmMedium,
+        ev.referrer,
+        ev.countryCode,
+        ev.countryName,
+        ev.createdAt
+      )
+      .first<{ id: string }>();
+    return Boolean(inserted);
+  }
+
   async hasBrandWebEvents(blogId: number): Promise<boolean> {
     await this.ensureReady();
     const row = await this.db
@@ -3242,6 +3279,19 @@ export class D1PlatformRepository implements PlatformRepository {
     return res.results.map(mapWebEventRow);
   }
 
+  async countBrandWebEvents(blogId: number, sinceIso: string): Promise<number> {
+    await this.ensureReady();
+    const row = await this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM web_events
+         WHERE blog_id = ? AND created_at >= ?
+           AND ${BRAND_TRAFFIC_SQL}`
+      )
+      .bind(blogId, sinceIso)
+      .first<{ cnt: number }>();
+    return Number(row?.cnt ?? 0);
+  }
+
   async aggregateRealtimeWebEvents(
     blogId: number,
     since30mIso: string,
@@ -3253,7 +3303,10 @@ export class D1PlatformRepository implements PlatformRepository {
         .prepare(
           `SELECT
              COUNT(DISTINCT CASE WHEN created_at >= ? THEN visitor_id END) AS active_visitors,
-             COALESCE(SUM(CASE WHEN event_type IN ('pageview', 'session', 'smartlink_click') THEN 1 ELSE 0 END), 0) AS page_views_30m
+             COALESCE(SUM(CASE WHEN ${WEB_PAGEVIEW_SQL} THEN 1 ELSE 0 END), 0) AS page_views_30m,
+             COUNT(DISTINCT CASE
+               WHEN country_code IS NOT NULL AND country_code != '' AND country_code != '${UNKNOWN_COUNTRY_CODE}'
+               THEN country_code END) AS active_countries
            FROM web_events
            WHERE blog_id = ? AND created_at >= ?
              AND ${BRAND_TRAFFIC_SQL}`
@@ -3267,6 +3320,7 @@ export class D1PlatformRepository implements PlatformRepository {
            FROM web_events
            WHERE blog_id = ? AND created_at >= ?
              AND ${BRAND_TRAFFIC_SQL}
+             AND ${SOURCE_PAGE_PATH_SQL}
            GROUP BY COALESCE(NULLIF(path, ''), '/')
            ORDER BY visitors DESC, path ASC
            LIMIT 8`
@@ -3363,7 +3417,8 @@ export class D1PlatformRepository implements PlatformRepository {
         country: String(r.country || 'Unknown'),
         code: String(r.code || 'UN'),
         visitors: Number(r.visitors ?? 0)
-      }))
+      })),
+      activeCountries: Number(summaryRow?.active_countries ?? 0)
     };
   }
 
@@ -3380,7 +3435,7 @@ export class D1PlatformRepository implements PlatformRepository {
       .prepare(
         `SELECT
            ${dayExpr} AS date,
-           COALESCE(SUM(CASE WHEN event_type IN ('pageview', 'session') THEN 1 ELSE 0 END), 0) AS impressions,
+           COALESCE(SUM(CASE WHEN ${WEB_PAGEVIEW_SQL} THEN 1 ELSE 0 END), 0) AS impressions,
            COUNT(DISTINCT visitor_id) AS reach,
            COUNT(DISTINCT visitor_id) AS followers,
            COALESCE(SUM(CASE WHEN event_type = 'smartlink_click' OR instr(lower(event_name), 'click') > 0 OR event_type = 'event' THEN 1 ELSE 0 END), 0) AS interactions,
@@ -4874,8 +4929,39 @@ export class D1PlatformRepository implements PlatformRepository {
     return {
       allowed: count <= maxHits,
       remaining: Math.max(0, maxHits - count),
-      resetAtMs
+      resetAtMs,
+      count
     };
+  }
+
+  // Aggregate drop telemetry lives in `rate_limits` as one counter row per brand, UTC day and
+  // reason. The row's `reset_at` is its expiry, so the existing prune removes it with the raw
+  // event retention; no schema change is needed.
+  async recordCollectDrops(blogId: number, day: string, reason: 'ip' | 'key', count: number): Promise<void> {
+    if (!(count > 0)) return;
+    await this.ensureReady();
+    const expiresAtMs = Date.parse(`${day}T00:00:00.000Z`) + COLLECT_DROP_RETENTION_DAYS * 86400000;
+    await this.db
+      .prepare(
+        `INSERT INTO rate_limits (bucket_key, count, reset_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(bucket_key) DO UPDATE SET count = rate_limits.count + excluded.count`
+      )
+      .bind(collectDropKey(blogId, day, reason), Math.floor(count), expiresAtMs)
+      .run();
+  }
+
+  async listCollectDrops(blogId: number, dayFrom: string, dayTo: string): Promise<CollectDropDay[]> {
+    await this.ensureReady();
+    const res = await this.db
+      .prepare(
+        `SELECT bucket_key, count FROM rate_limits
+         WHERE bucket_key >= ? AND bucket_key <= ?
+         ORDER BY bucket_key ASC`
+      )
+      .bind(`${collectDropPrefix(blogId)}${dayFrom}`, `${collectDropPrefix(blogId)}${dayTo}:~`)
+      .all<{ bucket_key: string; count: number }>();
+    return foldCollectDrops((res.results ?? []).map((r) => ({ key: String(r.bucket_key), count: Number(r.count ?? 0) })));
   }
 
   async getRetentionPruneState(): Promise<{ lastPruneAt: string | null; deferredTicks: number }> {
@@ -4956,7 +5042,7 @@ export class D1PlatformRepository implements PlatformRepository {
           `INSERT INTO web_event_facts (blog_id, bucket, impressions, interactions, clicks, finalized_at)
            SELECT blog_id,
                   ${FACT_BUCKET_SQL} AS bucket,
-                  COALESCE(SUM(CASE WHEN event_type IN ('pageview', 'session') THEN 1 ELSE 0 END), 0),
+                  COALESCE(SUM(CASE WHEN ${WEB_PAGEVIEW_SQL} THEN 1 ELSE 0 END), 0),
                   COALESCE(SUM(CASE WHEN event_type = 'smartlink_click' OR instr(lower(event_name), 'click') > 0 OR event_type = 'event' THEN 1 ELSE 0 END), 0),
                   COALESCE(SUM(CASE WHEN event_type = 'smartlink_click' OR instr(lower(event_name), 'click') > 0 THEN 1 ELSE 0 END), 0),
                   ?

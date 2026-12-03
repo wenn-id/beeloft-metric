@@ -79,7 +79,9 @@ export async function buildApp(
         origin: '*',
         credentials: false,
         methods: ['GET', 'POST', 'OPTIONS'],
-        allowedHeaders: ['Content-Type']
+        allowedHeaders: ['Content-Type'],
+        // Lets the embed read how long to wait before its bounded retry (#142).
+        exposedHeaders: ['Retry-After']
       });
       return;
     }

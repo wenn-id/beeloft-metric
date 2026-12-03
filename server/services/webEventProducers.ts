@@ -7,9 +7,11 @@ import type { WebEventRow } from '../types.js';
  * The producer is recorded at ingestion in the event type. Dashboard telemetry (`/s`, `/s/session`)
  * is stored as `dashboard`, the Connections test beacon as `verification`, product telemetry (`/p`)
  * as `telemetry`. The public collector can only write `pageview`, `session`, `event` or `telemetry`,
- * so an external site's event is never mistaken for dashboard traffic because of its name.
+ * so an external site's event is never mistaken for dashboard traffic because of its name. A beacon
+ * from a positively identified automated client is stored as `machine`: kept, never counted as a
+ * visitor, and never deleted by a heuristic.
  */
-export type WebEventProducer = 'site' | 'smartlink' | 'dashboard' | 'verification' | 'telemetry';
+export type WebEventProducer = 'site' | 'smartlink' | 'dashboard' | 'verification' | 'telemetry' | 'machine';
 
 const LEGACY_DASHBOARD_NAMES = ['route_view', 'session_init', 'login_success', 'register_success'];
 const LEGACY_PING_NAME = 'verification_ping';
@@ -30,6 +32,7 @@ export function webEventProducer(ev: Pick<WebEventRow, 'eventType' | 'eventName'
   if (ev.eventType === 'telemetry') return 'telemetry';
   if (ev.eventType === 'dashboard') return 'dashboard';
   if (ev.eventType === 'verification') return 'verification';
+  if (ev.eventType === 'machine') return 'machine';
   if (ev.eventType === 'smartlink_click') return 'smartlink';
   const name = ev.eventName.toLowerCase();
   // Rows stored before the producer was recorded, recognised by their identifiable signature.
@@ -62,3 +65,67 @@ export const BRAND_TRAFFIC_SQL = `event_type IN ('pageview', 'session', 'event',
       )
     )
   )`;
+
+/**
+ * A pageview is a page load reported by the tracker or a public SmartLink page view. This is the one
+ * definition behind the daily impressions, the materialised facts and the real-time pageview card,
+ * so the same visit can never count once on one surface and twice on another. A SmartLink click, a
+ * custom event and a `session` beacon are not page loads.
+ */
+export function isWebPageviewEvent(ev: Pick<WebEventRow, 'eventType'>): boolean {
+  return ev.eventType === 'pageview';
+}
+
+/** SQL twin of `isWebPageviewEvent`. */
+export const WEB_PAGEVIEW_SQL = `event_type = 'pageview'`;
+
+const LEGACY_OUTBOUND_NAME = 'outbound_click';
+
+/**
+ * Whether an event's `path` is the page the visitor was on. The embed used to send an outbound
+ * link's destination as the path of its click event (stored as exactly `outbound_click` with an
+ * absolute URL), and an event whose source page is unknown is stored with an empty path. Neither
+ * names a page of the site, so neither may appear as an active page.
+ */
+export function hasSourcePagePath(ev: Pick<WebEventRow, 'eventName' | 'path'>): boolean {
+  if (!ev.path) return false;
+  return !(ev.eventName.toLowerCase() === LEGACY_OUTBOUND_NAME && /^https?:\/\//i.test(ev.path));
+}
+
+/** SQL twin of `hasSourcePagePath`. */
+export const SOURCE_PAGE_PATH_SQL = `path != ''
+  AND NOT (lower(event_name) = '${LEGACY_OUTBOUND_NAME}' AND (lower(path) LIKE 'http://%' OR lower(path) LIKE 'https://%'))`;
+
+/** Country code stored for a visitor whose country the edge did not report. */
+export const UNKNOWN_COUNTRY_CODE = 'UN';
+
+/**
+ * User-Agent markers of clients that identify themselves as automated: crawlers, link-preview
+ * fetchers, uptime monitors and headless browsers. Deliberately a short list of self-declared
+ * agents; anything not positively identified stays ordinary traffic.
+ */
+const AUTOMATED_AGENT_RE =
+  /bot\b|bot\/|crawler|spider|slurp|headlesschrome|phantomjs|lighthouse|pagespeed|pingdom|uptimerobot|statuscake|gtmetrix|facebookexternalhit|whatsapp\/|telegrambot|embedly|python-requests|curl\/|wget\/|go-http-client/i;
+
+/**
+ * Whether a collector request comes from a positively identified automated client: the browser
+ * itself reports automation control (`navigator.webdriver`), or the User-Agent names an automated
+ * agent. A missing User-Agent is not evidence of automation.
+ */
+export function isAutomatedClient(input: { userAgent?: unknown; declaredAutomated?: unknown }): boolean {
+  if (input.declaredAutomated === true) return true;
+  return typeof input.userAgent === 'string' && AUTOMATED_AGENT_RE.test(input.userAgent);
+}
+
+const CLIENT_EVENT_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+
+/**
+ * Stored row id of a tracker event that carries a client event id. The id is scoped to the brand,
+ * so the primary key of `web_events` is the (brand, eventId) uniqueness the collector needs: the
+ * same logical event delivered twice maps to the same row. Returns null for a missing or malformed
+ * id, in which case the collector mints a random one as before.
+ */
+export function webEventRowId(blogId: number, clientEventId: unknown): string | null {
+  if (typeof clientEventId !== 'string' || !CLIENT_EVENT_ID_RE.test(clientEventId)) return null;
+  return `wev_${blogId}_${clientEventId}`;
+}

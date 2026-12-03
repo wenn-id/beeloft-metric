@@ -4,13 +4,13 @@
       <div>
         <h2>Live Visitor Geography (3D Edge Telemetry)</h2>
         <p class="bm-globe-sub">
-          Drag the globe to inspect active country beacons reported by <code>/tracker.js</code> via
-          Cloudflare edge headers.
+          Drag the globe to inspect country beacons of the last {{ windowMinutes }} minutes reported by
+          <code>/tracker.js</code> via Cloudflare edge headers.
         </p>
       </div>
       <div class="bm-globe-controls">
         <span class="bm-globe-pill tabular-nums">
-          {{ countries.length }} active {{ countries.length === 1 ? 'country' : 'countries' }}
+          {{ countryCount }} {{ countryCount === 1 ? 'country' : 'countries' }} in last {{ windowMinutes }} min
         </span>
         <button
           v-if="webglSupported"
@@ -55,7 +55,7 @@
             <button type="button" class="bm-country-focus" @click="focusCountry(ct.code)">
               <span class="bm-country-pin" aria-hidden="true"></span>
               <span>{{ ct.country }} <small>({{ ct.code }})</small></span>
-              <strong class="tabular-nums">{{ ct.visitors }} online</strong>
+              <strong class="tabular-nums">{{ ct.visitors }} in {{ windowMinutes }} min</strong>
             </button>
           </li>
         </ul>
@@ -77,6 +77,10 @@ interface CountryStat {
 const props = withDefaults(
   defineProps<{
     countries: CountryStat[];
+    /** Distinct countries in the window; the `countries` list itself is capped at eight rows. */
+    countryCount: number;
+    /** Window, in minutes, that the country rows and the count cover. */
+    windowMinutes: number;
     theme?: 'light' | 'dark';
   }>(),
   {

@@ -6,7 +6,14 @@ import {
   resolveRetentionWindow
 } from '../services/webEventFacts.js';
 import { localDayFromSegments } from '../services/reportingDay.js';
-import { isBrandTrafficEvent } from '../services/webEventProducers.js';
+import {
+  UNKNOWN_COUNTRY_CODE,
+  hasSourcePagePath,
+  isBrandTrafficEvent,
+  isWebPageviewEvent
+} from '../services/webEventProducers.js';
+import { COLLECT_DROP_RETENTION_DAYS, collectDropKey, collectDropPrefix, foldCollectDrops } from '../services/collectDrops.js';
+import type { CollectDropDay } from '../types.js';
 import { randomToken, sha256Hex } from '../security/crypto.js';
 import { zonedLocalToUtcIso } from '../services/timezone.js';
 import {
@@ -593,6 +600,13 @@ export class MemoryPlatformRepository implements PlatformRepository {
     return { retainedFromIso: this.data.webHistoryRetainedFromIso ?? null };
   }
 
+  async insertWebEventOnce(ev: WebEventRow): Promise<boolean> {
+    await this.ensureReady();
+    if (this.data.webEvents.some((e) => e.id === ev.id)) return false;
+    await this.insertWebEvent(ev);
+    return true;
+  }
+
   private isExternalBrandWebEvent(ev: WebEventRow): boolean {
     return isBrandTrafficEvent(ev);
   }
@@ -607,6 +621,15 @@ export class MemoryPlatformRepository implements PlatformRepository {
     return this.data.webEvents
       .filter((e) => e.blogId === blogId && e.createdAt >= sinceIso)
       .slice(0, limit);
+  }
+
+  async countBrandWebEvents(blogId: number, sinceIso: string): Promise<number> {
+    await this.ensureReady();
+    let count = 0;
+    for (const ev of this.data.webEvents) {
+      if (ev.blogId === blogId && ev.createdAt >= sinceIso && this.isExternalBrandWebEvent(ev)) count += 1;
+    }
+    return count;
   }
 
   async aggregateRealtimeWebEvents(
@@ -626,13 +649,16 @@ export class MemoryPlatformRepository implements PlatformRepository {
       if (ev.createdAt >= since5mIso) {
         activeSet5m.add(ev.visitorId);
       }
-      if (ev.eventType === 'pageview' || ev.eventType === 'session' || ev.eventType === 'smartlink_click') {
+      if (isWebPageviewEvent(ev)) {
         pageViewsLast30m += 1;
       }
 
-      const p = ev.path || '/';
-      if (!pageVisitors.has(p)) pageVisitors.set(p, new Set());
-      pageVisitors.get(p)!.add(ev.visitorId);
+      // Only a path that names the page the visitor was on can be an active page.
+      if (hasSourcePagePath(ev)) {
+        const p = ev.path || '/';
+        if (!pageVisitors.has(p)) pageVisitors.set(p, new Set());
+        pageVisitors.get(p)!.add(ev.visitorId);
+      }
 
       let refLabel = 'Direct / None';
       const utm = ev.utmSource?.trim() || '';
@@ -669,6 +695,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
       .sort((a, b) => b.visitors - a.visitors || a.source.localeCompare(b.source))
       .slice(0, 8);
 
+    // Cardinality is taken before the list is capped at eight rows.
+    const activeCountries = Array.from(countryVisitors.keys()).filter((code) => code !== UNKNOWN_COUNTRY_CODE).length;
     const countries = Array.from(countryVisitors.values())
       .map((c) => ({ country: c.country, code: c.code, visitors: c.set.size }))
       .sort((a, b) => b.visitors - a.visitors || a.code.localeCompare(b.code))
@@ -679,7 +707,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
       pageViewsLast30m,
       topActivePages,
       topReferrers,
-      countries
+      countries,
+      activeCountries
     };
   }
 
@@ -702,7 +731,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
       if (!dayVisitors.has(d)) dayVisitors.set(d, new Set());
       dayVisitors.get(d)!.add(ev.visitorId);
       const cur = dayHits.get(d) ?? { impressions: 0, clicks: 0, interactions: 0 };
-      if (ev.eventType === 'pageview' || ev.eventType === 'session') {
+      if (isWebPageviewEvent(ev)) {
         cur.impressions += 1;
       }
       if (ev.eventType === 'smartlink_click' || ev.eventName.toLowerCase().includes('click')) {
@@ -1755,15 +1784,42 @@ export class MemoryPlatformRepository implements PlatformRepository {
       return {
         allowed: 1 <= maxHits,
         remaining: Math.max(0, maxHits - 1),
-        resetAtMs: next.resetAtMs
+        resetAtMs: next.resetAtMs,
+        count: 1
       };
     }
     existing.count += 1;
     return {
       allowed: existing.count <= maxHits,
       remaining: Math.max(0, maxHits - existing.count),
-      resetAtMs: existing.resetAtMs
+      resetAtMs: existing.resetAtMs,
+      count: existing.count
     };
+  }
+
+  // Same storage as D1: a counter per brand, UTC day and reason whose reset time is its expiry.
+  async recordCollectDrops(blogId: number, day: string, reason: 'ip' | 'key', count: number): Promise<void> {
+    if (!(count > 0)) return;
+    const key = collectDropKey(blogId, day, reason);
+    const existing = this.rateLimits.get(key);
+    if (existing) {
+      existing.count += Math.floor(count);
+      return;
+    }
+    this.rateLimits.set(key, {
+      count: Math.floor(count),
+      resetAtMs: Date.parse(`${day}T00:00:00.000Z`) + COLLECT_DROP_RETENTION_DAYS * 86400000
+    });
+  }
+
+  async listCollectDrops(blogId: number, dayFrom: string, dayTo: string): Promise<CollectDropDay[]> {
+    const from = `${collectDropPrefix(blogId)}${dayFrom}`;
+    const to = `${collectDropPrefix(blogId)}${dayTo}:~`;
+    const rows: Array<{ key: string; count: number }> = [];
+    for (const [key, value] of this.rateLimits.entries()) {
+      if (key >= from && key <= to) rows.push({ key, count: value.count });
+    }
+    return foldCollectDrops(rows.sort((a, b) => a.key.localeCompare(b.key)));
   }
 
   private retentionPruneState: { lastPruneAt: string | null; deferredTicks: number } = {

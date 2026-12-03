@@ -166,6 +166,11 @@ export interface EvolutionSummaryResponse {
     retainedFrom: string | null;
     rawRetentionDays: number;
   } | null;
+  /**
+   * Tracking requests the collector rejected by rate limit in the range (a lower bound, counted in
+   * UTC days). Above zero means the website totals are incomplete.
+   */
+  webCollection?: { rejectedRequests: number; days: number } | null;
   /** Ad-network delivery, reported next to (never inside) the platform totals of the brand summary. */
   paidTotals?: { networks: string[]; impressions: number; reach: number; interactions: number; clicks: number } | null;
 }
@@ -399,10 +404,15 @@ export interface CompetitorProfile {
   network: NetworkKey;
   handle: string;
   name: string;
-  followers: number;
-  postsCount: number;
-  likesPerPost: number;
-  engagementRate: number;
+  /** null = not measured (no observation), never a measured zero. */
+  followers: number | null;
+  postsCount: number | null;
+  likesPerPost: number | null;
+  engagementRate: number | null;
+  status: 'pending' | 'manual' | 'measured';
+  source: 'manual' | 'provider' | null;
+  asOf: string | null;
+  windowDays: number | null;
 }
 
 export interface RealtimeOverview {
@@ -415,6 +425,12 @@ export interface RealtimeOverview {
   topActivePages: Array<{ path: string; visitors: number }>;
   topReferrers: Array<{ source: string; visitors: number }>;
   countries: Array<{ country: string; code: string; visitors: number }>;
+  /** Distinct known countries in the list window; `countries` is capped at eight rows. */
+  activeCountries: number;
+  /** Window of `activeVisitors`, in minutes. */
+  activeWindowMinutes: number;
+  /** Window of the pageview count, the lists and `activeCountries`, in minutes. */
+  listWindowMinutes: number;
 }
 
 export interface LibraryPostTemplate {

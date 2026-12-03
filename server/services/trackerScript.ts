@@ -211,37 +211,51 @@ export function buildEmbedTrackerScript(origin: string): string {
     var s = document.currentScript || document.querySelector('script[data-key]');
     var key = s && s.getAttribute('data-key');
     if (!key) return;
+    // One tracker per tracking key per page: a second copy of the same embed must not send the
+    // page load again or install a second click handler (#141).
+    var started = window.__bmTrackerKeys || (window.__bmTrackerKeys = {});
+    if (started[key]) return;
+    started[key] = true;
     var endpoint = ${JSON.stringify(endpoint)};
-    var vid = '';
-    var sid = '';
-    try {
-      vid = localStorage.getItem('_bm_vid') || '';
-      if (!vid) {
-        vid = 'vis_' + Math.random().toString(36).slice(2, 12) + Date.now().toString(36);
-        localStorage.setItem('_bm_vid', vid);
-      }
-      sid = sessionStorage.getItem('_bm_sid') || '';
-      if (!sid) {
-        sid = 'ses_' + Math.random().toString(36).slice(2, 12);
-        sessionStorage.setItem('_bm_sid', sid);
-      }
-    } catch (_) {
-      vid = 'vis_anon';
-      sid = 'ses_anon';
+    function rid(n) {
+      var out = '';
+      while (out.length < n) out += Math.random().toString(36).slice(2);
+      return out.slice(0, n);
     }
-    function send(eventType, eventName, extraPath) {
+    // Identity generated for this page first; storage only makes it last longer. A browser that
+    // rejects storage keeps its own generated identity instead of a sentinel shared by everyone.
+    var vid = 'vis_' + rid(10) + Date.now().toString(36);
+    var sid = 'ses_' + rid(10);
+    try {
+      var storedVid = localStorage.getItem('_bm_vid');
+      if (storedVid) vid = storedVid;
+      else localStorage.setItem('_bm_vid', vid);
+    } catch (_) {}
+    try {
+      var storedSid = sessionStorage.getItem('_bm_sid');
+      if (storedSid) sid = storedSid;
+      else sessionStorage.setItem('_bm_sid', sid);
+    } catch (_) {}
+    var automated = false;
+    try { automated = navigator.webdriver === true; } catch (_) {}
+    function send(eventType, eventName, target) {
       var q = new URLSearchParams(location.search);
       var ref = null;
       if (document.referrer) {
         try { var ru = new URL(document.referrer); ref = ru.origin + ru.pathname; } catch (_) {}
       }
+      // Generated once per logical event: the collector stores an event id at most once per brand.
+      var eventId = 'ev_' + rid(16) + Date.now().toString(36);
       var payload = JSON.stringify({
         trackingKey: key,
+        eventId: eventId,
+        automated: automated,
         visitorId: vid,
         sessionId: sid,
         eventType: eventType,
         eventName: eventName,
-        path: extraPath || location.pathname,
+        path: location.pathname,
+        target: target || null,
         utmSource: q.get('utm_source'),
         utmMedium: q.get('utm_medium'),
         referrer: ref
@@ -249,14 +263,31 @@ export function buildEmbedTrackerScript(origin: string): string {
       // Always deliver through fetch with credentials omitted. navigator.sendBeacon with a JSON Blob is a
       // credentialed CORS request, which Chrome rejects against the public collector's wildcard
       // Access-Control-Allow-Origin preflight, silently dropping every cross-origin pageview (#114).
-      fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: payload,
-        keepalive: true,
-        mode: 'cors',
-        credentials: 'omit'
-      }).catch(function(){});
+      deliver(payload, 1);
+    }
+    // Bounded retry: at most 3 attempts per event, only for a rate-limited (429), failed (5xx) or
+    // unsent request. Every attempt carries the same event id, so a retry can never double count.
+    function deliver(payload, attempt) {
+      function again(waitSeconds) {
+        if (attempt >= 3) return;
+        var wait = waitSeconds > 0 ? Math.min(waitSeconds, 60) : attempt * 2;
+        setTimeout(function(){ deliver(payload, attempt + 1); }, wait * 1000 + Math.floor(Math.random() * 500));
+      }
+      try {
+        fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+          keepalive: true,
+          mode: 'cors',
+          credentials: 'omit'
+        }).then(function(res) {
+          if (!res || (res.status !== 429 && !(res.status >= 500))) return;
+          var after = 0;
+          try { after = parseInt(res.headers.get('Retry-After') || '0', 10) || 0; } catch (_) {}
+          again(after);
+        }).catch(function(){ again(0); });
+      } catch (_) { again(0); }
     }
     send('pageview', 'page_view');
     var origPush = history.pushState;
@@ -280,6 +311,8 @@ export function buildEmbedTrackerScript(origin: string): string {
 
 export async function recordBrandWebEvent(params: {
   repo: PlatformRepository;
+  /** Deterministic row id of a re-deliverable event; stored at most once. Random when omitted. */
+  id?: string | null;
   blogId: number;
   visitorId: string;
   sessionId: string;
@@ -290,12 +323,12 @@ export async function recordBrandWebEvent(params: {
   utmMedium?: string | null;
   referrer?: string | null;
   countryCode?: string | null;
-}): Promise<WebEventRow> {
+}): Promise<WebEventRow & { duplicate: boolean }> {
   const nowIso = new Date().toISOString();
   const country = resolveCountryName(params.countryCode);
 
   const row: WebEventRow = {
-    id: randomToken('wev', 8),
+    id: params.id || randomToken('wev', 8),
     blogId: params.blogId,
     visitorId: params.visitorId,
     sessionId: params.sessionId,
@@ -310,9 +343,18 @@ export async function recordBrandWebEvent(params: {
     createdAt: nowIso
   };
 
+  if (params.id) {
+    const inserted = await params.repo.insertWebEventOnce(row);
+    return { ...row, duplicate: !inserted };
+  }
   await params.repo.insertWebEvent(row);
-  return row;
+  return { ...row, duplicate: false };
 }
+
+/** "Active right now" counts visitors of the last five minutes. */
+export const REALTIME_ACTIVE_WINDOW_MINUTES = 5;
+/** Pageviews, the page / referrer / country lists and the country count cover the last 30 minutes. */
+export const REALTIME_LIST_WINDOW_MINUTES = 30;
 
 export async function computeRealtimeAnalytics(
   repo: PlatformRepository,
@@ -327,13 +369,16 @@ export async function computeRealtimeAnalytics(
       pageViewsLast30m: 0,
       topActivePages: [],
       topReferrers: [],
-      countries: []
+      countries: [],
+      activeCountries: 0,
+      activeWindowMinutes: REALTIME_ACTIVE_WINDOW_MINUTES,
+      listWindowMinutes: REALTIME_LIST_WINDOW_MINUTES
     };
   }
 
   const nowMs = Date.now();
-  const since30mIso = new Date(nowMs - 30 * 60 * 1000).toISOString();
-  const since5mIso = new Date(nowMs - 5 * 60 * 1000).toISOString();
+  const since30mIso = new Date(nowMs - REALTIME_LIST_WINDOW_MINUTES * 60 * 1000).toISOString();
+  const since5mIso = new Date(nowMs - REALTIME_ACTIVE_WINDOW_MINUTES * 60 * 1000).toISOString();
 
   const aggregated = await repo.aggregateRealtimeWebEvents(blogId, since30mIso, since5mIso);
 
@@ -344,6 +389,9 @@ export async function computeRealtimeAnalytics(
     pageViewsLast30m: aggregated.pageViewsLast30m,
     topActivePages: aggregated.topActivePages,
     topReferrers: aggregated.topReferrers,
-    countries: aggregated.countries
+    countries: aggregated.countries,
+    activeCountries: aggregated.activeCountries,
+    activeWindowMinutes: REALTIME_ACTIVE_WINDOW_MINUTES,
+    listWindowMinutes: REALTIME_LIST_WINDOW_MINUTES
   };
 }

@@ -96,6 +96,8 @@ export async function enforceRateLimit(params: {
   maxHits: number;
   windowSeconds: number;
   message?: string;
+  /** Called on a rejected request with its position past the limit (1 = first rejected hit). */
+  onRejected?: (overBy: number) => Promise<void>;
 }): Promise<{ error: string } | null> {
   const res = await params.repo.checkRateLimit(
     params.bucketKey,
@@ -108,6 +110,7 @@ export async function enforceRateLimit(params: {
     const retrySec = Math.max(1, Math.ceil((res.resetAtMs - Date.now()) / 1000));
     params.reply.header('Retry-After', String(retrySec));
     params.reply.code(429);
+    if (params.onRejected) await params.onRejected(res.count - params.maxHits);
     return {
       error: params.message || `Too many requests. Please retry after ${retrySec} seconds.`
     };

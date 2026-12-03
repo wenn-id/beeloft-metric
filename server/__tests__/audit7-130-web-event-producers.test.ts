@@ -85,7 +85,8 @@ describe('Analytics audit #17 (#130): web events are aggregated by producer, not
 
       const rt = await c.realtime();
       expect(rt.activeVisitors).toBe(1);
-      expect(rt.pageViewsLast30m).toBe(1); // the click only (zero visitor page loads + zero test hits)
+      // #140: a SmartLink click is a click, not a page load (the daily series never counted it either).
+      expect(rt.pageViewsLast30m).toBe(0);
       expect(rt.topActivePages.map((p) => p.path)).toEqual([`/bio/${slug}`]);
     });
 

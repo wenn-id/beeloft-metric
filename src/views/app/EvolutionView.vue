@@ -274,27 +274,32 @@
                 <p class="bm-kpi-card__value tabular-nums">
                   <AnimatedNumber :value="realtime.activeVisitors" />
                 </p>
-                <p class="bm-kpi-card__delta">Unique visitors in last 5 minutes</p>
+                <p class="bm-kpi-card__delta">Unique visitors in last {{ realtime.activeWindowMinutes }} minutes</p>
               </TiltSurface>
               <TiltSurface class="bm-card bm-kpi-card">
-                <p class="bm-kpi-card__label">Page Views (30m)</p>
+                <p class="bm-kpi-card__label">Page Views ({{ realtime.listWindowMinutes }}m)</p>
                 <p class="bm-kpi-card__value tabular-nums">
                   <AnimatedNumber :value="realtime.pageViewsLast30m" />
                 </p>
-                <p class="bm-kpi-card__delta">First-party tracker.js & SmartLink hits</p>
+                <p class="bm-kpi-card__delta">Page loads from tracker.js and SmartLink pages; clicks are not page views</p>
               </TiltSurface>
             </div>
 
-            <RealtimeGlobe3D :countries="realtime.countries" :theme="store.theme" />
+            <RealtimeGlobe3D
+              :countries="realtime.countries"
+              :country-count="realtime.activeCountries"
+              :window-minutes="realtime.listWindowMinutes"
+              :theme="store.theme"
+            />
 
             <div class="bm-rt-grid">
               <section class="bm-card bm-posts-card">
-                <h2>Top Active Pages</h2>
+                <h2>Top Pages (last {{ realtime.listWindowMinutes }} min)</h2>
                 <table class="bm-table bm-table--realtime">
                   <thead>
                     <tr>
                       <th>Path</th>
-                      <th>Active Visitors</th>
+                      <th>Visitors ({{ realtime.listWindowMinutes }} min)</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -306,12 +311,12 @@
                 </table>
               </section>
               <section class="bm-card bm-posts-card">
-                <h2>Referrers & Countries</h2>
+                <h2>Referrers & Countries (last {{ realtime.listWindowMinutes }} min)</h2>
                 <table class="bm-table bm-table--realtime">
                   <thead>
                     <tr>
                       <th>Source / Country</th>
-                      <th>Visitors</th>
+                      <th>Visitors ({{ realtime.listWindowMinutes }} min)</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -358,7 +363,7 @@
             v-if="competitors.length === 0"
             kind="empty"
             title="No competitors tracked for this brand yet"
-            description="Enter a public profile handle above to compare followers, posting cadence, and engagement rate."
+            description="Enter a public profile handle above to keep a competitor list. Competitor profiles are not measured automatically: a row shows figures only when real observations exist."
           />
 
           <div v-else class="bm-card bm-table-scroll">
@@ -368,9 +373,10 @@
                   <th>Profile</th>
                   <th>Channel</th>
                   <th>Followers</th>
-                  <th>Posts (30d)</th>
+                  <th>Posts</th>
                   <th>Avg Likes / Post</th>
                   <th>Engagement Rate</th>
+                  <th>Basis</th>
                   <th>Action</th>
                 </tr>
               </thead>
@@ -381,10 +387,11 @@
                     <div class="bm-handle-sub">{{ c.handle }}</div>
                   </td>
                   <td><NetworkBadge :network="c.network" /></td>
-                  <td class="tabular-nums">{{ c.followers.toLocaleString() }}</td>
-                  <td class="tabular-nums">{{ c.postsCount }}</td>
-                  <td class="tabular-nums">{{ c.likesPerPost }}</td>
-                  <td class="tabular-nums">{{ c.engagementRate }}%</td>
+                  <td class="tabular-nums">{{ c.followers === null ? '—' : c.followers.toLocaleString() }}</td>
+                  <td class="tabular-nums">{{ c.postsCount === null ? '—' : c.postsCount }}</td>
+                  <td class="tabular-nums">{{ c.likesPerPost === null ? '—' : c.likesPerPost }}</td>
+                  <td class="tabular-nums">{{ c.engagementRate === null ? '—' : `${c.engagementRate}%` }}</td>
+                  <td>{{ competitorBasis(c) }}</td>
                   <td>
                     <BmButton variant="danger" size="sm" @click="removeCompetitor(c.id)">Remove</BmButton>
                   </td>
@@ -874,6 +881,15 @@ async function loadSummary(): Promise<void> {
 
 async function connectWebNow(): Promise<void> {
   await router.push(`/brands/connections?blogId=${store.activeBlogId}`);
+}
+
+/** Where a competitor row's figures come from; a row without observations is pending, not zero. */
+function competitorBasis(c: CompetitorProfile): string {
+  if (c.status === 'pending') return 'Not measured yet';
+  const origin = c.status === 'measured' ? 'Measured' : 'Entered manually';
+  const asOf = c.asOf ? `as of ${c.asOf}` : 'date unknown';
+  const win = c.windowDays ? ` · ${c.windowDays}-day window` : '';
+  return `${origin} · ${asOf}${win}`;
 }
 
 async function addCompetitor(): Promise<void> {

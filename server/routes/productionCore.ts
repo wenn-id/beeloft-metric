@@ -83,6 +83,8 @@ import {
   sanitizeTelemetryPath,
   sanitizeTelemetryReferrer
 } from '../services/trackerScript.js';
+import { isAutomatedClient, webEventRowId } from '../services/webEventProducers.js';
+import { noteCollectDrop, summarizeCollectDrops } from '../services/collectDrops.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import {
   applyAdminEntitlements,
@@ -157,13 +159,18 @@ export function registerProductionCoreRoutes(
 
   app.post('/s/collect', async (req, reply) => {
     reply.header('Access-Control-Allow-Origin', '*');
+    // Lets the embed read how long to wait before its bounded retry (#142).
+    reply.header('Access-Control-Expose-Headers', 'Retry-After');
     const ipLimit = await enforceRateLimit({
       repo,
       reply,
       bucketKey: `rl:collect:ip:${getClientIp(req)}`,
       maxHits: 120,
       windowSeconds: 60,
-      message: 'Too many tracking events from this IP. Please slow down.'
+      message: 'Too many tracking events from this IP. Please slow down.',
+      // The request is still rejected; the brand only learns that its coverage is partial.
+      onRejected: (overBy) =>
+        noteCollectDrop({ repo, overBy, reason: 'ip', trackingKey: (req.body as Record<string, unknown> | null)?.trackingKey })
     });
     if (ipLimit) return ipLimit;
 
@@ -180,7 +187,8 @@ export function registerProductionCoreRoutes(
       bucketKey: `rl:collect:key:${trackingKey}`,
       maxHits: 600,
       windowSeconds: 60,
-      message: 'Tracking key ingestion rate limit reached. Please retry shortly.'
+      message: 'Tracking key ingestion rate limit reached. Please retry shortly.',
+      onRejected: (overBy) => noteCollectDrop({ repo, overBy, reason: 'key', trackingKey })
     });
     if (keyLimit) return keyLimit;
 
@@ -202,16 +210,32 @@ export function registerProductionCoreRoutes(
     const sessionId =
       typeof body.sessionId === 'string' && body.sessionId ? body.sessionId.slice(0, 64) : randomToken('ses', 8);
     const rawType = typeof body.eventType === 'string' ? body.eventType : 'pageview';
-    const eventType =
-      rawType === 'session' || rawType === 'event' || rawType === 'telemetry' ? rawType : 'pageview';
+    // A positively identified automated client is stored under its own type: kept for inspection,
+    // never counted as a visitor, pageview or click.
+    const eventType = isAutomatedClient({ userAgent: req.headers?.['user-agent'], declaredAutomated: body.automated })
+      ? ('machine' as const)
+      : rawType === 'session' || rawType === 'event' || rawType === 'telemetry'
+        ? rawType
+        : 'pageview';
+
+    // `path` is the page the visitor was on. A link destination travels separately as `target` and
+    // is kept with the event name, so it can never become an "active page" the tracker never saw.
+    const baseName = typeof body.eventName === 'string' ? body.eventName.slice(0, 80) : 'page_view';
+    const target =
+      typeof body.target === 'string' && /^https?:\/\//i.test(body.target.trim())
+        ? sanitizeTelemetryPath(body.target)
+        : '';
+    const eventName = target ? `${baseName}:${target}`.slice(0, 200) : baseName;
 
     const recorded = await recordBrandWebEvent({
       repo,
+      // The same logical event delivered twice (duplicate request, retry) is stored once.
+      id: webEventRowId(brand.blogId, body.eventId),
       blogId: brand.blogId,
       visitorId,
       sessionId,
       eventType,
-      eventName: typeof body.eventName === 'string' ? body.eventName.slice(0, 80) : 'page_view',
+      eventName,
       path: sanitizeTelemetryPath(body.path),
       utmSource: typeof body.utmSource === 'string' ? body.utmSource.slice(0, 80) : null,
       utmMedium: typeof body.utmMedium === 'string' ? body.utmMedium.slice(0, 80) : null,
@@ -219,7 +243,7 @@ export function registerProductionCoreRoutes(
       countryCode: req.countryCode || req.headers?.['cf-ipcountry'] || null
     });
 
-    return { ok: true, eventId: recorded.id };
+    return { ok: true, eventId: recorded.id, duplicate: recorded.duplicate };
   });
 
   app.post('/s/session', async (req, reply) => {
@@ -1694,6 +1718,15 @@ export function registerProductionCoreRoutes(
             .filter(Boolean)
             .join(' ')
         : null;
+    // Collector requests rejected by a rate limit in this range: the website totals are a lower bound.
+    const webCollection =
+      network === 'brandSummary' || network === 'web'
+        ? summarizeCollectDrops(await repo.listCollectDrops(brand.blogId, dateFrom, dateTo))
+        : null;
+    const webDropNotice =
+      webCollection && webCollection.rejectedRequests > 0
+        ? `Website: coverage is partial. At least ${webCollection.rejectedRequests} tracking request(s) were rejected by the collector's rate limit on ${webCollection.days} day(s) in this range, so website totals are a lower bound.`
+        : null;
     const historyNotice =
       formerAccounts.length > 0
         ? `Includes stored history measured for accounts that are no longer connected: ${formerAccounts
@@ -1816,10 +1849,12 @@ export function registerProductionCoreRoutes(
                     .join('; ')}.`
                 : null,
               historyNotice,
-              webHistoryNotice
+              webHistoryNotice,
+              webDropNotice
             ]
               .filter(Boolean)
               .join(' ') || null,
+          webCollection,
           topPostsBasis: 'published_in_window' as const,
           topPostsCoverage: brandPostCoverage,
           topPostsNotice: postInventoryNotice(brand, brandPostCoverage),
@@ -1950,7 +1985,8 @@ export function registerProductionCoreRoutes(
         webCoverage: current.webCoverage,
         webUniqueVisitors: current.webUniqueVisitors,
         metricAvailability,
-        analyticsNotice: [channelGap ? channelGap.reason : null, historyNotice, webHistoryNotice].filter(Boolean).join(' ') || null,
+        analyticsNotice: [channelGap ? channelGap.reason : null, historyNotice, webHistoryNotice, webDropNotice].filter(Boolean).join(' ') || null,
+        webCollection,
         topPostsBasis: 'published_in_window' as const,
         topPostsCoverage: channelPostCoverage,
         topPostsNotice: postInventoryNotice(brand, channelPostCoverage),

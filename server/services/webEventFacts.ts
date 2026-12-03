@@ -52,7 +52,7 @@ export const FACT_BUCKET_SQL =
 export function factsOfEvent(ev: { eventType: string; eventName: string }): WebFactTotals {
   const isClick = ev.eventType === 'smartlink_click' || ev.eventName.toLowerCase().includes('click');
   return {
-    impressions: ev.eventType === 'pageview' || ev.eventType === 'session' ? 1 : 0,
+    impressions: ev.eventType === 'pageview' ? 1 : 0,
     interactions: isClick || ev.eventType === 'event' ? 1 : 0,
     clicks: isClick ? 1 : 0
   };

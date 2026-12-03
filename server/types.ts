@@ -339,16 +339,29 @@ export interface HashtagTrack {
   trackedAt: string;
 }
 
+/**
+ * A tracked competitor profile. No connector measures competitor profiles, so every metric is
+ * nullable: `null` means "no observation", never zero. A stored number (zero included) is a value
+ * someone entered or a provider reported, and carries its source, as-of date and window.
+ */
 export interface CompetitorProfile {
   id: string;
   blogId: number;
   network: NetworkKey;
   handle: string;
   name: string;
-  followers: number;
-  postsCount: number;
-  likesPerPost: number;
-  engagementRate: number;
+  followers: number | null;
+  postsCount: number | null;
+  likesPerPost: number | null;
+  engagementRate: number | null;
+  /** `pending` = no observation exists; `manual` = entered by a user; `measured` = provider import. */
+  status?: 'pending' | 'manual' | 'measured';
+  source?: 'manual' | 'provider' | null;
+  /** Calendar date (YYYY-MM-DD) the values were observed; null when unknown or pending. */
+  asOf?: string | null;
+  /** Window in days behind postsCount, likesPerPost and engagementRate; null when unknown or pending. */
+  windowDays?: number | null;
+  createdAt?: string;
 }
 
 export interface RealtimeOverview {
@@ -361,6 +374,12 @@ export interface RealtimeOverview {
   topActivePages: Array<{ path: string; visitors: number }>;
   topReferrers: Array<{ source: string; visitors: number }>;
   countries: Array<{ country: string; code: string; visitors: number }>;
+  /** Distinct known countries in the list window; the `countries` list is capped at eight. */
+  activeCountries: number;
+  /** Window of `activeVisitors`, in minutes. */
+  activeWindowMinutes: number;
+  /** Window of `pageViewsLast30m`, the three lists and `activeCountries`, in minutes. */
+  listWindowMinutes: number;
 }
 
 export interface ReportTemplate {
@@ -1009,7 +1028,8 @@ export interface WebEventRow {
    * Connections test beacon, `telemetry` = product telemetry. Only `pageview`, `session`, `event`
    * and `smartlink_click` are production traffic (see services/webEventProducers.ts).
    */
-  eventType: 'session' | 'pageview' | 'event' | 'telemetry' | 'smartlink_click' | 'dashboard' | 'verification';
+  /** `machine` = a positively identified automated client; stored, never brand traffic. */
+  eventType: 'session' | 'pageview' | 'event' | 'telemetry' | 'smartlink_click' | 'dashboard' | 'verification' | 'machine';
   path: string;
   eventName: string;
   utmSource: string | null;
@@ -1082,6 +1102,18 @@ export interface RateLimitResult {
   allowed: boolean;
   remaining: number;
   resetAtMs: number;
+  /** Hits counted in the current window, rejected ones included. */
+  count: number;
+}
+
+/** Collector requests rejected by a rate limit on one UTC day, as recorded by sparse checkpoints. */
+export interface CollectDropDay {
+  /** UTC calendar day, YYYY-MM-DD. */
+  day: string;
+  /** Lower bound of requests rejected by the per-IP limit. */
+  ipLimited: number;
+  /** Lower bound of requests rejected by the per-tracking-key limit. */
+  keyLimited: number;
 }
 
 export interface PruneSummary {
@@ -1167,11 +1199,16 @@ export interface MaintenanceStepSummary {
 }
 
 export interface RealtimeAggregation {
+  /** Distinct visitors in the active window (five minutes). */
   activeVisitors: number;
+  /** Page loads in the list window (30 minutes); same pageview definition as the daily series. */
   pageViewsLast30m: number;
+  /** Top eight lists over the list window (30 minutes). */
   topActivePages: Array<{ path: string; visitors: number }>;
   topReferrers: Array<{ source: string; visitors: number }>;
   countries: Array<{ country: string; code: string; visitors: number }>;
+  /** Distinct known countries in the list window, counted independently of the top-eight list. */
+  activeCountries: number;
 }
 
 export type ChunkedCollectionKey =
@@ -1224,8 +1261,18 @@ export interface PlatformRepository {
   getPublicStudioReportOwner(reportId: string): Promise<{ userId: number; blogId: number } | null>;
 
   insertWebEvent(ev: WebEventRow): Promise<void>;
+  /**
+   * Idempotent insert on the event's primary key: returns false, storing nothing, when a row with
+   * the same id already exists (a re-delivered beacon).
+   */
+  insertWebEventOnce(ev: WebEventRow): Promise<boolean>;
   hasBrandWebEvents(blogId: number): Promise<boolean>;
   listWebEventsSince(blogId: number, sinceIso: string, limit?: number): Promise<WebEventRow[]>;
+  /**
+   * Number of production website / SmartLink events of a brand since `sinceIso`: one filtered count
+   * with the same producer predicate as every other brand aggregate, never a capped sample.
+   */
+  countBrandWebEvents(blogId: number, sinceIso: string): Promise<number>;
   aggregateRealtimeWebEvents(
     blogId: number,
     since30mIso: string,
@@ -1404,6 +1451,13 @@ export interface PlatformRepository {
   saveGlobalMeta(meta: PlatformGlobalMeta): Promise<void>;
   incrementApiCallCounter(): Promise<number>;
   checkRateLimit(bucketKey: string, maxHits: number, windowSeconds: number): Promise<RateLimitResult>;
+  /**
+   * Adds `count` rate-limited collector requests to a brand's aggregate for one UTC day. Called at
+   * sparse checkpoints only, never once per rejected beacon.
+   */
+  recordCollectDrops(blogId: number, day: string, reason: 'ip' | 'key', count: number): Promise<void>;
+  /** Aggregated rate-limited collector requests of a brand for UTC days `dayFrom`..`dayTo` inclusive. */
+  listCollectDrops(blogId: number, dayFrom: string, dayTo: string): Promise<CollectDropDay[]>;
   getRetentionPruneState(): Promise<{ lastPruneAt: string | null; deferredTicks: number }>;
   recordRetentionPruneDeferred(): Promise<void>;
   pruneExpiredRecords(webEventRetentionDays?: number): Promise<PruneSummary>;
