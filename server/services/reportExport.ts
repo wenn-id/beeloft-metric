@@ -201,10 +201,12 @@ export function buildReportPdfBytes(params: {
 
   const kpis: Array<[string, string]> = [
     ['Total Impressions', report.summaryMetrics.impressions.toLocaleString('en-US')],
-    ['Total Reach', report.summaryMetrics.reach.toLocaleString('en-US')],
+    ['Daily Reach (summed)', report.summaryMetrics.reach.toLocaleString('en-US')],
     [
       'Audience Net Change',
-      `${report.summaryMetrics.followersDelta >= 0 ? '+' : ''}${report.summaryMetrics.followersDelta.toLocaleString('en-US')}`
+      report.summaryMetrics.followersDelta === null
+        ? 'n/a (no opening balance)'
+        : `${report.summaryMetrics.followersDelta >= 0 ? '+' : ''}${report.summaryMetrics.followersDelta.toLocaleString('en-US')}`
     ],
     ['Published Posts', report.summaryMetrics.postsPublished.toLocaleString('en-US')]
   ];
@@ -247,7 +249,7 @@ export function buildReportPdfBytes(params: {
     for (const pt of series) {
       lines.push('0.094 0.086 0.082 rg');
       lines.push(
-        `BT /F1 9 Tf 48 ${y} Td ${encodeWinAnsiLiteral(sanitizeControlChars(pt.date))} Tj 120 0 Td ${encodeWinAnsiLiteral(String(pt.impressions))} Tj 110 0 Td ${encodeWinAnsiLiteral(String(pt.reach))} Tj 100 0 Td ${encodeWinAnsiLiteral(String(pt.followers))} Tj 100 0 Td ${encodeWinAnsiLiteral(String(pt.clicks))} Tj ET`
+        `BT /F1 9 Tf 48 ${y} Td ${encodeWinAnsiLiteral(sanitizeControlChars(pt.date))} Tj 120 0 Td ${encodeWinAnsiLiteral(String(pt.impressions))} Tj 110 0 Td ${encodeWinAnsiLiteral(String(pt.reach))} Tj 100 0 Td ${encodeWinAnsiLiteral(pt.followersObserved === false ? 'n/a' : String(pt.followers))} Tj 100 0 Td ${encodeWinAnsiLiteral(String(pt.clicks))} Tj ET`
       );
       y -= 18;
     }
@@ -360,11 +362,24 @@ export function buildMetricsCsv(params: {
   brandName: string;
   network: string;
   series: DailyMetricPoint[];
+  /** Single-network exports: one block of rows per provider account, so accounts are never merged. */
+  accounts?: Array<{ accountId: string; handle: string | null; ambiguous: boolean; series: DailyMetricPoint[] }>;
 }): string {
   const rows = [
-    ['date', 'brand', 'channel', 'impressions', 'reach', 'followers', 'interactions', 'clicks'].join(',')
+    ['date', 'brand', 'channel', 'impressions', 'reach', 'followers', 'interactions', 'clicks', 'account', 'followers_as_of', 'web_visitors'].join(',')
   ];
-  for (const pt of params.series) {
+  const blocks: Array<{ account: string; series: DailyMetricPoint[] }> = params.accounts
+    ? params.accounts.map((a) => ({
+        account: a.ambiguous ? 'unattributed (before account tracking)' : a.handle || a.accountId,
+        series: a.series
+      }))
+    : [{ account: params.network === 'brandSummary' ? 'all accounts' : '', series: params.series }];
+  const lines: Array<{ date: string; account: string; pt: DailyMetricPoint }> = [];
+  for (const block of blocks) {
+    for (const pt of block.series) lines.push({ date: pt.date, account: block.account, pt });
+  }
+  lines.sort((a, b) => a.date.localeCompare(b.date) || a.account.localeCompare(b.account));
+  for (const { account, pt } of lines) {
     rows.push(
       [
         escapeCsvCell(pt.date),
@@ -372,9 +387,13 @@ export function buildMetricsCsv(params: {
         escapeCsvCell(params.network),
         pt.impressions,
         pt.reach,
-        pt.followers,
+        // An unknown audience is an empty cell, never a zero.
+        pt.followersObserved === false ? '' : pt.followers,
         pt.interactions,
-        pt.clicks
+        pt.clicks,
+        escapeCsvCell(account),
+        escapeCsvCell(pt.followersAsOf ?? ''),
+        typeof pt.visitors === 'number' ? pt.visitors : ''
       ].join(',')
     );
   }

@@ -88,7 +88,22 @@ export interface Brand {
     after?: string;
     syncedSoFar?: number;
     updatedAt?: string;
+    /** Import generation this cursor belongs to; a cursor from another day restarts the import. */
+    generationId?: string;
+    startedAt?: string;
   } | null;
+  /** The last Meta campaign import that finished every page. Only its rows are reported as current. */
+  metaAdsImport?: {
+    generationId: string;
+    completedAt: string;
+    /** Provider date bounds of the campaign metrics; null when rows disagree or none were returned. */
+    since: string | null;
+    until: string | null;
+    preset: 'last_30d';
+    campaigns: number;
+  } | null;
+  /** Refreshed values of already-published campaigns, held until the running import completes. */
+  metaAdsStaging?: AdCampaign[];
 }
 
 export interface UserProfile {
@@ -138,11 +153,32 @@ export interface DailyMetricPoint {
    */
   followersObserved?: boolean;
   /**
+   * Report output only: the oldest observation date behind a carried-forward `followers` stock
+   * (null when no selected account has a known count as of this row's date).
+   */
+  followersAsOf?: string | null;
+  /** Report output only: website visitors observed on this day (a daily count, never a stock). */
+  visitors?: number;
+  /**
+   * Provider account this row was measured for. Rows are keyed by brand, network, account and date.
+   * Absent on rows written before attribution existed (see metricAccounts.ts) and on website rows.
+   */
+  accountId?: string;
+  /**
    * Fields of this row whose stored value is known not to be a measurement of that day
    * (written by a pre-audit sync that stamped lifetime, rolling or estimated totals on a date).
    * Invalid fields are excluded from every sum until a real dated measurement overwrites them.
    */
   invalid?: DailyMetricField[];
+}
+
+/** A provider account that has produced daily observations for one brand network. */
+export interface MetricAccountRecord {
+  accountId: string;
+  handle: string | null;
+  firstSeenAt: string;
+  /** Set when the account was disconnected or replaced; its history stays readable. */
+  endedAt?: string;
 }
 
 /** One reading of provider counters that only ever expose a cumulative (lifetime) value. */
@@ -292,7 +328,8 @@ export interface ReportArchiveItem {
   summaryMetrics: {
     impressions: number;
     reach: number;
-    followersDelta: number;
+    /** null = no account had a known opening balance, so no net change can be stated. */
+    followersDelta: number | null;
     postsPublished: number;
   };
 }
@@ -522,6 +559,12 @@ export interface AdCampaign {
   providerManageUrl?: string;
   currency?: string;
   currencyOffset?: number;
+  /** Imported rows: the interval spend/impressions/clicks/conversions/revenue cover. */
+  metricsWindow?: { since: string | null; until: string | null; preset: 'last_30d' };
+  /** When those metrics were read from the provider. */
+  metricsAsOf?: string;
+  /** Import generation that wrote the metrics. */
+  importGeneration?: string;
   activeStatusOps?: string[];
   statusOverlapDetected?: boolean;
   activeBudgetOps?: string[];
@@ -681,6 +724,8 @@ export interface BeeloftDatabase {
   metricsSeries: Record<string, Record<string, DailyMetricPoint[]>>;
   /** Per brand (blogId) and network: lifetime/rolling provider values kept apart from the daily series. */
   metricSnapshots?: Record<string, Record<string, NetworkMetricSnapshot>>;
+  /** Per brand (blogId) and network: every provider account that has stored daily observations. */
+  metricAccounts?: Record<string, Record<string, MetricAccountRecord[]>>;
   topPosts: EvolutionPostRow[];
   hashtags: HashtagTrack[];
   competitors: CompetitorProfile[];
@@ -1102,6 +1147,8 @@ export interface PlatformRepository {
   ): Promise<DailyMetricPoint[]>;
   listRecentBrandEvents(blogIds: number[], limit?: number): Promise<WebEventRow[]>;
   countUniqueVisitorsSince(blogId: number, sinceIso: string): Promise<number>;
+  /** Distinct visitors over the whole interval (one aggregate), same event filter as the daily series. */
+  countUniqueVisitorsInRange(blogId: number, sinceIso: string, untilIso: string): Promise<number>;
   listVisitorEvents(blogIds: number[], visitorId: string, limit?: number): Promise<WebEventRow[]>;
 
   saveOAuthState(row: OAuthStateRow): Promise<void>;

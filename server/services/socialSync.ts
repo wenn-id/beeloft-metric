@@ -572,7 +572,19 @@ export async function syncSingleChannel(params: {
         : `${insightDays} days from ${insightPages} page(s), INCOMPLETE: a later page was not returned`;
 
       const MAX_META_CAMPAIGN_PAGES = 10;
-      const savedCursor = brand.metaAdsSyncCursor ?? null;
+      // One import generation = one pass over every campaign page with one metrics window. A cursor
+      // left by another day belongs to a different rolling window, so that import restarts.
+      const storedCursor = brand.metaAdsSyncCursor ?? null;
+      const cursorIsResumable = Boolean(
+        (storedCursor?.nextUrl || storedCursor?.after) &&
+          storedCursor?.generationId &&
+          storedCursor.startedAt?.slice(0, 10) === nowIso.slice(0, 10)
+      );
+      const savedCursor = cursorIsResumable ? storedCursor : null;
+      const generationId = savedCursor?.generationId ?? `metaads-${brand.blogId}-${nowIso}`;
+      const generationStartedAt = savedCursor?.startedAt ?? nowIso;
+      if (!cursorIsResumable) brand.metaAdsStaging = [];
+      const staging = (brand.metaAdsStaging ??= []);
       const resumedFromCursor = Boolean(savedCursor?.nextUrl || savedCursor?.after);
       const campaignsSyncedPrior = resumedFromCursor ? Number(savedCursor?.syncedSoFar || 0) : 0;
       const baseCampaignsPath = `${encodeURIComponent(cred.accountId)}/campaigns?fields=id,name,status,objective,daily_budget,insights.date_preset(last_30d){impressions,clicks,spend,account_currency,actions,action_values}&limit=50&access_token=${encodeURIComponent(cred.accessToken)}`;
@@ -617,6 +629,8 @@ export async function syncSingleChannel(params: {
                 clicks?: string;
                 spend?: string;
                 account_currency?: string;
+                date_start?: string;
+                date_stop?: string;
                 actions?: Array<{ action_type?: string; value?: string }>;
                 action_values?: Array<{ action_type?: string; value?: string }>;
               }>;
@@ -703,10 +717,28 @@ export async function syncSingleChannel(params: {
             clicks,
             conversions,
             revenue,
-            ...(conversionDefinition ? { conversionDefinition } : {})
+            ...(conversionDefinition ? { conversionDefinition } : {}),
+            // The interval these figures cover, as returned by the provider with the insights row.
+            metricsWindow: {
+              since: stats?.date_start ?? null,
+              until: stats?.date_stop ?? null,
+              preset: 'last_30d' as const
+            },
+            metricsAsOf: nowIso,
+            importGeneration: generationId
           };
-          if (idx >= 0) workspace.adCampaigns[idx] = record;
-          else workspace.adCampaigns.unshift(record);
+          if (existing && existing.importGeneration !== generationId) {
+            // Already published by an earlier import: keep those figures intact until every page
+            // of this import has been read, so one view never mixes two windows.
+            const staged = { ...existing, ...record };
+            const stagedIdx = staging.findIndex((r) => r.id === staged.id);
+            if (stagedIdx >= 0) staging[stagedIdx] = staged;
+            else staging.push(staged);
+          } else if (idx >= 0) {
+            workspace.adCampaigns[idx] = { ...existing, ...record };
+          } else {
+            workspace.adCampaigns.unshift(record);
+          }
           campaignsSynced += 1;
         }
 
@@ -747,7 +779,9 @@ export async function syncSingleChannel(params: {
               nextUrl: nextCampUrl,
               after: nextAfterToken ?? undefined,
               syncedSoFar: totalSyncedAcrossBatches,
-              updatedAt: nowIso
+              updatedAt: nowIso,
+              generationId,
+              startedAt: generationStartedAt
             }
           : null;
         return `${totalImpr.toLocaleString()} ad impressions (30d: ${insightNote}), ${campaignsSynced} campaigns synced (partial: campaign sync failed with ${campaignsError}${currencyNote})`;
@@ -757,10 +791,46 @@ export async function syncSingleChannel(params: {
           nextUrl: nextCampUrl,
           after: nextAfterToken ?? undefined,
           syncedSoFar: totalSyncedAcrossBatches,
-          updatedAt: nowIso
+          updatedAt: nowIso,
+          generationId,
+          startedAt: generationStartedAt
         };
         return `${totalImpr.toLocaleString()} ad impressions (30d: ${insightNote}), ${campaignsSynced} campaigns synced (${totalSyncedAcrossBatches} total; partial: more pages remaining${currencyNote})`;
       }
+      // Every page was read: publish the generation in one step.
+      for (const staged of staging) {
+        const at = workspace.adCampaigns.findIndex((a) => a.id === staged.id);
+        if (at >= 0) workspace.adCampaigns[at] = staged;
+        else workspace.adCampaigns.unshift(staged);
+      }
+      brand.metaAdsStaging = [];
+      const generationRows = workspace.adCampaigns.filter(
+        (a) => a.blogId === brand.blogId && a.platform === 'metaAds' && a.importGeneration === generationId
+      );
+      const windowKeys = new Set(
+        generationRows
+          .filter((r) => r.metricsWindow?.since && r.metricsWindow?.until)
+          .map((r) => `${r.metricsWindow!.since}|${r.metricsWindow!.until}`)
+      );
+      const [onlyWindow] = windowKeys.size === 1 ? [...windowKeys] : [];
+      const [genSince, genUntil] = onlyWindow ? onlyWindow.split('|') : [null, null];
+      // A campaign without delivery has no insights row and so no dates of its own: it was read
+      // by the same request, so it shares the generation's window when that window is unambiguous.
+      if (onlyWindow) {
+        for (const r of generationRows) {
+          if (!r.metricsWindow?.since || !r.metricsWindow?.until) {
+            r.metricsWindow = { since: genSince, until: genUntil, preset: 'last_30d' };
+          }
+        }
+      }
+      brand.metaAdsImport = {
+        generationId,
+        completedAt: nowIso,
+        since: genSince,
+        until: genUntil,
+        preset: 'last_30d',
+        campaigns: generationRows.length
+      };
       brand.metaAdsSyncCursor = null;
       return `${totalImpr.toLocaleString()} ad impressions (30d: ${insightNote}), ${totalSyncedAcrossBatches} campaigns synced${currencyNote}`;
     }

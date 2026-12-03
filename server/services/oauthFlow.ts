@@ -3,6 +3,7 @@ import { randomToken, sha256Base64Url } from '../security/crypto.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { syncSingleChannel } from './socialSync.js';
 import { importsMetric } from './metricCoverage.js';
+import { beginMetricAccount } from './metricAccounts.js';
 import {
   metaGraphUrl,
   recordInitialMetricSnapshot,
@@ -826,6 +827,7 @@ export async function exchangeOAuthCallback(params: {
     if (!brand || !brand.connections[params.network]) {
       return { save: false, value: null };
     }
+    beginMetricAccount(user.workspace, brand, params.network, accountId, accountHandle, nowIso);
     brand.connections[params.network].connected = true;
     brand.connections[params.network].verified = true;
     brand.connections[params.network].authMode = 'oauth';
@@ -1281,6 +1283,7 @@ export async function verifyAndConnectRealChannel(params: {
   await repo.saveOAuthCredential(cred);
 
   const conn = brand.connections[network];
+  beginMetricAccount(workspace, brand, network, verifiedAccountId, verifiedHandle, nowIso);
   conn.connected = true;
   conn.verified = true;
   conn.authMode = authMode;

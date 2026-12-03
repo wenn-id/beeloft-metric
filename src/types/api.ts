@@ -70,6 +70,12 @@ export interface DailyMetricPoint {
   followers: number;
   interactions: number;
   clicks: number;
+  /** False when no selected account has a known audience count as of this date. */
+  followersObserved?: boolean;
+  /** Oldest observation date behind the carried-forward audience stock; null = unknown. */
+  followersAsOf?: string | null;
+  /** Website visitors observed on this day (a daily count, not an audience stock). */
+  visitors?: number;
 }
 
 export interface EvolutionKpi {
@@ -120,6 +126,25 @@ export interface EvolutionSummaryResponse {
   unavailableChannels?: Array<{ network: string; label: string; metrics: string[]; reason: string }>;
   /** Why some figures are unavailable; null when everything shown is imported. */
   analyticsNotice?: string | null;
+  /** False when the channel is disconnected and only its stored history is shown. */
+  connectionActive?: boolean;
+  /** Provider accounts whose stored observations make up the figures of this window. */
+  accounts?: Array<{
+    network: string;
+    accountId: string;
+    handle: string | null;
+    current: boolean;
+    ambiguous: boolean;
+    firstDate: string;
+    lastDate: string;
+  }>;
+  accountFilter?: string | null;
+  historicalNetworks?: string[];
+  /** Reach totals are daily reach added up, not unique people for the period. */
+  reachBasis?: 'daily_sum';
+  webUniqueVisitors?: { value: number; basis: 'period_distinct' | 'daily_sum' } | null;
+  /** Ad-network delivery, reported next to (never inside) the platform totals of the brand summary. */
+  paidTotals?: { networks: string[]; impressions: number; reach: number; interactions: number; clicks: number } | null;
 }
 
 export interface HashtagTrack {
@@ -153,7 +178,7 @@ export interface ReportArchiveItem {
   summaryMetrics: {
     impressions: number;
     reach: number;
-    followersDelta: number;
+    followersDelta: number | null;
     postsPublished: number;
   };
 }
@@ -272,6 +297,33 @@ export interface AdCampaign {
   providerManageUrl?: string;
   currency?: string;
   currencyOffset?: number;
+  metricsWindow?: { since: string | null; until: string | null; preset: 'last_30d' };
+  metricsAsOf?: string;
+  /**
+   * current = from the last completed import; pending = written by an import still in progress;
+   * stale = not returned by the last completed import; window_unknown = imported before windows
+   * were stored; local = a local plan with no provider metrics.
+   */
+  metricsStatus?: 'current' | 'pending' | 'stale' | 'window_unknown' | 'local';
+}
+
+export interface AdCampaignTotals {
+  spendByCurrency: Array<{
+    /** null = the provider did not return a currency; never the brand's currency. */
+    currency: string | null;
+    spend: number;
+    revenue: number | null;
+    roas: number | null;
+    campaigns: number;
+  }>;
+  impressions: number;
+  clicks: number;
+  /** null when amounts in different currencies or from different windows would be divided. */
+  blendedRoas: number | null;
+  blendedRoasNote: string | null;
+  windows: Array<{ platform: string; since: string | null; until: string | null; preset: string; asOf: string | null }>;
+  windowUnknownCampaigns: number;
+  excluded: { pending: number; stale: number };
 }
 
 export interface AttributionEvent {

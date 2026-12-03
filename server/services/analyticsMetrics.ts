@@ -6,6 +6,7 @@ import type {
   PlatformRepository
 } from '../types.js';
 import { analyticsImportReason, importsMetric, unavailableFields, type CoverageField } from './metricCoverage.js';
+import { UNATTRIBUTED_ACCOUNT, connectedAccountKey, listMetricAccounts, rowAccountKey } from './metricAccounts.js';
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -51,6 +52,20 @@ export async function buildLiveWebDailySeries(params: {
   dateFrom: string;
   dateTo: string;
 }): Promise<DailyMetricPoint[]> {
+  return (await buildLiveWebDaily(params)).series;
+}
+
+/**
+ * Daily website rows plus whether the raw events cover every reported visitor day of the window.
+ * Only raw events carry visitor ids, so only a fully covered window can be deduplicated across days.
+ */
+export async function buildLiveWebDaily(params: {
+  repo: PlatformRepository;
+  workspace: BeeloftDatabase;
+  blogId: number;
+  dateFrom: string;
+  dateTo: string;
+}): Promise<{ series: DailyMetricPoint[]; rawCoversWindow: boolean }> {
   const { repo, workspace, blogId, dateFrom, dateTo } = params;
   const stored = (workspace.metricsSeries[String(blogId)]?.web ?? []).filter(
     (pt) => pt.date >= dateFrom && pt.date <= dateTo
@@ -65,6 +80,9 @@ export async function buildLiveWebDailySeries(params: {
     `${dateFrom}T00:00:00.000Z`,
     `${dateTo}T23:59:59.999Z`
   );
+  const liveReachByDate = new Map(liveDays.map((d) => [d.date, d.reach]));
+  // A stored day whose visitors exceed what the retained raw events show is not covered by them.
+  const rawCoversWindow = stored.every((pt) => pt.reach <= (liveReachByDate.get(pt.date) ?? 0));
 
   for (const live of liveDays) {
     if (live.date < dateFrom || live.date > dateTo) continue;
@@ -84,7 +102,17 @@ export async function buildLiveWebDailySeries(params: {
     byDate.set(live.date, existing);
   }
 
-  return Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
+  return {
+    series: Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date)),
+    rawCoversWindow
+  };
+}
+
+/** Networks whose rows are paid delivery. Platform totals may already include that delivery. */
+export const PAID_NETWORKS: NetworkKey[] = ['metaAds', 'googleAds', 'tiktokAds'];
+
+export function isPaidNetwork(network: NetworkKey): boolean {
+  return PAID_NETWORKS.includes(network);
 }
 
 export function countPublishedPostsInRange(
@@ -155,6 +183,7 @@ export function withoutInvalidFields(pt: DailyMetricPoint): DailyMetricPoint {
     clicks: pt.clicks
   };
   if (pt.followersObserved !== undefined) clean.followersObserved = pt.followersObserved;
+  if (pt.accountId !== undefined) clean.accountId = pt.accountId;
   for (const field of pt.invalid) {
     clean[field] = 0;
   }
@@ -183,15 +212,56 @@ export interface CanonicalBrandMetrics {
   reach: number;
   interactions: number;
   clicks: number;
+  /**
+   * Audience stock at the end of the window: each account's last known count on or before `dateTo`
+   * (carried forward from before the window when nothing newer was observed). Website visitors are
+   * a daily count, not a stock, and are never part of it.
+   */
   latestFollowers: number;
+  /** Oldest observation date among the counts in `latestFollowers`; null when none is known. */
+  followersAsOf: string | null;
+  /** Sum of (last known count - opening balance) over accounts whose baseline is known. */
   followersDelta: number;
-  /** At least one selected channel has an observed audience count in the window. */
+  /** At least one selected account has a known audience count as of the end of the window. */
   followersObserved: boolean;
   /**
-   * At least one selected channel has two observed counts on different dates in the window.
-   * Without it `followersDelta` is 0 because no comparable baseline exists, not because nothing changed.
+   * At least one selected account has a baseline (its last count before the window, or its first
+   * count inside it) and a later count inside the window. Without it `followersDelta` is 0 because
+   * no comparable baseline exists, not because nothing changed.
    */
   followersDeltaAvailable: boolean;
+  /** Accounts contributing to `latestFollowers`, and how many of them have a known baseline. */
+  followersAccounts: number;
+  followersDeltaAccounts: number;
+  /**
+   * Engagement by explicit metric set. Organic social, paid and website are never mixed: each ratio
+   * pairs its own interactions with its own denominator. A set is null when no such network is selected.
+   */
+  engagement: {
+    mode: 'REACH' | 'FOLLOWERS';
+    organicSocial: EngagementSet | null;
+    paid: EngagementSet | null;
+    web: EngagementSet | null;
+  };
+  /**
+   * `reach` is additive: daily reach summed over dates and channels. The same person reached on two
+   * days or on two channels is counted twice, so it is not a count of unique people for the period.
+   */
+  reachBasis: 'daily_sum';
+  /**
+   * Website visitors of the window. `period_distinct` = one COUNT(DISTINCT visitor) over the whole
+   * interval; `daily_sum` = retained raw events do not cover the window, so only daily counts exist.
+   * null when the website is not part of the selection.
+   */
+  webUniqueVisitors: { value: number; basis: 'period_distinct' | 'daily_sum' } | null;
+  /**
+   * Paid delivery (ad networks), kept apart from the platform totals above in the brand summary:
+   * a platform's own figures can already include paid distribution, so adding both counts one
+   * exposure twice. null when no ad network is selected or a single ad network is being viewed.
+   */
+  paid: { networks: NetworkKey[]; impressions: number; reach: number; interactions: number; clicks: number } | null;
+  /** Website visitors on the latest observed day of the window (daily count), when web is selected. */
+  webVisitorsLatestDay: { date: string; visitors: number } | null;
   hasSocialChannels: boolean;
   socialReach: number;
   socialInteractions: number;
@@ -204,6 +274,75 @@ export interface CanonicalBrandMetrics {
    * The listed metrics of those channels are excluded from every total above.
    */
   unavailable: Array<{ network: NetworkKey; metrics: CoverageField[]; reason: string }>;
+  /**
+   * Every provider account whose stored observations fall in the window, connected today or not.
+   * Past periods are read from what was measured for them, independent of today's credentials.
+   */
+  accounts: MetricAccountSummary[];
+  /** Selected networks that have stored history in the window but no live connection today. */
+  historicalNetworks: NetworkKey[];
+}
+
+/**
+ * One engagement ratio whose numerator and denominator come from the same networks, the same dates
+ * and the same coverage. `rate` is null when the configured denominator was not measured: it is
+ * never replaced by a different denominator under the same label.
+ */
+export interface EngagementSet {
+  /** Percentage, unrounded; may exceed 100 when one person interacts repeatedly. */
+  rate: number | null;
+  numerator: number;
+  denominator: number | null;
+  denominatorKind: 'daily reach' | 'followers' | 'pageviews' | 'impressions';
+  networks: NetworkKey[];
+  /** REACH mode: days with interactions and measured reach / all days with interactions. */
+  coveredDays: number | null;
+  activeDays: number | null;
+  /** Interactions left out because their day or network has no measured denominator. */
+  uncoveredInteractions: number;
+  /** Networks left out of the ratio because their denominator is unknown. */
+  excludedNetworks: NetworkKey[];
+  reason: string | null;
+}
+
+function finishEngagement(set: EngagementSet, missingReason: string): EngagementSet {
+  // Every recorded interaction lacks a denominator: the covered subset says nothing about them.
+  const nothingCovered = set.numerator === 0 && set.uncoveredInteractions > 0;
+  if (set.denominator !== null && set.denominator > 0 && !nothingCovered) {
+    set.rate = (set.numerator / set.denominator) * 100;
+    set.reason = set.uncoveredInteractions > 0 || set.excludedNetworks.length > 0 ? missingReason : null;
+  } else {
+    set.rate = null;
+    set.denominator = null;
+    set.reason = missingReason;
+  }
+  return set;
+}
+
+export interface MetricAccountSummary {
+  network: NetworkKey;
+  accountId: string;
+  handle: string | null;
+  /** The account connected to this network right now. */
+  current: boolean;
+  /** Rows stored before account attribution existed, after their account was already disconnected. */
+  ambiguous: boolean;
+  firstDate: string;
+  lastDate: string;
+  series: DailyMetricPoint[];
+}
+
+/** Networks (other than the website) holding at least one stored observation in the window. */
+export function networksWithHistory(
+  workspace: BeeloftDatabase,
+  blogId: number,
+  dateFrom: string,
+  dateTo: string
+): NetworkKey[] {
+  const map = workspace.metricsSeries[String(blogId)] ?? {};
+  return (Object.keys(map) as NetworkKey[]).filter(
+    (net) => net !== 'web' && (map[net] ?? []).some((pt) => pt.date >= dateFrom && pt.date <= dateTo)
+  );
 }
 
 export async function computeCanonicalBrandMetrics(params: {
@@ -214,6 +353,8 @@ export async function computeCanonicalBrandMetrics(params: {
   dateFrom: string;
   dateTo: string;
   fillMissingDates?: boolean;
+  /** Restrict a single-network read to one provider account. */
+  accountId?: string;
 }): Promise<CanonicalBrandMetrics> {
   const { repo, workspace, brand, dateFrom, dateTo } = params;
   const network = (params.network || 'brandSummary').trim();
@@ -225,6 +366,13 @@ export async function computeCanonicalBrandMetrics(params: {
     (c) => c.connected || (c.network === 'web' && hasLiveWeb)
   );
   const connectedNetworks = connectedConns.map((c) => c.network);
+  // Historical eligibility comes from stored observations, not from today's connected flags:
+  // disconnecting or replacing an account must not change what a past period reports.
+  const historyNetworks = networksWithHistory(workspace, brand.blogId, dateFrom, dateTo).filter(
+    (net) => Boolean(brand.connections[net])
+  );
+  const historicalNetworks = historyNetworks.filter((net) => !connectedNetworks.includes(net));
+  const accountFilter = (params.accountId || '').trim() || null;
   const postsPublished = countPublishedPostsInRange(workspace, brand.blogId, dateFrom, dateTo);
   const deliveriesPublished = countPublishedDeliveriesInRange(
     workspace,
@@ -235,7 +383,7 @@ export async function computeCanonicalBrandMetrics(params: {
 
   let selectedNetworks: NetworkKey[];
   if (network === 'brandSummary') {
-    if (connectedNetworks.length === 0) {
+    if (connectedNetworks.length === 0 && historicalNetworks.length === 0) {
       return {
         connected: false,
         connectedNetworks,
@@ -248,9 +396,22 @@ export async function computeCanonicalBrandMetrics(params: {
         interactions: 0,
         clicks: 0,
         latestFollowers: 0,
+        followersAsOf: null,
         followersDelta: 0,
         followersObserved: false,
         followersDeltaAvailable: false,
+        followersAccounts: 0,
+        followersDeltaAccounts: 0,
+        engagement: {
+          mode: brand.engagementRatioMode === 'FOLLOWERS' ? 'FOLLOWERS' : 'REACH',
+          organicSocial: null,
+          paid: null,
+          web: null
+        },
+        reachBasis: 'daily_sum',
+        webUniqueVisitors: null,
+        paid: null,
+        webVisitorsLatestDay: null,
         hasSocialChannels: false,
         socialReach: 0,
         socialInteractions: 0,
@@ -258,13 +419,17 @@ export async function computeCanonicalBrandMetrics(params: {
         socialMissingReachForInteractions: false,
         postsPublished,
         deliveriesPublished,
-        unavailable: []
+        unavailable: [],
+        accounts: [],
+        historicalNetworks: []
       };
     }
-    selectedNetworks = connectedNetworks;
+    selectedNetworks = [...connectedNetworks, ...historicalNetworks];
   } else {
     const targetConn = brand.connections[network as NetworkKey];
-    const targetConnected = Boolean(targetConn?.connected || (network === 'web' && hasLiveWeb));
+    const targetConnected = Boolean(
+      targetConn?.connected || (network === 'web' && hasLiveWeb) || historicalNetworks.includes(network as NetworkKey)
+    );
     if (!targetConn || !targetConnected) {
       return {
         connected: false,
@@ -278,9 +443,22 @@ export async function computeCanonicalBrandMetrics(params: {
         interactions: 0,
         clicks: 0,
         latestFollowers: 0,
+        followersAsOf: null,
         followersDelta: 0,
         followersObserved: false,
         followersDeltaAvailable: false,
+        followersAccounts: 0,
+        followersDeltaAccounts: 0,
+        engagement: {
+          mode: brand.engagementRatioMode === 'FOLLOWERS' ? 'FOLLOWERS' : 'REACH',
+          organicSocial: null,
+          paid: null,
+          web: null
+        },
+        reachBasis: 'daily_sum',
+        webUniqueVisitors: null,
+        paid: null,
+        webVisitorsLatestDay: null,
         hasSocialChannels: false,
         socialReach: 0,
         socialInteractions: 0,
@@ -288,7 +466,9 @@ export async function computeCanonicalBrandMetrics(params: {
         socialMissingReachForInteractions: false,
         postsPublished,
         deliveriesPublished,
-        unavailable: []
+        unavailable: [],
+        accounts: [],
+        historicalNetworks: []
       };
     }
     selectedNetworks = [network as NetworkKey];
@@ -296,15 +476,35 @@ export async function computeCanonicalBrandMetrics(params: {
 
   const brandSeriesMap = workspace.metricsSeries[String(brand.blogId)] ?? {};
   const needsWeb = selectedNetworks.includes('web');
-  const liveWebSeries = needsWeb
-    ? await buildLiveWebDailySeries({
-        repo,
-        workspace,
-        blogId: brand.blogId,
-        dateFrom,
-        dateTo
-      })
-    : [];
+  const liveWeb = needsWeb
+    ? await buildLiveWebDaily({ repo, workspace, blogId: brand.blogId, dateFrom, dateTo })
+    : { series: [], rawCoversWindow: true };
+  const liveWebSeries = liveWeb.series;
+  // Raw web events carry visitor ids: the period figure is one distinct count over the whole
+  // interval, not the sum of each day's distinct count (one visitor on two days is one visitor).
+  let webUniqueVisitors: CanonicalBrandMetrics['webUniqueVisitors'] = null;
+  if (needsWeb) {
+    webUniqueVisitors = liveWeb.rawCoversWindow
+      ? {
+          value: await repo.countUniqueVisitorsInRange(
+            brand.blogId,
+            `${dateFrom}T00:00:00.000Z`,
+            `${dateTo}T23:59:59.999Z`
+          ),
+          basis: 'period_distinct'
+        }
+      : { value: liveWebSeries.reduce((sum, pt) => sum + pt.reach, 0), basis: 'daily_sum' };
+  }
+  // In the brand rollup, ad networks are reported next to the platform totals, never inside them.
+  const separatePaid = network === 'brandSummary';
+  const paidNetworks = separatePaid ? selectedNetworks.filter(isPaidNetwork) : [];
+  const paid: NonNullable<CanonicalBrandMetrics['paid']> = {
+    networks: paidNetworks,
+    impressions: 0,
+    reach: 0,
+    interactions: 0,
+    clicks: 0
+  };
 
   const byDate = new Map<string, DailyMetricPoint>();
   if (fillMissingDates) {
@@ -314,6 +514,13 @@ export async function computeCanonicalBrandMetrics(params: {
   }
 
   let latestFollowers = 0;
+  let followersAsOf: string | null = null;
+  let followersAccounts = 0;
+  let followersDeltaAccounts = 0;
+  let webVisitorsLatestDay: { date: string; visitors: number } | null = null;
+  // Carried-forward audience stock per account: observations (date ascending) and the last day the
+  // account still had an audience for this brand.
+  const stocks: Array<{ obs: Array<{ date: string; value: number }>; endedDate: string | null }> = [];
   let followersDelta = 0;
   let followersObserved = false;
   let followersDeltaAvailable = false;
@@ -323,6 +530,23 @@ export async function computeCanonicalBrandMetrics(params: {
   let socialFollowers = 0;
   let socialMissingReachForInteractions = false;
   const unavailable: CanonicalBrandMetrics['unavailable'] = [];
+  const accounts: MetricAccountSummary[] = [];
+  const engagementMode: 'REACH' | 'FOLLOWERS' = brand.engagementRatioMode === 'FOLLOWERS' ? 'FOLLOWERS' : 'REACH';
+  const newSet = (kind: EngagementSet['denominatorKind'], daily: boolean): EngagementSet => ({
+    rate: null,
+    numerator: 0,
+    denominator: null,
+    denominatorKind: kind,
+    networks: [],
+    coveredDays: daily ? 0 : null,
+    activeDays: daily ? 0 : null,
+    uncoveredInteractions: 0,
+    excludedNetworks: [],
+    reason: null
+  });
+  const organicSet = newSet(engagementMode === 'FOLLOWERS' ? 'followers' : 'daily reach', engagementMode === 'REACH');
+  const paidSet = newSet('impressions', false);
+  const webSet = newSet('pageviews', false);
 
   for (const net of selectedNetworks) {
     const missing = unavailableFields(net);
@@ -330,18 +554,34 @@ export async function computeCanonicalBrandMetrics(params: {
       unavailable.push({ network: net, metrics: missing, reason: analyticsImportReason(net) ?? '' });
     }
     const rawPts = net === 'web' ? liveWebSeries : (brandSeriesMap[net] ?? []);
-    const inWindow = rawPts
-      .filter((pt) => pt.date >= dateFrom && pt.date <= dateTo)
+    const currentKey = connectedAccountKey(brand, net);
+    const accountRecords = listMetricAccounts(workspace, brand.blogId, net);
+    const scopedPts = rawPts
+      .filter((pt) => pt.date <= dateTo)
+      .filter((pt) => !accountFilter || net === 'web' || rowAccountKey(pt, currentKey, net) === accountFilter)
       .sort((a, b) => a.date.localeCompare(b.date));
+    const inWindow = scopedPts.filter((pt) => pt.date >= dateFrom);
+    // Observations before the window are only read for the opening audience balance of each account.
+    const openingByAccount = new Map<string, { date: string; value: number }>();
+    if (net !== 'web' && !missing.includes('followers')) {
+      for (const pt of scopedPts) {
+        if (pt.date >= dateFrom) break;
+        if (hasObservedFollowers(pt)) {
+          openingByAccount.set(rowAccountKey(pt, currentKey, net), { date: pt.date, value: pt.followers });
+        }
+      }
+    }
 
-    // Deduplicate same-date snapshots within one channel by keeping the latest entry.
-    // Values flagged invalid (pre-audit lifetime/rolling/estimated totals stamped on a date)
-    // are not measurements of that day and never enter a sum.
-    const perChannelByDate = new Map<string, DailyMetricPoint>();
+    // One series per provider account. Within an account, same-date snapshots are deduplicated by
+    // keeping the latest entry. Values flagged invalid (pre-audit lifetime/rolling/estimated totals
+    // stamped on a date) are not measurements of that day and never enter a sum.
+    const perAccount = new Map<string, Map<string, DailyMetricPoint>>();
     for (const pt of inWindow) {
+      const key = rowAccountKey(pt, currentKey, net);
+      if (!perAccount.has(key)) perAccount.set(key, new Map());
       const clean = withoutInvalidFields(pt);
       if (missing.length === 0) {
-        perChannelByDate.set(pt.date, clean);
+        perAccount.get(key)!.set(pt.date, clean);
         continue;
       }
       // Metrics this connection does not import are not measurements, whatever a row may hold
@@ -355,32 +595,137 @@ export async function computeCanonicalBrandMetrics(params: {
           masked[field] = 0;
         }
       }
-      perChannelByDate.set(pt.date, masked);
+      perAccount.get(key)!.set(pt.date, masked);
     }
-    const cleanChannelPts = Array.from(perChannelByDate.values()).sort((a, b) =>
-      a.date.localeCompare(b.date)
-    );
 
-    // Audience size and net change use only rows whose count was observed on that date. A row that
-    // merely carries other metrics (or an unknown count stored as 0) is neither the latest audience
-    // nor a growth baseline, so a failed or first-ever profile read cannot appear as a loss or gain.
-    // Web rows are first-party daily visitor counts and are always measurements of their day.
+    const cleanChannelPts: DailyMetricPoint[] = [];
     let chanLatestFollowers = 0;
-    const followerPts = net === 'web' ? cleanChannelPts : cleanChannelPts.filter(hasObservedFollowers);
-    if (followerPts.length > 0) {
-      const firstPt = followerPts[0];
-      const lastPt = followerPts[followerPts.length - 1];
-      chanLatestFollowers = lastPt.followers;
-      latestFollowers += lastPt.followers;
+    // An account with a known opening balance but no row inside the window still has an audience.
+    for (const accountKey of openingByAccount.keys()) {
+      if (!perAccount.has(accountKey)) perAccount.set(accountKey, new Map());
+    }
+    for (const [accountKey, byAccountDate] of perAccount) {
+      const accountPts = Array.from(byAccountDate.values()).sort((a, b) => a.date.localeCompare(b.date));
+      cleanChannelPts.push(...accountPts);
+      const record = accountRecords.find((a) => a.accountId === accountKey);
+      // A connection without a provider account id keeps its rows unkeyed; they are still its own.
+      const isCurrent =
+        net === 'web' ||
+        (Boolean(brand.connections[net]?.connected) && accountKey === (currentKey ?? UNATTRIBUTED_ACCOUNT));
+      const opening = openingByAccount.get(accountKey) ?? null;
+      if (net !== 'web' && accountPts.length > 0) {
+        accounts.push({
+          network: net,
+          accountId: accountKey,
+          handle:
+            record?.handle ?? (isCurrent ? (brand.connections[net]?.accountHandle ?? null) : null),
+          current: isCurrent,
+          ambiguous: accountKey === UNATTRIBUTED_ACCOUNT && !isCurrent,
+          firstDate: accountPts[0].date,
+          lastDate: accountPts[accountPts.length - 1].date,
+          series: accountPts
+        });
+      }
+
+      if (net === 'web') {
+        // Daily unique visitors are a count of one day. They are neither an audience stock nor
+        // something to subtract between days (10 visitors then 2 is not a loss of 8 followers).
+        const lastDay = accountPts[accountPts.length - 1];
+        if (lastDay) webVisitorsLatestDay = { date: lastDay.date, visitors: lastDay.followers };
+        continue;
+      }
+
+      // Audience is a stock. Each account is seeded from its last known count before the window and
+      // carried forward with its as-of date; only rows whose count was observed on their own date
+      // are observations (a row carrying other metrics, or an unknown stored as 0, is not).
+      // An account that was disconnected or replaced no longer has an audience after it ended: its
+      // count is not added to the account that took its place.
+      const inWindowObs = accountPts.filter(hasObservedFollowers).map((pt) => ({ date: pt.date, value: pt.followers }));
+      const obs = opening ? [opening, ...inWindowObs] : inWindowObs;
+      if (obs.length === 0) continue;
+      const endedDate = isCurrent
+        ? null
+        : record?.endedAt
+          ? record.endedAt.slice(0, 10)
+          : obs[obs.length - 1].date > (accountPts[accountPts.length - 1]?.date ?? '')
+            ? obs[obs.length - 1].date
+            : accountPts[accountPts.length - 1].date;
+      stocks.push({ obs, endedDate });
+      if (endedDate !== null && endedDate < dateTo) continue;
+      const last = obs[obs.length - 1];
+      chanLatestFollowers += last.value;
+      latestFollowers += last.value;
       followersObserved = true;
-      if (followerPts.length > 1) {
-        followersDelta += lastPt.followers - firstPt.followers;
+      followersAccounts += 1;
+      if (followersAsOf === null || last.date < followersAsOf) followersAsOf = last.date;
+      // Net change = last known count minus the opening balance. Without a count before the window
+      // the first count inside it is the baseline; with no baseline at all the change is unknown.
+      const baseline = opening ?? (inWindowObs.length > 1 ? inWindowObs[0] : null);
+      if (baseline && inWindowObs.length > 0) {
+        followersDelta += last.value - baseline.value;
         followersDeltaAvailable = true;
+        followersDeltaAccounts += 1;
+      }
+    }
+    cleanChannelPts.sort((a, b) => a.date.localeCompare(b.date));
+
+    // Engagement inputs, by metric set. Numerator and denominator are always taken from the same
+    // network, dates and coverage.
+    if (net === 'web') {
+      webSet.networks.push(net);
+      for (const pt of cleanChannelPts) {
+        webSet.numerator += pt.interactions;
+        webSet.denominator = (webSet.denominator ?? 0) + pt.impressions;
+      }
+    } else if (isPaidNetwork(net)) {
+      if (importsMetric(net, 'interactions') && importsMetric(net, 'impressions')) {
+        paidSet.networks.push(net);
+        for (const pt of cleanChannelPts) {
+          paidSet.numerator += pt.interactions;
+          paidSet.denominator = (paidSet.denominator ?? 0) + pt.impressions;
+        }
+      }
+    } else if (importsMetric(net, 'interactions')) {
+      organicSet.networks.push(net);
+      if (engagementMode === 'REACH') {
+        // A day counts only when its reach was measured. Interactions of a day without reach have
+        // no denominator and are reported as uncovered, not divided by other days' reach.
+        for (const pt of cleanChannelPts) {
+          if (pt.reach > 0) {
+            organicSet.numerator += pt.interactions;
+            organicSet.denominator = (organicSet.denominator ?? 0) + pt.reach;
+            if (pt.interactions > 0) {
+              organicSet.coveredDays = (organicSet.coveredDays ?? 0) + 1;
+              organicSet.activeDays = (organicSet.activeDays ?? 0) + 1;
+            }
+          } else if (pt.interactions > 0) {
+            organicSet.uncoveredInteractions += pt.interactions;
+            organicSet.activeDays = (organicSet.activeDays ?? 0) + 1;
+          }
+        }
+      } else {
+        const netInteractions = cleanChannelPts.reduce((sum, pt) => sum + pt.interactions, 0);
+        if (chanLatestFollowers > 0) {
+          organicSet.numerator += netInteractions;
+          organicSet.denominator = (organicSet.denominator ?? 0) + chanLatestFollowers;
+        } else {
+          organicSet.uncoveredInteractions += netInteractions;
+          organicSet.excludedNetworks.push(net);
+        }
       }
     }
 
     let chanReach = 0;
     let chanInteractions = 0;
+    if (separatePaid && isPaidNetwork(net)) {
+      for (const pt of cleanChannelPts) {
+        paid.impressions += pt.impressions;
+        paid.reach += pt.reach;
+        paid.interactions += pt.interactions;
+        paid.clicks += pt.clicks;
+      }
+      continue;
+    }
     for (const pt of cleanChannelPts) {
       chanReach += pt.reach;
       chanInteractions += pt.interactions;
@@ -388,11 +733,12 @@ export async function computeCanonicalBrandMetrics(params: {
       if (existing) {
         existing.impressions += pt.impressions;
         existing.reach += pt.reach;
-        existing.followers += pt.followers;
+        if (net === 'web') existing.visitors = (existing.visitors ?? 0) + pt.followers;
         existing.interactions += pt.interactions;
         existing.clicks += pt.clicks;
       } else {
-        byDate.set(pt.date, { ...pt });
+        const { accountId: _account, followersObserved: _observed, ...rest } = pt;
+        byDate.set(pt.date, { ...rest, followers: 0, ...(net === 'web' ? { visitors: pt.followers } : {}) });
       }
     }
 
@@ -408,6 +754,27 @@ export async function computeCanonicalBrandMetrics(params: {
   }
 
   const series = Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
+  // The chart, the CSV and the PDF all receive this one stock series: for every reported date, the
+  // sum of each account's last known count as of that date. A date on which no account has a known
+  // count is unknown (followersObserved false, followersAsOf null), not an audience of zero.
+  for (const pt of series) {
+    let total = 0;
+    let asOf: string | null = null;
+    for (const stock of stocks) {
+      if (stock.endedDate !== null && pt.date > stock.endedDate) continue;
+      let known: { date: string; value: number } | null = null;
+      for (const o of stock.obs) {
+        if (o.date > pt.date) break;
+        known = o;
+      }
+      if (!known) continue;
+      total += known.value;
+      if (asOf === null || known.date < asOf) asOf = known.date;
+    }
+    pt.followers = total;
+    pt.followersObserved = asOf !== null;
+    pt.followersAsOf = asOf;
+  }
   const impressions = series.reduce((sum, pt) => sum + pt.impressions, 0);
   const reach = series.reduce((sum, pt) => sum + pt.reach, 0);
   const interactions = series.reduce((sum, pt) => sum + pt.interactions, 0);
@@ -425,9 +792,30 @@ export async function computeCanonicalBrandMetrics(params: {
     interactions,
     clicks,
     latestFollowers,
+    followersAsOf,
     followersDelta,
     followersObserved,
     followersDeltaAvailable,
+    followersAccounts,
+    followersDeltaAccounts,
+    engagement: {
+      mode: engagementMode,
+      organicSocial:
+        organicSet.networks.length > 0
+          ? finishEngagement(
+              organicSet,
+              engagementMode === 'REACH'
+                ? 'Reach was not returned for every day with interactions; those days are left out'
+                : 'No follower count is known for every channel with interactions; those channels are left out'
+            )
+          : null,
+      paid: paidSet.networks.length > 0 ? finishEngagement(paidSet, 'No paid impressions were reported') : null,
+      web: webSet.networks.length > 0 ? finishEngagement(webSet, 'No pageviews were recorded') : null
+    },
+    reachBasis: 'daily_sum',
+    webUniqueVisitors,
+    paid: paidNetworks.length > 0 ? paid : null,
+    webVisitorsLatestDay,
     hasSocialChannels,
     socialReach,
     socialInteractions,
@@ -435,6 +823,8 @@ export async function computeCanonicalBrandMetrics(params: {
     socialMissingReachForInteractions,
     postsPublished,
     deliveriesPublished,
-    unavailable
+    unavailable,
+    accounts,
+    historicalNetworks: historicalNetworks.filter((net) => selectedNetworks.includes(net))
   };
 }

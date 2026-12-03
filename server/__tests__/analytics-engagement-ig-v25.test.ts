@@ -85,9 +85,13 @@ describe('Analytics Engagement Rate Stability & Meta v25 Instagram Insights', ()
     // Internal SPA clicks must NOT inflate impressions or interactions
     expect(kpisBefore.find((k) => k.id === 'impressions')?.value).toBe(353);
     expect(kpisBefore.find((k) => k.id === 'reach')?.value).toBe(353);
-    // Engagement Rate uses socialInteractions (74) / socialFollowers (54998) = 0.13% instead of 74/353 or >100%
-    expect(kpisBefore.find((k) => k.id === 'engagement')?.value).toBe('0.13%');
-    expect(kpisBefore.find((k) => k.id === 'engagement')?.deltaText).toBe('74 recorded interactions');
+    // Audit #126: the brand is in REACH mode and the only day with interactions (Instagram, 74) has no
+    // measured reach. The rate is unavailable: it is neither 74/353 (another network's reach) nor a
+    // silent switch to followers (the former 0.13%) under the same label.
+    expect(kpisBefore.find((k) => k.id === 'engagement')?.value).toBe('—');
+    expect(kpisBefore.find((k) => k.id === 'engagement')?.deltaText).toContain(
+      '74 interactions, daily reach unavailable'
+    );
 
     // Sending 10 MORE internal route_views must leave Engagement Rate completely unchanged
     for (let i = 0; i < 10; i += 1) {
@@ -105,7 +109,7 @@ describe('Analytics Engagement Rate Stability & Meta v25 Instagram Insights', ()
     });
     const kpisAfterSpa = summaryAfterSpa.json().data.kpis as Array<{ id: string; value: unknown }>;
     expect(kpisAfterSpa.find((k) => k.id === 'impressions')?.value).toBe(353);
-    expect(kpisAfterSpa.find((k) => k.id === 'engagement')?.value).toBe('0.13%');
+    expect(kpisAfterSpa.find((k) => k.id === 'engagement')?.value).toBe('—');
 
     // Real external /s/collect tracker beacons STILL count in Website & Blog analytics
     const trackingKey = brand.trackingKey!;

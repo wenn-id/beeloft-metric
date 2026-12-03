@@ -3435,6 +3435,20 @@ export class D1PlatformRepository implements PlatformRepository {
     return Number(row?.cnt ?? 0);
   }
 
+  async countUniqueVisitorsInRange(blogId: number, sinceIso: string, untilIso: string): Promise<number> {
+    await this.ensureReady();
+    const row = await this.db
+      .prepare(
+        `SELECT COUNT(DISTINCT visitor_id) as cnt FROM web_events
+         WHERE blog_id = ? AND created_at >= ? AND created_at <= ?
+           AND event_type != 'telemetry'
+           AND lower(event_name) NOT IN ('route_view', 'session_init', 'login_success', 'register_success')`
+      )
+      .bind(blogId, sinceIso, untilIso)
+      .first<{ cnt: number }>();
+    return Number(row?.cnt ?? 0);
+  }
+
   async listVisitorEvents(blogIds: number[], visitorId: string, limit = 50): Promise<WebEventRow[]> {
     await this.ensureReady();
     if (blogIds.length === 0) return [];

@@ -668,6 +668,22 @@ export class MemoryPlatformRepository implements PlatformRepository {
     return visitors.size;
   }
 
+  async countUniqueVisitorsInRange(blogId: number, sinceIso: string, untilIso: string): Promise<number> {
+    await this.ensureReady();
+    const visitors = new Set<string>();
+    for (const ev of this.data.webEvents) {
+      if (
+        ev.blogId === blogId &&
+        ev.createdAt >= sinceIso &&
+        ev.createdAt <= untilIso &&
+        this.isExternalBrandWebEvent(ev)
+      ) {
+        visitors.add(ev.visitorId);
+      }
+    }
+    return visitors.size;
+  }
+
   async listVisitorEvents(blogIds: number[], visitorId: string, limit = 50): Promise<WebEventRow[]> {
     await this.ensureReady();
     if (blogIds.length === 0) return [];

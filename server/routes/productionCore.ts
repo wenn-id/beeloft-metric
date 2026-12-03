@@ -46,7 +46,11 @@ import {
   verifyLiveWebsiteTracker
 } from '../services/socialSync.js';
 import { getMetaCurrencyOffset, recordInitialMetricSnapshot } from '../services/socialTransport.js';
+import { endMetricAccount } from '../services/metricAccounts.js';
 import {
+  type CanonicalBrandMetrics,
+  type EngagementSet,
+  isPaidNetwork,
   computeCanonicalBrandMetrics,
   computeRollingDateWindow,
   isIsoDateString
@@ -1447,6 +1451,8 @@ export function registerProductionCoreRoutes(
       await repo.saveUser(access.owner);
       return { data: target, detail: verified.detail };
     } else {
+      // The stored series stays attributed to the account that is leaving (#128).
+      endMetricAccount(access.owner.workspace, brand, network, nowIso);
       target.connected = false;
       target.verified = false;
       target.authMode = undefined;
@@ -1458,6 +1464,91 @@ export function registerProductionCoreRoutes(
       return { data: target };
     }
   });
+
+  /**
+   * One engagement KPI from an explicit metric set. The label names the set and its denominator, the
+   * text shows the actual numerator and denominator, and a missing denominator is shown as a dash:
+   * it is never swapped for another one under the same label.
+   */
+  function buildEngagementKpi(
+    engagement: CanonicalBrandMetrics['engagement'],
+    scope: 'brand' | 'organic' | 'web' | 'paid'
+  ): { id: string; label: string; value: string; deltaText: string } {
+    const fmt = (n: number) => n.toLocaleString('en-US');
+    const describe = (set: EngagementSet): string => {
+      const parts: string[] = [];
+      if (set.rate !== null && set.denominator !== null) {
+        parts.push(`${fmt(set.numerator)} interactions ÷ ${fmt(set.denominator)} ${set.denominatorKind}`);
+      } else {
+        parts.push(`${fmt(set.numerator + set.uncoveredInteractions)} interactions, ${set.denominatorKind} unavailable`);
+      }
+      if (set.activeDays !== null && set.activeDays > 0 && set.coveredDays !== null && set.coveredDays < set.activeDays) {
+        parts.push(`covers ${set.coveredDays} of ${set.activeDays} days with interactions`);
+      }
+      if (set.excludedNetworks.length > 0) {
+        parts.push(`excludes ${set.excludedNetworks.join(', ')} (no follower count)`);
+      }
+      if (set.rate !== null && set.uncoveredInteractions > 0) {
+        parts.push(`${fmt(set.uncoveredInteractions)} interactions without a denominator left out`);
+      }
+      return parts.join(' · ');
+    };
+    const pct = (set: EngagementSet) => (set.rate === null ? '—' : `${set.rate.toFixed(2)}%`);
+    const socialLabel = `Social Engagement Rate (by ${engagement.mode === 'FOLLOWERS' ? 'followers' : 'daily reach'})`;
+    const webLabel = 'Website Engagement Rate (by pageviews)';
+    const paidLabel = 'Paid Interaction Rate (by impressions)';
+    const social = engagement.organicSocial;
+    const web = engagement.web;
+    const paid = engagement.paid;
+
+    if (scope === 'web') {
+      return web
+        ? { id: 'engagement', label: webLabel, value: pct(web), deltaText: describe(web) }
+        : { id: 'engagement', label: webLabel, value: '—', deltaText: 'No website data in this window' };
+    }
+    if (scope === 'paid') {
+      return paid
+        ? { id: 'engagement', label: paidLabel, value: pct(paid), deltaText: describe(paid) }
+        : { id: 'engagement', label: paidLabel, value: '—', deltaText: 'No paid delivery reported in this window' };
+    }
+    if (scope === 'organic') {
+      return social
+        ? { id: 'engagement', label: socialLabel, value: pct(social), deltaText: describe(social) }
+        : { id: 'engagement', label: socialLabel, value: '—', deltaText: 'No interactions imported for this channel' };
+    }
+    // Brand: organic social is the headline when it has any activity or denominator; a connected
+    // channel with nothing recorded does not displace the website's own ratio. The other sets are
+    // stated next to it, each with its own denominator, never blended in.
+    const socialHasData =
+      social !== null && (social.numerator > 0 || social.uncoveredInteractions > 0 || social.denominator !== null);
+    const extras = (skip: 'social' | 'web') =>
+      [
+        skip !== 'web' && web ? `Website: ${pct(web)} of pageviews` : null,
+        paid ? `Paid: ${pct(paid)} of impressions` : null
+      ].filter(Boolean);
+    if (social && (socialHasData || !web)) {
+      return {
+        id: 'engagement',
+        label: socialLabel,
+        value: pct(social),
+        deltaText: [describe(social), ...extras('social')].join(' · ')
+      };
+    }
+    if (web) {
+      return {
+        id: 'engagement',
+        label: webLabel,
+        value: pct(web),
+        deltaText: [describe(web), ...extras('web')].join(' · ')
+      };
+    }
+    return {
+      id: 'engagement',
+      label: 'Engagement Rate',
+      value: '—',
+      deltaText: paid ? `Paid: ${pct(paid)} of impressions` : 'No engagement data in this window'
+    };
+  }
 
   // ==========================================
   // Analytics / Evolution & Hashtags
@@ -1472,6 +1563,7 @@ export function registerProductionCoreRoutes(
       days?: string;
       dateFrom?: string;
       dateTo?: string;
+      accountId?: string;
     };
     const access = await resolveBrandAccess(repo, user, q.blogId);
     if (!access.ok) {
@@ -1508,8 +1600,28 @@ export function registerProductionCoreRoutes(
       network,
       dateFrom,
       dateTo,
-      fillMissingDates: true
+      fillMissingDates: true,
+      accountId: network === 'brandSummary' ? undefined : q.accountId
     });
+    // Accounts behind the figures: a past period keeps the account it was measured for (#128).
+    const accountsInWindow = current.accounts.map((a) => ({
+      network: a.network,
+      accountId: a.accountId,
+      handle: a.handle,
+      current: a.current,
+      ambiguous: a.ambiguous,
+      firstDate: a.firstDate,
+      lastDate: a.lastDate
+    }));
+    const describeAccount = (a: { handle: string | null; accountId: string; ambiguous: boolean }) =>
+      a.ambiguous ? 'an earlier account that can no longer be identified' : a.handle || a.accountId;
+    const formerAccounts = accountsInWindow.filter((a) => !a.current);
+    const historyNotice =
+      formerAccounts.length > 0
+        ? `Includes stored history measured for accounts that are no longer connected: ${formerAccounts
+            .map((a) => `${brand.connections[a.network]?.label ?? a.network} (${describeAccount(a)}, ${a.firstDate} to ${a.lastDate})`)
+            .join('; ')}.`
+        : null;
 
     if (network === 'brandSummary') {
       if (!current.connected) {
@@ -1547,23 +1659,15 @@ export function registerProductionCoreRoutes(
         reason: u.reason
       }));
       const excludedChannels = unavailableChannels.filter((u) => u.metrics.length >= 5);
+      const platformChannelCount =
+        current.connectedNetworks.length + current.historicalNetworks.length - (current.paid?.networks.length ?? 0);
+      const paidText = current.paid
+        ? ` · paid delivery reported separately: ${current.paid.impressions.toLocaleString('en-US')} impressions, ${current.paid.reach.toLocaleString('en-US')} daily reach`
+        : '';
       const prevImpr = previous.impressions;
       const imprPct =
         prevImpr > 0 ? (((current.impressions - prevImpr) / prevImpr) * 100).toFixed(1) : '0.0';
-      const engagementNumerator = current.hasSocialChannels ? current.socialInteractions : current.interactions;
-      const engagementDenominator = current.hasSocialChannels
-        ? brand.engagementRatioMode === 'FOLLOWERS'
-          ? current.socialFollowers
-          : current.socialReach > 0 && !current.socialMissingReachForInteractions
-            ? current.socialReach
-            : current.socialFollowers > 0
-              ? current.socialFollowers
-              : current.socialReach
-        : current.impressions > 0
-          ? current.impressions
-          : current.reach;
-      const engagementRate =
-        engagementDenominator > 0 ? ((engagementNumerator / engagementDenominator) * 100).toFixed(2) : '0.00';
+      const engagementKpi = buildEngagementKpi(current.engagement, 'brand');
 
       return {
         data: {
@@ -1579,44 +1683,62 @@ export function registerProductionCoreRoutes(
               id: 'impressions',
               label: 'Total Impressions',
               value: current.impressions,
-              deltaText:
+              deltaText: `${
                 prevImpr > 0
                   ? `${Number(imprPct) >= 0 ? '+' : ''}${imprPct}% vs previous ${rangeDays} days`
                   : `Recorded over ${hasCustomRange ? `${dateFrom} to ${dateTo}` : `last ${days} days`}`
+              }${current.paid ? ' · platform totals; ad networks excluded to avoid counting paid exposure twice' : ''}`
             },
             {
               id: 'reach',
-              label: 'Total Reach',
+              // Additive: one person reached on two days or two channels is counted twice.
+              label: 'Daily Reach (summed)',
               value: current.reach,
-              deltaText: `Across ${current.connectedNetworks.length} connected channel(s)${
+              deltaText: `Sum of daily reach across ${platformChannelCount} channel(s); not unique people for the period${
                 excludedChannels.length > 0
                   ? ` · excludes ${excludedChannels.length} without an analytics import`
                   : ''
-              }`
+              }${paidText}`
             },
             {
               id: 'followers',
-              label: 'Audience / Visitors',
-              value: current.latestFollowers,
-              deltaText: current.followersDeltaAvailable
-                ? `${current.followersDelta >= 0 ? '+' : ''}${current.followersDelta} net in ${hasCustomRange ? 'window' : `last ${days} days`}`
-                : 'Net change unavailable until a second observation in this window'
+              label: 'Audience',
+              // A stock: every account's last known count as of the end of the window. Website
+              // visitors are a daily count and are reported on the Website channel, not here.
+              value: current.followersObserved ? current.latestFollowers : '—',
+              deltaText: !current.followersObserved
+                ? 'No connected channel has reported an audience count yet'
+                : `${
+                    current.followersDeltaAvailable
+                      ? `${current.followersDelta >= 0 ? '+' : ''}${current.followersDelta} net in ${hasCustomRange ? 'window' : `last ${days} days`}${
+                          current.followersDeltaAccounts < current.followersAccounts
+                            ? ` (${current.followersDeltaAccounts} of ${current.followersAccounts} accounts have a baseline)`
+                            : ''
+                        }`
+                      : 'Net change unavailable: no opening balance and no second observation in this window'
+                  } · as of ${current.followersAsOf}`
             },
-            {
-              id: 'engagement',
-              label: 'Engagement Rate',
-              value: `${engagementRate}%`,
-              deltaText: `${engagementNumerator} recorded interactions`
-            }
+            engagementKpi
           ],
           series: current.series,
+          reachBasis: current.reachBasis,
+          webUniqueVisitors: current.webUniqueVisitors,
+          paidTotals: current.paid,
+          engagement: current.engagement,
           unavailableChannels,
+          accounts: accountsInWindow,
+          historicalNetworks: current.historicalNetworks,
           analyticsNotice:
-            unavailableChannels.length > 0
-              ? `Not included in these totals: ${unavailableChannels
-                  .map((u) => `${u.label} (${u.metrics.length >= 5 ? 'no analytics import' : u.metrics.join(', ')})`)
-                  .join('; ')}.`
-              : null,
+            [
+              unavailableChannels.length > 0
+                ? `Not included in these totals: ${unavailableChannels
+                    .map((u) => `${u.label} (${u.metrics.length >= 5 ? 'no analytics import' : u.metrics.join(', ')})`)
+                    .join('; ')}.`
+                : null,
+              historyNotice
+            ]
+              .filter(Boolean)
+              .join(' ') || null,
           topPosts: presentPostRows(
             workspace.topPosts.filter((p) => p.blogId === brand.blogId),
             brand.engagementRatioMode
@@ -1657,18 +1779,10 @@ export function registerProductionCoreRoutes(
     const noDailySeries =
       notImported('impressions') && notImported('reach') && notImported('interactions') && notImported('clicks');
 
-    const channelDenominator =
-      network === 'web'
-        ? current.impressions > 0
-          ? current.impressions
-          : current.reach
-        : brand.engagementRatioMode === 'FOLLOWERS'
-          ? current.latestFollowers
-          : current.reach > 0
-            ? current.reach
-            : current.latestFollowers;
-    const engagementRate =
-      channelDenominator > 0 ? ((current.interactions / channelDenominator) * 100).toFixed(2) : '0.00';
+    const engagementKpi = buildEngagementKpi(
+      current.engagement,
+      network === 'web' ? 'web' : isPaidNetwork(network as NetworkKey) ? 'paid' : 'organic'
+    );
 
     return {
       data: {
@@ -1676,6 +1790,9 @@ export function registerProductionCoreRoutes(
         network,
         networkLabel: targetConn.label,
         accountHandle: targetConn.accountHandle,
+        connectionActive: Boolean(targetConn.connected || network === 'web'),
+        accounts: accountsInWindow,
+        accountFilter: (q.accountId || '').trim() || null,
         brandName: brand.name,
         isSample: false,
         periodLabel: hasCustomRange ? `${dateFrom} to ${dateTo}` : `Last ${days} days`,
@@ -1693,32 +1810,61 @@ export function registerProductionCoreRoutes(
           },
           {
             id: 'reach',
-            label: network === 'web' ? 'Unique Visitors' : 'Accounts Reached',
-            value: notImported('reach') ? '—' : current.reach,
-            deltaText: notImported('reach') ? notImportedText : `${targetConn.accountHandle}`
+            // Website: distinct visitors over the whole window when raw events cover it.
+            // Social and paid: the provider's daily reach added up, which is not period-unique.
+            label:
+              network === 'web'
+                ? current.webUniqueVisitors?.basis === 'period_distinct'
+                  ? 'Unique Visitors'
+                  : 'Daily Visitors (summed)'
+                : 'Daily Reach (summed)',
+            value: notImported('reach')
+              ? '—'
+              : network === 'web' && current.webUniqueVisitors
+                ? current.webUniqueVisitors.value
+                : current.reach,
+            deltaText: notImported('reach')
+              ? notImportedText
+              : network === 'web'
+                ? current.webUniqueVisitors?.basis === 'period_distinct'
+                  ? `Distinct visitors over the whole period · ${targetConn.accountHandle ?? 'website'}`
+                  : `Sum of daily visitor counts (raw events no longer cover the period) · ${targetConn.accountHandle ?? 'website'}`
+                : `Sum of daily reach; not unique people for the period · ${targetConn.accountHandle ?? (accountsInWindow.map(describeAccount).join(', ') || 'stored history')}`
           },
           {
             id: 'followers',
-            label: network === 'web' ? 'Tracked Visitors' : 'Followers',
-            value: network !== 'web' && !current.followersObserved ? '—' : current.latestFollowers,
-            deltaText: notImported('followers')
-              ? notImportedText
-              : network !== 'web' && !current.followersObserved
-                ? 'Not returned by the provider yet'
-                : current.followersDeltaAvailable
-                  ? `${current.followersDelta >= 0 ? '+' : ''}${current.followersDelta} net · synced ${targetConn.lastSync?.slice(0, 10) ?? 'today'}`
-                  : `Net change unavailable until a second observation · synced ${targetConn.lastSync?.slice(0, 10) ?? 'today'}`
+            label: network === 'web' ? 'Visitors (latest day)' : 'Followers',
+            value:
+              network === 'web'
+                ? (current.webVisitorsLatestDay?.visitors ?? '—')
+                : !current.followersObserved
+                  ? '—'
+                  : current.latestFollowers,
+            deltaText:
+              network === 'web'
+                ? current.webVisitorsLatestDay
+                  ? `Visitors on ${current.webVisitorsLatestDay.date} · a daily count, not an audience`
+                  : 'No visitors recorded in this window'
+                : notImported('followers')
+                  ? notImportedText
+                  : !current.followersObserved
+                    ? 'Not returned by the provider yet'
+                    : `${
+                        current.followersDeltaAvailable
+                          ? `${current.followersDelta >= 0 ? '+' : ''}${current.followersDelta} net`
+                          : 'Net change unavailable: no opening balance and no second observation'
+                      } · as of ${current.followersAsOf} · synced ${targetConn.lastSync?.slice(0, 10) ?? 'never'}`
           },
-          {
-            id: 'engagement',
-            label: 'Engagement Rate',
-            value: notImported('interactions') ? '—' : `${engagementRate}%`,
-            deltaText: notImported('interactions') ? notImportedText : `${current.interactions} interactions`
-          }
+          notImported('interactions')
+            ? { id: 'engagement', label: 'Engagement Rate', value: '—', deltaText: notImportedText }
+            : engagementKpi
         ],
         series: noDailySeries ? [] : current.series,
+        engagement: current.engagement,
+        reachBasis: current.reachBasis,
+        webUniqueVisitors: current.webUniqueVisitors,
         metricAvailability,
-        analyticsNotice: channelGap ? channelGap.reason : null,
+        analyticsNotice: [channelGap ? channelGap.reason : null, historyNotice].filter(Boolean).join(' ') || null,
         topPosts: presentPostRows(
           workspace.topPosts.filter((p) => p.blogId === brand.blogId && p.network === network),
           brand.engagementRatioMode
@@ -1886,7 +2032,7 @@ export function registerProductionCoreRoutes(
       summaryMetrics: {
         impressions: metrics.impressions,
         reach: metrics.reach,
-        followersDelta: metrics.followersDelta,
+        followersDelta: metrics.followersDeltaAvailable ? metrics.followersDelta : null,
         postsPublished: metrics.postsPublished
       }
     };
@@ -1948,6 +2094,7 @@ export function registerProductionCoreRoutes(
       days?: string;
       dateFrom?: string;
       dateTo?: string;
+      accountId?: string;
     };
     const access = await resolveBrandAccess(repo, user, q.blogId);
     if (!access.ok) {
@@ -1969,10 +2116,16 @@ export function registerProductionCoreRoutes(
       network,
       dateFrom,
       dateTo,
-      fillMissingDates: false
+      fillMissingDates: false,
+      accountId: network === 'brandSummary' ? undefined : q.accountId
     });
 
-    const csv = buildMetricsCsv({ brandName: brand.name, network, series: metrics.series });
+    const csv = buildMetricsCsv({
+      brandName: brand.name,
+      network,
+      series: metrics.series,
+      accounts: network === 'brandSummary' || network === 'web' ? undefined : metrics.accounts
+    });
     const today = new Date().toISOString().slice(0, 10);
     reply.header('Content-Type', 'text/csv; charset=utf-8');
     reply.header(
@@ -3237,6 +3390,7 @@ export function registerProductionCoreRoutes(
     const connectedAdPlatforms = (['metaAds', 'googleAds', 'tiktokAds'] as const).filter(
       (p) => brand.connections[p]?.connected
     );
+    const pendingGeneration = brand.metaAdsSyncCursor?.generationId;
     let campaigns = access.owner.workspace.adCampaigns
       .filter((c) => c.blogId === blogId)
       .map((c) => {
@@ -3244,8 +3398,20 @@ export function registerProductionCoreRoutes(
         // Meta rows imported before conversions were requested carry hard-coded zeros, not
         // measurements: they are unavailable until the next sync reads the purchase actions.
         const unmeasuredConversions = imported && c.platform === 'metaAds' && !c.conversionDefinition;
+        // Which import the figures belong to. Only a completed import is reported as current.
+        const published = c.platform === 'metaAds' ? brand.metaAdsImport?.generationId : undefined;
+        const metricsStatus: 'current' | 'pending' | 'stale' | 'window_unknown' | 'local' = !imported
+          ? 'local'
+          : !c.importGeneration || !c.metricsWindow
+            ? 'window_unknown'
+            : c.importGeneration === published
+              ? 'current'
+              : pendingGeneration && c.importGeneration === pendingGeneration
+                ? 'pending'
+                : 'stale';
         return {
           ...c,
+          metricsStatus,
           ...(unmeasuredConversions ? { conversions: null, revenue: null } : {}),
           source: c.source ?? (imported ? 'imported' : 'local'),
           providerManageUrl: imported
@@ -3256,10 +3422,83 @@ export function registerProductionCoreRoutes(
     if (q.platform && q.platform !== 'ALL') {
       campaigns = campaigns.filter((c) => c.platform === q.platform);
     }
+    // Totals: one row per currency, never face values of different currencies added together, and
+    // only rows of the completed import (rows of a running or superseded import are left out).
+    const counted = campaigns.filter((c) => c.metricsStatus !== 'pending' && c.metricsStatus !== 'stale');
+    const byCurrency = new Map<
+      string,
+      { currency: string | null; spend: number; revenue: number; revenueSpend: number; revenueCampaigns: number; campaigns: number }
+    >();
+    const windowKeys = new Map<string, { platform: string; since: string | null; until: string | null; preset: string; asOf: string | null }>();
+    let windowUnknownCampaigns = 0;
+    for (const c of counted) {
+      const hasMoney = c.spend > 0 || (c.revenue ?? 0) > 0;
+      if (c.metricsStatus === 'window_unknown' && (hasMoney || c.impressions > 0)) windowUnknownCampaigns += 1;
+      if (c.metricsStatus === 'current' && c.metricsWindow) {
+        const key = `${c.platform}|${c.metricsWindow.since}|${c.metricsWindow.until}`;
+        const prior = windowKeys.get(key);
+        const asOf = c.metricsAsOf ?? null;
+        if (!prior) windowKeys.set(key, { platform: c.platform, ...c.metricsWindow, asOf });
+        else if (asOf && (!prior.asOf || asOf > prior.asOf)) prior.asOf = asOf;
+      }
+      if (!hasMoney) continue;
+      const currency = c.currency?.trim().toUpperCase() || null;
+      const bucket = byCurrency.get(currency ?? '') ?? {
+        currency,
+        spend: 0,
+        revenue: 0,
+        revenueSpend: 0,
+        revenueCampaigns: 0,
+        campaigns: 0
+      };
+      bucket.spend += c.spend;
+      bucket.campaigns += 1;
+      // ROAS only over campaigns whose purchase value was reported; the others are not zero revenue.
+      if (c.revenue !== null) {
+        bucket.revenue += c.revenue;
+        bucket.revenueSpend += c.spend;
+        bucket.revenueCampaigns += 1;
+      }
+      byCurrency.set(currency ?? '', bucket);
+    }
+    const spendByCurrency = [...byCurrency.values()].map((b) => ({
+      currency: b.currency,
+      spend: b.spend,
+      revenue: b.revenueCampaigns > 0 ? b.revenue : null,
+      roas: b.revenueCampaigns > 0 && b.revenueSpend > 0 ? b.revenue / b.revenueSpend : null,
+      campaigns: b.campaigns
+    }));
+    const distinctWindows = new Set([...windowKeys.values()].map((w) => `${w.since}|${w.until}`));
+    let blendedRoas: number | null = null;
+    let blendedRoasNote: string | null = null;
+    if (spendByCurrency.length > 1) {
+      blendedRoasNote = 'Not shown: spend and revenue are in different currencies. See ROAS per currency.';
+    } else if (spendByCurrency.length === 1 && spendByCurrency[0].currency === null) {
+      blendedRoasNote = 'Not shown: the provider did not return a currency for these amounts.';
+    } else if (distinctWindows.size > 1 || (windowUnknownCampaigns > 0 && distinctWindows.size > 0)) {
+      blendedRoasNote = 'Not shown: campaign figures cover different date windows.';
+    } else if (spendByCurrency.length === 1) {
+      blendedRoas = spendByCurrency[0].roas;
+      if (blendedRoas === null) blendedRoasNote = 'No purchase value was reported.';
+      else if (windowUnknownCampaigns > 0) blendedRoasNote = 'Date window of these figures is unknown until the next completed import.';
+    }
     return {
       data: {
         connectedPlatforms: connectedAdPlatforms,
-        campaigns
+        campaigns,
+        totals: {
+          spendByCurrency,
+          impressions: counted.reduce((sum, c) => sum + c.impressions, 0),
+          clicks: counted.reduce((sum, c) => sum + c.clicks, 0),
+          blendedRoas,
+          blendedRoasNote,
+          windows: [...windowKeys.values()],
+          windowUnknownCampaigns,
+          excluded: {
+            pending: campaigns.filter((c) => c.metricsStatus === 'pending').length,
+            stale: campaigns.filter((c) => c.metricsStatus === 'stale').length
+          }
+        }
       }
     };
   });

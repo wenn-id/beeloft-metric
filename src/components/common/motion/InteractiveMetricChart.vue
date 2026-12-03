@@ -12,7 +12,9 @@
       <div class="bm-ic-readout__metrics" aria-live="polite">
         <span>Impressions: <strong>{{ activePoint.impressions.toLocaleString() }}</strong></span>
         <span>Reach: <strong>{{ activePoint.reach.toLocaleString() }}</strong></span>
-        <span>Followers: <strong>{{ activePoint.followers.toLocaleString() }}</strong></span>
+        <span :title="activePoint.followersAsOf ? `Last observed ${activePoint.followersAsOf}` : undefined">
+          Followers: <strong>{{ activePoint.followersObserved === false ? '—' : activePoint.followers.toLocaleString() }}</strong>
+        </span>
       </div>
     </div>
 
