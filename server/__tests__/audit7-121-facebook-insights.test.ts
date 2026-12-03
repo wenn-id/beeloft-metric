@@ -27,7 +27,8 @@ function page(opts: {
         data: wanted.map((name) => ({
           name,
           period: 'day',
-          values: [{ value: opts.metrics[name], end_time: `${DAY}T08:00:00+0000` }]
+          // #129: the provider (Pacific) day DAY closes at 08:00Z on the following date.
+          values: [{ value: opts.metrics[name], end_time: '2026-12-03T08:00:00+0000' }]
         }))
       };
     }

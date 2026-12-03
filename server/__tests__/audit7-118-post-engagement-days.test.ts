@@ -54,8 +54,9 @@ describe('audit #118: post engagement is not repeated across sync days', () => {
     setToday('2026-12-03T10:00:00.000Z');
     await h.sync(dated);
     const rows = await h.series();
-    expect(rows.find((r) => r.date === '2026-12-01')?.interactions).toBe(5);
-    expect(rows.find((r) => r.date === '2026-12-02')?.interactions).toBe(9);
+    // #129: a period ending Dec 1 08:00Z is the provider (Pacific) day of Nov 30.
+    expect(rows.find((r) => r.date === '2026-11-30')?.interactions).toBe(5);
+    expect(rows.find((r) => r.date === '2026-12-01')?.interactions).toBe(9);
     expect(sumField(rows, 'interactions')).toBe(14); // never 74 or 148
     await h.app.close();
   });

@@ -144,6 +144,8 @@ export interface EvolutionSummaryResponse {
   historicalNetworks?: string[];
   /** Reach totals are daily reach added up, not unique people for the period. */
   reachBasis?: 'daily_sum';
+  /** Calendar of the daily rows: brand timezone, plus channels reported in the provider's own days. */
+  dayConvention?: { timeZone: string; providerDays: Array<{ network: string; timeZone: string; note: string }> };
   webUniqueVisitors?: { value: number; basis: 'period_distinct' | 'daily_sum' } | null;
   /** Ad-network delivery, reported next to (never inside) the platform totals of the brand summary. */
   paidTotals?: { networks: string[]; impressions: number; reach: number; interactions: number; clicks: number } | null;

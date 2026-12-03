@@ -1625,7 +1625,7 @@ export function registerProductionCoreRoutes(
     const network = (q.network || 'brandSummary').trim();
     const hasCustomRange = isIsoDateString(q.dateFrom) && isIsoDateString(q.dateTo) && q.dateFrom <= q.dateTo;
     const days = Math.min(30, Math.max(7, Number(q.days) || 30));
-    const rolling = computeRollingDateWindow(days);
+    const rolling = computeRollingDateWindow(days, Date.now(), brand.timezone);
     const dateFrom = hasCustomRange ? q.dateFrom!.trim() : rolling.dateFrom;
     const dateTo = hasCustomRange ? q.dateTo!.trim() : rolling.dateTo;
     const rangeDays = hasCustomRange
@@ -1771,6 +1771,7 @@ export function registerProductionCoreRoutes(
           ],
           series: current.series,
           reachBasis: current.reachBasis,
+          dayConvention: current.dayConvention,
           webUniqueVisitors: current.webUniqueVisitors,
           paidTotals: current.paid,
           engagement: current.engagement,
@@ -1911,6 +1912,7 @@ export function registerProductionCoreRoutes(
         series: noDailySeries ? [] : current.series,
         engagement: current.engagement,
         reachBasis: current.reachBasis,
+        dayConvention: current.dayConvention,
         webUniqueVisitors: current.webUniqueVisitors,
         metricAvailability,
         analyticsNotice: [channelGap ? channelGap.reason : null, historyNotice].filter(Boolean).join(' ') || null,
@@ -2054,7 +2056,7 @@ export function registerProductionCoreRoutes(
     }
     const brand = access.brand;
 
-    const defaultWindow = computeRollingDateWindow(30);
+    const defaultWindow = computeRollingDateWindow(30, Date.now(), brand.timezone);
     const from = isIsoDateString(body.dateFrom) ? body.dateFrom.trim() : defaultWindow.dateFrom;
     const to = isIsoDateString(body.dateTo) ? body.dateTo.trim() : defaultWindow.dateTo;
 
@@ -2153,7 +2155,7 @@ export function registerProductionCoreRoutes(
     const brand = access.brand;
     const network = (q.network || 'brandSummary').trim();
     const daysNum = Math.min(365, Math.max(1, Number(q.days) || 30));
-    const rolling = computeRollingDateWindow(daysNum);
+    const rolling = computeRollingDateWindow(daysNum, Date.now(), brand.timezone);
     const hasCustomRange = isIsoDateString(q.dateFrom) && isIsoDateString(q.dateTo) && q.dateFrom <= q.dateTo;
     const dateFrom = hasCustomRange ? q.dateFrom!.trim() : rolling.dateFrom;
     const dateTo = hasCustomRange ? q.dateTo!.trim() : rolling.dateTo;
@@ -2173,9 +2175,13 @@ export function registerProductionCoreRoutes(
       brandName: brand.name,
       network,
       series: metrics.series,
-      accounts: network === 'brandSummary' || network === 'web' ? undefined : metrics.accounts
+      accounts: network === 'brandSummary' || network === 'web' ? undefined : metrics.accounts,
+      // A single provider-day channel follows the provider's calendar; everything else the brand's.
+      dayTimeZone:
+        metrics.dayConvention.providerDays.find((p) => p.network === network)?.timeZone ??
+        metrics.dayConvention.timeZone
     });
-    const today = new Date().toISOString().slice(0, 10);
+    const today = rolling.dateTo;
     reply.header('Content-Type', 'text/csv; charset=utf-8');
     reply.header(
       'Content-Disposition',

@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createSyncHarness, setToday, sumField, type FixtureHandler } from './auditSyncHarness.js';
 
-const dayEnd = (date: string) => Math.floor(Date.parse(`${date}T08:00:00Z`) / 1000);
+/** Period end of the provider (Pacific) day `date`: 08:00Z on the following date (#129). */
+const periodEnd = (date: string) =>
+  `${new Date(Date.parse(`${date}T00:00:00Z`) + 86400000).toISOString().slice(0, 10)}T08:00:00`;
+const dayEnd = (date: string) => Math.floor(Date.parse(`${periodEnd(date)}Z`) / 1000);
 
 /** Instagram fixture: reach time series + views total_value for either the 28-day range or one exact day. */
 function instagram(opts: {
@@ -17,7 +20,7 @@ function instagram(opts: {
         data: [{
           name: 'reach',
           period: 'day',
-          values: Object.entries(opts.reach).map(([d, value]) => ({ value, end_time: `${d}T08:00:00+0000` }))
+          values: Object.entries(opts.reach).map(([d, value]) => ({ value, end_time: `${periodEnd(d)}+0000` }))
         }]
       };
     }

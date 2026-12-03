@@ -540,6 +540,13 @@
                 <p>{{ summary.analyticsNotice }}</p>
               </div>
             </div>
+            <p v-if="summary.dayConvention" class="bm-workspace-context" data-testid="day-convention">
+              Days follow {{ summary.dayConvention.timeZone }} (brand timezone).
+              <template v-if="summary.dayConvention.providerDays.length">
+                {{ summary.dayConvention.providerDays.map((p) => p.network).join(', ') }}:
+                provider days ({{ Array.from(new Set(summary.dayConvention.providerDays.map((p) => p.timeZone))).join(', ') }}).
+              </template>
+            </p>
             <div v-if="errorMsg" class="bm-date-error">
               <p role="alert">Could not update analytics. Showing {{ summary.periodLabel.toLowerCase() }}.</p>
               <BmButton variant="secondary" size="sm" @click="loadSummary">Retry</BmButton>

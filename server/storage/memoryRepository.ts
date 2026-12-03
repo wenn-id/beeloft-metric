@@ -1,3 +1,4 @@
+import { localDayFromSegments } from '../services/reportingDay.js';
 import { isBrandTrafficEvent } from '../services/webEventProducers.js';
 import { randomToken, sha256Hex } from '../security/crypto.js';
 import { zonedLocalToUtcIso } from '../services/timezone.js';
@@ -608,9 +609,11 @@ export class MemoryPlatformRepository implements PlatformRepository {
   async aggregateWebDailyMetrics(
     blogId: number,
     sinceIso: string,
-    untilIso: string
+    untilIso: string,
+    daySegments?: Array<{ untilIso: string | null; offsetMinutes: number }>
   ): Promise<DailyMetricPoint[]> {
     await this.ensureReady();
+    const segments = daySegments?.length ? daySegments : [{ untilIso: null, offsetMinutes: 0 }];
     const dayVisitors = new Map<string, Set<string>>();
     const dayHits = new Map<string, { impressions: number; clicks: number; interactions: number }>();
 
@@ -618,7 +621,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
       if (ev.blogId !== blogId || ev.createdAt < sinceIso || ev.createdAt > untilIso || !this.isExternalBrandWebEvent(ev)) {
         continue;
       }
-      const d = ev.createdAt.slice(0, 10);
+      const d = localDayFromSegments(ev.createdAt, segments);
       if (!dayVisitors.has(d)) dayVisitors.set(d, new Set());
       dayVisitors.get(d)!.add(ev.visitorId);
       const cur = dayHits.get(d) ?? { impressions: 0, clicks: 0, interactions: 0 };

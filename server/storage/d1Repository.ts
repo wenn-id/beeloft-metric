@@ -1,3 +1,4 @@
+import { localDaySqlExpr } from '../services/reportingDay.js';
 import { BRAND_TRAFFIC_SQL } from '../services/webEventProducers.js';
 import {
   decryptAtRest,
@@ -3358,13 +3359,16 @@ export class D1PlatformRepository implements PlatformRepository {
   async aggregateWebDailyMetrics(
     blogId: number,
     sinceIso: string,
-    untilIso: string
+    untilIso: string,
+    daySegments?: Array<{ untilIso: string | null; offsetMinutes: number }>
   ): Promise<DailyMetricPoint[]> {
     await this.ensureReady();
+    // One range scan; each row is mapped to its local calendar day (UTC when no mapping is given).
+    const dayExpr = localDaySqlExpr('created_at', daySegments?.length ? daySegments : [{ untilIso: null, offsetMinutes: 0 }]);
     const res = await this.db
       .prepare(
         `SELECT
-           substr(created_at, 1, 10) AS date,
+           ${dayExpr} AS date,
            COALESCE(SUM(CASE WHEN event_type IN ('pageview', 'session') THEN 1 ELSE 0 END), 0) AS impressions,
            COUNT(DISTINCT visitor_id) AS reach,
            COUNT(DISTINCT visitor_id) AS followers,
@@ -3373,7 +3377,7 @@ export class D1PlatformRepository implements PlatformRepository {
          FROM web_events
          WHERE blog_id = ? AND created_at >= ? AND created_at <= ?
            AND ${BRAND_TRAFFIC_SQL}
-         GROUP BY substr(created_at, 1, 10)
+         GROUP BY ${dayExpr}
          ORDER BY date ASC`
       )
       .bind(blogId, sinceIso, untilIso)

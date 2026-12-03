@@ -136,8 +136,9 @@ describe('audit #122: channels without an analytics import show unavailable, not
     });
     expect(note).not.toBe('0 Threads synced');
     const rows = await h.series();
-    expect(rows.find((r) => r.date === '2026-12-01')?.impressions).toBe(400);
-    expect(rows.find((r) => r.date === '2026-12-02')?.impressions).toBe(200);
+    // #129: a period ending Dec 1 08:00Z is the provider (Pacific) day of Nov 30.
+    expect(rows.find((r) => r.date === '2026-11-30')?.impressions).toBe(400);
+    expect(rows.find((r) => r.date === '2026-12-01')?.impressions).toBe(200);
     const data = await summaryFor(h, 'threads');
     const kpi = (id: string) => data.kpis.find((k) => k.id === id)!;
     expect(kpi('impressions').value).toBe(600);

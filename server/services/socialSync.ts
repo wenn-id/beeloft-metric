@@ -1,4 +1,5 @@
 import { isBrandTrafficEvent } from './webEventProducers.js';
+import { META_REPORTING_TIME_ZONE, localDateOf, providerDayClosedBy } from './reportingDay.js';
 import { fetchWithTimeout, sanitizePublicHttpsUrl } from '../security/authGuard.js';
 import { randomToken } from '../security/crypto.js';
 import {
@@ -23,7 +24,8 @@ import {
   partialNote,
   recordCoverage,
   recordMetricTotal,
-  recordSyncStatus
+  recordSyncStatus,
+  relabelPeriodEndRows
 } from './metricSnapshots.js';
 import { analyticsImportReason, hasNoAnalyticsImport } from './metricCoverage.js';
 import type {
@@ -53,7 +55,8 @@ export async function syncSingleChannel(params: {
     env: params.env,
     cred: params.cred
   });
-  const today = new Date().toISOString().slice(0, 10);
+  // The sync day (follower observations, counter deltas) is a calendar day in the brand's timezone.
+  const today = localDateOf(Date.now(), brand.timezone);
   const nowIso = new Date().toISOString();
   // Measurements the provider did not return in this run. They are never written as zero: the daily
   // patch only carries returned fields, so earlier successful values stay in place.
@@ -88,6 +91,19 @@ export async function syncSingleChannel(params: {
       // day. No daily value is ever derived by spreading a range total across days.
       invalidateLegacyDailyFields(workspace, brand.blogId, 'instagram', ['impressions', 'interactions'], nowIso);
       const igSnap = getNetworkSnapshot(workspace, brand.blogId, 'instagram');
+      // A daily insight is the provider's own (Pacific) day and is stored under the day it covers,
+      // not under the UTC date of its period end. Rows stored the old way move once.
+      relabelPeriodEndRows(
+        workspace,
+        brand.blogId,
+        'instagram',
+        Object.entries(igSnap.totals).some(([key, total]) => key.startsWith('day:') && total.metric.includes('total_interactions'))
+          ? ['reach', 'impressions', 'interactions']
+          : ['reach', 'impressions'],
+        META_REPORTING_TIME_ZONE,
+        nowIso,
+        { renameDayTotals: true }
+      );
       const reachBuckets = new Map<string, { reach: number; endSec: number }>();
 
       const [reachRes, viewsRes] = await Promise.all([
@@ -113,7 +129,9 @@ export async function syncSingleChannel(params: {
             if (!Number.isFinite(endMs)) continue;
             const reach = returnedNumber(v.value);
             if (reach === undefined) continue;
-            reachBuckets.set(v.end_time.slice(0, 10), { reach, endSec: Math.floor(endMs / 1000) });
+            const providerDay = providerDayClosedBy(v.end_time);
+            if (!providerDay) continue;
+            reachBuckets.set(providerDay, { reach, endSec: Math.floor(endMs / 1000) });
           }
         }
       } else {
@@ -353,6 +371,9 @@ export async function syncSingleChannel(params: {
       // take the others down with it, and a denied request is reported instead of read as zeros.
       const FB_INSIGHT_DAYS = 28;
       const FB_INSIGHT_MAX_PAGES = 4;
+      // Stored under the provider (Pacific) day each value covers; rows stored under the period-end
+      // date move once.
+      relabelPeriodEndRows(workspace, brand.blogId, 'facebook', ['impressions', 'reach', 'interactions'], META_REPORTING_TIME_ZONE, nowIso);
       const fbUntilSec = Math.floor(Date.now() / 1000);
       const fbSinceSec = fbUntilSec - FB_INSIGHT_DAYS * 86400;
       const fetchPageMetric = async (
@@ -381,7 +402,9 @@ export async function syncSingleChannel(params: {
             const value = returnedNumber(v.value);
             if (!Number.isFinite(endSec) || value === undefined) continue;
             if (endSec <= fbSinceSec || endSec > fbUntilSec + 86400) continue;
-            values.set(v.end_time!.slice(0, 10), value);
+            const providerDay = providerDayClosedBy(v.end_time!);
+            if (!providerDay) continue;
+            values.set(providerDay, value);
             inRange += 1;
           }
           pages += 1;
@@ -1320,6 +1343,7 @@ export async function syncSingleChannel(params: {
       // is a current total. Each is requested on its own. Reach, daily interactions and clicks are
       // not provided per day and stay unavailable (see metricCoverage).
       const thSnap = getNetworkSnapshot(workspace, brand.blogId, 'threads');
+      relabelPeriodEndRows(workspace, brand.blogId, 'threads', ['impressions'], META_REPORTING_TIME_ZONE, nowIso);
       const thUntilSec = Math.floor(Date.now() / 1000);
       const thSinceSec = thUntilSec - 28 * 86400;
       const [thViewsRes, thFollowersRes] = await Promise.all([
@@ -1340,7 +1364,9 @@ export async function syncSingleChannel(params: {
         for (const v of viewSeries?.values ?? []) {
           const value = returnedNumber(v.value);
           if (value === undefined || !v.end_time || !Number.isFinite(Date.parse(v.end_time))) continue;
-          upsertDailyPoint(workspace, brand.blogId, 'threads', v.end_time.slice(0, 10), { impressions: value });
+          const providerDay = providerDayClosedBy(v.end_time);
+          if (!providerDay) continue;
+          upsertDailyPoint(workspace, brand.blogId, 'threads', providerDay, { impressions: value });
           thViewDays += 1;
         }
       } else {

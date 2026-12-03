@@ -7,6 +7,16 @@ import type {
 } from '../types.js';
 import { analyticsImportReason, importsMetric, unavailableFields, type CoverageField } from './metricCoverage.js';
 import { UNATTRIBUTED_ACCOUNT, connectedAccountKey, listMetricAccounts, rowAccountKey } from './metricAccounts.js';
+import {
+  META_REPORTING_TIME_ZONE,
+  brandDayOfTimestamp,
+  localDateOf,
+  resolveLocalDayBounds,
+  shiftIsoDate,
+  zoneOffsetSegments,
+  type DayConvention
+} from './reportingDay.js';
+import { resolveSafeTimeZone } from './timezone.js';
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -14,9 +24,14 @@ export function isIsoDateString(val: unknown): val is string {
   return typeof val === 'string' && ISO_DATE_RE.test(val.trim());
 }
 
+/**
+ * Rolling window ending on the current day of `timeZone` (the brand's reporting timezone). Without
+ * a timezone the days are UTC days.
+ */
 export function computeRollingDateWindow(
   days: number,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  timeZone?: string | null
 ): {
   dateFrom: string;
   dateTo: string;
@@ -24,11 +39,32 @@ export function computeRollingDateWindow(
   prevDateTo: string;
 } {
   const safeDays = Math.max(1, Math.min(365, Math.floor(days)));
-  const dateTo = new Date(nowMs).toISOString().slice(0, 10);
-  const dateFrom = new Date(nowMs - (safeDays - 1) * 86400000).toISOString().slice(0, 10);
-  const prevDateTo = new Date(nowMs - safeDays * 86400000).toISOString().slice(0, 10);
-  const prevDateFrom = new Date(nowMs - (safeDays * 2 - 1) * 86400000).toISOString().slice(0, 10);
+  const dateTo = localDateOf(nowMs, timeZone);
+  const dateFrom = shiftIsoDate(dateTo, -(safeDays - 1));
+  const prevDateTo = shiftIsoDate(dateTo, -safeDays);
+  const prevDateFrom = shiftIsoDate(dateTo, -(safeDays * 2 - 1));
   return { dateFrom, dateTo, prevDateFrom, prevDateTo };
+}
+
+/** Which calendar a brand's daily figures follow, exposed next to the numbers. */
+export function describeDayConvention(brand: Brand, networks: NetworkKey[]): DayConvention {
+  const providerDays: DayConvention['providerDays'] = [];
+  for (const net of networks) {
+    if (net === 'facebook' || net === 'instagram' || net === 'threads') {
+      providerDays.push({
+        network: net,
+        timeZone: META_REPORTING_TIME_ZONE,
+        note: 'Daily insights are the provider\'s own days (midnight to midnight Pacific time), labelled by the day they cover.'
+      });
+    } else if (net === 'metaAds' || net === 'googleAds' || net === 'tiktokAds') {
+      providerDays.push({
+        network: net,
+        timeZone: 'ad account timezone',
+        note: 'Daily ad results follow the reporting timezone of the ad account.'
+      });
+    }
+  }
+  return { timeZone: resolveSafeTimeZone(brand.timezone), providerDays };
 }
 
 function enumerateDatesInclusive(dateFrom: string, dateTo: string): string[] {
@@ -51,6 +87,7 @@ export async function buildLiveWebDailySeries(params: {
   blogId: number;
   dateFrom: string;
   dateTo: string;
+  timeZone?: string | null;
 }): Promise<DailyMetricPoint[]> {
   return (await buildLiveWebDaily(params)).series;
 }
@@ -65,6 +102,8 @@ export async function buildLiveWebDaily(params: {
   blogId: number;
   dateFrom: string;
   dateTo: string;
+  /** Reporting timezone of the brand; raw events are bucketed into its calendar days. */
+  timeZone?: string | null;
 }): Promise<{ series: DailyMetricPoint[]; rawCoversWindow: boolean }> {
   const { repo, workspace, blogId, dateFrom, dateTo } = params;
   const stored = (workspace.metricsSeries[String(blogId)]?.web ?? []).filter(
@@ -75,10 +114,13 @@ export async function buildLiveWebDaily(params: {
     byDate.set(pt.date, { ...pt });
   }
 
+  // Local-midnight bounds are resolved once; the range is scanned once with a per-row day mapping.
+  const bounds = resolveLocalDayBounds(dateFrom, dateTo, params.timeZone);
   const liveDays = await repo.aggregateWebDailyMetrics(
     blogId,
-    `${dateFrom}T00:00:00.000Z`,
-    `${dateTo}T23:59:59.999Z`
+    bounds.sinceIso,
+    bounds.untilInclusiveIso,
+    zoneOffsetSegments(bounds.sinceIso, bounds.untilExclusiveIso, bounds.timeZone)
   );
   const liveReachByDate = new Map(liveDays.map((d) => [d.date, d.reach]));
   // A stored day whose visitors exceed what the retained raw events show is not covered by them.
@@ -119,7 +161,8 @@ export function countPublishedPostsInRange(
   workspace: BeeloftDatabase,
   blogId: number,
   dateFrom: string,
-  dateTo: string
+  dateTo: string,
+  timeZone?: string | null
 ): number {
   let postsCount = 0;
   for (const p of workspace.plannerPosts) {
@@ -128,14 +171,14 @@ export function countPublishedPostsInRange(
     if (receipts.length > 0) {
       const hasDeliveredInRange = receipts.some((r) => {
         if (r.status !== 'PUBLISHED') return false;
-        const deliveredDay = (r.attemptedAt || '').slice(0, 10);
+        const deliveredDay = brandDayOfTimestamp(r.attemptedAt, timeZone);
         return deliveredDay >= dateFrom && deliveredDay <= dateTo;
       });
       if (hasDeliveredInRange) postsCount += 1;
       continue;
     }
     if (p.status !== 'PUBLISHED') continue;
-    const fallbackDay = (p.scheduledAt || '').slice(0, 10);
+    const fallbackDay = brandDayOfTimestamp(p.scheduledAt, timeZone);
     if (fallbackDay >= dateFrom && fallbackDay <= dateTo) {
       postsCount += 1;
     }
@@ -147,7 +190,8 @@ export function countPublishedDeliveriesInRange(
   workspace: BeeloftDatabase,
   blogId: number,
   dateFrom: string,
-  dateTo: string
+  dateTo: string,
+  timeZone?: string | null
 ): number {
   let deliveriesCount = 0;
   for (const p of workspace.plannerPosts) {
@@ -156,7 +200,7 @@ export function countPublishedDeliveriesInRange(
     if (receipts.length > 0) {
       for (const r of receipts) {
         if (r.status !== 'PUBLISHED') continue;
-        const deliveredDay = (r.attemptedAt || '').slice(0, 10);
+        const deliveredDay = brandDayOfTimestamp(r.attemptedAt, timeZone);
         if (deliveredDay >= dateFrom && deliveredDay <= dateTo) {
           deliveriesCount += 1;
         }
@@ -164,7 +208,7 @@ export function countPublishedDeliveriesInRange(
       continue;
     }
     if (p.status !== 'PUBLISHED') continue;
-    const fallbackDay = (p.scheduledAt || '').slice(0, 10);
+    const fallbackDay = brandDayOfTimestamp(p.scheduledAt, timeZone);
     if (fallbackDay >= dateFrom && fallbackDay <= dateTo) {
       deliveriesCount += Math.max(1, p.networks.length);
     }
@@ -281,6 +325,8 @@ export interface CanonicalBrandMetrics {
   accounts: MetricAccountSummary[];
   /** Selected networks that have stored history in the window but no live connection today. */
   historicalNetworks: NetworkKey[];
+  /** The calendar the daily rows follow: brand timezone, plus provider-day channels in the selection. */
+  dayConvention: DayConvention;
 }
 
 /**
@@ -373,12 +419,13 @@ export async function computeCanonicalBrandMetrics(params: {
   );
   const historicalNetworks = historyNetworks.filter((net) => !connectedNetworks.includes(net));
   const accountFilter = (params.accountId || '').trim() || null;
-  const postsPublished = countPublishedPostsInRange(workspace, brand.blogId, dateFrom, dateTo);
+  const postsPublished = countPublishedPostsInRange(workspace, brand.blogId, dateFrom, dateTo, brand.timezone);
   const deliveriesPublished = countPublishedDeliveriesInRange(
     workspace,
     brand.blogId,
     dateFrom,
-    dateTo
+    dateTo,
+    brand.timezone
   );
 
   let selectedNetworks: NetworkKey[];
@@ -421,7 +468,8 @@ export async function computeCanonicalBrandMetrics(params: {
         deliveriesPublished,
         unavailable: [],
         accounts: [],
-        historicalNetworks: []
+        historicalNetworks: [],
+        dayConvention: describeDayConvention(brand, [])
       };
     }
     selectedNetworks = [...connectedNetworks, ...historicalNetworks];
@@ -468,7 +516,8 @@ export async function computeCanonicalBrandMetrics(params: {
         deliveriesPublished,
         unavailable: [],
         accounts: [],
-        historicalNetworks: []
+        historicalNetworks: [],
+        dayConvention: describeDayConvention(brand, [])
       };
     }
     selectedNetworks = [network as NetworkKey];
@@ -477,19 +526,20 @@ export async function computeCanonicalBrandMetrics(params: {
   const brandSeriesMap = workspace.metricsSeries[String(brand.blogId)] ?? {};
   const needsWeb = selectedNetworks.includes('web');
   const liveWeb = needsWeb
-    ? await buildLiveWebDaily({ repo, workspace, blogId: brand.blogId, dateFrom, dateTo })
+    ? await buildLiveWebDaily({ repo, workspace, blogId: brand.blogId, dateFrom, dateTo, timeZone: brand.timezone })
     : { series: [], rawCoversWindow: true };
   const liveWebSeries = liveWeb.series;
   // Raw web events carry visitor ids: the period figure is one distinct count over the whole
   // interval, not the sum of each day's distinct count (one visitor on two days is one visitor).
   let webUniqueVisitors: CanonicalBrandMetrics['webUniqueVisitors'] = null;
   if (needsWeb) {
+    const webBounds = resolveLocalDayBounds(dateFrom, dateTo, brand.timezone);
     webUniqueVisitors = liveWeb.rawCoversWindow
       ? {
           value: await repo.countUniqueVisitorsInRange(
             brand.blogId,
-            `${dateFrom}T00:00:00.000Z`,
-            `${dateTo}T23:59:59.999Z`
+            webBounds.sinceIso,
+            webBounds.untilInclusiveIso
           ),
           basis: 'period_distinct'
         }
@@ -825,6 +875,7 @@ export async function computeCanonicalBrandMetrics(params: {
     deliveriesPublished,
     unavailable,
     accounts,
-    historicalNetworks: historicalNetworks.filter((net) => selectedNetworks.includes(net))
+    historicalNetworks: historicalNetworks.filter((net) => selectedNetworks.includes(net)),
+    dayConvention: describeDayConvention(brand, selectedNetworks)
   };
 }

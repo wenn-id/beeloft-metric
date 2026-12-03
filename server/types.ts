@@ -237,6 +237,11 @@ export interface NetworkMetricSnapshot {
   legacyInvalidatedAt?: string;
   /** Set once follower counts a pre-audit sync copied onto historical dates were flagged unobserved. */
   followersBackfillInvalidatedAt?: string;
+  /**
+   * Day convention of this network's provider-reported daily rows. Set once rows that were labelled
+   * with the UTC date of the period END were moved to the provider day that period covers.
+   */
+  providerDay?: { timeZone: string; label: 'period_covered'; relabelledAt: string; rowsMoved: number };
   /** Outcome of the most recent sync, kept apart from the measured values it could not refresh. */
   lastSync?: ChannelSyncStatus;
 }
@@ -1152,10 +1157,15 @@ export interface PlatformRepository {
     since30mIso: string,
     since5mIso: string
   ): Promise<RealtimeAggregation>;
+  /**
+   * Daily website rows over [sinceIso, untilIso]. `daySegments` maps each event to its calendar day
+   * in the brand's timezone (constant-offset runs of the interval); omitted = UTC days.
+   */
   aggregateWebDailyMetrics(
     blogId: number,
     sinceIso: string,
-    untilIso: string
+    untilIso: string,
+    daySegments?: Array<{ untilIso: string | null; offsetMinutes: number }>
   ): Promise<DailyMetricPoint[]>;
   listRecentBrandEvents(blogIds: number[], limit?: number): Promise<WebEventRow[]>;
   countUniqueVisitorsSince(blogId: number, sinceIso: string): Promise<number>;

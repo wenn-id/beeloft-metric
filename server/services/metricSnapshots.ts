@@ -2,6 +2,7 @@ import type {
   BeeloftDatabase,
   CounterReading,
   DailyMetricField,
+  DailyMetricPoint,
   MetricCoverageNote,
   MetricTotalSnapshot,
   NetworkKey,
@@ -206,4 +207,75 @@ export function recordSyncStatus(snap: NetworkMetricSnapshot, nowIso: string, un
 export function partialNote(unavailable: string[]): string {
   const unique = Array.from(new Set(unavailable));
   return unique.length > 0 ? ` [partial sync: ${unique.join(', ')} not returned; earlier values kept]` : '';
+}
+
+/**
+ * Provider daily insights used to be stored under the UTC date of the period END, one day after the
+ * provider day they measure. Once per network, the listed fields of every stored row move to the
+ * previous date (the day the period covers), so re-importing the same provider days under the new
+ * label updates them in place instead of counting them twice. Follower observations stay on the day
+ * they were read. Nothing is deleted: values only change date.
+ */
+export function relabelPeriodEndRows(
+  workspace: BeeloftDatabase,
+  blogId: number,
+  network: NetworkKey,
+  fields: DailyMetricField[],
+  providerTimeZone: string,
+  nowIso: string,
+  /** Instagram keeps a per-day ledger of fetched totals; its keys follow the rows. */
+  options: { renameDayTotals?: boolean } = {}
+): void {
+  const snap = getNetworkSnapshot(workspace, blogId, network);
+  if (snap.providerDay) return;
+  const list = workspace.metricsSeries[String(blogId)]?.[network] ?? [];
+  const previousDay = (date: string) =>
+    new Date(Date.parse(`${date}T00:00:00.000Z`) - 86400000).toISOString().slice(0, 10);
+  let rowsMoved = 0;
+  const byAccount = new Map<string, DailyMetricPoint[]>();
+  for (const row of list) {
+    const key = row.accountId ?? '';
+    if (!byAccount.has(key)) byAccount.set(key, []);
+    byAccount.get(key)!.push(row);
+  }
+  for (const [accountKey, rows] of byAccount.entries()) {
+    rows.sort((a, b) => a.date.localeCompare(b.date));
+    const byDate = new Map(rows.map((row) => [row.date, row]));
+    // Ascending: a row's own values have already moved out before the next day's values move in.
+    for (const row of rows) {
+      const moving = fields.filter((field) => row[field] !== 0 || row.invalid?.includes(field));
+      if (moving.length === 0) continue;
+      const targetDate = previousDay(row.date);
+      let target = byDate.get(targetDate);
+      if (!target) {
+        target = { date: targetDate, impressions: 0, reach: 0, followers: 0, interactions: 0, clicks: 0, followersObserved: false };
+        if (accountKey) target.accountId = accountKey;
+        byDate.set(targetDate, target);
+        list.push(target);
+      }
+      for (const field of moving) {
+        target[field] = row[field];
+        row[field] = 0;
+        const wasInvalid = row.invalid?.includes(field) ?? false;
+        if (row.invalid) {
+          row.invalid = row.invalid.filter((f) => f !== field);
+          if (row.invalid.length === 0) delete row.invalid;
+        }
+        const targetInvalid = (target.invalid ?? []).filter((f) => f !== field);
+        if (wasInvalid) targetInvalid.push(field);
+        if (targetInvalid.length > 0) target.invalid = targetInvalid;
+        else delete target.invalid;
+      }
+      rowsMoved += 1;
+    }
+  }
+  list.sort((a, b) => a.date.localeCompare(b.date));
+  if (options.renameDayTotals) {
+    const renamed: typeof snap.totals = {};
+    for (const [key, total] of Object.entries(snap.totals)) {
+      renamed[key.startsWith('day:') ? `day:${previousDay(key.slice(4))}` : key] = total;
+    }
+    snap.totals = renamed;
+  }
+  snap.providerDay = { timeZone: providerTimeZone, label: 'period_covered', relabelledAt: nowIso, rowsMoved };
 }

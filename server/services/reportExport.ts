@@ -364,9 +364,11 @@ export function buildMetricsCsv(params: {
   series: DailyMetricPoint[];
   /** Single-network exports: one block of rows per provider account, so accounts are never merged. */
   accounts?: Array<{ accountId: string; handle: string | null; ambiguous: boolean; series: DailyMetricPoint[] }>;
+  /** Timezone the `date` column follows (brand timezone, or the provider's for provider-day channels). */
+  dayTimeZone?: string;
 }): string {
   const rows = [
-    ['date', 'brand', 'channel', 'impressions', 'reach', 'followers', 'interactions', 'clicks', 'account', 'followers_as_of', 'web_visitors'].join(',')
+    ['date', 'brand', 'channel', 'impressions', 'reach', 'followers', 'interactions', 'clicks', 'account', 'followers_as_of', 'web_visitors', 'date_timezone'].join(',')
   ];
   const blocks: Array<{ account: string; series: DailyMetricPoint[] }> = params.accounts
     ? params.accounts.map((a) => ({
@@ -393,7 +395,8 @@ export function buildMetricsCsv(params: {
         pt.clicks,
         escapeCsvCell(account),
         escapeCsvCell(pt.followersAsOf ?? ''),
-        typeof pt.visitors === 'number' ? pt.visitors : ''
+        typeof pt.visitors === 'number' ? pt.visitors : '',
+        escapeCsvCell(params.dayTimeZone ?? '')
       ].join(',')
     );
   }
