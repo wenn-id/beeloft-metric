@@ -301,10 +301,16 @@ export function buildEmbedTrackerScript(origin: string): string {
     document.addEventListener('click', function(e) {
       var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
       if (a && a.href && a.hostname && a.hostname !== location.hostname) {
-        send('event', 'outbound_click', a.href);
+        // Typed action: a click is recorded as a click, not recognised by its name (#151).
+        send('click', 'outbound_click', a.href);
       }
     }, true);
-    window.BeeloftTracker = { track: function(name) { send('event', name || 'custom_event'); } };
+    // track(name) records a custom event (an interaction). A site that wants one of its own events
+    // counted as a click says so explicitly: track(name, { click: true }) or trackClick(name).
+    window.BeeloftTracker = {
+      track: function(name, opts) { send(opts && opts.click === true ? 'click' : 'event', name || 'custom_event'); },
+      trackClick: function(name) { send('click', name || 'custom_click'); }
+    };
   } catch (_) {}
 })();`;
 }

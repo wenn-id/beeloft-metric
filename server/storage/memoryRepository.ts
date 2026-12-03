@@ -11,6 +11,8 @@ import {
   UNKNOWN_COUNTRY_CODE,
   hasSourcePagePath,
   isBrandTrafficEvent,
+  isWebClickEvent,
+  isWebInteractionEvent,
   isWebPageviewEvent
 } from '../services/webEventProducers.js';
 import { COLLECT_DROP_RETENTION_DAYS, collectDropKey, collectDropPrefix, foldCollectDrops } from '../services/collectDrops.js';
@@ -730,12 +732,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
       if (isWebPageviewEvent(ev)) {
         cur.impressions += 1;
       }
-      if (ev.eventType === 'smartlink_click' || ev.eventName.toLowerCase().includes('click')) {
-        cur.clicks += 1;
-        cur.interactions += 1;
-      } else if (ev.eventType === 'event') {
-        cur.interactions += 1;
-      }
+      if (isWebClickEvent(ev)) cur.clicks += 1;
+      if (isWebInteractionEvent(ev)) cur.interactions += 1;
       dayHits.set(d, cur);
     }
 

@@ -222,7 +222,8 @@ export function registerProductionCoreRoutes(
     // never counted as a visitor, pageview or click.
     const eventType = isAutomatedClient({ userAgent: req.headers?.['user-agent'], declaredAutomated: body.automated })
       ? ('machine' as const)
-      : rawType === 'session' || rawType === 'event' || rawType === 'telemetry'
+      : // `click` is the typed action of a click (outbound link, or a click the site mapped itself).
+        rawType === 'session' || rawType === 'event' || rawType === 'click' || rawType === 'telemetry'
         ? rawType
         : 'pageview';
 
