@@ -3242,6 +3242,19 @@ export class D1PlatformRepository implements PlatformRepository {
     return res.results.map(mapWebEventRow);
   }
 
+  async countBrandWebEvents(blogId: number, sinceIso: string): Promise<number> {
+    await this.ensureReady();
+    const row = await this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM web_events
+         WHERE blog_id = ? AND created_at >= ?
+           AND ${BRAND_TRAFFIC_SQL}`
+      )
+      .bind(blogId, sinceIso)
+      .first<{ cnt: number }>();
+    return Number(row?.cnt ?? 0);
+  }
+
   async aggregateRealtimeWebEvents(
     blogId: number,
     since30mIso: string,

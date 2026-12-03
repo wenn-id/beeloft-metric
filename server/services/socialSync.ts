@@ -1,5 +1,4 @@
 import { applyStoredPostInsights, continuePostInventory, metaPagingCursor, storedPostsAwaitingInsights } from './postInventory.js';
-import { isBrandTrafficEvent } from './webEventProducers.js';
 import { META_REPORTING_TIME_ZONE, localDateOf, providerDayClosedBy } from './reportingDay.js';
 import { fetchWithTimeout, sanitizePublicHttpsUrl } from '../security/authGuard.js';
 import { randomToken } from '../security/crypto.js';
@@ -1785,15 +1784,14 @@ export async function syncBrandChannelMetrics(params: {
   for (const conn of Object.values(params.brand.connections)) {
     if (!conn.connected) continue;
     if (conn.network === 'web') {
-      const hits = (
-        await params.repo.listWebEventsSince(
-          params.brand.blogId,
-          new Date(Date.now() - 30 * 86400000).toISOString(),
-          2000
-        )
-      ).filter((ev) => isBrandTrafficEvent(ev));
+      // One filtered count over the brand and range; a capped row sample filtered afterwards
+      // under-reports busy sites and can report zero behind newer internal events (#143).
+      const hits = await params.repo.countBrandWebEvents(
+        params.brand.blogId,
+        new Date(Date.now() - 30 * 86400000).toISOString()
+      );
       syncedNetworks.push('web');
-      details.web = `${hits.length} live D1 web events (30d)`;
+      details.web = `${hits} website events recorded in the last 30 days`;
       conn.lastSync = nowIso;
       continue;
     }

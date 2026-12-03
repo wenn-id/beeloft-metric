@@ -609,6 +609,15 @@ export class MemoryPlatformRepository implements PlatformRepository {
       .slice(0, limit);
   }
 
+  async countBrandWebEvents(blogId: number, sinceIso: string): Promise<number> {
+    await this.ensureReady();
+    let count = 0;
+    for (const ev of this.data.webEvents) {
+      if (ev.blogId === blogId && ev.createdAt >= sinceIso && this.isExternalBrandWebEvent(ev)) count += 1;
+    }
+    return count;
+  }
+
   async aggregateRealtimeWebEvents(
     blogId: number,
     since30mIso: string,

@@ -1239,6 +1239,11 @@ export interface PlatformRepository {
   insertWebEvent(ev: WebEventRow): Promise<void>;
   hasBrandWebEvents(blogId: number): Promise<boolean>;
   listWebEventsSince(blogId: number, sinceIso: string, limit?: number): Promise<WebEventRow[]>;
+  /**
+   * Number of production website / SmartLink events of a brand since `sinceIso`: one filtered count
+   * with the same producer predicate as every other brand aggregate, never a capped sample.
+   */
+  countBrandWebEvents(blogId: number, sinceIso: string): Promise<number>;
   aggregateRealtimeWebEvents(
     blogId: number,
     since30mIso: string,
