@@ -3222,6 +3222,36 @@ export class D1PlatformRepository implements PlatformRepository {
       .run();
   }
 
+  async insertWebEventOnce(ev: WebEventRow): Promise<boolean> {
+    await this.ensureReady();
+    const inserted = await this.db
+      .prepare(
+        `INSERT INTO web_events (
+          id, blog_id, visitor_id, session_id, event_type, path, event_name,
+          utm_source, utm_medium, referrer, country_code, country_name, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO NOTHING
+        RETURNING id`
+      )
+      .bind(
+        ev.id,
+        ev.blogId,
+        ev.visitorId,
+        ev.sessionId,
+        ev.eventType,
+        ev.path,
+        ev.eventName,
+        ev.utmSource,
+        ev.utmMedium,
+        ev.referrer,
+        ev.countryCode,
+        ev.countryName,
+        ev.createdAt
+      )
+      .first<{ id: string }>();
+    return Boolean(inserted);
+  }
+
   async hasBrandWebEvents(blogId: number): Promise<boolean> {
     await this.ensureReady();
     const row = await this.db

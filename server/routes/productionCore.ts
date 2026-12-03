@@ -83,6 +83,7 @@ import {
   sanitizeTelemetryPath,
   sanitizeTelemetryReferrer
 } from '../services/trackerScript.js';
+import { isAutomatedClient, webEventRowId } from '../services/webEventProducers.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import {
   applyAdminEntitlements,
@@ -202,8 +203,13 @@ export function registerProductionCoreRoutes(
     const sessionId =
       typeof body.sessionId === 'string' && body.sessionId ? body.sessionId.slice(0, 64) : randomToken('ses', 8);
     const rawType = typeof body.eventType === 'string' ? body.eventType : 'pageview';
-    const eventType =
-      rawType === 'session' || rawType === 'event' || rawType === 'telemetry' ? rawType : 'pageview';
+    // A positively identified automated client is stored under its own type: kept for inspection,
+    // never counted as a visitor, pageview or click.
+    const eventType = isAutomatedClient({ userAgent: req.headers?.['user-agent'], declaredAutomated: body.automated })
+      ? ('machine' as const)
+      : rawType === 'session' || rawType === 'event' || rawType === 'telemetry'
+        ? rawType
+        : 'pageview';
 
     // `path` is the page the visitor was on. A link destination travels separately as `target` and
     // is kept with the event name, so it can never become an "active page" the tracker never saw.
@@ -216,6 +222,8 @@ export function registerProductionCoreRoutes(
 
     const recorded = await recordBrandWebEvent({
       repo,
+      // The same logical event delivered twice (duplicate request, retry) is stored once.
+      id: webEventRowId(brand.blogId, body.eventId),
       blogId: brand.blogId,
       visitorId,
       sessionId,
@@ -228,7 +236,7 @@ export function registerProductionCoreRoutes(
       countryCode: req.countryCode || req.headers?.['cf-ipcountry'] || null
     });
 
-    return { ok: true, eventId: recorded.id };
+    return { ok: true, eventId: recorded.id, duplicate: recorded.duplicate };
   });
 
   app.post('/s/session', async (req, reply) => {

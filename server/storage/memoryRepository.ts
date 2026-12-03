@@ -598,6 +598,13 @@ export class MemoryPlatformRepository implements PlatformRepository {
     return { retainedFromIso: this.data.webHistoryRetainedFromIso ?? null };
   }
 
+  async insertWebEventOnce(ev: WebEventRow): Promise<boolean> {
+    await this.ensureReady();
+    if (this.data.webEvents.some((e) => e.id === ev.id)) return false;
+    await this.insertWebEvent(ev);
+    return true;
+  }
+
   private isExternalBrandWebEvent(ev: WebEventRow): boolean {
     return isBrandTrafficEvent(ev);
   }

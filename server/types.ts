@@ -1028,7 +1028,8 @@ export interface WebEventRow {
    * Connections test beacon, `telemetry` = product telemetry. Only `pageview`, `session`, `event`
    * and `smartlink_click` are production traffic (see services/webEventProducers.ts).
    */
-  eventType: 'session' | 'pageview' | 'event' | 'telemetry' | 'smartlink_click' | 'dashboard' | 'verification';
+  /** `machine` = a positively identified automated client; stored, never brand traffic. */
+  eventType: 'session' | 'pageview' | 'event' | 'telemetry' | 'smartlink_click' | 'dashboard' | 'verification' | 'machine';
   path: string;
   eventName: string;
   utmSource: string | null;
@@ -1248,6 +1249,11 @@ export interface PlatformRepository {
   getPublicStudioReportOwner(reportId: string): Promise<{ userId: number; blogId: number } | null>;
 
   insertWebEvent(ev: WebEventRow): Promise<void>;
+  /**
+   * Idempotent insert on the event's primary key: returns false, storing nothing, when a row with
+   * the same id already exists (a re-delivered beacon).
+   */
+  insertWebEventOnce(ev: WebEventRow): Promise<boolean>;
   hasBrandWebEvents(blogId: number): Promise<boolean>;
   listWebEventsSince(blogId: number, sinceIso: string, limit?: number): Promise<WebEventRow[]>;
   /**
