@@ -720,7 +720,13 @@ export interface AdGroup {
   dailyBudget: number;
   spend: number;
   clicks: number;
-  cpa: number;
+  /** Acquisitions measured for this group; absent or null = not measured. */
+  conversions?: number | null;
+  /**
+   * Stored value is not a measurement (rows were created with a literal 0). The API derives cost
+   * per acquisition from spend and `conversions`; see services/adRatios.ts.
+   */
+  cpa: number | null;
   status: 'ACTIVE' | 'PAUSED';
 }
 

@@ -1,4 +1,5 @@
 import { indexTaggedPublications, normalizeTag, presentCampaignTracker } from '../services/tagTrackers.js';
+import { adGroupForRead } from '../services/adRatios.js';
 import { isCalendarDate } from '../services/reportingInterval.js';
 import { localDateOf, shiftIsoDate } from '../services/reportingDay.js';
 import { runScheduledJobs } from '../jobs/scheduler.js';
@@ -2081,7 +2082,14 @@ export function registerProductionExtraRoutes(
       reply.code(access.status);
       return { error: access.error };
     }
-    return { data: access.owner.workspace.adGroups.filter((g) => g.blogId === access.brand.blogId) };
+    const blogId = access.brand.blogId;
+    // Parent campaigns come from the workspace already loaded: no extra read.
+    const brandCampaigns = access.owner.workspace.adCampaigns.filter((c) => c.blogId === blogId);
+    return {
+      data: access.owner.workspace.adGroups
+        .filter((g) => g.blogId === blogId)
+        .map((g) => adGroupForRead(g, brandCampaigns))
+    };
   });
 
   app.post('/api/v2/advertising/adgroups', async (req, reply) => {
@@ -2110,12 +2118,14 @@ export function registerProductionExtraRoutes(
       dailyBudget: Number(body.dailyBudget) || 20,
       spend: 0,
       clicks: 0,
-      cpa: 0,
+      // Nothing was acquired yet: cost per acquisition is unavailable, not 0.
+      conversions: null,
+      cpa: null,
       status: 'ACTIVE'
     };
     access.owner.workspace.adGroups.unshift(item);
     await repo.saveUser(access.owner);
-    return { data: item };
+    return { data: adGroupForRead(item, access.owner.workspace.adCampaigns) };
   });
 
   app.patch('/api/v2/advertising/adgroups/:id', async (req, reply) => {
@@ -2139,7 +2149,7 @@ export function registerProductionExtraRoutes(
     const item = found.item;
     item.status = body.status ?? (item.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE');
     await repo.saveUser(found.owner);
-    return { data: item };
+    return { data: adGroupForRead(item, found.owner.workspace.adCampaigns) };
   });
 
   app.get('/api/v2/advertising/ads', async (req, reply) => {

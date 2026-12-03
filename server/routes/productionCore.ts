@@ -88,6 +88,7 @@ import {
   sanitizeTelemetryPath,
   sanitizeTelemetryReferrer
 } from '../services/trackerScript.js';
+import { campaignUnitRatios, ratioOrNull } from '../services/adRatios.js';
 import { isAutomatedClient, webEventRowId } from '../services/webEventProducers.js';
 import { noteCollectDrop, summarizeCollectDrops } from '../services/collectDrops.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
@@ -3633,10 +3634,12 @@ export function registerProductionCoreRoutes(
               : pendingGeneration && c.importGeneration === pendingGeneration
                 ? 'pending'
                 : 'stale';
+        const measured = unmeasuredConversions ? { ...c, conversions: null, revenue: null } : c;
         return {
-          ...c,
+          ...measured,
           metricsStatus,
-          ...(unmeasuredConversions ? { conversions: null, revenue: null } : {}),
+          // Unit cost and return of this row; null when the denominator is missing or zero (#150).
+          ...campaignUnitRatios(measured),
           source: c.source ?? (imported ? 'imported' : 'local'),
           providerManageUrl: imported
             ? c.providerManageUrl || getProviderManageUrl(c.platform)
@@ -3651,7 +3654,15 @@ export function registerProductionCoreRoutes(
     const counted = campaigns.filter((c) => c.metricsStatus !== 'pending' && c.metricsStatus !== 'stale');
     const byCurrency = new Map<
       string,
-      { currency: string | null; spend: number; revenue: number; revenueSpend: number; revenueCampaigns: number; campaigns: number }
+      {
+        currency: string | null;
+        spend: number;
+        clicks: number;
+        revenue: number;
+        revenueSpend: number;
+        revenueCampaigns: number;
+        campaigns: number;
+      }
     >();
     const windowKeys = new Map<string, { platform: string; since: string | null; until: string | null; preset: string; asOf: string | null }>();
     let windowUnknownCampaigns = 0;
@@ -3670,12 +3681,15 @@ export function registerProductionCoreRoutes(
       const bucket = byCurrency.get(currency ?? '') ?? {
         currency,
         spend: 0,
+        clicks: 0,
         revenue: 0,
         revenueSpend: 0,
         revenueCampaigns: 0,
         campaigns: 0
       };
       bucket.spend += c.spend;
+      // Clicks of the same campaigns whose spend is in this bucket: the only clicks that spend bought.
+      bucket.clicks += c.clicks;
       bucket.campaigns += 1;
       // ROAS only over campaigns whose purchase value was reported; the others are not zero revenue.
       if (c.revenue !== null) {
@@ -3688,6 +3702,9 @@ export function registerProductionCoreRoutes(
     const spendByCurrency = [...byCurrency.values()].map((b) => ({
       currency: b.currency,
       spend: b.spend,
+      clicks: b.clicks,
+      // null = no click was recorded for this spend; never a cost of 0.
+      cpc: ratioOrNull(b.spend, b.clicks),
       revenue: b.revenueCampaigns > 0 ? b.revenue : null,
       roas: b.revenueCampaigns > 0 && b.revenueSpend > 0 ? b.revenue / b.revenueSpend : null,
       campaigns: b.campaigns
@@ -3706,6 +3723,19 @@ export function registerProductionCoreRoutes(
       if (blendedRoas === null) blendedRoasNote = 'No purchase value was reported.';
       else if (windowUnknownCampaigns > 0) blendedRoasNote = 'Date window of these figures is unknown until the next completed import.';
     }
+    // Average CPC follows the same rule as blended ROAS: one verified currency and one date window.
+    let avgCpc: number | null = null;
+    let avgCpcNote: string | null = null;
+    if (spendByCurrency.length > 1) {
+      avgCpcNote = 'Not shown: spend is in different currencies. See spend and clicks per currency.';
+    } else if (spendByCurrency.length === 1 && spendByCurrency[0].currency === null) {
+      avgCpcNote = 'Not shown: the provider did not return a currency for this spend.';
+    } else if (distinctWindows.size > 1 || (windowUnknownCampaigns > 0 && distinctWindows.size > 0)) {
+      avgCpcNote = 'Not shown: campaign figures cover different date windows.';
+    } else if (spendByCurrency.length === 1) {
+      avgCpc = spendByCurrency[0].cpc;
+      if (avgCpc === null) avgCpcNote = 'No clicks were recorded for this spend.';
+    }
     return {
       data: {
         connectedPlatforms: connectedAdPlatforms,
@@ -3714,6 +3744,9 @@ export function registerProductionCoreRoutes(
           spendByCurrency,
           impressions: counted.reduce((sum, c) => sum + c.impressions, 0),
           clicks: counted.reduce((sum, c) => sum + c.clicks, 0),
+          avgCpc,
+          avgCpcCurrency: avgCpc === null ? null : spendByCurrency[0].currency,
+          avgCpcNote,
           blendedRoas,
           blendedRoasNote,
           windows: [...windowKeys.values()],

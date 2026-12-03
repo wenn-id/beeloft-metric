@@ -149,9 +149,7 @@
                   <td class="tabular-nums">{{ formatCampaignMoney(c.spend, c.currency) }}</td>
                   <td class="tabular-nums">{{ c.clicks.toLocaleString() }}</td>
                   <td class="tabular-nums" :title="c.conversionDefinition || undefined">{{ c.conversions ?? '—' }}</td>
-                  <td class="tabular-nums">
-                    {{ c.revenue === null ? '—' : `${c.spend > 0 ? (c.revenue / c.spend).toFixed(2) : '0.00'}x` }}
-                  </td>
+                  <td class="tabular-nums">{{ formatRoas(c.roas) }}</td>
                   <td>
                     <a
                       v-if="isImportedCampaign(c) && c.platform !== 'metaAds'"
@@ -208,9 +206,9 @@
                   <td>
                     <BmBadge :tone="g.status === 'ACTIVE' ? 'success' : 'warning'">{{ g.status }}</BmBadge>
                   </td>
-                  <td class="tabular-nums">{{ formatAdMoney(g.dailyBudget, defaultBrandCurrency) }}</td>
-                  <td class="tabular-nums">{{ formatAdMoney(g.spend, defaultBrandCurrency) }}</td>
-                  <td class="tabular-nums">{{ formatAdMoney(g.cpa, defaultBrandCurrency) }}</td>
+                  <td class="tabular-nums">{{ formatCampaignMoney(g.dailyBudget, g.currency) }}</td>
+                  <td class="tabular-nums">{{ formatCampaignMoney(g.spend, g.currency) }}</td>
+                  <td class="tabular-nums">{{ g.cpa === null ? '—' : formatCampaignMoney(g.cpa, g.currency) }}</td>
                   <td>
                     <BmButton variant="secondary" size="sm" @click="toggleAdGroup(g)">
                       {{ g.status === 'ACTIVE' ? 'Pause' : 'Resume' }}
@@ -396,7 +394,7 @@
               </select>
             </div>
             <div>
-              <label for="ag-budget" class="bm-label">Daily budget ({{ defaultBrandCurrency }})</label>
+              <label for="ag-budget" class="bm-label">Daily budget ({{ newGroupCurrencyLabel }})</label>
               <input id="ag-budget" v-model.number="groupForm.dailyBudget" type="number" min="1" class="bm-input" required />
             </div>
           </div>
@@ -593,12 +591,26 @@ const totalSpendDisplay = computed(() => {
   return rows.map((r) => formatCampaignMoney(r.spend, r.currency)).join(' + ');
 });
 
+// The server divides only matching spend and clicks (one currency, one date window); null = unavailable.
 const avgCpcDisplay = computed(() => {
-  const rows = adTotals.value?.spendByCurrency ?? [];
-  if (rows.length > 1) return 'Mixed';
-  if (rows.length === 0 || totals.value.clicks <= 0) return '—';
-  return formatCampaignMoney(rows[0].spend / totals.value.clicks, rows[0].currency);
+  const t = adTotals.value;
+  if (!t) return '—';
+  if (t.avgCpc !== null) return formatCampaignMoney(t.avgCpc, t.avgCpcCurrency);
+  const perCurrency = t.spendByCurrency.filter((r) => r.currency && r.cpc !== null);
+  if (t.spendByCurrency.length > 1 && perCurrency.length > 0) {
+    return perCurrency.map((r) => formatCampaignMoney(r.cpc!, r.currency)).join(' · ');
+  }
+  return '—';
 });
+
+/** A return that could not be computed is unavailable, never 0.00x. */
+function formatRoas(roas: number | null | undefined): string {
+  return typeof roas === 'number' && Number.isFinite(roas) ? `${roas.toFixed(2)}x` : '—';
+}
+
+// A new ad group is attached to the brand's first campaign and its amounts are in that campaign's
+// currency; without a campaign the currency is unknown, not the brand's.
+const newGroupCurrencyLabel = computed(() => campaigns.value[0]?.currency?.trim().toUpperCase() || 'currency unknown');
 
 // One ratio only when every amount is in one verified currency and one date window.
 const blendedRoas = computed(() => {
@@ -636,6 +648,7 @@ const metricsWindowNotes = computed(() => {
   if (t.excluded.stale > 0) {
     notes.push(`${t.excluded.stale} campaign(s) were not returned by the latest completed import and are not in the totals.`);
   }
+  if (t.avgCpcNote) notes.push(`Average CPC: ${t.avgCpcNote}`);
   if (t.blendedRoasNote) notes.push(`Blended ROAS: ${t.blendedRoasNote}`);
   return notes;
 });
