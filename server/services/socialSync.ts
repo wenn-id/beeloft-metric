@@ -11,6 +11,14 @@ import {
   type ChannelSyncSummary,
   type WebsiteVerificationResult
 } from './socialTransport.js';
+import {
+  describeCoverage,
+  getNetworkSnapshot,
+  invalidateLegacyDailyFields,
+  observeCounters,
+  recordCoverage,
+  recordMetricTotal
+} from './metricSnapshots.js';
 import type {
   BeeloftDatabase,
   Brand,
@@ -508,8 +516,14 @@ export async function syncSingleChannel(params: {
       const subscribers = Number(ch.statistics?.subscriberCount || 0);
       const uploadsPlaylistId = ch.contentDetails?.relatedPlaylists?.uploads;
       let syncedVideos = 0;
-      let recentViews = 0;
-      let recentInteractions = 0;
+
+      // viewCount and per-video statistics are lifetime counters, never views earned on one day.
+      // They are kept as snapshots; the daily series only receives the change observed between two
+      // consecutive daily syncs, and never a reach figure (a view does not identify a unique viewer).
+      invalidateLegacyDailyFields(workspace, brand.blogId, 'youtube', ['impressions', 'reach', 'interactions'], nowIso);
+      const ytSnap = getNetworkSnapshot(workspace, brand.blogId, 'youtube');
+      const YT_RECENT_VIDEO_LIMIT = 12;
+      const videoReadings: Array<{ id: string; values: { interactions: number } }> = [];
 
       if (uploadsPlaylistId) {
         const plUrl = isApiKey
@@ -536,19 +550,13 @@ export async function syncSingleChannel(params: {
                   statistics?: { viewCount?: string; likeCount?: string; commentCount?: string };
                 }>;
               };
-              const dateAgg = new Map<string, { views: number; inter: number }>();
               const posts: EvolutionPostRow[] = (vj.items ?? []).map((v) => {
                 const views = Number(v.statistics?.viewCount || 0);
                 const likes = Number(v.statistics?.likeCount || 0);
                 const comments = Number(v.statistics?.commentCount || 0);
                 const inter = likes + comments;
-                recentViews += views;
-                recentInteractions += inter;
+                videoReadings.push({ id: `video:${v.id}`, values: { interactions: inter } });
                 const pubDate = (v.snippet?.publishedAt || nowIso).slice(0, 10);
-                const cur = dateAgg.get(pubDate) ?? { views: 0, inter: 0 };
-                cur.views += views;
-                cur.inter += inter;
-                dateAgg.set(pubDate, cur);
                 return {
                   id: `ext-yt-${v.id}`,
                   blogId: brand.blogId,
@@ -564,26 +572,45 @@ export async function syncSingleChannel(params: {
               });
               syncedVideos = posts.length;
               upsertTopPosts(workspace, posts);
-              for (const [d, agg] of dateAgg.entries()) {
-                upsertDailyPoint(workspace, brand.blogId, 'youtube', d, {
-                  impressions: agg.views,
-                  reach: agg.views,
-                  interactions: agg.inter,
-                  followers: subscribers
-                });
-              }
             }
           }
         }
       }
 
-      upsertDailyPoint(workspace, brand.blogId, 'youtube', today, {
-        followers: subscribers,
-        impressions: recentViews || Number(ch.statistics?.viewCount || 0),
-        reach: recentViews || Number(ch.statistics?.viewCount || 0),
-        interactions: recentInteractions
-      });
-      return `${subscribers.toLocaleString()} subscribers, ${syncedVideos} videos`;
+      const ytDaily: { followers: number; impressions?: number; interactions?: number } = { followers: subscribers };
+      let ytCoverageNote = 'daily views unavailable (channel view counter hidden)';
+      const lifetimeViewsRaw = ch.statistics?.viewCount;
+      if (typeof lifetimeViewsRaw === 'string' && lifetimeViewsRaw.trim() !== '' && Number.isFinite(Number(lifetimeViewsRaw))) {
+        const lifetimeViews = Number(lifetimeViewsRaw);
+        recordMetricTotal(ytSnap, 'lifetime_views', {
+          metric: 'channel.statistics.viewCount',
+          value: lifetimeViews,
+          unit: 'views',
+          kind: 'lifetime',
+          intervalStart: null,
+          intervalEnd: nowIso,
+          observedAt: nowIso
+        });
+        const channelDelta = observeCounters(ytSnap, today, nowIso, [
+          { id: `channel:${ch.id}`, values: { views: lifetimeViews } }
+        ]);
+        recordCoverage(ytSnap, 'account_counter', null, channelDelta, nowIso);
+        if (typeof channelDelta.delta.views === 'number') {
+          ytDaily.impressions = channelDelta.delta.views;
+          ytCoverageNote = 'daily views = observed change of the channel view counter since the previous daily sync';
+        } else {
+          ytCoverageNote = 'daily views unavailable until a second consecutive daily sync';
+        }
+      }
+      if (videoReadings.length > 0) {
+        const videoDelta = observeCounters(ytSnap, today, nowIso, videoReadings);
+        if (typeof videoDelta.delta.interactions === 'number') {
+          ytDaily.interactions = videoDelta.delta.interactions;
+        }
+        ytCoverageNote += `; interactions: ${describeCoverage(videoDelta, 'videos', YT_RECENT_VIDEO_LIMIT)}`;
+      }
+      upsertDailyPoint(workspace, brand.blogId, 'youtube', today, ytDaily);
+      return `${subscribers.toLocaleString()} subscribers, ${syncedVideos} videos (${ytCoverageNote})`;
     }
 
     if (network === 'bluesky') {
@@ -743,7 +770,13 @@ export async function syncSingleChannel(params: {
       };
       const followers = Number(uj.data?.user?.follower_count || 0);
       let postCount = 0;
-      let viewsTotal = 0;
+      const TIKTOK_RECENT_VIDEO_LIMIT = 15;
+      // view_count/like_count are lifetime counters of each video: keep them as per-video snapshots and
+      // expose only the change observed between two consecutive daily syncs (never reach).
+      invalidateLegacyDailyFields(workspace, brand.blogId, 'tiktok', ['impressions', 'reach', 'interactions'], nowIso);
+      const ttSnap = getNetworkSnapshot(workspace, brand.blogId, 'tiktok');
+      const ttDaily: { followers: number; impressions?: number; interactions?: number } = { followers };
+      let ttCoverageNote = '';
 
       const vRes = await fetchWithTimeout(
         'https://open.tiktokapis.com/v2/video/list/?fields=id,title,create_time,view_count,like_count,comment_count,share_count',
@@ -753,7 +786,7 @@ export async function syncSingleChannel(params: {
             Authorization: `Bearer ${cred.accessToken}`,
             'Content-Type': 'application/json'
           },
-          body: JSON.stringify({ max_count: 15 })
+          body: JSON.stringify({ max_count: 15 }) // TIKTOK_RECENT_VIDEO_LIMIT
         }
       );
       if (vRes.ok) {
@@ -770,17 +803,12 @@ export async function syncSingleChannel(params: {
             }>;
           };
         };
+        const ttReadings: Array<{ id: string; values: { views: number; interactions: number } }> = [];
         const posts: EvolutionPostRow[] = (vj.data?.videos ?? []).map((v) => {
           const views = Number(v.view_count || 0);
           const inter = Number(v.like_count || 0) + Number(v.comment_count || 0) + Number(v.share_count || 0);
-          viewsTotal += views;
+          ttReadings.push({ id: `video:${v.id}`, values: { views, interactions: inter } });
           const pubDate = v.create_time ? new Date(v.create_time * 1000).toISOString().slice(0, 10) : today;
-          upsertDailyPoint(workspace, brand.blogId, 'tiktok', pubDate, {
-            impressions: views,
-            reach: views,
-            interactions: inter,
-            followers
-          });
           return {
             id: `ext-tt-${v.id}`,
             blogId: brand.blogId,
@@ -796,13 +824,15 @@ export async function syncSingleChannel(params: {
         });
         postCount = posts.length;
         upsertTopPosts(workspace, posts);
+        const ttDelta = observeCounters(ttSnap, today, nowIso, ttReadings);
+        recordCoverage(ttSnap, 'recent_objects', TIKTOK_RECENT_VIDEO_LIMIT, ttDelta, nowIso);
+        if (typeof ttDelta.delta.views === 'number') ttDaily.impressions = ttDelta.delta.views;
+        if (typeof ttDelta.delta.interactions === 'number') ttDaily.interactions = ttDelta.delta.interactions;
+        ttCoverageNote = ` (${describeCoverage(ttDelta, 'videos', TIKTOK_RECENT_VIDEO_LIMIT)})`;
       }
-      upsertDailyPoint(workspace, brand.blogId, 'tiktok', today, {
-        followers,
-        impressions: viewsTotal,
-        reach: viewsTotal
-      });
-      return `${followers.toLocaleString()} followers, ${postCount} videos`;
+      // One aggregated upsert for the observation day; publication dates are never rewritten.
+      upsertDailyPoint(workspace, brand.blogId, 'tiktok', today, ttDaily);
+      return `${followers.toLocaleString()} followers, ${postCount} videos${ttCoverageNote}`;
     }
 
     if (network === 'threads') {
@@ -836,13 +866,61 @@ export async function syncSingleChannel(params: {
       if (!r.ok) return null;
       const j = (await r.json()) as { follower_count?: number; monthly_views?: number };
       const followers = Number(j.follower_count || 0);
-      const views = Number(j.monthly_views || 0);
-      upsertDailyPoint(workspace, brand.blogId, 'pinterest', today, {
-        followers,
-        impressions: views,
-        reach: views
-      });
-      return `${followers.toLocaleString()} followers`;
+      // monthly_views is a rolling 30-day profile statistic, not views earned today: keep it as a
+      // named snapshot and never add it to the daily series or present it as reach.
+      invalidateLegacyDailyFields(workspace, brand.blogId, 'pinterest', ['impressions', 'reach'], nowIso);
+      const pinSnap = getNetworkSnapshot(workspace, brand.blogId, 'pinterest');
+      if (typeof j.monthly_views === 'number' && Number.isFinite(j.monthly_views)) {
+        recordMetricTotal(pinSnap, 'monthly_views', {
+          metric: 'user_account.monthly_views',
+          value: j.monthly_views,
+          unit: 'views',
+          kind: 'rolling',
+          intervalStart: new Date(Date.now() - 30 * 86400000).toISOString(),
+          intervalEnd: nowIso,
+          observedAt: nowIso
+        });
+      }
+      upsertDailyPoint(workspace, brand.blogId, 'pinterest', today, { followers });
+
+      // Dated account analytics (same user_accounts:read scope): one fact per UTC day, final days only.
+      let datedDays = 0;
+      const startDate = new Date(Date.now() - 29 * 86400000).toISOString().slice(0, 10);
+      const anRes = await fetchWithTimeout(
+        `https://api.pinterest.com/v5/user_account/analytics?start_date=${startDate}&end_date=${today}&metric_types=IMPRESSION,ENGAGEMENT,OUTBOUND_CLICK`,
+        { headers: { Authorization: `Bearer ${cred.accessToken}` } }
+      ).catch(() => null);
+      if (anRes?.ok) {
+        const aj = (await anRes.json().catch(() => ({}))) as {
+          all?: {
+            daily_metrics?: Array<{
+              data_status?: string;
+              date?: string;
+              metrics?: Record<string, number>;
+            }>;
+          };
+        };
+        for (const row of aj.all?.daily_metrics ?? []) {
+          if (row.data_status !== 'READY' || !row.date || !/^\d{4}-\d{2}-\d{2}$/.test(row.date)) continue;
+          const patch: { impressions?: number; interactions?: number; clicks?: number } = {};
+          if (typeof row.metrics?.IMPRESSION === 'number') patch.impressions = row.metrics.IMPRESSION;
+          if (typeof row.metrics?.ENGAGEMENT === 'number') patch.interactions = row.metrics.ENGAGEMENT;
+          if (typeof row.metrics?.OUTBOUND_CLICK === 'number') patch.clicks = row.metrics.OUTBOUND_CLICK;
+          if (Object.keys(patch).length === 0) continue;
+          upsertDailyPoint(workspace, brand.blogId, 'pinterest', row.date, patch);
+          datedDays += 1;
+        }
+        recordCoverage(
+          pinSnap,
+          'dated_provider_report',
+          null,
+          { objectsObserved: datedDays, objectsCovered: datedDays },
+          nowIso
+        );
+      }
+      return datedDays > 0
+        ? `${followers.toLocaleString()} followers, ${datedDays} dated analytics days imported`
+        : `${followers.toLocaleString()} followers (dated account analytics unavailable; monthly views kept as a rolling snapshot only)`;
     }
 
     if (network === 'twitch' && cred.accountId) {
@@ -872,6 +950,12 @@ export async function syncSingleChannel(params: {
         { headers }
       );
       let viewsSum = 0;
+      const TWITCH_RECENT_VOD_LIMIT = 10;
+      // VOD view_count is a lifetime counter per video: snapshot it and expose only observed changes.
+      invalidateLegacyDailyFields(workspace, brand.blogId, 'twitch', ['impressions', 'reach'], nowIso);
+      const twSnap = getNetworkSnapshot(workspace, brand.blogId, 'twitch');
+      const twDaily: { followers: number; impressions?: number } = { followers };
+      let twCoverageNote = '';
       if (vRes.ok) {
         const vj = (await vRes.json()) as {
           data?: Array<{ id: string; title: string; created_at: string; view_count: number }>;
@@ -892,13 +976,27 @@ export async function syncSingleChannel(params: {
           };
         });
         upsertTopPosts(workspace, posts);
+        recordMetricTotal(twSnap, 'recent_vod_lifetime_views', {
+          metric: 'videos.view_count (sum of recent VODs)',
+          value: viewsSum,
+          unit: 'views',
+          kind: 'lifetime',
+          intervalStart: null,
+          intervalEnd: nowIso,
+          observedAt: nowIso
+        });
+        const twDelta = observeCounters(
+          twSnap,
+          today,
+          nowIso,
+          (vj.data ?? []).map((v) => ({ id: `video:${v.id}`, values: { views: Number(v.view_count || 0) } }))
+        );
+        recordCoverage(twSnap, 'recent_objects', TWITCH_RECENT_VOD_LIMIT, twDelta, nowIso);
+        if (typeof twDelta.delta.views === 'number') twDaily.impressions = twDelta.delta.views;
+        twCoverageNote = ` (${describeCoverage(twDelta, 'VODs', TWITCH_RECENT_VOD_LIMIT)})`;
       }
-      upsertDailyPoint(workspace, brand.blogId, 'twitch', today, {
-        followers,
-        impressions: viewsSum,
-        reach: viewsSum
-      });
-      return `${followers.toLocaleString()} followers, ${viewsSum.toLocaleString()} VOD views`;
+      upsertDailyPoint(workspace, brand.blogId, 'twitch', today, twDaily);
+      return `${followers.toLocaleString()} followers, ${viewsSum.toLocaleString()} lifetime VOD views${twCoverageNote}`;
     }
 
     if (network === 'linkedin') {

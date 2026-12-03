@@ -143,6 +143,22 @@ export function countPublishedDeliveriesInRange(
   return deliveriesCount;
 }
 
+export function withoutInvalidFields(pt: DailyMetricPoint): DailyMetricPoint {
+  if (!pt.invalid || pt.invalid.length === 0) return pt;
+  const clean: DailyMetricPoint = {
+    date: pt.date,
+    impressions: pt.impressions,
+    reach: pt.reach,
+    followers: pt.followers,
+    interactions: pt.interactions,
+    clicks: pt.clicks
+  };
+  for (const field of pt.invalid) {
+    clean[field] = 0;
+  }
+  return clean;
+}
+
 export interface CanonicalBrandMetrics {
   connected: boolean;
   connectedNetworks: NetworkKey[];
@@ -280,10 +296,12 @@ export async function computeCanonicalBrandMetrics(params: {
       .filter((pt) => pt.date >= dateFrom && pt.date <= dateTo)
       .sort((a, b) => a.date.localeCompare(b.date));
 
-    // Deduplicate same-date snapshots within one channel by keeping the latest entry
+    // Deduplicate same-date snapshots within one channel by keeping the latest entry.
+    // Values flagged invalid (pre-audit lifetime/rolling/estimated totals stamped on a date)
+    // are not measurements of that day and never enter a sum.
     const perChannelByDate = new Map<string, DailyMetricPoint>();
     for (const pt of inWindow) {
-      perChannelByDate.set(pt.date, pt);
+      perChannelByDate.set(pt.date, withoutInvalidFields(pt));
     }
     const cleanChannelPts = Array.from(perChannelByDate.values()).sort((a, b) =>
       a.date.localeCompare(b.date)
