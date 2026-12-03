@@ -198,10 +198,23 @@ export interface EvolutionPostRow {
   title: string;
   publishedAt: string;
   format: string;
-  impressions: number;
-  reach: number;
-  engagementRate: number;
-  clicks: number;
+  /** Null = not measured by the provider for this post (never a proxy). Unit in `impressionsUnit`. */
+  impressions: number | null;
+  /** Unique accounts reached; null unless the provider measured it for this post. */
+  reach: number | null;
+  /** Derived per request on a comparable basis (`engagementBasis`); null when inputs are missing. */
+  engagementRate: number | null;
+  /** Link clicks; null unless the provider measured them for this post. */
+  clicks: number | null;
+  impressionsUnit?: 'impressions' | 'views' | null;
+  interactions?: number | null;
+  interactionKinds?: string[];
+  followersAtSync?: number | null;
+  engagementBasis?: 'reach' | 'followers' | null;
+  engagementDenominator?: number | null;
+  /** Provider endpoint the values came from. Absent on rows written before the metric audit. */
+  metricsSource?: string;
+  observedAt?: string;
 }
 
 export interface HashtagTrack {

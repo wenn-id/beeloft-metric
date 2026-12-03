@@ -1,3 +1,4 @@
+import { buildUnmeasuredPostRow } from '../services/postMetrics.js';
 import { randomToken } from '../security/crypto.js';
 import { computeNextAutoListRunIso } from '../services/autolistSchedule.js';
 import { checkMonthlyPostQuota } from '../services/plannerQuota.js';
@@ -417,18 +418,19 @@ export async function runScheduledJobs(
               ? `tp-${due.postId}-${revShort}-${dest.network}`
               : `tp-${due.postId}-${dest.network}`;
           if (!fresh.workspace.topPosts.some((tp) => tp.id === topId)) {
-            fresh.workspace.topPosts.unshift({
-              id: topId,
-              blogId: dispatchedSnapshot.blogId,
-              network: dest.network,
-              title: dispatchedSnapshot.text.slice(0, 90),
-              publishedAt: nowIso.slice(0, 10),
-              format: dispatchedSnapshot.media.length > 0 ? dispatchedSnapshot.media[0].type : 'Post',
-              impressions: 0,
-              reach: 0,
-              engagementRate: 0,
-              clicks: 0
-            });
+            fresh.workspace.topPosts.unshift(
+              buildUnmeasuredPostRow(
+                {
+                  id: topId,
+                  blogId: dispatchedSnapshot.blogId,
+                  network: dest.network,
+                  title: dispatchedSnapshot.text.slice(0, 90),
+                  publishedAt: nowIso.slice(0, 10),
+                  format: dispatchedSnapshot.media.length > 0 ? dispatchedSnapshot.media[0].type : 'Post'
+                },
+                new Date().toISOString()
+              )
+            );
           }
         }
         fresh.workspace.topPosts = fresh.workspace.topPosts.slice(0, 100);

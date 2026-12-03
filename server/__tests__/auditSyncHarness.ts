@@ -92,7 +92,7 @@ export async function createSyncHarness(email: string, network: NetworkKey, cred
     expect(r.statusCode).toBe(200);
     return r.json().data as {
       kpis: Array<{ id: string; value: unknown }>;
-      posts: Array<Record<string, unknown>>;
+      topPosts: Array<Record<string, unknown>>;
     };
   }
 

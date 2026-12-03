@@ -439,8 +439,11 @@ export function upsertTopPosts(workspace: BeeloftDatabase, incoming: EvolutionPo
   for (const row of incoming) {
     byId.set(row.id, row);
   }
+  // Retention is by recency only: post metrics use different units per network (views, impressions,
+  // unmeasured) and are not comparable, so they must not decide which rows survive. Ranking happens
+  // at read time on a comparable basis (presentPostRows).
   workspace.topPosts = Array.from(byId.values())
-    .sort((a, b) => b.impressions - a.impressions || b.publishedAt.localeCompare(a.publishedAt))
+    .sort((a, b) => b.publishedAt.localeCompare(a.publishedAt))
     .slice(0, 120);
 }
 

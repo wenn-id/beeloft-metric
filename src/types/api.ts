@@ -86,10 +86,19 @@ export interface EvolutionPostRow {
   title: string;
   publishedAt: string;
   format: string;
-  impressions: number;
-  reach: number;
-  engagementRate: number;
-  clicks: number;
+  /** null = not measured by the provider for this post */
+  impressions: number | null;
+  reach: number | null;
+  engagementRate: number | null;
+  clicks: number | null;
+  impressionsUnit?: 'impressions' | 'views' | null;
+  interactions?: number | null;
+  interactionKinds?: string[];
+  followersAtSync?: number | null;
+  engagementBasis?: 'reach' | 'followers' | null;
+  engagementDenominator?: number | null;
+  metricsSource?: string;
+  observedAt?: string;
 }
 
 export interface EvolutionSummaryResponse {

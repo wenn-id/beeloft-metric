@@ -11,6 +11,7 @@ import {
   type ChannelSyncSummary,
   type WebsiteVerificationResult
 } from './socialTransport.js';
+import { buildPostRow, findStoredPost, pickInsightTargets } from './postMetrics.js';
 import {
   describeCoverage,
   getNetworkSnapshot,
@@ -204,24 +205,70 @@ export async function syncSingleChannel(params: {
           }>;
         };
         const igReadings: Array<{ id: string; values: { interactions: number } }> = [];
-        const posts: EvolutionPostRow[] = (mj.data ?? []).map((m) => {
+        const mediaItems = (mj.data ?? []).map((m) => ({ ...m, rowId: `ext-ig-${m.id}` }));
+        // Reach and views of a post only exist in GET /{media-id}/insights. A bounded number of posts
+        // is measured per sync (never-measured first, then stalest); the others keep their last
+        // measured insight values, or stay unavailable. Likes/comments are never used as reach.
+        const IG_MEDIA_INSIGHT_SOURCE = 'instagram:/{media-id}/insights';
+        const IG_MEDIA_INSIGHT_BUDGET = 8;
+        const insightTargets = pickInsightTargets(
+          mediaItems,
+          (rowId) => findStoredPost(workspace, brand.blogId, 'instagram', rowId),
+          IG_MEDIA_INSIGHT_SOURCE,
+          IG_MEDIA_INSIGHT_BUDGET
+        );
+        const mediaInsights = new Map<string, { reach: number | null; views: number | null }>();
+        await Promise.all(
+          mediaItems
+            .filter((m) => insightTargets.has(m.rowId))
+            .map(async (m) => {
+              const call = (metrics: string) =>
+                fetchWithTimeout(
+                  `${graphBase}/${encodeURIComponent(m.id)}/insights?metric=${metrics}&access_token=${encodeURIComponent(rawToken)}`
+                ).catch(() => null);
+              let res = await call('reach,views');
+              if (res && !res.ok) res = await call('reach');
+              if (!res?.ok) return;
+              const ij = (await res.json().catch(() => ({}))) as {
+                data?: Array<{ name: string; values?: Array<{ value?: number }>; total_value?: { value?: number } }>;
+              };
+              const pick = (name: string) => {
+                const metric = (ij.data ?? []).find((x) => x.name === name);
+                const value = metric?.values?.[0]?.value ?? metric?.total_value?.value;
+                return typeof value === 'number' && Number.isFinite(value) ? value : null;
+              };
+              mediaInsights.set(m.rowId, { reach: pick('reach'), views: pick('views') });
+            })
+        );
+        const posts: EvolutionPostRow[] = mediaItems.map((m) => {
           const likes = Number(m.like_count || 0);
           const comments = Number(m.comments_count || 0);
           const inter = likes + comments;
           igReadings.push({ id: `media:${m.id}`, values: { interactions: inter } });
-          const eng = followers > 0 ? Number(((inter / followers) * 100).toFixed(2)) : 0;
-          return {
-            id: `ext-ig-${m.id}`,
-            blogId: brand.blogId,
-            network: 'instagram',
-            title: (m.caption || 'Instagram post').slice(0, 96),
-            publishedAt: (m.timestamp || nowIso).slice(0, 10),
-            format: m.media_type || 'Post',
-            impressions: inter,
-            reach: inter,
-            engagementRate: eng,
-            clicks: 0
-          };
+          const fresh = mediaInsights.get(m.rowId);
+          const prev = findStoredPost(workspace, brand.blogId, 'instagram', m.rowId);
+          const carried = !fresh && prev?.metricsSource === IG_MEDIA_INSIGHT_SOURCE ? prev : null;
+          return buildPostRow(
+            {
+              id: m.rowId,
+              blogId: brand.blogId,
+              network: 'instagram',
+              title: (m.caption || 'Instagram post').slice(0, 96),
+              publishedAt: (m.timestamp || nowIso).slice(0, 10),
+              format: m.media_type || 'Post'
+            },
+            {
+              reach: fresh ? fresh.reach : (carried?.reach ?? null),
+              impressions: fresh ? fresh.views : (carried?.impressions ?? null),
+              impressionsUnit: 'views',
+              clicks: null,
+              interactions: inter,
+              interactionKinds: ['likes', 'comments'],
+              followersAtSync: followers,
+              source: fresh || carried ? IG_MEDIA_INSIGHT_SOURCE : 'instagram:/media (public counts only)',
+              observedAt: fresh ? nowIso : (carried?.observedAt ?? nowIso)
+            }
+          );
         });
         postCount = posts.length;
         upsertTopPosts(workspace, posts);
@@ -295,18 +342,26 @@ export async function syncSingleChannel(params: {
         const poJson = (await postsRes.json()) as {
           data?: Array<{ id: string; message?: string; created_time?: string; shares?: { count?: number } }>;
         };
-        const rows: EvolutionPostRow[] = (poJson.data ?? []).map((p) => ({
-          id: `ext-fb-${p.id}`,
-          blogId: brand.blogId,
-          network: 'facebook',
-          title: (p.message || 'Facebook Page post').slice(0, 96),
-          publishedAt: (p.created_time || nowIso).slice(0, 10),
-          format: 'Post',
-          impressions: Number(p.shares?.count || 0),
-          reach: Number(p.shares?.count || 0),
-          engagementRate: 0,
-          clicks: 0
-        }));
+        // The posts edge only returns a share count. Shares are neither reach nor impressions, and a
+        // share count alone is not the post's total interactions, so every metric stays unavailable
+        // until post insights are imported.
+        const rows: EvolutionPostRow[] = (poJson.data ?? []).map((p) =>
+          buildPostRow(
+            {
+              id: `ext-fb-${p.id}`,
+              blogId: brand.blogId,
+              network: 'facebook',
+              title: (p.message || 'Facebook Page post').slice(0, 96),
+              publishedAt: (p.created_time || nowIso).slice(0, 10),
+              format: 'Post'
+            },
+            {
+              followersAtSync: followers,
+              source: 'facebook:/{page-id}/posts (no post insights)',
+              observedAt: nowIso
+            }
+          )
+        );
         upsertTopPosts(workspace, rows);
       }
       return `${followers.toLocaleString()} fans synced`;
@@ -589,18 +644,25 @@ export async function syncSingleChannel(params: {
                 const inter = likes + comments;
                 videoReadings.push({ id: `video:${v.id}`, values: { interactions: inter } });
                 const pubDate = (v.snippet?.publishedAt || nowIso).slice(0, 10);
-                return {
+                return buildPostRow({
                   id: `ext-yt-${v.id}`,
                   blogId: brand.blogId,
                   network: 'youtube',
                   title: (v.snippet?.title || 'YouTube video').slice(0, 96),
                   publishedAt: pubDate,
                   format: 'Video',
+                }, {
+                  // lifetime video views; YouTube reports neither unique reach nor link clicks here
                   impressions: views,
-                  reach: views,
-                  engagementRate: views > 0 ? Number(((inter / views) * 100).toFixed(2)) : 0,
-                  clicks: likes
-                };
+                  impressionsUnit: 'views',
+                  reach: null,
+                  clicks: null,
+                  interactions: inter,
+                  interactionKinds: ['likes', 'comments'],
+                  followersAtSync: subscribers,
+                  source: 'youtube:videos.statistics',
+                  observedAt: nowIso
+                });
               });
               syncedVideos = posts.length;
               upsertTopPosts(workspace, posts);
@@ -703,18 +765,24 @@ export async function syncSingleChannel(params: {
           const inter = likes + reposts + replies;
           bskyReadings.push({ id: `post:${item.post.uri}`, values: { interactions: inter } });
           const pubDate = (item.post.record?.createdAt || nowIso).slice(0, 10);
-          return {
+          return buildPostRow({
             id: `ext-bsky-${item.post.uri}`,
             blogId: brand.blogId,
             network: 'bluesky',
             title: (item.post.record?.text || 'Bluesky post').slice(0, 96),
             publishedAt: pubDate,
             format: 'Post',
-            impressions: Math.max(inter, followers),
-            reach: Math.max(inter, followers),
-            engagementRate: followers > 0 ? Number(((inter / followers) * 100).toFixed(2)) : 0,
-            clicks: reposts
-          };
+          }, {
+            // Bluesky exposes no impressions, reach or click measurement for a post
+            impressions: null,
+            reach: null,
+            clicks: null,
+            interactions: inter,
+            interactionKinds: ['likes', 'reposts', 'replies'],
+            followersAtSync: followers,
+            source: 'bluesky:app.bsky.feed.getAuthorFeed',
+            observedAt: nowIso
+          });
         });
         postCount = posts.length;
         upsertTopPosts(workspace, posts);
@@ -784,18 +852,25 @@ export async function syncSingleChannel(params: {
                 ...(typeof tw.public_metrics?.impression_count === 'number' ? { impressions: impr } : {})
               }
             });
-            return {
+            return buildPostRow({
               id: `ext-x-${tw.id}`,
               blogId: brand.blogId,
               network: 'twitter',
               title: tw.text.slice(0, 96),
               publishedAt: d,
               format: 'Post',
-              impressions: impr,
-              reach: impr,
-              engagementRate: impr > 0 ? Number(((inter / impr) * 100).toFixed(2)) : 0,
-              clicks: Number(tw.public_metrics?.retweet_count || 0)
-            };
+            }, {
+              // impression_count counts displays, not unique accounts; retweets are not link clicks
+              impressions: typeof tw.public_metrics?.impression_count === 'number' ? impr : null,
+              impressionsUnit: 'impressions',
+              reach: null,
+              clicks: null,
+              interactions: inter,
+              interactionKinds: ['likes', 'retweets', 'replies'],
+              followersAtSync: followers,
+              source: 'x:tweets.public_metrics',
+              observedAt: nowIso
+            });
           });
           postCount = posts.length;
           upsertTopPosts(workspace, posts);
@@ -861,18 +936,25 @@ export async function syncSingleChannel(params: {
           const inter = Number(v.like_count || 0) + Number(v.comment_count || 0) + Number(v.share_count || 0);
           ttReadings.push({ id: `video:${v.id}`, values: { views, interactions: inter } });
           const pubDate = v.create_time ? new Date(v.create_time * 1000).toISOString().slice(0, 10) : today;
-          return {
+          return buildPostRow({
             id: `ext-tt-${v.id}`,
             blogId: brand.blogId,
             network: 'tiktok',
             title: (v.title || 'TikTok video').slice(0, 96),
             publishedAt: pubDate,
             format: 'Video',
+          }, {
+            // lifetime video views; shares are interactions, not link clicks
             impressions: views,
-            reach: views,
-            engagementRate: views > 0 ? Number(((inter / views) * 100).toFixed(2)) : 0,
-            clicks: Number(v.share_count || 0)
-          };
+            impressionsUnit: 'views',
+            reach: null,
+            clicks: null,
+            interactions: inter,
+            interactionKinds: ['likes', 'comments', 'shares'],
+            followersAtSync: followers,
+            source: 'tiktok:video.list',
+            observedAt: nowIso
+          });
         });
         postCount = posts.length;
         upsertTopPosts(workspace, posts);
@@ -895,18 +977,67 @@ export async function syncSingleChannel(params: {
       const tj = (await r.json()) as {
         data?: Array<{ id: string; text?: string; media_type?: string; timestamp?: string }>;
       };
-      const posts: EvolutionPostRow[] = (tj.data ?? []).map((p) => ({
-        id: `ext-th-${p.id}`,
-        blogId: brand.blogId,
-        network: 'threads',
-        title: (p.text || 'Threads post').slice(0, 96),
-        publishedAt: (p.timestamp || nowIso).slice(0, 10),
-        format: p.media_type || 'Post',
-        impressions: 0,
-        reach: 0,
-        engagementRate: 0,
-        clicks: 0
-      }));
+      // Post metrics only exist in GET /{threads-media-id}/insights (threads_manage_insights, already
+      // requested at connect). A bounded number of posts is measured per sync; the rest keep their last
+      // measured values or stay unavailable. Literal zeroes are never written for unmeasured posts.
+      const TH_INSIGHT_SOURCE = 'threads:/{threads-media-id}/insights';
+      const TH_INSIGHT_BUDGET = 8;
+      const thItems = (tj.data ?? []).map((p) => ({ ...p, rowId: `ext-th-${p.id}` }));
+      const thTargets = pickInsightTargets(
+        thItems,
+        (rowId) => findStoredPost(workspace, brand.blogId, 'threads', rowId),
+        TH_INSIGHT_SOURCE,
+        TH_INSIGHT_BUDGET
+      );
+      const thInsights = new Map<string, { views: number | null; interactions: number | null }>();
+      await Promise.all(
+        thItems
+          .filter((p) => thTargets.has(p.rowId))
+          .map(async (p) => {
+            const res = await fetchWithTimeout(
+              `https://graph.threads.net/v1.0/${encodeURIComponent(p.id)}/insights?metric=views,likes,replies,reposts,quotes&access_token=${encodeURIComponent(cred.accessToken)}`
+            ).catch(() => null);
+            if (!res?.ok) return;
+            const ij = (await res.json().catch(() => ({}))) as {
+              data?: Array<{ name: string; values?: Array<{ value?: number }>; total_value?: { value?: number } }>;
+            };
+            const pick = (name: string) => {
+              const metric = (ij.data ?? []).find((x) => x.name === name);
+              const value = metric?.values?.[0]?.value ?? metric?.total_value?.value;
+              return typeof value === 'number' && Number.isFinite(value) ? value : null;
+            };
+            const parts = ['likes', 'replies', 'reposts', 'quotes'].map(pick);
+            thInsights.set(p.rowId, {
+              views: pick('views'),
+              interactions: parts.every((v) => v !== null) ? parts.reduce<number>((sum, v) => sum + (v ?? 0), 0) : null
+            });
+          })
+      );
+      const posts: EvolutionPostRow[] = thItems.map((p) => {
+        const fresh = thInsights.get(p.rowId);
+        const prev = findStoredPost(workspace, brand.blogId, 'threads', p.rowId);
+        const carried = !fresh && prev?.metricsSource === TH_INSIGHT_SOURCE ? prev : null;
+        return buildPostRow(
+          {
+            id: p.rowId,
+            blogId: brand.blogId,
+            network: 'threads',
+            title: (p.text || 'Threads post').slice(0, 96),
+            publishedAt: (p.timestamp || nowIso).slice(0, 10),
+            format: p.media_type || 'Post'
+          },
+          {
+            impressions: fresh ? fresh.views : (carried?.impressions ?? null),
+            impressionsUnit: 'views',
+            reach: null,
+            clicks: null,
+            interactions: fresh ? fresh.interactions : (carried?.interactions ?? null),
+            interactionKinds: ['likes', 'replies', 'reposts', 'quotes'],
+            source: fresh || carried ? TH_INSIGHT_SOURCE : 'threads:/me/threads (no insights yet)',
+            observedAt: fresh ? nowIso : (carried?.observedAt ?? nowIso)
+          }
+        );
+      });
       upsertTopPosts(workspace, posts);
       return `${posts.length} Threads synced`;
     }
@@ -1014,18 +1145,24 @@ export async function syncSingleChannel(params: {
         };
         const posts: EvolutionPostRow[] = (vj.data ?? []).map((v) => {
           viewsSum += Number(v.view_count || 0);
-          return {
-            id: `ext-tw-${v.id}`,
-            blogId: brand.blogId,
-            network: 'twitch',
-            title: v.title.slice(0, 96),
-            publishedAt: (v.created_at || nowIso).slice(0, 10),
-            format: 'VOD',
-            impressions: Number(v.view_count || 0),
-            reach: Number(v.view_count || 0),
-            engagementRate: 0,
-            clicks: 0
-          };
+          return buildPostRow(
+            {
+              id: `ext-tw-${v.id}`,
+              blogId: brand.blogId,
+              network: 'twitch',
+              title: v.title.slice(0, 96),
+              publishedAt: (v.created_at || nowIso).slice(0, 10),
+              format: 'VOD'
+            },
+            {
+              // lifetime VOD views; Twitch reports no unique reach, clicks or reactions for a VOD
+              impressions: Number(v.view_count || 0),
+              impressionsUnit: 'views',
+              followersAtSync: followers,
+              source: 'twitch:helix/videos',
+              observedAt: nowIso
+            }
+          );
         });
         upsertTopPosts(workspace, posts);
         recordMetricTotal(twSnap, 'recent_vod_lifetime_views', {

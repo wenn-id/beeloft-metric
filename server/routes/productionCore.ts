@@ -1,3 +1,4 @@
+import { buildUnmeasuredPostRow, presentPostRows } from '../services/postMetrics.js';
 import {
   destroyUserSession,
   enforceRateLimit,
@@ -1595,7 +1596,10 @@ export function registerProductionCoreRoutes(
             }
           ],
           series: current.series,
-          topPosts: workspace.topPosts.filter((p) => p.blogId === brand.blogId)
+          topPosts: presentPostRows(
+            workspace.topPosts.filter((p) => p.blogId === brand.blogId),
+            brand.engagementRatioMode
+          )
         }
       };
     }
@@ -1668,7 +1672,10 @@ export function registerProductionCoreRoutes(
           }
         ],
         series: current.series,
-        topPosts: workspace.topPosts.filter((p) => p.blogId === brand.blogId && p.network === network)
+        topPosts: presentPostRows(
+          workspace.topPosts.filter((p) => p.blogId === brand.blogId && p.network === network),
+          brand.engagementRatioMode
+        )
       }
     };
   });
@@ -2440,21 +2447,22 @@ export function registerProductionCoreRoutes(
                 if (dest.status !== 'PUBLISHED') continue;
                 const topId = `tp-${id}-${revShort}-${dest.network}`;
                 if (!fresh.workspace.topPosts.some((tp) => tp.id === topId)) {
-                  fresh.workspace.topPosts.unshift({
-                    id: topId,
-                    blogId: dispatchedPublishSnapshot.blogId,
-                    network: dest.network,
-                    title: dispatchedPublishSnapshot.text.slice(0, 90),
-                    publishedAt: (dest.attemptedAt || nowDate).slice(0, 10),
-                    format:
-                      dispatchedPublishSnapshot.media.length > 0
-                        ? dispatchedPublishSnapshot.media[0].type
-                        : 'Post',
-                    impressions: 0,
-                    reach: 0,
-                    engagementRate: 0,
-                    clicks: 0
-                  });
+                  fresh.workspace.topPosts.unshift(
+                    buildUnmeasuredPostRow(
+                      {
+                        id: topId,
+                        blogId: dispatchedPublishSnapshot.blogId,
+                        network: dest.network,
+                        title: dispatchedPublishSnapshot.text.slice(0, 90),
+                        publishedAt: (dest.attemptedAt || nowDate).slice(0, 10),
+                        format:
+                          dispatchedPublishSnapshot.media.length > 0
+                            ? dispatchedPublishSnapshot.media[0].type
+                            : 'Post'
+                      },
+                      new Date().toISOString()
+                    )
+                  );
                 }
               }
               fresh.workspace.topPosts = fresh.workspace.topPosts.slice(0, 100);
@@ -2519,18 +2527,19 @@ export function registerProductionCoreRoutes(
               if (dest.status !== 'PUBLISHED') continue;
               const topId = `tp-${post.id}-${revShort}-${dest.network}`;
               if (!fresh.workspace.topPosts.some((tp) => tp.id === topId)) {
-                fresh.workspace.topPosts.unshift({
-                  id: topId,
-                  blogId: dispatchedPublishSnapshot.blogId,
-                  network: dest.network,
-                  title: dispatchedPublishSnapshot.text.slice(0, 90),
-                  publishedAt: (dest.attemptedAt || nowDate).slice(0, 10),
-                  format: dispatchedPublishSnapshot.media.length > 0 ? dispatchedPublishSnapshot.media[0].type : 'Post',
-                  impressions: 0,
-                  reach: 0,
-                  engagementRate: 0,
-                  clicks: 0
-                });
+                fresh.workspace.topPosts.unshift(
+                  buildUnmeasuredPostRow(
+                    {
+                      id: topId,
+                      blogId: dispatchedPublishSnapshot.blogId,
+                      network: dest.network,
+                      title: dispatchedPublishSnapshot.text.slice(0, 90),
+                      publishedAt: (dest.attemptedAt || nowDate).slice(0, 10),
+                      format: dispatchedPublishSnapshot.media.length > 0 ? dispatchedPublishSnapshot.media[0].type : 'Post'
+                    },
+                    new Date().toISOString()
+                  )
+                );
               }
             }
             fresh.workspace.topPosts = fresh.workspace.topPosts.slice(0, 100);
@@ -2632,18 +2641,19 @@ export function registerProductionCoreRoutes(
               if (dest.status !== 'PUBLISHED') continue;
               const topId = `tp-${post.id}-${dest.network}`;
               if (!fresh.workspace.topPosts.some((tp) => tp.id === topId)) {
-                fresh.workspace.topPosts.unshift({
-                  id: topId,
-                  blogId: post.blogId,
-                  network: dest.network,
-                  title: post.text.slice(0, 90),
-                  publishedAt: (dest.attemptedAt || nowDate).slice(0, 10),
-                  format: post.media.length > 0 ? post.media[0].type : 'Post',
-                  impressions: 0,
-                  reach: 0,
-                  engagementRate: 0,
-                  clicks: 0
-                });
+                fresh.workspace.topPosts.unshift(
+                  buildUnmeasuredPostRow(
+                    {
+                      id: topId,
+                      blogId: post.blogId,
+                      network: dest.network,
+                      title: post.text.slice(0, 90),
+                      publishedAt: (dest.attemptedAt || nowDate).slice(0, 10),
+                      format: post.media.length > 0 ? post.media[0].type : 'Post'
+                    },
+                    new Date().toISOString()
+                  )
+                );
               }
             }
             fresh.workspace.topPosts = fresh.workspace.topPosts.slice(0, 100);
