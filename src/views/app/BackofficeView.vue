@@ -229,12 +229,24 @@
                   :required="!item.hasSecret"
                 />
               </div>
+              <div v-if="item.provider === 'meta'">
+                <label for="oa-cfg-meta" class="bm-label">
+                  Instagram Unified Login Config ID (optional, no Facebook Page required)
+                </label>
+                <input
+                  id="oa-cfg-meta"
+                  v-model="oauthDrafts.meta.configId"
+                  type="text"
+                  class="bm-input"
+                  placeholder="Paste config_id from Meta > Instagram API > Unified login"
+                />
+              </div>
               <div class="bm-bo-oauth-actions">
                 <BmButton type="submit" variant="primary" size="sm" :loading="savingOAuth === item.provider">
                   Save provider
                 </BmButton>
                 <BmButton
-                  v-if="item.source === 'admin'"
+                  v-if="item.source === 'admin' || item.configIdSource === 'admin'"
                   type="button"
                   variant="secondary"
                   size="sm"
@@ -423,14 +435,16 @@ interface OAuthAppRow {
   clientId: string;
   hasSecret: boolean;
   source: 'env' | 'admin' | 'none';
+  configId?: string;
+  configIdSource?: 'env' | 'admin' | 'none';
   callbackUrls: string[];
 }
 
 const activeTab = ref(tabFromPath(route.path));
 const overview = ref<BackofficeOverview | null>(null);
 const oauthApps = ref<OAuthAppRow[]>([]);
-const oauthDrafts = ref<Record<string, { clientId: string; clientSecret: string }>>({
-  meta: { clientId: '', clientSecret: '' },
+const oauthDrafts = ref<Record<string, { clientId: string; clientSecret: string; configId?: string }>>({
+  meta: { clientId: '', clientSecret: '', configId: '' },
   instagram: { clientId: '', clientSecret: '' },
   threads: { clientId: '', clientSecret: '' },
   google: { clientId: '', clientSecret: '' },
@@ -488,7 +502,8 @@ async function loadBackoffice(): Promise<void> {
   for (const row of oaRes.data) {
     oauthDrafts.value[row.provider] = {
       clientId: row.clientId || '',
-      clientSecret: ''
+      clientSecret: '',
+      ...(row.provider === 'meta' ? { configId: row.configId || '' } : {})
     };
   }
 }
@@ -504,7 +519,8 @@ async function saveOAuthApp(provider: OAuthAppRow['provider']): Promise<void> {
       body: JSON.stringify({
         provider,
         clientId: draft.clientId,
-        clientSecret: draft.clientSecret || undefined
+        clientSecret: draft.clientSecret || undefined,
+        ...(provider === 'meta' ? { configId: (draft.configId || '').trim() } : {})
       })
     });
     oauthFeedback.value = `Saved ${provider.toUpperCase()} OAuth2 credentials. 1-click sign-in is now active in Brand Connections.`;

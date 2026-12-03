@@ -36,7 +36,11 @@ import {
   processPendingFlowDeliveries,
   verifyWebhookSignature
 } from '../services/socialPublish.js';
-import { listOAuthProviderStatuses, resolveProviderCredentials } from '../services/socialTransport.js';
+import {
+  listOAuthProviderStatuses,
+  resolveMetaInstagramUnifiedConfigId,
+  resolveProviderCredentials
+} from '../services/socialTransport.js';
 import {
   canMutateBrandRole,
   findWorkspaceOwnerForItem,
@@ -3069,14 +3073,14 @@ export function registerProductionExtraRoutes(
     }> = [
       {
         provider: 'meta',
-        label: 'Meta / Facebook Login (Instagram Full Access, Facebook Page, Meta Ads)',
+        label: 'Meta / Facebook & Instagram Unified Login (Facebook Page, Instagram, Meta Ads)',
         networks: ['instagram', 'facebook', 'metaAds'],
         consoleUrl: 'https://developers.facebook.com/apps/',
-        envHint: 'META_APP_ID / META_APP_SECRET'
+        envHint: 'META_APP_ID / META_APP_SECRET / META_IG_CONFIG_ID'
       },
       {
         provider: 'instagram',
-        label: 'Instagram Business Login (Direct IG login without Facebook Page)',
+        label: 'Instagram Business Login (Legacy standalone app - optional if Meta Unified Config ID is set)',
         networks: ['instagram'],
         consoleUrl: 'https://developers.facebook.com/apps/',
         envHint: 'INSTAGRAM_APP_ID / INSTAGRAM_APP_SECRET'
@@ -3132,6 +3136,7 @@ export function registerProductionExtraRoutes(
       }
     ];
 
+    const igUnified = resolveMetaInstagramUnifiedConfigId(req.env, meta);
     return {
       data: specs.map((spec) => {
         const resolved = resolveProviderCredentials(spec.provider, req.env, meta);
@@ -3140,6 +3145,12 @@ export function registerProductionExtraRoutes(
           clientId: resolved.clientId,
           hasSecret: Boolean(resolved.clientSecret),
           source: resolved.source,
+          ...(spec.provider === 'meta'
+            ? {
+                configId: igUnified.configId,
+                configIdSource: igUnified.source
+              }
+            : {}),
           callbackUrls: spec.networks.map((n) => `${origin}/api/v2/oauth/${n}/callback`)
         };
       })
@@ -3157,6 +3168,7 @@ export function registerProductionExtraRoutes(
       provider?: 'meta' | 'instagram' | 'threads' | 'google' | 'tiktok' | 'twitter' | 'linkedin' | 'pinterest' | 'twitch';
       clientId?: string;
       clientSecret?: string;
+      configId?: string;
       clear?: boolean;
     };
     const allowed = ['meta', 'instagram', 'threads', 'google', 'tiktok', 'twitter', 'linkedin', 'pinterest', 'twitch'];
@@ -3170,17 +3182,46 @@ export function registerProductionExtraRoutes(
     if (body.clear) {
       delete meta.oauthAppConfig[body.provider];
     } else {
-      const nextId = (body.clientId || '').trim();
-      const prevSecret = meta.oauthAppConfig[body.provider]?.clientSecret || '';
-      const nextSecret = (body.clientSecret || '').trim() || prevSecret;
-      if (!nextId || !nextSecret) {
+      const prevPair = meta.oauthAppConfig[body.provider];
+      const hasConfigIdInput = body.provider === 'meta' && typeof body.configId === 'string';
+      const trimmedConfigId = hasConfigIdInput ? body.configId!.trim() : undefined;
+      if (trimmedConfigId && !/^[A-Za-z0-9_-]{4,64}$/.test(trimmedConfigId)) {
         reply.code(400);
-        return { error: 'Both Client ID and Client Secret are required.' };
+        return { error: 'Invalid Meta Unified Login Config ID format.' };
       }
-      meta.oauthAppConfig[body.provider] = {
-        clientId: nextId,
-        clientSecret: nextSecret
-      };
+      const nextConfigId =
+        body.provider === 'meta'
+          ? hasConfigIdInput
+            ? trimmedConfigId || undefined
+            : prevPair?.configId
+          : undefined;
+
+      const envConfigured =
+        body.provider === 'meta' && resolveProviderCredentials('meta', req.env, null).source === 'env';
+      const nextId = (body.clientId || '').trim() || (prevPair?.clientId || '').trim();
+      const nextSecret = (body.clientSecret || '').trim() || (prevPair?.clientSecret || '').trim();
+
+      if (body.provider === 'meta' && envConfigured && (!nextId || !nextSecret)) {
+        if (nextConfigId) {
+          meta.oauthAppConfig.meta = {
+            clientId: '',
+            clientSecret: '',
+            configId: nextConfigId
+          };
+        } else {
+          delete meta.oauthAppConfig.meta;
+        }
+      } else {
+        if (!nextId || !nextSecret) {
+          reply.code(400);
+          return { error: 'Both Client ID and Client Secret are required.' };
+        }
+        meta.oauthAppConfig[body.provider] = {
+          clientId: nextId,
+          clientSecret: nextSecret,
+          ...(nextConfigId ? { configId: nextConfigId } : {})
+        };
+      }
     }
 
     await repo.saveGlobalMeta(meta);

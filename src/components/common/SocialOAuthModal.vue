@@ -29,19 +29,18 @@
           <p v-if="errorMsg" class="bm-oa-alert" role="alert">{{ errorMsg }}</p>
 
           <div class="bm-oa-ig-grid">
-            <!-- Left card: Connect via Instagram (Direct IG Business Login) -->
+            <!-- Left card: Connect via Instagram (Meta Unified Login / Direct IG) -->
             <div class="bm-oa-ig-card">
               <div class="bm-oa-ig-card__top-icons">
                 <NetworkBadge network="instagram" />
               </div>
               <div class="bm-oa-ig-card__body">
                 <h3>Connect via Instagram</h3>
-                <p class="bm-oa-ig-tier">Direct Instagram login</p>
+                <p class="bm-oa-ig-tier">Direct / Meta Unified Login</p>
                 <ul class="bm-oa-ig-list">
-                  <li class="is-yes">Basic metrics, insights &amp; publishing</li>
                   <li class="is-yes">No Facebook Page required</li>
-                  <li class="is-no">Access to inbox</li>
-                  <li class="is-no">Competitor analysis</li>
+                  <li class="is-yes">Metrics, insights, publishing &amp; comments</li>
+                  <li class="is-yes">Uses Meta Unified Login (non-expiring SUAT)</li>
                 </ul>
               </div>
               <button
@@ -124,25 +123,40 @@
           </div>
 
           <form class="bm-oa-form" @submit.prevent="saveAdminAndLaunch">
-            <div>
-              <label for="oa-quick-id" class="bm-oa-label">Client ID / App ID</label>
+            <template v-if="!(quickSetupMode === 'meta-unified' && metaAlreadyConfigured)">
+              <div>
+                <label for="oa-quick-id" class="bm-oa-label">Client ID / App ID</label>
+                <input
+                  id="oa-quick-id"
+                  v-model="adminClientId"
+                  type="text"
+                  class="bm-oa-input"
+                  placeholder="Paste official App ID / Client ID"
+                  required
+                />
+              </div>
+              <div>
+                <label for="oa-quick-sec" class="bm-oa-label">Client Secret / App Secret</label>
+                <input
+                  id="oa-quick-sec"
+                  v-model="adminClientSecret"
+                  type="password"
+                  class="bm-oa-input"
+                  placeholder="Paste official App Secret / Client Secret"
+                  required
+                />
+              </div>
+            </template>
+            <div v-if="quickSetupMode === 'meta-unified'">
+              <label for="oa-quick-cfg" class="bm-oa-label">
+                Meta Unified Login Config ID (from Instagram API &gt; Unified login)
+              </label>
               <input
-                id="oa-quick-id"
-                v-model="adminClientId"
+                id="oa-quick-cfg"
+                v-model="adminMetaConfigId"
                 type="text"
                 class="bm-oa-input"
-                placeholder="Paste official App ID / Client ID"
-                required
-              />
-            </div>
-            <div>
-              <label for="oa-quick-sec" class="bm-oa-label">Client Secret / App Secret</label>
-              <input
-                id="oa-quick-sec"
-                v-model="adminClientSecret"
-                type="password"
-                class="bm-oa-input"
-                placeholder="Paste official App Secret / Client Secret"
+                placeholder="Paste config_id (no Facebook Page required)"
                 required
               />
             </div>
@@ -237,6 +251,7 @@ interface OAuthProviderInfo {
   oauthSupported: boolean;
   configured: boolean;
   directInstagramConfigured?: boolean;
+  instagramLoginMode?: 'unified' | 'legacy_direct' | 'none';
   callbackUrl: string;
 }
 
@@ -261,6 +276,9 @@ const setupProviderKey = ref<'meta' | 'instagram' | 'threads' | 'google' | 'tikt
 const setupCallbackUrl = ref('');
 const adminClientId = ref('');
 const adminClientSecret = ref('');
+const adminMetaConfigId = ref('');
+const quickSetupMode = ref<'standard' | 'meta-unified'>('standard');
+const metaAlreadyConfigured = ref(false);
 
 const directHandle = ref('');
 const directPassword = ref('');
@@ -350,12 +368,16 @@ function reopenPopup(): void {
 
 function openAdminQuickSetup(
   providerKey: typeof setupProviderKey.value,
-  callbackUrl: string
+  callbackUrl: string,
+  options?: { unified?: boolean; metaConfigured?: boolean }
 ): void {
   setupProviderKey.value = providerKey;
   setupCallbackUrl.value = callbackUrl;
   adminClientId.value = '';
   adminClientSecret.value = '';
+  adminMetaConfigId.value = '';
+  quickSetupMode.value = options?.unified ? 'meta-unified' : 'standard';
+  metaAlreadyConfigured.value = Boolean(options?.metaConfigured);
   copiedCb.value = false;
   errorMsg.value = '';
   viewMode.value = 'admin-setup';
@@ -423,8 +445,11 @@ async function triggerInstagramChoice(method: 'instagram' | 'facebook'): Promise
 
   if (store.user?.role === 'ADMIN') {
     openAdminQuickSetup(
-      method === 'instagram' ? 'instagram' : 'meta',
-      igInfo?.callbackUrl || `${window.location.origin}/api/v2/oauth/instagram/callback`
+      'meta',
+      igInfo?.callbackUrl || `${window.location.origin}/api/v2/oauth/instagram/callback`,
+      method === 'instagram'
+        ? { unified: true, metaConfigured: Boolean(fbInfo?.configured) }
+        : { unified: false, metaConfigured: false }
     );
   } else {
     viewMode.value = 'user-pending';
@@ -447,13 +472,19 @@ async function saveAdminAndLaunch(): Promise<void> {
   busy.value = true;
   errorMsg.value = '';
   try {
+    const payload: Record<string, string | undefined> = {
+      provider: setupProviderKey.value
+    };
+    if (!(quickSetupMode.value === 'meta-unified' && metaAlreadyConfigured.value)) {
+      payload.clientId = adminClientId.value.trim();
+      payload.clientSecret = adminClientSecret.value.trim();
+    }
+    if (quickSetupMode.value === 'meta-unified') {
+      payload.configId = adminMetaConfigId.value.trim();
+    }
     await apiRequest('/api/v2/backoffice/oauth-apps', {
       method: 'PUT',
-      body: JSON.stringify({
-        provider: setupProviderKey.value,
-        clientId: adminClientId.value.trim(),
-        clientSecret: adminClientSecret.value.trim()
-      })
+      body: JSON.stringify(payload)
     });
     await refreshProviders();
     launchPopup(activeNetwork.value, activeMethod.value);

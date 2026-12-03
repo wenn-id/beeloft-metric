@@ -3,6 +3,7 @@ export {
   listOAuthProviderStatuses,
   recordInitialMetricSnapshot,
   resolveInstagramGraphContext,
+  resolveMetaInstagramUnifiedConfigId,
   resolveProviderCredentials,
   type ChannelSyncSummary,
   type OAuthProviderStatus,

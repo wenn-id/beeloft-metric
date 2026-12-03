@@ -6,6 +6,7 @@ import {
   metaGraphUrl,
   recordInitialMetricSnapshot,
   resolveMetaGraphVersion,
+  resolveMetaInstagramUnifiedConfigId,
   resolveProviderCredentials
 } from './socialTransport.js';
 import type {
@@ -71,6 +72,45 @@ export function buildOAuthPopupBridgeHtml(params: {
 </html>`;
 }
 
+async function discoverUnifiedInstagramAccount(
+  accessToken: string,
+  env?: EdgeEnv
+): Promise<{ id: string; username?: string; name?: string; followersCount: number } | null> {
+  const res = await fetchWithTimeout(
+    metaGraphUrl('me/assigned_instagram_accounts?fields=id,username,name,followers_count', env),
+    { headers: { Authorization: `Bearer ${accessToken}` } }
+  );
+  if (!res.ok) return null;
+  const json = (await res.json().catch(() => ({}))) as {
+    data?: Array<{ id?: string; username?: string; name?: string; followers_count?: number }>;
+  };
+  const first = json.data?.find((item) => Boolean(item?.id));
+  if (!first?.id) return null;
+
+  let username = first.username;
+  let followersCount = Number(first.followers_count || 0);
+  if (!username || followersCount === 0) {
+    const detailRes = await fetchWithTimeout(
+      metaGraphUrl(`${encodeURIComponent(first.id)}?fields=id,username,followers_count`, env),
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    ).catch(() => null);
+    if (detailRes?.ok) {
+      const detail = (await detailRes.json().catch(() => ({}))) as {
+        username?: string;
+        followers_count?: number;
+      };
+      if (detail.username) username = detail.username;
+      if (typeof detail.followers_count === 'number') followersCount = detail.followers_count;
+    }
+  }
+  return {
+    id: String(first.id),
+    username,
+    name: first.name,
+    followersCount
+  };
+}
+
 export async function buildOAuthAuthorizeUrl(params: {
   repo: PlatformRepository;
   env?: EdgeEnv;
@@ -85,32 +125,57 @@ export async function buildOAuthAuthorizeUrl(params: {
   const globalMeta = await repo.getGlobalMeta();
   const callbackUri = `${origin.replace(/\/+$/, '')}/api/v2/oauth/${network}/callback`;
   const isPopup = params.mode === 'popup';
-  const isIgDirect = network === 'instagram' && params.authMethod === 'instagram';
-  const statePrefix = isPopup ? (isIgDirect ? 'oaspig' : 'oasp') : (isIgDirect ? 'oasig' : 'oas');
+  const isIgDirectRequest = network === 'instagram' && params.authMethod === 'instagram';
+  const metaCreds = isIgDirectRequest ? resolveProviderCredentials('meta', env, globalMeta) : null;
+  const igUnified = isIgDirectRequest ? resolveMetaInstagramUnifiedConfigId(env, globalMeta) : { configId: '', source: 'none' as const };
+  const useUnifiedIg = Boolean(isIgDirectRequest && metaCreds?.clientId && metaCreds?.clientSecret && igUnified.configId);
+  const statePrefix = isPopup
+    ? useUnifiedIg
+      ? 'oaspigun'
+      : isIgDirectRequest
+        ? 'oaspig'
+        : 'oasp'
+    : useUnifiedIg
+      ? 'oasigun'
+      : isIgDirectRequest
+        ? 'oasig'
+        : 'oas';
   const state = randomToken(statePrefix, 16);
   let codeVerifier: string | null = null;
   let authorizeUrl = '';
 
-  if (isIgDirect) {
-    const ig = resolveProviderCredentials('instagram', env, globalMeta);
-    if (!ig.clientId || !ig.clientSecret) {
-      return {
-        error:
-          'Instagram Business Login OAuth is not activated yet. Save INSTAGRAM_APP_ID + INSTAGRAM_APP_SECRET in Backoffice OAuth2 Providers.'
-      };
+  if (isIgDirectRequest) {
+    if (useUnifiedIg && metaCreds) {
+      const u = new URL(`https://www.facebook.com/${resolveMetaGraphVersion(env)}/dialog/oauth`);
+      u.searchParams.set('client_id', metaCreds.clientId);
+      u.searchParams.set('redirect_uri', callbackUri);
+      u.searchParams.set('config_id', igUnified.configId);
+      u.searchParams.set('response_type', 'code');
+      u.searchParams.set('override_default_response_type', 'true');
+      u.searchParams.set('state', state);
+      if (isPopup) u.searchParams.set('display', 'popup');
+      authorizeUrl = u.toString();
+    } else {
+      const ig = resolveProviderCredentials('instagram', env, globalMeta);
+      if (!ig.clientId || !ig.clientSecret) {
+        return {
+          error:
+            'Instagram direct login is not activated yet. Save Meta Unified Login Config ID (META_IG_CONFIG_ID) under Meta in Backoffice OAuth2 Providers, or configure legacy INSTAGRAM_APP_ID + INSTAGRAM_APP_SECRET.'
+        };
+      }
+      const u = new URL('https://www.instagram.com/oauth/authorize');
+      u.searchParams.set('enable_fb_login', '0');
+      u.searchParams.set('force_authentication', '1');
+      u.searchParams.set('client_id', ig.clientId);
+      u.searchParams.set('redirect_uri', callbackUri);
+      u.searchParams.set('response_type', 'code');
+      u.searchParams.set(
+        'scope',
+        'instagram_business_basic,instagram_business_manage_messages,instagram_business_manage_comments,instagram_business_content_publish,instagram_business_manage_insights'
+      );
+      u.searchParams.set('state', state);
+      authorizeUrl = u.toString();
     }
-    const u = new URL('https://www.instagram.com/oauth/authorize');
-    u.searchParams.set('enable_fb_login', '0');
-    u.searchParams.set('force_authentication', '1');
-    u.searchParams.set('client_id', ig.clientId);
-    u.searchParams.set('redirect_uri', callbackUri);
-    u.searchParams.set('response_type', 'code');
-    u.searchParams.set(
-      'scope',
-      'instagram_business_basic,instagram_business_manage_messages,instagram_business_manage_comments,instagram_business_content_publish,instagram_business_manage_insights'
-    );
-    u.searchParams.set('state', state);
-    authorizeUrl = u.toString();
   } else if (network === 'instagram' || network === 'facebook' || network === 'metaAds') {
     const meta = resolveProviderCredentials('meta', env, globalMeta);
     if (!meta.clientId || !meta.clientSecret) {
@@ -274,6 +339,7 @@ export async function exchangeOAuthCallback(params: {
   state: string;
 }): Promise<{ redirectUrl: string; popup: boolean; accountHandle: string; blogId: number } | { error: string; popup: boolean }> {
   const isPopup = params.state.startsWith('oasp');
+  const isIgUnified = params.state.startsWith('oaspigun_') || params.state.startsWith('oasigun_');
   const isIgDirect = params.state.startsWith('oaspig_') || params.state.startsWith('oasig_');
   const stateRow = await params.repo.consumeOAuthState(params.state);
   if (!stateRow || stateRow.network !== params.network) {
@@ -285,13 +351,68 @@ export async function exchangeOAuthCallback(params: {
   const env = params.env;
   let accessToken = '';
   let refreshToken: string | null = null;
-  let expiresInSec = 3600;
+  let expiresInSec: number | null = 3600;
   let accountId = `${params.network}-${Date.now()}`;
   let accountHandle = `@${params.network}_connected`;
   let initialFollowers = 0;
 
   try {
-    if (params.network === 'instagram' && isIgDirect) {
+    if (params.network === 'instagram' && isIgUnified) {
+      const meta = resolveProviderCredentials('meta', env, globalMeta);
+      const tokenUrl = new URL(metaGraphUrl('oauth/access_token', env));
+      tokenUrl.searchParams.set('client_id', meta.clientId);
+      tokenUrl.searchParams.set('client_secret', meta.clientSecret);
+      tokenUrl.searchParams.set('redirect_uri', callbackUri);
+      tokenUrl.searchParams.set('code', params.code);
+      const tRes = await fetchWithTimeout(tokenUrl.toString());
+      const tJson = (await tRes.json().catch(() => ({}))) as {
+        access_token?: string;
+        expires_in?: number;
+        error?: { message?: string };
+      };
+      if (!tRes.ok || !tJson.access_token) {
+        return { error: tJson.error?.message || 'Meta Unified Login token exchange failed.', popup: isPopup };
+      }
+      accessToken = tJson.access_token;
+      // Business Integration System User Access Tokens (SUAT) do not expire when expires_in is omitted or 0.
+      expiresInSec = typeof tJson.expires_in === 'number' && tJson.expires_in > 0 ? tJson.expires_in : null;
+
+      const assigned = await discoverUnifiedInstagramAccount(accessToken, env);
+      if (assigned) {
+        accountId = assigned.id;
+        accountHandle = assigned.username ? `@${assigned.username}` : assigned.name || assigned.id;
+        initialFollowers = assigned.followersCount;
+      } else {
+        const meRes = await fetchWithTimeout(
+          metaGraphUrl(
+            `me/accounts?fields=id,name,access_token,instagram_business_account{id,username,followers_count}&access_token=${encodeURIComponent(accessToken)}`,
+            env
+          )
+        );
+        const meJson = meRes.ok
+          ? ((await meRes.json().catch(() => ({}))) as {
+              data?: Array<{
+                id: string;
+                name: string;
+                access_token?: string;
+                instagram_business_account?: { id: string; username?: string; followers_count?: number };
+              }>;
+            })
+          : {};
+        const match = meJson.data?.find((p) => p.instagram_business_account);
+        if (!match?.instagram_business_account) {
+          return {
+            error:
+              'No Instagram professional account was shared during Meta Unified Login. Select an Instagram Business or Creator account in the Meta prompt and retry.',
+            popup: isPopup
+          };
+        }
+        accountId = match.instagram_business_account.id;
+        accountHandle = `@${match.instagram_business_account.username || match.name}`;
+        initialFollowers = Number(match.instagram_business_account.followers_count || 0);
+        if (match.access_token) accessToken = match.access_token;
+      }
+    } else if (params.network === 'instagram' && isIgDirect) {
       const ig = resolveProviderCredentials('instagram', env, globalMeta);
       const tRes = await fetchWithTimeout('https://api.instagram.com/oauth/access_token', {
         method: 'POST',
@@ -395,11 +516,24 @@ export async function exchangeOAuthCallback(params: {
             }>;
           };
           const firstPage = meJson.data?.[0];
-          if (params.network === 'instagram' && firstPage?.instagram_business_account) {
-            accountId = firstPage.instagram_business_account.id;
-            accountHandle = `@${firstPage.instagram_business_account.username || firstPage.name}`;
-            initialFollowers = Number(firstPage.instagram_business_account.followers_count || 0);
-            if (firstPage.access_token) accessToken = firstPage.access_token;
+          const igPage = meJson.data?.find((p) => p.instagram_business_account);
+          if (params.network === 'instagram' && igPage?.instagram_business_account) {
+            accountId = igPage.instagram_business_account.id;
+            accountHandle = `@${igPage.instagram_business_account.username || igPage.name}`;
+            initialFollowers = Number(igPage.instagram_business_account.followers_count || 0);
+            if (igPage.access_token) accessToken = igPage.access_token;
+          } else if (params.network === 'instagram') {
+            const assigned = await discoverUnifiedInstagramAccount(accessToken, env);
+            if (assigned) {
+              accountId = assigned.id;
+              accountHandle = assigned.username ? `@${assigned.username}` : assigned.name || assigned.id;
+              initialFollowers = assigned.followersCount;
+            } else if (firstPage) {
+              accountId = firstPage.id;
+              accountHandle = firstPage.name;
+              initialFollowers = Number(firstPage.fan_count || 0);
+              if (firstPage.access_token) accessToken = firstPage.access_token;
+            }
           } else if (firstPage) {
             accountId = firstPage.id;
             accountHandle = firstPage.name;
@@ -669,7 +803,8 @@ export async function exchangeOAuthCallback(params: {
   }
 
   const nowIso = new Date().toISOString();
-  const expiresAt = new Date(Date.now() + expiresInSec * 1000).toISOString();
+  const expiresAt =
+    expiresInSec !== null && expiresInSec > 0 ? new Date(Date.now() + expiresInSec * 1000).toISOString() : null;
 
   const savedCred: OAuthCredentialRow = {
     blogId: stateRow.blogId,
@@ -889,19 +1024,35 @@ export async function verifyAndConnectRealChannel(params: {
           error?: { message?: string };
         };
         if (!r.ok) {
-          return { ok: false, error: j.error?.message || `Meta Graph API rejected the access token (HTTP ${r.status}).` };
+          const assigned = await discoverUnifiedInstagramAccount(rawToken, env);
+          if (assigned) {
+            verifiedAccountId = assigned.id;
+            verifiedHandle = assigned.username ? `@${assigned.username}` : assigned.name || assigned.id;
+            initialFollowers = assigned.followersCount;
+          } else {
+            return { ok: false, error: j.error?.message || `Meta Graph API rejected the access token (HTTP ${r.status}).` };
+          }
+        } else {
+          const match = j.data?.find((p) => p.instagram_business_account);
+          if (match?.instagram_business_account) {
+            verifiedAccountId = match.instagram_business_account.id;
+            verifiedHandle = `@${match.instagram_business_account.username || match.name}`;
+            initialFollowers = Number(match.instagram_business_account.followers_count || 0);
+            if (match.access_token) storedToken = match.access_token;
+          } else {
+            const assigned = await discoverUnifiedInstagramAccount(rawToken, env);
+            if (!assigned) {
+              return {
+                ok: false,
+                error:
+                  'Token is valid, but no Instagram Business/Creator account was found via assigned Instagram accounts or linked Facebook Pages. Select it during Meta Unified Login or enter the IG User ID.'
+              };
+            }
+            verifiedAccountId = assigned.id;
+            verifiedHandle = assigned.username ? `@${assigned.username}` : assigned.name || assigned.id;
+            initialFollowers = assigned.followersCount;
+          }
         }
-        const match = j.data?.find((p) => p.instagram_business_account);
-        if (!match?.instagram_business_account) {
-          return {
-            ok: false,
-            error: 'Token is valid, but no Instagram Business/Creator account is linked to your Facebook Pages. Link it in Meta Business Suite or enter the IG User ID.'
-          };
-        }
-        verifiedAccountId = match.instagram_business_account.id;
-        verifiedHandle = `@${match.instagram_business_account.username || match.name}`;
-        initialFollowers = Number(match.instagram_business_account.followers_count || 0);
-        if (match.access_token) storedToken = match.access_token;
       }
     } else if (network === 'facebook') {
       if (!rawToken) {

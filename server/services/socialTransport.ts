@@ -18,6 +18,7 @@ export interface OAuthProviderStatus {
   oauthSupported: boolean;
   configured: boolean;
   directInstagramConfigured?: boolean;
+  instagramLoginMode?: 'unified' | 'legacy_direct' | 'none';
   source: 'env' | 'admin' | 'none';
   envHint: string;
   callbackUrl: string;
@@ -45,11 +46,26 @@ export interface ChannelSyncSummary {
   details: Record<string, string>;
 }
 
+export function resolveMetaInstagramUnifiedConfigId(
+  env?: EdgeEnv,
+  globalMeta?: PlatformGlobalMeta | null
+): { configId: string; source: 'env' | 'admin' | 'none' } {
+  const envCfg = env?.META_IG_CONFIG_ID?.trim();
+  if (envCfg) {
+    return { configId: envCfg, source: 'env' };
+  }
+  const adminCfg = globalMeta?.oauthAppConfig?.meta?.configId?.trim();
+  if (adminCfg) {
+    return { configId: adminCfg, source: 'admin' };
+  }
+  return { configId: '', source: 'none' };
+}
+
 export function resolveProviderCredentials(
   provider: OAuthAppProviderKey,
   env?: EdgeEnv,
   globalMeta?: PlatformGlobalMeta | null
-): { clientId: string; clientSecret: string; source: 'env' | 'admin' | 'none' } {
+): { clientId: string; clientSecret: string; configId?: string; source: 'env' | 'admin' | 'none' } {
   const envMap: Record<OAuthAppProviderKey, [string | undefined, string | undefined]> = {
     meta: [env?.META_APP_ID, env?.META_APP_SECRET],
     instagram: [env?.INSTAGRAM_APP_ID, env?.INSTAGRAM_APP_SECRET],
@@ -61,19 +77,31 @@ export function resolveProviderCredentials(
     pinterest: [env?.PINTEREST_APP_ID, env?.PINTEREST_APP_SECRET],
     twitch: [env?.TWITCH_CLIENT_ID, env?.TWITCH_CLIENT_SECRET]
   };
+  const unifiedConfigId = provider === 'meta' ? resolveMetaInstagramUnifiedConfigId(env, globalMeta).configId : '';
   const [envId, envSecret] = envMap[provider];
   if (envId?.trim() && envSecret?.trim()) {
-    return { clientId: envId.trim(), clientSecret: envSecret.trim(), source: 'env' };
+    return {
+      clientId: envId.trim(),
+      clientSecret: envSecret.trim(),
+      ...(unifiedConfigId ? { configId: unifiedConfigId } : {}),
+      source: 'env'
+    };
   }
   const adminPair = globalMeta?.oauthAppConfig?.[provider];
   if (adminPair?.clientId?.trim() && adminPair?.clientSecret?.trim()) {
     return {
       clientId: adminPair.clientId.trim(),
       clientSecret: adminPair.clientSecret.trim(),
+      ...(unifiedConfigId ? { configId: unifiedConfigId } : {}),
       source: 'admin'
     };
   }
-  return { clientId: '', clientSecret: '', source: 'none' };
+  return {
+    clientId: '',
+    clientSecret: '',
+    ...(unifiedConfigId ? { configId: unifiedConfigId } : {}),
+    source: 'none'
+  };
 }
 
 export const DEFAULT_META_GRAPH_VERSION = 'v25.0';
@@ -154,7 +182,9 @@ export function listOAuthProviderStatuses(
 ): OAuthProviderStatus[] {
   const cleanOrigin = origin.replace(/\/+$/, '');
   const meta = resolveProviderCredentials('meta', env, globalMeta);
+  const igUnified = resolveMetaInstagramUnifiedConfigId(env, globalMeta);
   const igDirect = resolveProviderCredentials('instagram', env, globalMeta);
+  const hasUnifiedIg = meta.source !== 'none' && Boolean(igUnified.configId);
   const threads = resolveProviderCredentials('threads', env, globalMeta);
   const google = resolveProviderCredentials('google', env, globalMeta);
   const tiktok = resolveProviderCredentials('tiktok', env, globalMeta);
@@ -183,13 +213,14 @@ export function listOAuthProviderStatuses(
       providerGroup: 'meta',
       oauthSupported: true,
       configured: meta.source !== 'none' || igDirect.source !== 'none',
-      directInstagramConfigured: igDirect.source !== 'none',
+      directInstagramConfigured: hasUnifiedIg || igDirect.source !== 'none',
+      instagramLoginMode: hasUnifiedIg ? 'unified' : igDirect.source !== 'none' ? 'legacy_direct' : 'none',
       source: meta.source !== 'none' ? meta.source : igDirect.source,
-      envHint: 'META_APP_ID / INSTAGRAM_APP_ID',
+      envHint: 'META_APP_ID / META_IG_CONFIG_ID',
       callbackUrl: cb('instagram'),
       directAuthLabel: 'Meta Graph API Access Token',
-      directAuthPlaceholder: 'EAAG... (Long-Lived User or Page Token)',
-      directAuthHelp: 'Connect via Instagram Business Login or via Facebook Page.'
+      directAuthPlaceholder: 'EAAG... (Long-Lived User, SUAT, or Page Token)',
+      directAuthHelp: 'Connect via Meta Unified Login (no Facebook Page required) or via Facebook Page.'
     },
     {
       network: 'facebook',

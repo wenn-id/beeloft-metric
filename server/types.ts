@@ -29,6 +29,7 @@ export type OAuthAppProviderKey =
 export interface OAuthAppSecretPair {
   clientId: string;
   clientSecret: string;
+  configId?: string;
 }
 
 export interface BrandConnection {
@@ -657,6 +658,7 @@ export interface EdgeEnv {
   APP_ENCRYPTION_KEY_PREVIOUS?: string;
   META_APP_ID?: string;
   META_APP_SECRET?: string;
+  META_IG_CONFIG_ID?: string;
   META_WEBHOOK_VERIFY_TOKEN?: string;
   META_GRAPH_API_VERSION?: string;
   TIKTOK_CLIENT_KEY?: string;
