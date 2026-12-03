@@ -634,9 +634,15 @@
                       <td><NetworkBadge :network="post.network" /></td>
                       <td class="tabular-nums">{{ post.publishedAt.slice(0, 10) }}</td>
                       <td>{{ post.format }}</td>
-                      <td class="tabular-nums">{{ post.reach.toLocaleString() }}</td>
-                      <td class="tabular-nums">{{ post.engagementRate }}%</td>
-                      <td class="tabular-nums">{{ post.clicks.toLocaleString() }}</td>
+                      <td class="tabular-nums" :title="post.reach === null ? 'Not measured by the provider for this post' : undefined">
+                        {{ formatPostMetric(post.reach) }}
+                      </td>
+                      <td class="tabular-nums" :title="postEngagementTitle(post)">
+                        {{ formatPostEngagement(post) }}
+                      </td>
+                      <td class="tabular-nums" :title="post.clicks === null ? 'Not measured by the provider for this post' : undefined">
+                        {{ formatPostMetric(post.clicks) }}
+                      </td>
                     </tr>
                   </tbody>
                 </table>
@@ -684,6 +690,7 @@ const RealtimeGlobe3D = defineAsyncComponent({
 });
 import type {
   CompetitorProfile,
+  EvolutionPostRow,
   EvolutionSummaryResponse,
   HashtagTrack,
   NetworkKey,
@@ -750,6 +757,23 @@ const unverifiedChannels = computed(() =>
 const showChannelOverview = computed(
   () => activeSection.value === 'brandSummary' && connectedChannels.value.length > 0
 );
+
+/** Post metrics are nullable: null means the provider did not measure it, shown as a dash. */
+function formatPostMetric(value: number | null | undefined): string {
+  return typeof value === 'number' ? value.toLocaleString() : '—';
+}
+
+function formatPostEngagement(post: EvolutionPostRow): string {
+  return typeof post.engagementRate === 'number' ? `${post.engagementRate}%` : '—';
+}
+
+function postEngagementTitle(post: EvolutionPostRow): string {
+  if (typeof post.engagementRate !== 'number') {
+    return 'Not available: interactions or the engagement denominator were not measured for this post';
+  }
+  const basis = post.engagementBasis === 'followers' ? 'followers at sync' : 'post reach';
+  return `${post.interactions ?? 0} interactions / ${(post.engagementDenominator ?? 0).toLocaleString()} ${basis}`;
+}
 
 function channelLabel(net: string): string {
   const found = store.connections.find((c) => c.network === net);

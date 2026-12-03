@@ -27,6 +27,7 @@ async function registerOwner(app: Awaited<ReturnType<typeof buildApp>>, email: s
 describe('Analytics Engagement Rate Stability & Meta v25 Instagram Insights', () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it('excludes internal SPA route_view and session_init telemetry from Brand Summary and Website analytics while keeping real /s/collect beacons', async () => {
@@ -127,7 +128,12 @@ describe('Analytics Engagement Rate Stability & Meta v25 Instagram Insights', ()
     await app.close();
   });
 
-  it('syncs Instagram Insights using Meta v25 reach (time_series) and views (total_value) without deprecated impressions metric', async () => {
+  // Audit #116: replaces the former "proportional distribution across reach days" expectation.
+  // Views are unequal (900 / 100) while reach is equal (100 / 100): a reach-proportional split of the
+  // 1,000 range total would report 500 / 500, values the provider never returned.
+  it('syncs Instagram Insights using Meta v25 reach (time_series) and exact per-day views (total_value), never allocating a range total by reach', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-03T10:00:00.000Z'));
     const { db } = createSqliteD1Adapter();
     const repo = new D1PlatformRepository(db);
     const app = await buildApp(repo);
@@ -164,8 +170,8 @@ describe('Analytics Engagement Rate Stability & Meta v25 Instagram Insights', ()
                 name: 'reach',
                 period: 'day',
                 values: [
-                  { value: 1200, end_time: '2026-12-02T08:00:00+0000' },
-                  { value: 2800, end_time: '2026-12-03T08:00:00+0000' }
+                  { value: 100, end_time: '2026-12-02T08:00:00+0000' },
+                  { value: 100, end_time: '2026-12-03T08:00:00+0000' }
                 ]
               }
             ]
@@ -173,13 +179,29 @@ describe('Analytics Engagement Rate Stability & Meta v25 Instagram Insights', ()
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
       }
-      if (url.includes('/insights?metric=views&period=day&metric_type=total_value')) {
-        return new Response(
-          JSON.stringify({
-            data: [{ name: 'views', period: 'day', total_value: { value: 10000 } }]
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }
-        );
+      if (url.includes('/insights?metric=views') && url.includes('metric_type=total_value')) {
+        const since = Number(new URL(url).searchParams.get('since'));
+        const until = Number(new URL(url).searchParams.get('until'));
+        const dayEnd = (iso: string) => Math.floor(Date.parse(iso) / 1000);
+        let views = 1000; // the 28-day range total
+        let interactions: number | null = null;
+        if (until - since === 86400) {
+          // exact provider-day totals
+          if (until === dayEnd('2026-12-02T08:00:00Z')) {
+            views = 900;
+            interactions = 0;
+          } else if (until === dayEnd('2026-12-03T08:00:00Z')) {
+            views = 100;
+            interactions = 74;
+          } else {
+            return new Response(JSON.stringify({ error: { message: `Unexpected day window: ${url}` } }), { status: 400 });
+          }
+        }
+        const data: Array<Record<string, unknown>> = [{ name: 'views', period: 'day', total_value: { value: views } }];
+        if (interactions !== null && url.includes('total_interactions')) {
+          data.push({ name: 'total_interactions', period: 'day', total_value: { value: interactions } });
+        }
+        return new Response(JSON.stringify({ data }), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
       if (url.includes('/media?fields=')) {
         return new Response(
@@ -217,22 +239,37 @@ describe('Analytics Engagement Rate Stability & Meta v25 Instagram Insights', ()
     const igPoints = userRow.workspace.metricsSeries[String(owner.blogId)]?.instagram ?? [];
     const totalImpressions = igPoints.reduce((s, p) => s + p.impressions, 0);
     const totalReach = igPoints.reduce((s, p) => s + p.reach, 0);
-    expect(totalImpressions).toBe(10000);
-    expect(totalReach).toBe(4000);
-    // Proportional distribution across reach days: 1200/4000 = 30% -> 3000, 2800/4000 = 70% -> 7000
-    expect(igPoints.find((p) => p.date === '2026-12-02')?.impressions).toBe(3000);
-    expect(igPoints.find((p) => p.date === '2026-12-03')?.impressions).toBe(7000);
+    expect(totalImpressions).toBe(1000);
+    expect(totalReach).toBe(200);
+    // Exact provider-day values, not the 500 / 500 reach-proportional split.
+    expect(igPoints.find((p) => p.date === '2026-12-02')?.impressions).toBe(900);
+    expect(igPoints.find((p) => p.date === '2026-12-03')?.impressions).toBe(100);
 
-    // Evolution summary now reports real reach-based Engagement Rate: 74 / 4000 = 1.85%
+    // The 28-day total is kept with its exact interval and units, outside the daily series.
+    const igSnap = userRow.workspace.metricSnapshots?.[String(owner.blogId)]?.instagram;
+    expect(igSnap?.totals.views_28d).toMatchObject({
+      value: 1000,
+      unit: 'views',
+      kind: 'range_total',
+      intervalEnd: '2026-12-03T10:00:00.000Z',
+      intervalStart: '2026-11-05T10:00:00.000Z'
+    });
+    expect(igSnap?.totals['day:2026-12-02']).toMatchObject({
+      value: 900,
+      intervalStart: '2026-12-01T08:00:00.000Z',
+      intervalEnd: '2026-12-02T08:00:00.000Z'
+    });
+
+    // Evolution summary reports reach-based Engagement Rate on the same dated facts: 74 / 200 = 37%
     const igSummary = await app.inject({
       method: 'GET',
       url: `/api/v2/evolution/summary?blogId=${owner.blogId}&network=instagram&days=30`,
       headers: { cookie: owner.cookie }
     });
     const igKpis = igSummary.json().data.kpis as Array<{ id: string; value: unknown }>;
-    expect(igKpis.find((k) => k.id === 'impressions')?.value).toBe(10000);
-    expect(igKpis.find((k) => k.id === 'reach')?.value).toBe(4000);
-    expect(igKpis.find((k) => k.id === 'engagement')?.value).toBe('1.85%');
+    expect(igKpis.find((k) => k.id === 'impressions')?.value).toBe(1000);
+    expect(igKpis.find((k) => k.id === 'reach')?.value).toBe(200);
+    expect(igKpis.find((k) => k.id === 'engagement')?.value).toBe('37.00%');
 
     await app.close();
   });

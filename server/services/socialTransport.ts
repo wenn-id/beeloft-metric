@@ -2,6 +2,7 @@ import { fetchWithTimeout } from '../security/authGuard.js';
 import type {
   BeeloftDatabase,
   Brand,
+  DailyMetricField,
   DailyMetricPoint,
   EdgeEnv,
   EvolutionPostRow,
@@ -387,7 +388,7 @@ export function upsertDailyPoint(
   blogId: number,
   network: NetworkKey,
   date: string,
-  patch: Partial<Omit<DailyMetricPoint, 'date'>>
+  patch: Partial<Omit<DailyMetricPoint, 'date' | 'invalid'>>
 ): void {
   const blogKey = String(blogId);
   if (!workspace.metricsSeries[blogKey]) {
@@ -402,11 +403,30 @@ export function upsertDailyPoint(
     pt = { date, impressions: 0, reach: 0, followers: 0, interactions: 0, clicks: 0 };
     list.push(pt);
   }
-  if (typeof patch.impressions === 'number') pt.impressions = Math.max(0, Math.round(patch.impressions));
-  if (typeof patch.reach === 'number') pt.reach = Math.max(0, Math.round(patch.reach));
+  const measured: DailyMetricField[] = [];
+  if (typeof patch.impressions === 'number') {
+    pt.impressions = Math.max(0, Math.round(patch.impressions));
+    measured.push('impressions');
+  }
+  if (typeof patch.reach === 'number') {
+    pt.reach = Math.max(0, Math.round(patch.reach));
+    measured.push('reach');
+  }
   if (typeof patch.followers === 'number') pt.followers = Math.max(0, Math.round(patch.followers));
-  if (typeof patch.interactions === 'number') pt.interactions = Math.max(0, Math.round(patch.interactions));
-  if (typeof patch.clicks === 'number') pt.clicks = Math.max(0, Math.round(patch.clicks));
+  if (typeof patch.interactions === 'number') {
+    pt.interactions = Math.max(0, Math.round(patch.interactions));
+    measured.push('interactions');
+  }
+  if (typeof patch.clicks === 'number') {
+    pt.clicks = Math.max(0, Math.round(patch.clicks));
+    measured.push('clicks');
+  }
+  // A freshly written dated measurement replaces a value that was flagged invalid by the audit migration.
+  if (pt.invalid && measured.length > 0) {
+    const remaining = pt.invalid.filter((field) => !measured.includes(field));
+    if (remaining.length > 0) pt.invalid = remaining;
+    else delete pt.invalid;
+  }
   list.sort((a, b) => a.date.localeCompare(b.date));
 }
 
@@ -419,8 +439,11 @@ export function upsertTopPosts(workspace: BeeloftDatabase, incoming: EvolutionPo
   for (const row of incoming) {
     byId.set(row.id, row);
   }
+  // Retention is by recency only: post metrics use different units per network (views, impressions,
+  // unmeasured) and are not comparable, so they must not decide which rows survive. Ranking happens
+  // at read time on a comparable basis (presentPostRows).
   workspace.topPosts = Array.from(byId.values())
-    .sort((a, b) => b.impressions - a.impressions || b.publishedAt.localeCompare(a.publishedAt))
+    .sort((a, b) => b.publishedAt.localeCompare(a.publishedAt))
     .slice(0, 120);
 }
 

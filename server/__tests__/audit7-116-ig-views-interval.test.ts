@@ -1,0 +1,124 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createSyncHarness, setToday, sumField, type FixtureHandler } from './auditSyncHarness.js';
+
+const dayEnd = (date: string) => Math.floor(Date.parse(`${date}T08:00:00Z`) / 1000);
+
+/** Instagram fixture: reach time series + views total_value for either the 28-day range or one exact day. */
+function instagram(opts: {
+  reach: Record<string, number>;
+  rangeTotal: number;
+  dayViews: Record<string, number>;
+  rejectCombined?: boolean;
+}): FixtureHandler {
+  return (url) => {
+    if (url.includes('fields=followers_count,username')) return { followers_count: 1000, username: 'ig' };
+    if (url.includes('metric=reach&period=day&metric_type=time_series')) {
+      return {
+        data: [{
+          name: 'reach',
+          period: 'day',
+          values: Object.entries(opts.reach).map(([d, value]) => ({ value, end_time: `${d}T08:00:00+0000` }))
+        }]
+      };
+    }
+    if (url.includes('/insights?metric=views') && url.includes('metric_type=total_value')) {
+      const q = new URL(url).searchParams;
+      const since = Number(q.get('since'));
+      const until = Number(q.get('until'));
+      if (until - since !== 86400) return { data: [{ name: 'views', total_value: { value: opts.rangeTotal } }] };
+      if (opts.rejectCombined && url.includes('total_interactions')) {
+        return new Response(JSON.stringify({ error: { message: 'incompatible metrics' } }), { status: 400 });
+      }
+      const date = Object.keys(opts.dayViews).find((d) => dayEnd(d) === until);
+      if (!date) return new Response('{}', { status: 400 });
+      return { data: [{ name: 'views', total_value: { value: opts.dayViews[date] } }] };
+    }
+    if (url.includes('/media?fields=')) return { data: [] };
+    return undefined;
+  };
+}
+
+describe('audit #116: Instagram range views are never spread across days by reach', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it('reach 100/100 with views 1,000 stores the range total as a snapshot and no invented 500/500 split', async () => {
+    setToday('2026-12-03T10:00:00.000Z');
+    const h = await createSyncHarness('a116-a@beeloft.id', 'instagram');
+    // The provider only returns the range total; per-day totals are not available in this scenario.
+    await h.sync(instagram({ reach: { '2026-12-02': 100, '2026-12-03': 100 }, rangeTotal: 1000, dayViews: {} }));
+    const rows = await h.series();
+    expect(rows.find((r) => r.date === '2026-12-02')?.impressions).toBe(0);
+    expect(rows.find((r) => r.date === '2026-12-03')?.impressions).toBe(0);
+    expect(sumField(rows, 'reach')).toBe(200);
+    expect((await h.snapshot())?.totals.views_28d).toMatchObject({ value: 1000, unit: 'views', kind: 'range_total' });
+    await h.app.close();
+  });
+
+  it('uses the exact total_value of each provider day (unequal views, equal reach)', async () => {
+    setToday('2026-12-03T10:00:00.000Z');
+    const h = await createSyncHarness('a116-b@beeloft.id', 'instagram');
+    await h.sync(
+      instagram({
+        reach: { '2026-12-02': 100, '2026-12-03': 100 },
+        rangeTotal: 1000,
+        dayViews: { '2026-12-02': 900, '2026-12-03': 100 }
+      })
+    );
+    const rows = await h.series();
+    expect(rows.find((r) => r.date === '2026-12-02')?.impressions).toBe(900);
+    expect(rows.find((r) => r.date === '2026-12-03')?.impressions).toBe(100);
+    // each day is requested for its exact 24h provider bucket
+    const dayCalls = h.seenUrls.filter((u) => u.includes('metric_type=total_value') && u.includes(`until=${dayEnd('2026-12-02')}`));
+    expect(dayCalls).toHaveLength(1);
+    expect(dayCalls[0]).toContain(`since=${dayEnd('2026-12-01')}`);
+    await h.app.close();
+  });
+
+  it('without reach buckets the range total is not dumped on today', async () => {
+    setToday('2026-12-03T10:00:00.000Z');
+    const h = await createSyncHarness('a116-c@beeloft.id', 'instagram');
+    await h.sync(instagram({ reach: {}, rangeTotal: 1000, dayViews: {} }));
+    expect(sumField(await h.series(), 'impressions')).toBe(0);
+    await h.app.close();
+  });
+
+  it('pages historical days across invocations and never re-requests a stored day', async () => {
+    setToday('2026-12-10T10:00:00.000Z');
+    const h = await createSyncHarness('a116-d@beeloft.id', 'instagram');
+    const reach: Record<string, number> = {};
+    const dayViews: Record<string, number> = {};
+    for (let d = 1; d <= 10; d += 1) {
+      const date = `2026-12-${String(d).padStart(2, '0')}`;
+      reach[date] = 50;
+      dayViews[date] = d * 10;
+    }
+    const fixture = instagram({ reach, rangeTotal: 550, dayViews, rejectCombined: true });
+    const perDayCalls = () =>
+      h.seenUrls.filter((u) => {
+        if (!u.includes('metric_type=total_value') || u.includes('total_interactions')) return false;
+        const q = new URL(u).searchParams;
+        return Number(q.get('until')) - Number(q.get('since')) === 86400;
+      }).length;
+
+    await h.sync(fixture);
+    expect(perDayCalls()).toBe(6); // newest six days first
+    let rows = await h.series();
+    expect(rows.find((r) => r.date === '2026-12-10')?.impressions).toBe(100);
+    expect(rows.find((r) => r.date === '2026-12-04')?.impressions).toBe(0); // not fetched yet, not invented
+    expect(sumField(rows, 'impressions')).toBe(50 + 60 + 70 + 80 + 90 + 100);
+    expect((await h.snapshot())?.coverage).toMatchObject({ objectsObserved: 10, objectsCovered: 6 });
+
+    await h.sync(fixture);
+    expect(perDayCalls()).toBe(10); // remaining four days, nothing re-requested
+    rows = await h.series();
+    expect(sumField(rows, 'impressions')).toBe(550);
+
+    await h.sync(fixture);
+    expect(perDayCalls()).toBe(10);
+    expect(sumField(await h.series(), 'impressions')).toBe(550);
+    await h.app.close();
+  });
+});

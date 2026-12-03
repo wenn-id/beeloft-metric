@@ -120,6 +120,8 @@ export interface UserProfile {
   authorities: string[];
 }
 
+export type DailyMetricField = 'impressions' | 'reach' | 'interactions' | 'clicks';
+
 export interface DailyMetricPoint {
   date: string;
   impressions: number;
@@ -127,6 +129,66 @@ export interface DailyMetricPoint {
   followers: number;
   interactions: number;
   clicks: number;
+  /**
+   * Fields of this row whose stored value is known not to be a measurement of that day
+   * (written by a pre-audit sync that stamped lifetime, rolling or estimated totals on a date).
+   * Invalid fields are excluded from every sum until a real dated measurement overwrites them.
+   */
+  invalid?: DailyMetricField[];
+}
+
+/** One reading of provider counters that only ever expose a cumulative (lifetime) value. */
+export interface CounterReading {
+  views?: number;
+  impressions?: number;
+  interactions?: number;
+}
+
+export interface CounterObservation {
+  /** UTC calendar date of the observation (YYYY-MM-DD). */
+  date: string;
+  /** Exact observation instant (ISO-8601). */
+  at: string;
+  values: CounterReading;
+}
+
+/** Lifetime counters of one provider object (video, post, channel), keyed by provider identity. */
+export interface ObjectCounterSnapshot {
+  /** Last observation taken on an earlier UTC date than `latest`; absent until a second day is observed. */
+  previous?: CounterObservation;
+  latest: CounterObservation;
+}
+
+/** A provider total that is NOT a daily measurement, stored with its exact interval and units. */
+export interface MetricTotalSnapshot {
+  metric: string;
+  value: number;
+  unit: string;
+  kind: 'lifetime' | 'rolling' | 'range_total';
+  /** Null for lifetime counters. */
+  intervalStart: string | null;
+  intervalEnd: string;
+  observedAt: string;
+}
+
+export interface MetricCoverageNote {
+  /** What the daily change of this network is computed from. */
+  basis: 'account_counter' | 'recent_objects' | 'dated_provider_report';
+  /** Size limit of the recent-object list requested from the provider, when applicable. */
+  objectLimit: number | null;
+  objectsObserved: number;
+  /** Objects with an observation on the previous UTC day (their change is attributable to today). */
+  objectsCovered: number;
+  observedAt: string;
+}
+
+export interface NetworkMetricSnapshot {
+  schema: 1;
+  objects: Record<string, ObjectCounterSnapshot>;
+  totals: Record<string, MetricTotalSnapshot>;
+  coverage?: MetricCoverageNote;
+  /** Set once the pre-audit daily rows of this network were flagged invalid. */
+  legacyInvalidatedAt?: string;
 }
 
 export interface EvolutionPostRow {
@@ -136,10 +198,23 @@ export interface EvolutionPostRow {
   title: string;
   publishedAt: string;
   format: string;
-  impressions: number;
-  reach: number;
-  engagementRate: number;
-  clicks: number;
+  /** Null = not measured by the provider for this post (never a proxy). Unit in `impressionsUnit`. */
+  impressions: number | null;
+  /** Unique accounts reached; null unless the provider measured it for this post. */
+  reach: number | null;
+  /** Derived per request on a comparable basis (`engagementBasis`); null when inputs are missing. */
+  engagementRate: number | null;
+  /** Link clicks; null unless the provider measured them for this post. */
+  clicks: number | null;
+  impressionsUnit?: 'impressions' | 'views' | null;
+  interactions?: number | null;
+  interactionKinds?: string[];
+  followersAtSync?: number | null;
+  engagementBasis?: 'reach' | 'followers' | null;
+  engagementDenominator?: number | null;
+  /** Provider endpoint the values came from. Absent on rows written before the metric audit. */
+  metricsSource?: string;
+  observedAt?: string;
 }
 
 export interface HashtagTrack {
@@ -569,6 +644,8 @@ export interface BeeloftDatabase {
   user: UserProfile;
   brands: Brand[];
   metricsSeries: Record<string, Record<string, DailyMetricPoint[]>>;
+  /** Per brand (blogId) and network: lifetime/rolling provider values kept apart from the daily series. */
+  metricSnapshots?: Record<string, Record<string, NetworkMetricSnapshot>>;
   topPosts: EvolutionPostRow[];
   hashtags: HashtagTrack[];
   competitors: CompetitorProfile[];

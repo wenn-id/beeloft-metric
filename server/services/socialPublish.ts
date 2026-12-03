@@ -1,3 +1,4 @@
+import { buildUnmeasuredPostRow } from './postMetrics.js';
 import { fetchWithTimeout } from '../security/authGuard.js';
 import { hmacSha256Hex, randomToken, sha256Hex, timingSafeEqualStr } from '../security/crypto.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
@@ -670,18 +671,19 @@ export async function publishPostToConnectedNetworks(params: {
   for (const dest of publishedDestinations) {
     const topId = `tp-${params.post.id}-${dest.network}`;
     if (!params.workspace.topPosts.some((tp) => tp.id === topId)) {
-      params.workspace.topPosts.unshift({
-        id: topId,
-        blogId: params.post.blogId,
-        network: dest.network,
-        title: params.post.text.slice(0, 90),
-        publishedAt: (dest.attemptedAt || nowIso).slice(0, 10),
-        format: params.post.media.length > 0 ? params.post.media[0].type : 'Post',
-        impressions: 0,
-        reach: 0,
-        engagementRate: 0,
-        clicks: 0
-      });
+      params.workspace.topPosts.unshift(
+        buildUnmeasuredPostRow(
+          {
+            id: topId,
+            blogId: params.post.blogId,
+            network: dest.network,
+            title: params.post.text.slice(0, 90),
+            publishedAt: (dest.attemptedAt || nowIso).slice(0, 10),
+            format: params.post.media.length > 0 ? params.post.media[0].type : 'Post'
+          },
+          new Date().toISOString()
+        )
+      );
     }
   }
   if (publishedDestinations.length > 0) {
