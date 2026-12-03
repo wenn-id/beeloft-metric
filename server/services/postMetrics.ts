@@ -28,12 +28,18 @@ function measured(value: number | null | undefined): number | null {
 }
 
 export function buildPostRow(
-  base: Pick<EvolutionPostRow, 'id' | 'blogId' | 'network' | 'title' | 'publishedAt' | 'format'>,
+  base: Pick<EvolutionPostRow, 'id' | 'blogId' | 'network' | 'title' | 'publishedAt' | 'format'> & {
+    /** Provider publication timestamp as returned; stored as an ISO instant when it parses. */
+    publishedTime?: string;
+  },
   m: PostMeasurement
 ): EvolutionPostRow {
   const impressions = measured(m.impressions);
+  const { publishedTime: rawTime, ...identity } = base;
+  const publishedMs = rawTime ? Date.parse(rawTime) : NaN;
   return {
-    ...base,
+    ...identity,
+    ...(Number.isFinite(publishedMs) ? { publishedTime: new Date(publishedMs).toISOString() } : {}),
     impressions,
     impressionsUnit: impressions === null ? null : (m.impressionsUnit ?? 'impressions'),
     reach: measured(m.reach),
@@ -119,7 +125,14 @@ export function findStoredPost(
   network: NetworkKey,
   id: string
 ): EvolutionPostRow | undefined {
-  return workspace.topPosts.find((row) => row.id === id && row.blogId === blogId && row.network === network);
+  // A planner receipt and the imported post share one row, identified by the provider's post ID.
+  const providerPostId = /^ext-[a-z]+-(.+)$/.exec(id)?.[1];
+  return workspace.topPosts.find(
+    (row) =>
+      row.blogId === blogId &&
+      row.network === network &&
+      (row.id === id || (providerPostId !== undefined && row.providerPostId === providerPostId))
+  );
 }
 
 /**

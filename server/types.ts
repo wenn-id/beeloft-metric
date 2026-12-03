@@ -252,6 +252,8 @@ export interface NetworkMetricSnapshot {
   providerDay?: { timeZone: string; label: 'period_covered'; relabelledAt: string; rowsMoved: number };
   /** Outcome of the most recent sync, kept apart from the measured values it could not refresh. */
   lastSync?: ChannelSyncStatus;
+  /** Depth of the imported post inventory (ranking coverage). */
+  postInventory?: PostInventoryState;
 }
 
 export interface ChannelSyncStatus {
@@ -286,6 +288,29 @@ export interface EvolutionPostRow {
   /** Provider endpoint the values came from. Absent on rows written before the metric audit. */
   metricsSource?: string;
   observedAt?: string;
+  /** Provider account the post was published on (see metricAccounts). Absent on rows written before. */
+  accountId?: string;
+  /** Provider's own post ID: the identity a planner receipt and a later import share. */
+  providerPostId?: string;
+  /** Publication instant (ISO). `publishedAt` stays the UTC date for rows that only know a date. */
+  publishedTime?: string;
+  /** Planner post whose delivery created this publication, when it was published from the planner. */
+  plannerPostId?: string;
+}
+
+/** How far back the provider's post list has been read for one brand and channel. */
+export interface PostInventoryState {
+  /** Oldest publication instant covered without a gap; null until a page was read. */
+  coveredFrom: string | null;
+  /** Newest publication instant seen, to detect a gap between syncs. */
+  newestSeen: string | null;
+  /** Provider continuation for the next older page; null when none is pending. */
+  cursor: string | null;
+  /** True once the provider reported no further (older) page. */
+  complete: boolean;
+  /** Oldest instant still stored after retention trimmed this channel's rows. */
+  retainedFrom?: string;
+  updatedAt: string;
 }
 
 export interface HashtagTrack {

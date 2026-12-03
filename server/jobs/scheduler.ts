@@ -1,5 +1,5 @@
+import { recordPublishedDeliveries } from '../services/postInventory.js';
 import { WEB_EVENT_RETENTION_DAYS } from '../services/webEventFacts.js';
-import { buildUnmeasuredPostRow } from '../services/postMetrics.js';
 import { randomToken } from '../security/crypto.js';
 import { computeNextAutoListRunIso } from '../services/autolistSchedule.js';
 import { checkMonthlyPostQuota } from '../services/plannerQuota.js';
@@ -412,29 +412,15 @@ export async function runScheduledJobs(
           }
         }
 
-        for (const dest of res.deliveryResults) {
-          if (dest.status !== 'PUBLISHED') continue;
-          const topId =
-            concurrentlyEdited || !targetPost
-              ? `tp-${due.postId}-${revShort}-${dest.network}`
-              : `tp-${due.postId}-${dest.network}`;
-          if (!fresh.workspace.topPosts.some((tp) => tp.id === topId)) {
-            fresh.workspace.topPosts.unshift(
-              buildUnmeasuredPostRow(
-                {
-                  id: topId,
-                  blogId: dispatchedSnapshot.blogId,
-                  network: dest.network,
-                  title: dispatchedSnapshot.text.slice(0, 90),
-                  publishedAt: nowIso.slice(0, 10),
-                  format: dispatchedSnapshot.media.length > 0 ? dispatchedSnapshot.media[0].type : 'Post'
-                },
-                new Date().toISOString()
-              )
-            );
-          }
-        }
-        fresh.workspace.topPosts = fresh.workspace.topPosts.slice(0, 100);
+        recordPublishedDeliveries(fresh.workspace, {
+          blogId: dispatchedSnapshot.blogId,
+          plannerPostId: due.postId,
+          rowIdStem: concurrentlyEdited || !targetPost ? `tp-${due.postId}-${revShort}` : `tp-${due.postId}`,
+          text: dispatchedSnapshot.text,
+          media: dispatchedSnapshot.media,
+          deliveries: res.deliveryResults,
+          fallbackIso: nowIso
+        });
 
         if (!fresh.workspace.notifications.some((n) => n.id === notification.id)) {
           fresh.workspace.notifications.unshift(notification);

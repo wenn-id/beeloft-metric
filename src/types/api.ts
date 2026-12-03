@@ -107,6 +107,11 @@ export interface EvolutionPostRow {
   engagementDenominator?: number | null;
   metricsSource?: string;
   observedAt?: string;
+  accountId?: string;
+  providerPostId?: string;
+  /** Publication instant (ISO) when known. */
+  publishedTime?: string;
+  plannerPostId?: string;
 }
 
 export interface EvolutionSummaryResponse {
@@ -122,6 +127,8 @@ export interface EvolutionSummaryResponse {
   kpis: EvolutionKpi[];
   series: DailyMetricPoint[];
   topPosts: EvolutionPostRow[];
+  /** What the post list contains: posts published inside the selected dates (brand timezone). */
+  topPostsBasis?: 'published_in_window';
   /** Per-metric import status of the selected channel ('unavailable' = not imported, shown as a dash). */
   metricAvailability?: Record<'impressions' | 'reach' | 'interactions' | 'clicks' | 'followers', 'imported' | 'unavailable'>;
   /** Connected channels whose metrics are excluded from the brand totals. */

@@ -298,6 +298,7 @@ export async function syncSingleChannel(params: {
               network: 'instagram',
               title: (m.caption || 'Instagram post').slice(0, 96),
               publishedAt: (m.timestamp || nowIso).slice(0, 10),
+              publishedTime: m.timestamp,
               format: m.media_type || 'Post'
             },
             {
@@ -490,6 +491,7 @@ export async function syncSingleChannel(params: {
               network: 'facebook',
               title: (p.message || 'Facebook Page post').slice(0, 96),
               publishedAt: (p.created_time || nowIso).slice(0, 10),
+              publishedTime: p.created_time,
               format: 'Post'
             },
             {
@@ -932,6 +934,7 @@ export async function syncSingleChannel(params: {
                   network: 'youtube',
                   title: (v.snippet?.title || 'YouTube video').slice(0, 96),
                   publishedAt: pubDate,
+                  publishedTime: v.snippet?.publishedAt,
                   format: 'Video',
                 }, {
                   // lifetime video views; YouTube reports neither unique reach nor link clicks here
@@ -1057,6 +1060,7 @@ export async function syncSingleChannel(params: {
             network: 'bluesky',
             title: (item.post.record?.text || 'Bluesky post').slice(0, 96),
             publishedAt: pubDate,
+            publishedTime: item.post.record?.createdAt,
             format: 'Post',
           }, {
             // Bluesky exposes no impressions, reach or click measurement for a post
@@ -1149,6 +1153,7 @@ export async function syncSingleChannel(params: {
               network: 'twitter',
               title: tw.text.slice(0, 96),
               publishedAt: d,
+              publishedTime: tw.created_at,
               format: 'Post',
             }, {
               // impression_count counts displays, not unique accounts; retweets are not link clicks
@@ -1238,6 +1243,7 @@ export async function syncSingleChannel(params: {
             network: 'tiktok',
             title: (v.title || 'TikTok video').slice(0, 96),
             publishedAt: pubDate,
+            publishedTime: v.create_time ? new Date(v.create_time * 1000).toISOString() : undefined,
             format: 'Video',
           }, {
             // lifetime video views; shares are interactions, not link clicks
@@ -1323,6 +1329,7 @@ export async function syncSingleChannel(params: {
             network: 'threads',
             title: (p.text || 'Threads post').slice(0, 96),
             publishedAt: (p.timestamp || nowIso).slice(0, 10),
+            publishedTime: p.timestamp,
             format: p.media_type || 'Post'
           },
           {
@@ -1503,6 +1510,7 @@ export async function syncSingleChannel(params: {
               network: 'twitch',
               title: v.title.slice(0, 96),
               publishedAt: (v.created_at || nowIso).slice(0, 10),
+              publishedTime: v.created_at,
               format: 'VOD'
             },
             {

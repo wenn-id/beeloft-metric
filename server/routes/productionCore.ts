@@ -1,4 +1,5 @@
-import { buildUnmeasuredPostRow, presentPostRows } from '../services/postMetrics.js';
+import { recordPublishedDeliveries, selectPostsPublishedInWindow } from '../services/postInventory.js';
+import { presentPostRows } from '../services/postMetrics.js';
 import {
   destroyUserSession,
   enforceRateLimit,
@@ -1809,8 +1810,9 @@ export function registerProductionCoreRoutes(
             ]
               .filter(Boolean)
               .join(' ') || null,
+          topPostsBasis: 'published_in_window' as const,
           topPosts: presentPostRows(
-            workspace.topPosts.filter((p) => p.blogId === brand.blogId),
+            selectPostsPublishedInWindow(workspace, brand, null, dateFrom, dateTo),
             brand.engagementRatioMode
           )
         }
@@ -1937,8 +1939,9 @@ export function registerProductionCoreRoutes(
         webUniqueVisitors: current.webUniqueVisitors,
         metricAvailability,
         analyticsNotice: [channelGap ? channelGap.reason : null, historyNotice, webHistoryNotice].filter(Boolean).join(' ') || null,
+        topPostsBasis: 'published_in_window' as const,
         topPosts: presentPostRows(
-          workspace.topPosts.filter((p) => p.blogId === brand.blogId && p.network === network),
+          selectPostsPublishedInWindow(workspace, brand, network as NetworkKey, dateFrom, dateTo),
           brand.engagementRatioMode
         )
       }
@@ -2710,30 +2713,15 @@ export function registerProductionCoreRoutes(
               if (existingRevIdx >= 0) fresh.workspace.plannerPosts[existingRevIdx] = revPost;
               else fresh.workspace.plannerPosts.push(revPost);
 
-              const nowDate = new Date().toISOString().slice(0, 10);
-              for (const dest of publishDeliveryResults ?? []) {
-                if (dest.status !== 'PUBLISHED') continue;
-                const topId = `tp-${id}-${revShort}-${dest.network}`;
-                if (!fresh.workspace.topPosts.some((tp) => tp.id === topId)) {
-                  fresh.workspace.topPosts.unshift(
-                    buildUnmeasuredPostRow(
-                      {
-                        id: topId,
-                        blogId: dispatchedPublishSnapshot.blogId,
-                        network: dest.network,
-                        title: dispatchedPublishSnapshot.text.slice(0, 90),
-                        publishedAt: (dest.attemptedAt || nowDate).slice(0, 10),
-                        format:
-                          dispatchedPublishSnapshot.media.length > 0
-                            ? dispatchedPublishSnapshot.media[0].type
-                            : 'Post'
-                      },
-                      new Date().toISOString()
-                    )
-                  );
-                }
-              }
-              fresh.workspace.topPosts = fresh.workspace.topPosts.slice(0, 100);
+              recordPublishedDeliveries(fresh.workspace, {
+                blogId: dispatchedPublishSnapshot.blogId,
+                plannerPostId: id,
+                rowIdStem: `tp-${id}-${revShort}`,
+                text: dispatchedPublishSnapshot.text,
+                media: dispatchedPublishSnapshot.media,
+                deliveries: publishDeliveryResults ?? [],
+                fallbackIso: new Date().toISOString()
+              });
               return {
                 save: true,
                 value: {
@@ -2790,27 +2778,15 @@ export function registerProductionCoreRoutes(
                   zonedLocalToUtcIso(post.scheduledAt, liveBrand.timezone || 'UTC') || post.scheduledAt;
               }
             }
-            const nowDate = new Date().toISOString().slice(0, 10);
-            for (const dest of publishDeliveryResults ?? []) {
-              if (dest.status !== 'PUBLISHED') continue;
-              const topId = `tp-${post.id}-${revShort}-${dest.network}`;
-              if (!fresh.workspace.topPosts.some((tp) => tp.id === topId)) {
-                fresh.workspace.topPosts.unshift(
-                  buildUnmeasuredPostRow(
-                    {
-                      id: topId,
-                      blogId: dispatchedPublishSnapshot.blogId,
-                      network: dest.network,
-                      title: dispatchedPublishSnapshot.text.slice(0, 90),
-                      publishedAt: (dest.attemptedAt || nowDate).slice(0, 10),
-                      format: dispatchedPublishSnapshot.media.length > 0 ? dispatchedPublishSnapshot.media[0].type : 'Post'
-                    },
-                    new Date().toISOString()
-                  )
-                );
-              }
-            }
-            fresh.workspace.topPosts = fresh.workspace.topPosts.slice(0, 100);
+            recordPublishedDeliveries(fresh.workspace, {
+              blogId: dispatchedPublishSnapshot.blogId,
+              plannerPostId: post.id,
+              rowIdStem: `tp-${post.id}-${revShort}`,
+              text: dispatchedPublishSnapshot.text,
+              media: dispatchedPublishSnapshot.media,
+              deliveries: publishDeliveryResults ?? [],
+              fallbackIso: new Date().toISOString()
+            });
             return {
               save: true,
               value: { status: 200 as const, post, publishedRevisionPost: revPost, rescheduleAtIso }
@@ -2904,27 +2880,15 @@ export function registerProductionCoreRoutes(
             post.deliveryResults = outboundPayloadChanged
               ? (publishDeliveryResults ?? []).map((r) => ({ ...r }))
               : mergeDeliveryResults(post.deliveryResults, publishDeliveryResults ?? []);
-            const nowDate = new Date().toISOString().slice(0, 10);
-            for (const dest of publishDeliveryResults ?? []) {
-              if (dest.status !== 'PUBLISHED') continue;
-              const topId = `tp-${post.id}-${dest.network}`;
-              if (!fresh.workspace.topPosts.some((tp) => tp.id === topId)) {
-                fresh.workspace.topPosts.unshift(
-                  buildUnmeasuredPostRow(
-                    {
-                      id: topId,
-                      blogId: post.blogId,
-                      network: dest.network,
-                      title: post.text.slice(0, 90),
-                      publishedAt: (dest.attemptedAt || nowDate).slice(0, 10),
-                      format: post.media.length > 0 ? post.media[0].type : 'Post'
-                    },
-                    new Date().toISOString()
-                  )
-                );
-              }
-            }
-            fresh.workspace.topPosts = fresh.workspace.topPosts.slice(0, 100);
+            recordPublishedDeliveries(fresh.workspace, {
+              blogId: post.blogId,
+              plannerPostId: post.id,
+              rowIdStem: `tp-${post.id}`,
+              text: post.text,
+              media: post.media,
+              deliveries: publishDeliveryResults ?? [],
+              fallbackIso: new Date().toISOString()
+            });
           } else {
             if (typeof body.status === 'string' && body.status !== 'PUBLISHED') {
               post.status = body.status;
