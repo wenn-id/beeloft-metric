@@ -100,6 +100,7 @@
             <dd class="bm-kpi-card__value tabular-nums">{{ blendedRoas }}</dd>
           </div>
         </dl>
+        <p v-for="note in metricsWindowNotes" :key="note" class="bm-obj-text">{{ note }}</p>
 
         <!-- Tab 1: Campaigns -->
         <template v-if="activeTab === 'campaigns'">
@@ -134,7 +135,7 @@
                     <strong>{{ c.name }}</strong>
                     <div class="bm-obj-text">
                       {{ c.objective }}
-                      <span v-if="isImportedCampaign(c)"> &middot; Imported</span>
+                      <span v-if="isImportedCampaign(c)"> &middot; Imported<template v-if="campaignWindowLabel(c)"> &middot; {{ campaignWindowLabel(c) }}</template></span>
                       <span v-else> &middot; Local plan</span>
                     </div>
                   </td>
@@ -144,8 +145,8 @@
                       {{ c.status }}
                     </BmBadge>
                   </td>
-                  <td class="tabular-nums">{{ formatAdMoney(c.dailyBudget, c.currency) }}</td>
-                  <td class="tabular-nums">{{ formatAdMoney(c.spend, c.currency) }}</td>
+                  <td class="tabular-nums">{{ formatCampaignMoney(c.dailyBudget, c.currency) }}</td>
+                  <td class="tabular-nums">{{ formatCampaignMoney(c.spend, c.currency) }}</td>
                   <td class="tabular-nums">{{ c.clicks.toLocaleString() }}</td>
                   <td class="tabular-nums" :title="c.conversionDefinition || undefined">{{ c.conversions ?? '—' }}</td>
                   <td class="tabular-nums">
@@ -456,6 +457,7 @@ import { useAppStore } from '@/stores/appStore';
 import { apiRequest } from '@/services/api';
 import type {
   AdCampaign,
+  AdCampaignTotals,
   AdCreative,
   AdGroup,
   AdKeyword,
@@ -552,23 +554,12 @@ const kwForm = ref({
   targetCpc: 0.45
 });
 
-const totals = computed(() => {
-  return campaigns.value.reduce(
-    (acc, c) => {
-      acc.spend += c.spend;
-      acc.impressions += c.impressions;
-      acc.clicks += c.clicks;
-      // ROAS only over campaigns whose purchase value was reported; the others are not zero revenue.
-      if (c.revenue !== null) {
-        acc.revenue += c.revenue;
-        acc.revenueSpend += c.spend;
-        acc.revenueCampaigns += 1;
-      }
-      return acc;
-    },
-    { spend: 0, impressions: 0, clicks: 0, revenue: 0, revenueSpend: 0, revenueCampaigns: 0 }
-  );
-});
+const adTotals = ref<AdCampaignTotals | null>(null);
+
+const totals = computed(() => ({
+  impressions: adTotals.value?.impressions ?? 0,
+  clicks: adTotals.value?.clicks ?? 0
+}));
 
 const defaultBrandCurrency = computed(() => (store.activeBrand?.currency || 'USD').toUpperCase());
 
@@ -586,44 +577,86 @@ function formatAdMoney(amount: number, currency?: string): string {
   }
 }
 
-const campaignCurrencies = computed(() => {
-  const set = new Set(
-    campaigns.value.map((c) => (c.currency || defaultBrandCurrency.value || 'USD').toUpperCase())
-  );
-  return Array.from(set);
-});
+/** Campaign amounts: a currency the provider did not return is shown as unknown, never as the brand's. */
+function formatCampaignMoney(amount: number, currency?: string | null): string {
+  if (!currency || !currency.trim()) {
+    const safeAmount = Number.isFinite(amount) ? amount : 0;
+    return `${safeAmount.toLocaleString('en-US')} (currency unknown)`;
+  }
+  return formatAdMoney(amount, currency);
+}
 
 const totalSpendDisplay = computed(() => {
-  if (campaignCurrencies.value.length <= 1) {
-    return formatAdMoney(totals.value.spend, campaignCurrencies.value[0]);
-  }
-  const byCurrency = new Map<string, number>();
-  for (const c of campaigns.value) {
-    const cur = (c.currency || defaultBrandCurrency.value || 'USD').toUpperCase();
-    byCurrency.set(cur, (byCurrency.get(cur) ?? 0) + c.spend);
-  }
-  return Array.from(byCurrency.entries())
-    .map(([cur, val]) => formatAdMoney(val, cur))
-    .join(' + ');
+  const rows = adTotals.value?.spendByCurrency ?? [];
+  if (rows.length === 0) return formatAdMoney(0, defaultBrandCurrency.value);
+  return rows.map((r) => formatCampaignMoney(r.spend, r.currency)).join(' + ');
 });
 
 const avgCpcDisplay = computed(() => {
-  if (campaignCurrencies.value.length > 1) return 'Mixed';
-  const cpc = totals.value.clicks > 0 ? totals.value.spend / totals.value.clicks : 0;
-  return formatAdMoney(cpc, campaignCurrencies.value[0]);
+  const rows = adTotals.value?.spendByCurrency ?? [];
+  if (rows.length > 1) return 'Mixed';
+  if (rows.length === 0 || totals.value.clicks <= 0) return '—';
+  return formatCampaignMoney(rows[0].spend / totals.value.clicks, rows[0].currency);
 });
 
+// One ratio only when every amount is in one verified currency and one date window.
 const blendedRoas = computed(() => {
-  if (campaigns.value.length > 0 && totals.value.revenueCampaigns === 0) return '—';
-  return `${totals.value.revenueSpend > 0 ? (totals.value.revenue / totals.value.revenueSpend).toFixed(2) : '0.00'}x`;
+  const t = adTotals.value;
+  if (!t) return '—';
+  if (t.blendedRoas !== null) return `${t.blendedRoas.toFixed(2)}x`;
+  const perCurrency = t.spendByCurrency.filter((r) => r.currency && r.roas !== null);
+  if (t.spendByCurrency.length > 1 && perCurrency.length > 0) {
+    return perCurrency.map((r) => `${r.currency} ${r.roas!.toFixed(2)}x`).join(' · ');
+  }
+  return '—';
 });
+
+function fmtDay(iso: string | null): string {
+  return iso ? iso.slice(0, 10) : 'unknown';
+}
+
+const metricsWindowNotes = computed(() => {
+  const t = adTotals.value;
+  if (!t) return [] as string[];
+  const notes = t.windows.map(
+    (w) =>
+      `Imported figures cover ${w.preset === 'last_30d' ? 'the last 30 days' : w.preset}` +
+      (w.since && w.until ? ` (${w.since} to ${w.until})` : '') +
+      `, read ${fmtDay(w.asOf)}. They do not follow the date range selected elsewhere.`
+  );
+  if (t.windowUnknownCampaigns > 0) {
+    notes.push(
+      `${t.windowUnknownCampaigns} imported campaign(s) have no recorded date window yet; it is set by the next completed import.`
+    );
+  }
+  if (t.excluded.pending > 0) {
+    notes.push(`${t.excluded.pending} campaign(s) from an import still in progress are not in the totals.`);
+  }
+  if (t.excluded.stale > 0) {
+    notes.push(`${t.excluded.stale} campaign(s) were not returned by the latest completed import and are not in the totals.`);
+  }
+  if (t.blendedRoasNote) notes.push(`Blended ROAS: ${t.blendedRoasNote}`);
+  return notes;
+});
+
+function campaignWindowLabel(c: AdCampaign): string {
+  if (c.metricsStatus === 'pending') return 'Import in progress';
+  if (c.metricsStatus === 'stale') return 'Not in latest import';
+  if (c.metricsStatus === 'window_unknown') return 'Date window unknown';
+  if (c.metricsStatus === 'current' && c.metricsWindow?.since && c.metricsWindow.until) {
+    return `${c.metricsWindow.since} to ${c.metricsWindow.until}`;
+  }
+  return c.metricsStatus === 'current' ? 'Last 30 days' : '';
+}
 
 async function loadAds(): Promise<void> {
   loading.value = true;
   errorMsg.value = '';
   try {
     const [cmpRes, grpRes, adRes, kwRes, recRes] = await Promise.all([
-      apiRequest<{ data: { connectedPlatforms: AdCampaign['platform'][]; campaigns: AdCampaign[] } }>(
+      apiRequest<{
+        data: { connectedPlatforms: AdCampaign['platform'][]; campaigns: AdCampaign[]; totals?: AdCampaignTotals };
+      }>(
         `/api/v2/advertising/campaigns?blogId=${store.activeBlogId}`
       ),
       apiRequest<{ data: AdGroup[] }>(`/api/v2/advertising/adgroups?blogId=${store.activeBlogId}`),
@@ -635,6 +668,7 @@ async function loadAds(): Promise<void> {
     ]);
     connectedPlatforms.value = cmpRes.data.connectedPlatforms;
     campaigns.value = cmpRes.data.campaigns;
+    adTotals.value = cmpRes.data.totals ?? null;
     adGroups.value = grpRes.data;
     adCreatives.value = adRes.data;
     keywords.value = kwRes.data;

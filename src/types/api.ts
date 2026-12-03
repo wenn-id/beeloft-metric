@@ -297,6 +297,33 @@ export interface AdCampaign {
   providerManageUrl?: string;
   currency?: string;
   currencyOffset?: number;
+  metricsWindow?: { since: string | null; until: string | null; preset: 'last_30d' };
+  metricsAsOf?: string;
+  /**
+   * current = from the last completed import; pending = written by an import still in progress;
+   * stale = not returned by the last completed import; window_unknown = imported before windows
+   * were stored; local = a local plan with no provider metrics.
+   */
+  metricsStatus?: 'current' | 'pending' | 'stale' | 'window_unknown' | 'local';
+}
+
+export interface AdCampaignTotals {
+  spendByCurrency: Array<{
+    /** null = the provider did not return a currency; never the brand's currency. */
+    currency: string | null;
+    spend: number;
+    revenue: number | null;
+    roas: number | null;
+    campaigns: number;
+  }>;
+  impressions: number;
+  clicks: number;
+  /** null when amounts in different currencies or from different windows would be divided. */
+  blendedRoas: number | null;
+  blendedRoasNote: string | null;
+  windows: Array<{ platform: string; since: string | null; until: string | null; preset: string; asOf: string | null }>;
+  windowUnknownCampaigns: number;
+  excluded: { pending: number; stale: number };
 }
 
 export interface AttributionEvent {

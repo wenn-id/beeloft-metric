@@ -3390,6 +3390,7 @@ export function registerProductionCoreRoutes(
     const connectedAdPlatforms = (['metaAds', 'googleAds', 'tiktokAds'] as const).filter(
       (p) => brand.connections[p]?.connected
     );
+    const pendingGeneration = brand.metaAdsSyncCursor?.generationId;
     let campaigns = access.owner.workspace.adCampaigns
       .filter((c) => c.blogId === blogId)
       .map((c) => {
@@ -3397,8 +3398,20 @@ export function registerProductionCoreRoutes(
         // Meta rows imported before conversions were requested carry hard-coded zeros, not
         // measurements: they are unavailable until the next sync reads the purchase actions.
         const unmeasuredConversions = imported && c.platform === 'metaAds' && !c.conversionDefinition;
+        // Which import the figures belong to. Only a completed import is reported as current.
+        const published = c.platform === 'metaAds' ? brand.metaAdsImport?.generationId : undefined;
+        const metricsStatus: 'current' | 'pending' | 'stale' | 'window_unknown' | 'local' = !imported
+          ? 'local'
+          : !c.importGeneration || !c.metricsWindow
+            ? 'window_unknown'
+            : c.importGeneration === published
+              ? 'current'
+              : pendingGeneration && c.importGeneration === pendingGeneration
+                ? 'pending'
+                : 'stale';
         return {
           ...c,
+          metricsStatus,
           ...(unmeasuredConversions ? { conversions: null, revenue: null } : {}),
           source: c.source ?? (imported ? 'imported' : 'local'),
           providerManageUrl: imported
@@ -3409,10 +3422,83 @@ export function registerProductionCoreRoutes(
     if (q.platform && q.platform !== 'ALL') {
       campaigns = campaigns.filter((c) => c.platform === q.platform);
     }
+    // Totals: one row per currency, never face values of different currencies added together, and
+    // only rows of the completed import (rows of a running or superseded import are left out).
+    const counted = campaigns.filter((c) => c.metricsStatus !== 'pending' && c.metricsStatus !== 'stale');
+    const byCurrency = new Map<
+      string,
+      { currency: string | null; spend: number; revenue: number; revenueSpend: number; revenueCampaigns: number; campaigns: number }
+    >();
+    const windowKeys = new Map<string, { platform: string; since: string | null; until: string | null; preset: string; asOf: string | null }>();
+    let windowUnknownCampaigns = 0;
+    for (const c of counted) {
+      const hasMoney = c.spend > 0 || (c.revenue ?? 0) > 0;
+      if (c.metricsStatus === 'window_unknown' && (hasMoney || c.impressions > 0)) windowUnknownCampaigns += 1;
+      if (c.metricsStatus === 'current' && c.metricsWindow) {
+        const key = `${c.platform}|${c.metricsWindow.since}|${c.metricsWindow.until}`;
+        const prior = windowKeys.get(key);
+        const asOf = c.metricsAsOf ?? null;
+        if (!prior) windowKeys.set(key, { platform: c.platform, ...c.metricsWindow, asOf });
+        else if (asOf && (!prior.asOf || asOf > prior.asOf)) prior.asOf = asOf;
+      }
+      if (!hasMoney) continue;
+      const currency = c.currency?.trim().toUpperCase() || null;
+      const bucket = byCurrency.get(currency ?? '') ?? {
+        currency,
+        spend: 0,
+        revenue: 0,
+        revenueSpend: 0,
+        revenueCampaigns: 0,
+        campaigns: 0
+      };
+      bucket.spend += c.spend;
+      bucket.campaigns += 1;
+      // ROAS only over campaigns whose purchase value was reported; the others are not zero revenue.
+      if (c.revenue !== null) {
+        bucket.revenue += c.revenue;
+        bucket.revenueSpend += c.spend;
+        bucket.revenueCampaigns += 1;
+      }
+      byCurrency.set(currency ?? '', bucket);
+    }
+    const spendByCurrency = [...byCurrency.values()].map((b) => ({
+      currency: b.currency,
+      spend: b.spend,
+      revenue: b.revenueCampaigns > 0 ? b.revenue : null,
+      roas: b.revenueCampaigns > 0 && b.revenueSpend > 0 ? b.revenue / b.revenueSpend : null,
+      campaigns: b.campaigns
+    }));
+    const distinctWindows = new Set([...windowKeys.values()].map((w) => `${w.since}|${w.until}`));
+    let blendedRoas: number | null = null;
+    let blendedRoasNote: string | null = null;
+    if (spendByCurrency.length > 1) {
+      blendedRoasNote = 'Not shown: spend and revenue are in different currencies. See ROAS per currency.';
+    } else if (spendByCurrency.length === 1 && spendByCurrency[0].currency === null) {
+      blendedRoasNote = 'Not shown: the provider did not return a currency for these amounts.';
+    } else if (distinctWindows.size > 1 || (windowUnknownCampaigns > 0 && distinctWindows.size > 0)) {
+      blendedRoasNote = 'Not shown: campaign figures cover different date windows.';
+    } else if (spendByCurrency.length === 1) {
+      blendedRoas = spendByCurrency[0].roas;
+      if (blendedRoas === null) blendedRoasNote = 'No purchase value was reported.';
+      else if (windowUnknownCampaigns > 0) blendedRoasNote = 'Date window of these figures is unknown until the next completed import.';
+    }
     return {
       data: {
         connectedPlatforms: connectedAdPlatforms,
-        campaigns
+        campaigns,
+        totals: {
+          spendByCurrency,
+          impressions: counted.reduce((sum, c) => sum + c.impressions, 0),
+          clicks: counted.reduce((sum, c) => sum + c.clicks, 0),
+          blendedRoas,
+          blendedRoasNote,
+          windows: [...windowKeys.values()],
+          windowUnknownCampaigns,
+          excluded: {
+            pending: campaigns.filter((c) => c.metricsStatus === 'pending').length,
+            stale: campaigns.filter((c) => c.metricsStatus === 'stale').length
+          }
+        }
       }
     };
   });

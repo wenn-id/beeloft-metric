@@ -88,7 +88,22 @@ export interface Brand {
     after?: string;
     syncedSoFar?: number;
     updatedAt?: string;
+    /** Import generation this cursor belongs to; a cursor from another day restarts the import. */
+    generationId?: string;
+    startedAt?: string;
   } | null;
+  /** The last Meta campaign import that finished every page. Only its rows are reported as current. */
+  metaAdsImport?: {
+    generationId: string;
+    completedAt: string;
+    /** Provider date bounds of the campaign metrics; null when rows disagree or none were returned. */
+    since: string | null;
+    until: string | null;
+    preset: 'last_30d';
+    campaigns: number;
+  } | null;
+  /** Refreshed values of already-published campaigns, held until the running import completes. */
+  metaAdsStaging?: AdCampaign[];
 }
 
 export interface UserProfile {
@@ -544,6 +559,12 @@ export interface AdCampaign {
   providerManageUrl?: string;
   currency?: string;
   currencyOffset?: number;
+  /** Imported rows: the interval spend/impressions/clicks/conversions/revenue cover. */
+  metricsWindow?: { since: string | null; until: string | null; preset: 'last_30d' };
+  /** When those metrics were read from the provider. */
+  metricsAsOf?: string;
+  /** Import generation that wrote the metrics. */
+  importGeneration?: string;
   activeStatusOps?: string[];
   statusOverlapDetected?: boolean;
   activeBudgetOps?: string[];
