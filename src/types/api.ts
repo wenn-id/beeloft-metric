@@ -429,11 +429,14 @@ export interface AdKeyword {
   blogId: number;
   keyword: string;
   matchType: 'EXACT' | 'PHRASE' | 'BROAD';
-  cpc: number;
-  impressions: number;
-  clicks: number;
-  conversions: number;
-  qualityScore: number;
+  targetCpc: number | null;
+  avgCpc: number | null;
+  impressions: number | null;
+  clicks: number | null;
+  conversions: number | null;
+  qualityScore: number | null;
+  metricsSource: 'local' | 'provider';
+  observedAt?: string;
 }
 
 export interface AdRecommendation {

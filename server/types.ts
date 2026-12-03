@@ -562,11 +562,22 @@ export interface AdKeyword {
   blogId: number;
   keyword: string;
   matchType: 'EXACT' | 'PHRASE' | 'BROAD';
-  cpc: number;
-  impressions: number;
-  clicks: number;
-  conversions: number;
-  qualityScore: number;
+  /** The bid the user entered. A plan, not a measurement; null when none was entered. */
+  targetCpc: number | null;
+  /**
+   * Observed performance. Only a provider keyword report may fill these (metricsSource
+   * 'provider'); until then they are null: nothing was measured.
+   */
+  avgCpc: number | null;
+  impressions: number | null;
+  clicks: number | null;
+  conversions: number | null;
+  qualityScore: number | null;
+  /** 'local' = created in Beeloft, no provider metrics. 'provider' = metrics from a keyword report. */
+  metricsSource?: 'local' | 'provider';
+  observedAt?: string;
+  /** Legacy field (pre audit #120): the user-entered bid, formerly shown as "Avg CPC". */
+  cpc?: number;
 }
 
 export interface AdRecommendation {
