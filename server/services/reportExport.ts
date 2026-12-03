@@ -1,4 +1,5 @@
 import type { Brand, DailyMetricPoint, ReportArchiveDailyRow, ReportArchiveItem } from '../types.js';
+import { SECTION_BRAND_KPIS, SECTION_CAMPAIGN_SPEND, SECTION_DAILY, isPaidLayout } from './reportSections.js';
 
 // Windows-1252 (PDF WinAnsiEncoding) mapping for Unicode code points outside 0x0020-0x007E / 0x00A0-0x00FF
 const WINANSI_EXTRA: Record<number, number> = {
@@ -209,112 +210,201 @@ export function buildReportPdfBytes(params: {
   lines.push('0.898 0.875 0.839 RG 1 w');
   lines.push('48 634 m 564 634 l S');
 
-  // Executive KPI Table Box
-  lines.push('0.953 0.933 0.906 rg');
-  lines.push('48 524 516 96 re f');
-  lines.push('0.094 0.086 0.082 rg');
-  lines.push(drawTextLine({ font: 'F2', size: 12, x: 64, y: 598, text: 'Executive Performance Summary' }));
-
-  const kpis: Array<[string, string]> = [
-    ['Total Impressions', report.summaryMetrics.impressions.toLocaleString('en-US')],
-    ['Daily Reach (summed)', report.summaryMetrics.reach.toLocaleString('en-US')],
-    [
-      'Audience Net Change',
-      report.summaryMetrics.followersDelta === null
-        ? 'n/a (no opening balance)'
-        : `${report.summaryMetrics.followersDelta >= 0 ? '+' : ''}${report.summaryMetrics.followersDelta.toLocaleString('en-US')}`
-    ],
-    ['Published Posts', report.summaryMetrics.postsPublished.toLocaleString('en-US')]
-  ];
-
-  kpis.forEach(([label, val], idx) => {
-    const col = idx % 2;
-    const row = Math.floor(idx / 2);
-    const x = col === 0 ? 64 : 320;
-    const y = row === 0 ? 572 : 538;
-    lines.push('0.353 0.333 0.314 rg');
-    lines.push(drawTextLine({ font: 'F1', size: 10, x, y: y + 12, text: label }));
+  // A report whose template resolves to paid sections is laid out from those sections (frozen at
+  // generation). The brand KPI box and the brand daily table are not drawn under a paid template:
+  // they mix organic channels into a campaign review.
+  const sections = report.sections;
+  if (isPaidLayout(sections)) {
+    let y = 612;
+    const text = (font: 'F1' | 'F2', size: number, x: number, value: string) =>
+      lines.push(drawTextLine({ font, size, x, y, text: value }));
+    const wrap = (value: string, width = 108): string[] => {
+      const out: string[] = [];
+      let line = '';
+      for (const word of value.split(/\s+/)) {
+        if (line && `${line} ${word}`.length > width) {
+          out.push(line);
+          line = word;
+        } else {
+          line = line ? `${line} ${word}` : word;
+        }
+      }
+      if (line) out.push(line);
+      return out;
+    };
+    const note = (value: string) => {
+      lines.push('0.353 0.333 0.314 rg');
+      for (const part of wrap(value)) {
+        if (y < 90) return;
+        text('F1', 8, 64, part);
+        y -= 11;
+      }
+    };
+    for (const section of sections ?? []) {
+      if (section.status !== 'included' || y < 110) continue;
+      lines.push('0.094 0.086 0.082 rg');
+      const heading =
+        section.name === SECTION_CAMPAIGN_SPEND && section.window
+          ? `${section.name}  |  campaigns measured ${section.window.since} to ${section.window.until}`
+          : section.name;
+      text('F2', 12, 48, heading);
+      y -= 8;
+      lines.push('0.898 0.875 0.839 RG 0.8 w');
+      lines.push(`48 ${y} m 564 ${y} l S`);
+      y -= 16;
+      const rows =
+        section.name === SECTION_BRAND_KPIS
+          ? [
+              { label: 'Total Impressions (all channels)', value: report.summaryMetrics.impressions.toLocaleString('en-US') },
+              { label: 'Daily Reach (summed, all channels)', value: report.summaryMetrics.reach.toLocaleString('en-US') },
+              { label: 'Published Posts', value: report.summaryMetrics.postsPublished.toLocaleString('en-US') }
+            ]
+          : section.name === SECTION_DAILY
+            ? (report.dailyRows ?? []).slice(-REPORT_DAILY_ROW_LIMIT).map((pt) => ({
+                label: pt.date,
+                value: `${pt.impressions} impressions, ${pt.reach} reach, ${pt.clicks} clicks (all channels)`
+              }))
+            : section.rows;
+      for (const row of rows) {
+        if (y < 100) break;
+        lines.push('0.353 0.333 0.314 rg');
+        text('F1', 10, 64, row.label);
+        lines.push('0.094 0.086 0.082 rg');
+        text('F2', 10, 300, row.value);
+        y -= 16;
+      }
+      if (section.reason) note(section.reason);
+      y -= 12;
+    }
+    const missing = (sections ?? []).filter((s) => s.status !== 'included');
+    if (missing.length > 0 && y >= 100) {
+      lines.push('0.094 0.086 0.082 rg');
+      text('F2', 11, 48, 'Not included in this report');
+      y -= 16;
+      for (const section of missing) note(`${section.name}: ${section.reason ?? 'not available'}`);
+    }
+  } else {
+    // Executive KPI Table Box
+    lines.push('0.953 0.933 0.906 rg');
+    lines.push('48 524 516 96 re f');
     lines.push('0.094 0.086 0.082 rg');
-    lines.push(drawTextLine({ font: 'F2', size: 13, x, y: y - 4, text: val }));
-  });
+    lines.push(drawTextLine({ font: 'F2', size: 12, x: 64, y: 598, text: 'Executive Performance Summary' }));
 
-  // What "Published Posts" counts: one planner post can have several channel deliveries, and posts
-  // published directly on a connected channel are known from the imported post list only.
-  const pub = report.publications;
-  if (pub) {
-    const plural = (n: number, one: string, many: string) => `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`;
-    lines.push('0.353 0.333 0.314 rg');
-    lines.push(
-      drawTextLine({
-        font: 'F1',
-        size: 8,
-        x: 64,
-        y: 516,
-        text:
-          `Published posts = ${plural(pub.plannerPosts, 'planner post', 'planner posts')} ` +
-          `(${plural(pub.plannerDeliveries, 'channel delivery', 'channel deliveries')}, trash included) + ` +
-          `${pub.importedPosts.toLocaleString('en-US')} published directly on connected channels.`
-      })
-    );
-    if (pub.incompleteChannels.length > 0) {
+    const kpis: Array<[string, string]> = [
+      ['Total Impressions', report.summaryMetrics.impressions.toLocaleString('en-US')],
+      ['Daily Reach (summed)', report.summaryMetrics.reach.toLocaleString('en-US')],
+      [
+        'Audience Net Change',
+        report.summaryMetrics.followersDelta === null
+          ? 'n/a (no opening balance)'
+          : `${report.summaryMetrics.followersDelta >= 0 ? '+' : ''}${report.summaryMetrics.followersDelta.toLocaleString('en-US')}`
+      ],
+      ['Published Posts', report.summaryMetrics.postsPublished.toLocaleString('en-US')]
+    ];
+
+    kpis.forEach(([label, val], idx) => {
+      const col = idx % 2;
+      const row = Math.floor(idx / 2);
+      const x = col === 0 ? 64 : 320;
+      const y = row === 0 ? 572 : 538;
+      lines.push('0.353 0.333 0.314 rg');
+      lines.push(drawTextLine({ font: 'F1', size: 10, x, y: y + 12, text: label }));
+      lines.push('0.094 0.086 0.082 rg');
+      lines.push(drawTextLine({ font: 'F2', size: 13, x, y: y - 4, text: val }));
+    });
+
+    // What "Published Posts" counts: one planner post can have several channel deliveries, and posts
+    // published directly on a connected channel are known from the imported post list only.
+    const pub = report.publications;
+    if (pub) {
+      const plural = (n: number, one: string, many: string) => `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`;
+      lines.push('0.353 0.333 0.314 rg');
       lines.push(
         drawTextLine({
           font: 'F1',
           size: 8,
           x: 64,
-          y: 506,
+          y: 516,
           text:
-            'Posts published outside the planner may be missing: the imported post list of ' +
-            `${pub.incompleteChannels.map((c) => (c.coveredFrom ? `${c.network} starts ${c.coveredFrom}` : `${c.network} is not read yet`)).join(', ')}.`
+            `Published posts = ${plural(pub.plannerPosts, 'planner post', 'planner posts')} ` +
+            `(${plural(pub.plannerDeliveries, 'channel delivery', 'channel deliveries')}, trash included) + ` +
+            `${pub.importedPosts.toLocaleString('en-US')} published directly on connected channels.`
         })
       );
+      if (pub.incompleteChannels.length > 0) {
+        lines.push(
+          drawTextLine({
+            font: 'F1',
+            size: 8,
+            x: 64,
+            y: 506,
+            text:
+              'Posts published outside the planner may be missing: the imported post list of ' +
+              `${pub.incompleteChannels.map((c) => (c.coveredFrom ? `${c.network} starts ${c.coveredFrom}` : `${c.network} is not read yet`)).join(', ')}.`
+          })
+        );
+      }
     }
-  }
 
-  // Daily trend section
-  // Only the rows archived at generation time are rendered. A report archived without them has no
-  // breakdown that can be verified against its stored headline, so none is drawn from live data.
-  const archivedRows = Array.isArray(report.dailyRows) ? report.dailyRows : null;
-  const series = (archivedRows ?? []).slice(-REPORT_DAILY_ROW_LIMIT);
-  lines.push('0.094 0.086 0.082 rg');
-  lines.push(drawTextLine({ font: 'F2', size: 12, x: 48, y: 492, text: 'Recent Daily Telemetry Breakdown' }));
-  lines.push('0.898 0.875 0.839 RG 0.8 w');
-  lines.push('48 484 m 564 484 l S');
+    // Daily trend section
+    // Only the rows archived at generation time are rendered. A report archived without them has no
+    // breakdown that can be verified against its stored headline, so none is drawn from live data.
+    const archivedRows = Array.isArray(report.dailyRows) ? report.dailyRows : null;
+    const series = (archivedRows ?? []).slice(-REPORT_DAILY_ROW_LIMIT);
+    lines.push('0.094 0.086 0.082 rg');
+    lines.push(drawTextLine({ font: 'F2', size: 12, x: 48, y: 492, text: 'Recent Daily Telemetry Breakdown' }));
+    lines.push('0.898 0.875 0.839 RG 0.8 w');
+    lines.push('48 484 m 564 484 l S');
 
-  if (archivedRows === null) {
-    lines.push('0.353 0.333 0.314 rg');
-    lines.push(
-      drawTextLine({
-        font: 'F1',
-        size: 10,
-        x: 48,
-        y: 464,
-        text: 'Daily breakdown was not archived with this report. Generate a new report to include it.'
-      })
-    );
-  } else if (series.length === 0) {
-    lines.push('0.353 0.333 0.314 rg');
-    lines.push(
-      drawTextLine({
-        font: 'F1',
-        size: 10,
-        x: 48,
-        y: 464,
-        text: 'No daily telemetry snapshots recorded in this period yet.'
-      })
-    );
-  } else {
-    lines.push('0.353 0.333 0.314 rg');
-    lines.push(
-      'BT /F2 9 Tf 48 468 Td (Date) Tj 120 0 Td (Impressions) Tj 110 0 Td (Reach) Tj 100 0 Td (Followers) Tj 100 0 Td (Clicks) Tj ET'
-    );
-    let y = 450;
-    for (const pt of series) {
-      lines.push('0.094 0.086 0.082 rg');
+    if (archivedRows === null) {
+      lines.push('0.353 0.333 0.314 rg');
       lines.push(
-        `BT /F1 9 Tf 48 ${y} Td ${encodeWinAnsiLiteral(sanitizeControlChars(pt.date))} Tj 120 0 Td ${encodeWinAnsiLiteral(String(pt.impressions))} Tj 110 0 Td ${encodeWinAnsiLiteral(String(pt.reach))} Tj 100 0 Td ${encodeWinAnsiLiteral(pt.followers === null ? 'n/a' : String(pt.followers))} Tj 100 0 Td ${encodeWinAnsiLiteral(String(pt.clicks))} Tj ET`
+        drawTextLine({
+          font: 'F1',
+          size: 10,
+          x: 48,
+          y: 464,
+          text: 'Daily breakdown was not archived with this report. Generate a new report to include it.'
+        })
       );
-      y -= 18;
+    } else if (series.length === 0) {
+      lines.push('0.353 0.333 0.314 rg');
+      lines.push(
+        drawTextLine({
+          font: 'F1',
+          size: 10,
+          x: 48,
+          y: 464,
+          text: 'No daily telemetry snapshots recorded in this period yet.'
+        })
+      );
+    } else {
+      lines.push('0.353 0.333 0.314 rg');
+      lines.push(
+        'BT /F2 9 Tf 48 468 Td (Date) Tj 120 0 Td (Impressions) Tj 110 0 Td (Reach) Tj 100 0 Td (Followers) Tj 100 0 Td (Clicks) Tj ET'
+      );
+      let y = 450;
+      for (const pt of series) {
+        lines.push('0.094 0.086 0.082 rg');
+        lines.push(
+          `BT /F1 9 Tf 48 ${y} Td ${encodeWinAnsiLiteral(sanitizeControlChars(pt.date))} Tj 120 0 Td ${encodeWinAnsiLiteral(String(pt.impressions))} Tj 110 0 Td ${encodeWinAnsiLiteral(String(pt.reach))} Tj 100 0 Td ${encodeWinAnsiLiteral(pt.followers === null ? 'n/a' : String(pt.followers))} Tj 100 0 Td ${encodeWinAnsiLiteral(String(pt.clicks))} Tj ET`
+        );
+        y -= 18;
+      }
+    }
+    // Sections the template names but this document does not contain are stated, not implied.
+    const missing = (sections ?? []).filter((s) => s.status !== 'included');
+    if (missing.length > 0) {
+      lines.push('0.353 0.333 0.314 rg');
+      lines.push(
+        drawTextLine({
+          font: 'F1',
+          size: 8,
+          x: 48,
+          y: 80,
+          text: `Not included in this report: ${missing.map((s) => s.name).join(', ')}.`
+        })
+      );
     }
   }
 

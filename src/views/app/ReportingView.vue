@@ -40,7 +40,10 @@
                 <BmBadge tone="neutral">System</BmBadge>
               </div>
               <p class="bm-tpl-card__desc">{{ tpl.description }}</p>
-              <p class="bm-tpl-card__secs">Includes: {{ tpl.sections.join(', ') }}</p>
+              <p class="bm-tpl-card__secs">Includes: {{ includedSections(tpl).join(', ') || 'no section the PDF can render yet' }}</p>
+              <p v-if="missingSections(tpl).length > 0" class="bm-tpl-card__secs">
+                Not in the PDF yet: {{ missingSections(tpl).map((s) => `${s.name} (${s.reason})`).join('; ') }}
+              </p>
               <BmButton variant="secondary" size="sm" @click="prefillGenerate(tpl)">
                 Use template
               </BmButton>
@@ -62,7 +65,10 @@
                 <BmBadge tone="accent">Custom</BmBadge>
               </div>
               <p class="bm-tpl-card__desc">{{ tpl.description }}</p>
-              <p class="bm-tpl-card__secs">Includes: {{ tpl.sections.join(', ') }}</p>
+              <p class="bm-tpl-card__secs">Includes: {{ includedSections(tpl).join(', ') || 'no section the PDF can render yet' }}</p>
+              <p v-if="missingSections(tpl).length > 0" class="bm-tpl-card__secs">
+                Not in the PDF yet: {{ missingSections(tpl).map((s) => `${s.name} (${s.reason})`).join('; ') }}
+              </p>
               <BmButton variant="secondary" size="sm" @click="prefillGenerate(tpl)">
                 Use template
               </BmButton>
@@ -98,7 +104,12 @@
             </thead>
             <tbody>
               <tr v-for="rep in history" :key="rep.id">
-                <td><strong>{{ rep.title }}</strong></td>
+                <td>
+                  <strong>{{ rep.title }}</strong>
+                  <p v-for="sec in unavailableSections(rep)" :key="sec.name" class="bm-tpl-card__secs">
+                    {{ sec.name }}: {{ sec.reason || 'not included' }}
+                  </p>
+                </td>
                 <td><BmBadge tone="neutral">{{ rep.format === 'PPTX' ? 'PDF' : rep.format }}</BmBadge></td>
                 <td class="tabular-nums">{{ rep.dateFrom }} to {{ rep.dateTo }}</td>
                 <td class="tabular-nums">{{ rep.summaryMetrics.impressions.toLocaleString() }}</td>
@@ -460,6 +471,17 @@ async function loadReports(): Promise<void> {
   } finally {
     loading.value = false;
   }
+}
+
+// What the PDF can deliver per template section (resolved by the server), and what it cannot.
+function includedSections(tpl: ReportTemplate): string[] {
+  return tpl.sectionSupport ? tpl.sectionSupport.filter((s) => s.supported).map((s) => s.name) : tpl.sections;
+}
+function missingSections(tpl: ReportTemplate): Array<{ name: string; reason: string | null }> {
+  return (tpl.sectionSupport ?? []).filter((s) => !s.supported);
+}
+function unavailableSections(rep: ReportArchiveItem): Array<{ name: string; reason: string | null }> {
+  return (rep.sections ?? []).filter((s) => s.status === 'unavailable');
 }
 
 function prefillGenerate(tpl: ReportTemplate): void {

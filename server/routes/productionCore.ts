@@ -64,6 +64,7 @@ import {
   summarizeDayCoverage
 } from '../services/analyticsMetrics.js';
 import { resolveReportingInterval } from '../services/reportingInterval.js';
+import { describeTemplate, resolveReportSections } from '../services/reportSections.js';
 import { localDateOf } from '../services/reportingDay.js';
 import { computeNextAutoListRunIso } from '../services/autolistSchedule.js';
 import { checkMonthlyPostQuota } from '../services/plannerQuota.js';
@@ -95,7 +96,8 @@ import {
   createCleanUserWorkspace,
   NEW_USER_TRIAL_PLAN,
   PLAN_QUOTAS,
-  UNLIMITED_BRAND_LIMIT
+  UNLIMITED_BRAND_LIMIT,
+  SYSTEM_REPORT_TEMPLATES
 } from '../workspaceTemplate.js';
 import type {
   AdCampaign,
@@ -2077,13 +2079,20 @@ export function registerProductionCoreRoutes(
   app.get('/api/v2/reports/templates/system', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
-    return { data: user.workspace.systemTemplates };
+    // Name and sections come from the stored copy; the description and what each section can
+    // deliver come from the current catalogue, so an older stored promise is not shown.
+    return {
+      data: user.workspace.systemTemplates.map((tpl) => {
+        const current = SYSTEM_REPORT_TEMPLATES.find((t) => t.id === tpl.id);
+        return describeTemplate(current ? { ...tpl, description: current.description } : tpl);
+      })
+    };
   });
 
   app.get('/api/v2/reports/templates/custom', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
-    return { data: user.workspace.customTemplates };
+    return { data: user.workspace.customTemplates.map(describeTemplate) };
   });
 
   app.post('/api/v2/reports/templates/custom', async (req, reply) => {
@@ -2170,6 +2179,19 @@ export function registerProductionCoreRoutes(
     const from = interval.dateFrom;
     const to = interval.dateTo;
 
+    // The template decides what the document contains. An unknown id is refused instead of being
+    // archived under a name whose sections were never resolved.
+    const templateId = typeof body.templateId === 'string' && body.templateId.trim() ? body.templateId.trim() : 'tpl-monthly';
+    const template =
+      access.owner.workspace.systemTemplates.find((t) => t.id === templateId) ??
+      SYSTEM_REPORT_TEMPLATES.find((t) => t.id === templateId) ??
+      access.owner.workspace.customTemplates.find((t) => t.id === templateId) ??
+      user.workspace.customTemplates.find((t) => t.id === templateId);
+    if (!template) {
+      reply.code(400);
+      return { error: 'Unknown report template.' };
+    }
+
     const metrics = await computeCanonicalBrandMetrics({
       repo,
       workspace: access.owner.workspace,
@@ -2184,7 +2206,7 @@ export function registerProductionCoreRoutes(
       id: randomToken('rep', 4),
       blogId: brand.blogId,
       title: body.title?.trim() || `${brand.name} Performance Report`,
-      templateId: body.templateId || 'tpl-monthly',
+      templateId,
       format: 'PDF',
       dateFrom: from,
       dateTo: to,
@@ -2198,7 +2220,15 @@ export function registerProductionCoreRoutes(
       },
       publications: metrics.publications,
       // Frozen from the same calculation as the headline: download renders exactly these rows.
-      dailyRows: snapshotReportDailyRows(metrics.series)
+      dailyRows: snapshotReportDailyRows(metrics.series),
+      // What each section of the chosen template delivers for this window, frozen with the rest.
+      sections: resolveReportSections({
+        template,
+        workspace: access.owner.workspace,
+        brand,
+        dateFrom: from,
+        dateTo: to
+      })
     };
     access.owner.workspace.reportsHistory.unshift(report);
     await repo.saveUser(access.owner);

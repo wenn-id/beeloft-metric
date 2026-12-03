@@ -218,6 +218,28 @@ export interface ReportTemplate {
   description: string;
   kind: 'system' | 'custom';
   sections: string[];
+  /** Per section: whether the PDF can deliver it from stored facts, and why not when it cannot. */
+  sectionSupport?: Array<{ name: string; supported: boolean; reason: string | null }>;
+}
+
+/** A template section as resolved for one generated report. */
+export interface ReportSectionSnapshot {
+  name: string;
+  status: 'included' | 'unavailable';
+  reason: string | null;
+  rows: Array<{ label: string; value: string }>;
+  window?: { since: string; until: string };
+  spendByCurrency?: Array<{
+    currency: string | null;
+    spend: number;
+    impressions: number;
+    clicks: number;
+    conversions: number | null;
+    revenue: number | null;
+    roas: number | null;
+    campaigns: number;
+    revenueCampaigns: number;
+  }>;
 }
 
 export interface ReportArchiveItem {
@@ -252,6 +274,8 @@ export interface ReportArchiveItem {
     followers: number | null;
     clicks: number;
   }>;
+  /** The template's sections as resolved (and frozen) when the report was generated. */
+  sections?: ReportSectionSnapshot[];
 }
 
 export interface InboxMessage {
