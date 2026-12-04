@@ -91,10 +91,11 @@ describe('audit #121: Facebook Page Insights failures are reported, never read a
     // daily series: Meta defines it by period=days_28 and takes no since/until.
     const dailyCalls = insightCalls.filter((u) => new URL(u).searchParams.get('period') === 'day');
     const periodCalls = insightCalls.filter((u) => new URL(u).searchParams.get('period') === 'days_28');
+    const lifetimeCalls = insightCalls.filter((u) => new URL(u).searchParams.get('period') === 'lifetime');
     expect(dailyCalls.length).toBeGreaterThanOrEqual(3);
     expect(periodCalls).toHaveLength(1);
-    expect(insightCalls).toHaveLength(dailyCalls.length + periodCalls.length);
-    for (const call of [...dailyCalls, ...periodCalls]) {
+    expect(insightCalls).toHaveLength(dailyCalls.length + periodCalls.length + lifetimeCalls.length);
+    for (const call of [...dailyCalls, ...periodCalls, ...lifetimeCalls]) {
       expect(new URL(call).searchParams.get('metric')!.includes(',')).toBe(false);
     }
     for (const call of dailyCalls) {

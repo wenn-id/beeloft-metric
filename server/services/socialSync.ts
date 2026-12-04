@@ -45,6 +45,7 @@ import {
 } from './metricSnapshots.js';
 import { analyticsImportReason, hasNoAnalyticsImport } from './metricCoverage.js';
 import type {
+  AudienceDemographicBucket,
   BeeloftDatabase,
   Brand,
   EdgeEnv,
@@ -56,6 +57,36 @@ import type {
 
 /** Purchase action types in order of preference; they overlap, so only one is ever used. */
 const META_PURCHASE_ACTION_TYPES = ['omni_purchase', 'purchase', 'offsite_conversion.fb_pixel_purchase'];
+
+function trimDayMap<T>(record: Record<string, T>, maxDays = 90): void {
+  const keys = Object.keys(record).sort();
+  if (keys.length <= maxDays) return;
+  for (const stale of keys.slice(0, keys.length - maxDays)) delete record[stale];
+}
+
+function toDemographicBuckets(entries: Array<[string, number]>, limit = 12): AudienceDemographicBucket[] {
+  const positive = entries
+    .map(([label, value]) => [label.trim(), Number(value)] as [string, number])
+    .filter(([label, value]) => Boolean(label) && Number.isFinite(value) && value > 0)
+    .sort((a, b) => b[1] - a[1]);
+  const total = positive.reduce((s, [, v]) => s + v, 0);
+  if (total <= 0) return [];
+  const head = positive.slice(0, limit);
+  const rest = positive.slice(limit).reduce((s, [, v]) => s + v, 0);
+  const out = head.map(([label, value]) => ({
+    label,
+    value: Math.round(value),
+    pct: Number(((value / total) * 100).toFixed(2))
+  }));
+  if (rest > 0) {
+    out.push({
+      label: 'Others',
+      value: Math.round(rest),
+      pct: Number(((rest / total) * 100).toFixed(2))
+    });
+  }
+  return out;
+}
 
 export async function syncSingleChannel(params: {
   repo: PlatformRepository;
@@ -90,12 +121,14 @@ export async function syncSingleChannel(params: {
       const { rawToken, graphBase, targetNode } = resolveInstagramGraphContext(cred, params.env);
 
       const profRes = await fetchWithTimeout(
-        `${graphBase}/${targetNode}?fields=followers_count,username&access_token=${encodeURIComponent(rawToken)}`
+        `${graphBase}/${targetNode}?fields=followers_count,username,follows_count&access_token=${encodeURIComponent(rawToken)}`
       );
       let followers: number | undefined;
+      let igFollowing: number | undefined;
       if (profRes.ok) {
-        const pj = (await profRes.json()) as { followers_count?: number; username?: string };
+        const pj = (await profRes.json()) as { followers_count?: number; username?: string; follows_count?: number };
         followers = returnedNumber(pj.followers_count);
+        igFollowing = returnedNumber(pj.follows_count);
         if (pj.username) brand.connections.instagram.accountHandle = `@${pj.username}`;
       } else {
         return null;
@@ -276,36 +309,39 @@ export async function syncSingleChannel(params: {
         nowIso
       );
 
-      // Real recent media posts
+      // Real recent media posts (with media_product_type, thumbnails, permalinks, Reels watch time & Stories)
+      if (igFollowing !== undefined) {
+        igSnap.audience = {
+          ...(igSnap.audience ?? {}),
+          followingCount: igFollowing,
+          followingObservedAt: nowIso
+        };
+      }
       let postCount = 0;
       const IG_RECENT_MEDIA_LIMIT = 15;
       const igDaily: { followers?: number; interactions?: number } = {};
       if (followers !== undefined) igDaily.followers = followers;
       let igInteractionNote = 'interactions unavailable';
-      const igMediaUrl = `${graphBase}/${targetNode}/media?fields=id,caption,media_type,timestamp,like_count,comments_count&limit=15&access_token=${encodeURIComponent(rawToken)}`;
+      const igMediaUrl = `${graphBase}/${targetNode}/media?fields=id,caption,media_type,media_product_type,thumbnail_url,media_url,permalink,timestamp,like_count,comments_count&limit=15&access_token=${encodeURIComponent(rawToken)}`;
       const mediaRes = await fetchWithTimeout(igMediaUrl);
       if (mediaRes.ok) {
+        type IgMediaItem = {
+          id: string;
+          caption?: string;
+          media_type?: string;
+          media_product_type?: string;
+          thumbnail_url?: string;
+          media_url?: string;
+          permalink?: string;
+          timestamp?: string;
+          like_count?: number;
+          comments_count?: number;
+        };
         type IgMediaPage = {
-          data?: Array<{
-            id: string;
-            caption?: string;
-            media_type?: string;
-            timestamp?: string;
-            like_count?: number;
-            comments_count?: number;
-          }>;
+          data?: IgMediaItem[];
           paging?: { next?: string; cursors?: { after?: string } };
         };
-        const mj = (await mediaRes.json()) as IgMediaPage & {
-          data?: Array<{
-            id: string;
-            caption?: string;
-            media_type?: string;
-            timestamp?: string;
-            like_count?: number;
-            comments_count?: number;
-          }>;
-        };
+        const mj = (await mediaRes.json()) as IgMediaPage;
         const igReadings: Array<{ id: string; values: { interactions: number } }> = [];
         // The newest page feeds the counter readings below. Older pages are read in bounded steps
         // across syncs (cursor + oldest-covered instant in the snapshot) so ranking is not limited
@@ -328,12 +364,8 @@ export async function syncSingleChannel(params: {
           idOf: (m) => m.id
         });
         const mediaItems = [...igFirstPage, ...igOlder].map((m) => ({ ...m, rowId: `ext-ig-${m.id}` }));
-        // Reach and views of a post only exist in GET /{media-id}/insights. A bounded number of posts
-        // is measured per sync (never-measured first, then stalest); the others keep their last
-        // measured insight values, or stay unavailable. Likes/comments are never used as reach.
         const IG_MEDIA_INSIGHT_SOURCE = 'instagram:/{media-id}/insights';
         const IG_MEDIA_INSIGHT_BUDGET = 8;
-        // Stored posts this sync did not list again still compete for the insights budget.
         const igTablePosts = await params.repo.listPostInventory(brand.blogId, { network: 'instagram', limit: 500 });
         const igStoredOnly = storedPostsAwaitingInsights(
           workspace,
@@ -351,16 +383,32 @@ export async function syncSingleChannel(params: {
           IG_MEDIA_INSIGHT_SOURCE,
           IG_MEDIA_INSIGHT_BUDGET
         );
-        const mediaInsights = new Map<string, { reach: number | null; views: number | null }>();
+        type IgMediaInsightValues = {
+          reach: number | null;
+          views: number | null;
+          saved: number | null;
+          shares: number | null;
+          avgWatchTimeSec: number | null;
+          totalWatchTimeSec: number | null;
+        };
+        const mediaInsights = new Map<string, IgMediaInsightValues>();
         await Promise.all(
           [...mediaItems, ...igStoredOnly]
             .filter((m) => insightTargets.has(m.rowId))
             .map(async (m) => {
+              const isReel =
+                'media_product_type' in m &&
+                String(m.media_product_type || '').toUpperCase() === 'REELS';
               const call = (metrics: string) =>
                 fetchWithTimeout(
                   `${graphBase}/${encodeURIComponent(m.id)}/insights?metric=${metrics}&access_token=${encodeURIComponent(rawToken)}`
                 ).catch(() => null);
-              let res = await call('reach,views');
+              let res = await call(
+                isReel
+                  ? 'reach,views,saved,shares,ig_reels_avg_watch_time,ig_reels_video_view_total_time'
+                  : 'reach,views,saved,shares'
+              );
+              if (res && !res.ok) res = await call('reach,views');
               if (res && !res.ok) res = await call('reach');
               if (!res?.ok) return;
               const ij = (await res.json().catch(() => ({}))) as {
@@ -371,34 +419,75 @@ export async function syncSingleChannel(params: {
                 const value = metric?.values?.[0]?.value ?? metric?.total_value?.value;
                 return typeof value === 'number' && Number.isFinite(value) ? value : null;
               };
-              mediaInsights.set(m.rowId, { reach: pick('reach'), views: pick('views') });
+              const avgMs = pick('ig_reels_avg_watch_time');
+              const totalMs = pick('ig_reels_video_view_total_time');
+              mediaInsights.set(m.rowId, {
+                reach: pick('reach'),
+                views: pick('views'),
+                saved: pick('saved'),
+                shares: pick('shares'),
+                avgWatchTimeSec: avgMs !== null ? Number((avgMs / 1000).toFixed(2)) : null,
+                totalWatchTimeSec: totalMs !== null ? Number((totalMs / 1000).toFixed(2)) : null
+              });
             })
         );
         const posts: EvolutionPostRow[] = mediaItems.map((m) => {
           const likes = Number(m.like_count || 0);
           const comments = Number(m.comments_count || 0);
-          const inter = likes + comments;
-          if (igFirstPageIds.has(m.id)) igReadings.push({ id: `media:${m.id}`, values: { interactions: inter } });
           const fresh = mediaInsights.get(m.rowId);
           const prev = findStoredPost(workspace, brand.blogId, 'instagram', m.rowId);
           const carried = !fresh && prev?.metricsSource === IG_MEDIA_INSIGHT_SOURCE ? prev : null;
+          const saved = fresh ? fresh.saved : (carried?.saved ?? null);
+          const shares = fresh ? fresh.shares : (carried?.shares ?? null);
+          const baseInter = likes + comments;
+          const inter = baseInter + (saved ?? 0) + (shares ?? 0);
+          if (igFirstPageIds.has(m.id)) igReadings.push({ id: `media:${m.id}`, values: { interactions: baseInter } });
+          const prodType = String(m.media_product_type || '').toUpperCase();
+          const rawType = String(m.media_type || '').toUpperCase();
+          const contentKind: 'post' | 'reel' | 'story' =
+            prodType === 'REELS' ? 'reel' : prodType === 'STORY' ? 'story' : 'post';
+          const formatLabel =
+            contentKind === 'reel'
+              ? 'Reel'
+              : rawType === 'CAROUSEL_ALBUM'
+                ? 'Carousel'
+                : rawType === 'VIDEO'
+                  ? 'Video'
+                  : rawType === 'IMAGE'
+                    ? 'Image'
+                    : m.media_type || 'Post';
+          const interactionKinds = [
+            'likes',
+            'comments',
+            ...(saved !== null ? ['saved'] : []),
+            ...(shares !== null ? ['shares'] : [])
+          ];
           return buildPostRow(
             {
               id: m.rowId,
               blogId: brand.blogId,
               network: 'instagram',
-              title: (m.caption || 'Instagram post').slice(0, 96),
+              title: (m.caption || (contentKind === 'reel' ? 'Instagram reel' : 'Instagram post')).slice(0, 140),
               publishedAt: (m.timestamp || nowIso).slice(0, 10),
               publishedTime: m.timestamp,
-              format: m.media_type || 'Post'
+              format: formatLabel
             },
             {
+              contentKind,
+              thumbnailUrl: m.thumbnail_url || m.media_url || prev?.thumbnailUrl || null,
+              permalink: m.permalink || prev?.permalink || null,
               reach: fresh ? fresh.reach : (carried?.reach ?? null),
               impressions: fresh ? fresh.views : (carried?.impressions ?? null),
               impressionsUnit: 'views',
               clicks: null,
               interactions: inter,
-              interactionKinds: ['likes', 'comments'],
+              likes,
+              comments,
+              saved,
+              shares,
+              avgWatchTimeSec: fresh ? fresh.avgWatchTimeSec : (carried?.avgWatchTimeSec ?? null),
+              totalWatchTimeSec: fresh ? fresh.totalWatchTimeSec : (carried?.totalWatchTimeSec ?? null),
+              interactionKinds,
               followersAtSync: followers ?? null,
               source: fresh || carried ? IG_MEDIA_INSIGHT_SOURCE : 'instagram:/media (public counts only)',
               observedAt: fresh ? nowIso : (carried?.observedAt ?? nowIso)
@@ -416,7 +505,15 @@ export async function syncSingleChannel(params: {
             brand.blogId,
             'instagram',
             stored.id,
-            { reach: fresh.reach, impressions: fresh.views, impressionsUnit: fresh.views === null ? null : 'views' },
+            {
+              reach: fresh.reach,
+              impressions: fresh.views,
+              impressionsUnit: fresh.views === null ? null : 'views',
+              ...(fresh.saved !== null ? { saved: fresh.saved } : {}),
+              ...(fresh.shares !== null ? { shares: fresh.shares } : {}),
+              ...(fresh.avgWatchTimeSec !== null ? { avgWatchTimeSec: fresh.avgWatchTimeSec } : {}),
+              ...(fresh.totalWatchTimeSec !== null ? { totalWatchTimeSec: fresh.totalWatchTimeSec } : {})
+            },
             IG_MEDIA_INSIGHT_SOURCE,
             nowIso,
             igTablePosts
@@ -425,6 +522,220 @@ export async function syncSingleChannel(params: {
         }
         if (igInsightUpdates.length > 0) {
           await params.repo.upsertPostInventory(cred.userId, igInsightUpdates);
+        }
+        // Best-effort Instagram Stories capture (persisted permanently into D1 post_inventory before 24h expiry).
+        const storiesRes = await fetchWithTimeout(
+          `${graphBase}/${targetNode}/stories?fields=id,caption,media_type,thumbnail_url,media_url,permalink,timestamp&limit=25&access_token=${encodeURIComponent(rawToken)}`
+        ).catch(() => null);
+        if (storiesRes?.ok) {
+          const sj = (await storiesRes.json().catch(() => ({}))) as {
+            data?: Array<{
+              id: string;
+              caption?: string;
+              media_type?: string;
+              thumbnail_url?: string;
+              media_url?: string;
+              permalink?: string;
+              timestamp?: string;
+            }>;
+          };
+          const activeStories = (sj.data ?? []).slice(0, 15);
+          if (activeStories.length > 0) {
+            const storyInsightMap = new Map<
+              string,
+              {
+                reach: number | null;
+                views: number | null;
+                replies: number | null;
+                tapsBack: number | null;
+                tapsForward: number | null;
+                exits: number | null;
+              }
+            >();
+            await Promise.all(
+              activeStories.slice(0, 8).map(async (st) => {
+                const callSt = (metrics: string) =>
+                  fetchWithTimeout(
+                    `${graphBase}/${encodeURIComponent(st.id)}/insights?metric=${metrics}&access_token=${encodeURIComponent(rawToken)}`
+                  ).catch(() => null);
+                let sRes = await callSt('reach,views,replies,taps_back,taps_forward,exits');
+                if (sRes && !sRes.ok) sRes = await callSt('reach,replies,taps_back,taps_forward,exits');
+                if (!sRes?.ok) return;
+                const sJson = (await sRes.json().catch(() => ({}))) as {
+                  data?: Array<{ name: string; values?: Array<{ value?: number }>; total_value?: { value?: number } }>;
+                };
+                const pickSt = (name: string) => {
+                  const metric = (sJson.data ?? []).find((x) => x.name === name);
+                  const val = metric?.values?.[0]?.value ?? metric?.total_value?.value;
+                  return typeof val === 'number' && Number.isFinite(val) ? val : null;
+                };
+                storyInsightMap.set(st.id, {
+                  reach: pickSt('reach'),
+                  views: pickSt('views'),
+                  replies: pickSt('replies'),
+                  tapsBack: pickSt('taps_back'),
+                  tapsForward: pickSt('taps_forward'),
+                  exits: pickSt('exits')
+                });
+              })
+            );
+            const storyRows: EvolutionPostRow[] = activeStories.map((st) => {
+              const si = storyInsightMap.get(st.id);
+              return buildPostRow(
+                {
+                  id: `ext-ig-${st.id}`,
+                  blogId: brand.blogId,
+                  network: 'instagram',
+                  title: (st.caption || `Instagram Story (${st.media_type || 'Media'})`).slice(0, 140),
+                  publishedAt: (st.timestamp || nowIso).slice(0, 10),
+                  publishedTime: st.timestamp,
+                  format: 'Story'
+                },
+                {
+                  contentKind: 'story',
+                  thumbnailUrl: st.thumbnail_url || st.media_url || null,
+                  permalink: st.permalink || null,
+                  reach: si?.reach ?? null,
+                  impressions: si?.views ?? null,
+                  impressionsUnit: 'views',
+                  clicks: null,
+                  interactions: si?.replies ?? null,
+                  replies: si?.replies ?? null,
+                  tapsBack: si?.tapsBack ?? null,
+                  tapsForward: si?.tapsForward ?? null,
+                  exits: si?.exits ?? null,
+                  interactionKinds: si?.replies !== null && si?.replies !== undefined ? ['replies'] : [],
+                  followersAtSync: followers ?? null,
+                  source: si ? 'instagram:/stories/insights' : 'instagram:/stories',
+                  observedAt: nowIso
+                }
+              );
+            });
+            await persistObservedPosts(storyRows);
+          }
+        }
+        // Best-effort audience balance, profile activity & follower demographics (never fails core sync).
+        const [followBalRes, profActRes, demoAgeGenderRes, demoCountryRes, demoCityRes] = await Promise.all([
+          fetchWithTimeout(
+            `${graphBase}/${targetNode}/insights?metric=follows_and_unfollows&period=day&metric_type=total_value&breakdown=follow_type&since=${sinceSec}&until=${untilSec}&access_token=${encodeURIComponent(rawToken)}`
+          ).catch(() => null),
+          fetchWithTimeout(
+            `${graphBase}/${targetNode}/insights?metric=profile_views,website_clicks&period=day&since=${sinceSec}&until=${untilSec}&access_token=${encodeURIComponent(rawToken)}`
+          ).catch(() => null),
+          fetchWithTimeout(
+            `${graphBase}/${targetNode}/insights?metric=follower_demographics&period=lifetime&metric_type=total_value&timeframe=last_30_days&breakdown=age,gender&access_token=${encodeURIComponent(rawToken)}`
+          ).catch(() => null),
+          fetchWithTimeout(
+            `${graphBase}/${targetNode}/insights?metric=follower_demographics&period=lifetime&metric_type=total_value&timeframe=last_30_days&breakdown=country&access_token=${encodeURIComponent(rawToken)}`
+          ).catch(() => null),
+          fetchWithTimeout(
+            `${graphBase}/${targetNode}/insights?metric=follower_demographics&period=lifetime&metric_type=total_value&timeframe=last_30_days&breakdown=city&access_token=${encodeURIComponent(rawToken)}`
+          ).catch(() => null)
+        ]);
+        const audience = (igSnap.audience ??= {});
+        if (followBalRes?.ok) {
+          const fj = (await followBalRes.json().catch(() => ({}))) as {
+            data?: Array<{
+              total_value?: {
+                breakdowns?: Array<{ results?: Array<{ dimension_values?: string[]; value?: number }> }>;
+              };
+            }>;
+          };
+          let acquired: number | null = null;
+          let lost: number | null = null;
+          for (const bd of fj.data?.[0]?.total_value?.breakdowns ?? []) {
+            for (const r of bd.results ?? []) {
+              const dim = (r.dimension_values ?? []).join('_').toUpperCase();
+              const val = returnedNumber(r.value);
+              if (val === undefined) continue;
+              if (dim.includes('UNFOLLOW')) lost = (lost ?? 0) + val;
+              else if (dim.includes('FOLLOW')) acquired = (acquired ?? 0) + val;
+            }
+          }
+          if (acquired !== null || lost !== null) {
+            audience.dailyFollowerBalance ??= {};
+            audience.dailyFollowerBalance[today] = { acquired, lost };
+            trimDayMap(audience.dailyFollowerBalance, 90);
+          }
+        }
+        if (profActRes?.ok) {
+          const pj = (await profActRes.json().catch(() => ({}))) as {
+            data?: Array<{ name?: string; values?: Array<{ value?: number; end_time?: string }> }>;
+          };
+          audience.dailyProfileActivity ??= {};
+          for (const series of pj.data ?? []) {
+            for (const v of series.values ?? []) {
+              if (!v.end_time) continue;
+              const d = providerDayClosedBy(v.end_time, META_REPORTING_TIME_ZONE);
+              const val = returnedNumber(v.value);
+              if (!d || val === undefined) continue;
+              const cur = audience.dailyProfileActivity[d] ?? {
+                profileViews: null,
+                websiteClicks: null,
+                pageVisits: null
+              };
+              if (series.name === 'profile_views') cur.profileViews = val;
+              if (series.name === 'website_clicks') cur.websiteClicks = val;
+              audience.dailyProfileActivity[d] = cur;
+            }
+          }
+          trimDayMap(audience.dailyProfileActivity, 90);
+        }
+        const parseIgBreakdown = async (res: Response | null): Promise<Array<{ dims: string[]; value: number }>> => {
+          if (!res?.ok) return [];
+          const j = (await res.json().catch(() => ({}))) as {
+            data?: Array<{
+              total_value?: {
+                breakdowns?: Array<{ results?: Array<{ dimension_values?: string[]; value?: number }> }>;
+              };
+            }>;
+          };
+          const out: Array<{ dims: string[]; value: number }> = [];
+          for (const bd of j.data?.[0]?.total_value?.breakdowns ?? []) {
+            for (const r of bd.results ?? []) {
+              const val = returnedNumber(r.value);
+              if (val !== undefined && Array.isArray(r.dimension_values)) {
+                out.push({ dims: r.dimension_values, value: val });
+              }
+            }
+          }
+          return out;
+        };
+        const [ageGenderRows, countryRows, cityRows] = await Promise.all([
+          parseIgBreakdown(demoAgeGenderRes),
+          parseIgBreakdown(demoCountryRes),
+          parseIgBreakdown(demoCityRes)
+        ]);
+        if (ageGenderRows.length > 0 || countryRows.length > 0 || cityRows.length > 0) {
+          const genderMap = new Map<string, number>();
+          const ageMap = new Map<string, number>();
+          for (const row of ageGenderRows) {
+            const age = row.dims[0] || 'Unknown';
+            const gRaw = (row.dims[1] || 'U').toUpperCase();
+            const gLabel = gRaw === 'F' ? 'Female' : gRaw === 'M' ? 'Male' : 'Unknown';
+            genderMap.set(gLabel, (genderMap.get(gLabel) ?? 0) + row.value);
+            ageMap.set(age, (ageMap.get(age) ?? 0) + row.value);
+          }
+          const ageOrder = ['13-17', '18-24', '25-34', '35-44', '45-54', '55-64', '65+'];
+          const ageTotal = Array.from(ageMap.values()).reduce((s, v) => s + v, 0);
+          const ageBuckets: AudienceDemographicBucket[] = Array.from(ageMap.entries())
+            .sort((a, b) => {
+              const ia = ageOrder.indexOf(a[0]);
+              const ib = ageOrder.indexOf(b[0]);
+              return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+            })
+            .map(([label, value]) => ({
+              label,
+              value: Math.round(value),
+              pct: ageTotal > 0 ? Number(((value / ageTotal) * 100).toFixed(2)) : 0
+            }));
+          audience.demographics = {
+            observedAt: nowIso,
+            gender: toDemographicBuckets(Array.from(genderMap.entries()), 5),
+            age: ageBuckets,
+            countries: toDemographicBuckets(countryRows.map((r) => [r.dims[0] || 'Unknown', r.value]), 10),
+            cities: toDemographicBuckets(cityRows.map((r) => [r.dims[0] || 'Unknown', r.value]), 15)
+          };
         }
         // like/comment counts are lifetime totals of each post: they are kept as per-post snapshots and
         // never stamped on the sync date. Dated account insights (total_interactions per provider day,
@@ -612,13 +923,23 @@ export async function syncSingleChannel(params: {
       const fbInsightsDenied = !viewsMetric && !uniqueMetric && !engagementMetric;
 
       const fbPostsUrl = metaGraphUrl(
-        `${encodeURIComponent(cred.accountId)}/posts?fields=id,message,created_time,shares&limit=10&access_token=${encodeURIComponent(cred.accessToken)}`,
+        `${encodeURIComponent(cred.accountId)}/posts?fields=id,message,created_time,shares,full_picture,permalink_url,attachments{media_type,type},reactions.summary(total_count).limit(0),comments.summary(total_count).limit(0)&limit=10&access_token=${encodeURIComponent(cred.accessToken)}`,
         params.env
       );
       const postsRes = await fetchWithTimeout(fbPostsUrl);
       if (postsRes.ok) {
         type FbPostsPage = {
-          data?: Array<{ id: string; message?: string; created_time?: string; shares?: { count?: number } }>;
+          data?: Array<{
+            id: string;
+            message?: string;
+            created_time?: string;
+            shares?: { count?: number };
+            full_picture?: string;
+            permalink_url?: string;
+            attachments?: { data?: Array<{ media_type?: string; type?: string }> };
+            reactions?: { summary?: { total_count?: number } };
+            comments?: { summary?: { total_count?: number } };
+          }>;
           paging?: { next?: string; cursors?: { after?: string } };
         };
         const poJson = (await postsRes.json()) as FbPostsPage;
@@ -638,30 +959,159 @@ export async function syncSingleChannel(params: {
           timeOf: (p) => p.created_time,
           idOf: (p) => p.id
         });
-        // The posts edge only returns a share count. Shares are neither reach nor impressions, and a
-        // share count alone is not the post's total interactions, so every metric stays unavailable
-        // until post insights are imported.
-        const rows: EvolutionPostRow[] = [...fbFirstPage, ...fbOlder].map((p) =>
-          buildPostRow(
+        const rows: EvolutionPostRow[] = [...fbFirstPage, ...fbOlder].map((p) => {
+          const likes = returnedNumber(p.reactions?.summary?.total_count) ?? null;
+          const comments = returnedNumber(p.comments?.summary?.total_count) ?? null;
+          const shares = returnedNumber(p.shares?.count) ?? null;
+          const hasReactionsOrComments = likes !== null || comments !== null;
+          const inter = hasReactionsOrComments ? (likes ?? 0) + (comments ?? 0) + (shares ?? 0) : null;
+          const attType = String(p.attachments?.data?.[0]?.media_type || p.attachments?.data?.[0]?.type || '').toLowerCase();
+          const formatLabel = attType.includes('album')
+            ? 'Album'
+            : attType.includes('video')
+              ? 'Video'
+              : attType.includes('photo') || attType.includes('image')
+                ? 'Image'
+                : 'Post';
+          return buildPostRow(
             {
               id: `ext-fb-${p.id}`,
               blogId: brand.blogId,
               network: 'facebook',
-              title: (p.message || 'Facebook Page post').slice(0, 96),
+              title: (p.message || 'Facebook Page post').slice(0, 140),
               publishedAt: (p.created_time || nowIso).slice(0, 10),
               publishedTime: p.created_time,
-              format: 'Post'
+              format: formatLabel
             },
             {
+              contentKind: 'post',
+              thumbnailUrl: p.full_picture || null,
+              permalink: p.permalink_url || null,
+              interactions: inter,
+              likes,
+              comments,
+              shares,
+              interactionKinds: hasReactionsOrComments
+                ? [...(likes !== null ? ['reactions'] : []), ...(comments !== null ? ['comments'] : []), ...(shares !== null ? ['shares'] : [])]
+                : [],
               followersAtSync: followers ?? null,
-              source: 'facebook:/{page-id}/posts (no post insights)',
+              source: hasReactionsOrComments ? 'facebook:/{page-id}/posts' : 'facebook:/{page-id}/posts (no post insights)',
               observedAt: nowIso
             }
-          )
-        );
+          );
+        });
         await persistObservedPosts(rows);
       } else {
         unavailable.push('posts');
+      }
+      // Best-effort Facebook Page Reels & audience balance/demographics when insights are permitted.
+      if (!fbInsightsDenied) {
+        const [fbReelsRes, fbAddsMetric, fbRemMetric, fbVisitsMetric, fbCountryRes, fbCityRes] = await Promise.all([
+          fetchWithTimeout(
+            metaGraphUrl(
+              `${encodeURIComponent(cred.accountId)}/video_reels?fields=id,description,created_time,length,permalink_url,thumbnails&limit=15&access_token=${encodeURIComponent(cred.accessToken)}`,
+              params.env
+            )
+          ).catch(() => null),
+          fetchPageMetric('page_fan_adds_unique'),
+          fetchPageMetric('page_fan_removes_unique'),
+          fetchPageMetric('page_views_total'),
+          fetchWithTimeout(
+            metaGraphUrl(
+              `${encodeURIComponent(cred.accountId)}/insights?metric=page_fans_country&period=lifetime&access_token=${encodeURIComponent(cred.accessToken)}`,
+              params.env
+            )
+          ).catch(() => null),
+          fetchWithTimeout(
+            metaGraphUrl(
+              `${encodeURIComponent(cred.accountId)}/insights?metric=page_fans_city&period=lifetime&access_token=${encodeURIComponent(cred.accessToken)}`,
+              params.env
+            )
+          ).catch(() => null)
+        ]);
+        if (fbReelsRes?.ok) {
+          const rj = (await fbReelsRes.json().catch(() => ({}))) as {
+            data?: Array<{
+              id: string;
+              description?: string;
+              created_time?: string;
+              length?: number;
+              permalink_url?: string;
+              thumbnails?: { data?: Array<{ uri?: string }> };
+            }>;
+          };
+          const reelRows = (rj.data ?? []).map((r) =>
+            buildPostRow(
+              {
+                id: `ext-fb-reel-${r.id}`,
+                blogId: brand.blogId,
+                network: 'facebook',
+                title: (r.description || 'Facebook Reel').slice(0, 140),
+                publishedAt: (r.created_time || nowIso).slice(0, 10),
+                publishedTime: r.created_time,
+                format: 'Reel'
+              },
+              {
+                contentKind: 'reel',
+                thumbnailUrl: r.thumbnails?.data?.[0]?.uri || null,
+                permalink: r.permalink_url ? (r.permalink_url.startsWith('http') ? r.permalink_url : `https://www.facebook.com${r.permalink_url}`) : null,
+                durationSec: typeof r.length === 'number' && Number.isFinite(r.length) ? r.length : null,
+                followersAtSync: followers ?? null,
+                source: 'facebook:/{page-id}/video_reels',
+                observedAt: nowIso
+              }
+            )
+          );
+          if (reelRows.length > 0) await persistObservedPosts(reelRows);
+        }
+        const fbAudience = (fbSnap.audience ??= {});
+        if (fbAddsMetric || fbRemMetric) {
+          fbAudience.dailyFollowerBalance ??= {};
+          const days = new Set([...(fbAddsMetric?.values.keys() ?? []), ...(fbRemMetric?.values.keys() ?? [])]);
+          for (const d of days) {
+            fbAudience.dailyFollowerBalance[d] = {
+              acquired: fbAddsMetric?.values.get(d) ?? null,
+              lost: fbRemMetric?.values.get(d) ?? null
+            };
+          }
+          trimDayMap(fbAudience.dailyFollowerBalance, 90);
+        }
+        if (fbVisitsMetric) {
+          fbAudience.dailyProfileActivity ??= {};
+          for (const [d, v] of fbVisitsMetric.values.entries()) {
+            const cur = fbAudience.dailyProfileActivity[d] ?? {
+              profileViews: null,
+              websiteClicks: null,
+              pageVisits: null
+            };
+            cur.pageVisits = v;
+            fbAudience.dailyProfileActivity[d] = cur;
+          }
+          trimDayMap(fbAudience.dailyProfileActivity, 90);
+        }
+        const parseFbLifetimeMap = async (res: Response | null): Promise<Array<[string, number]>> => {
+          if (!res?.ok) return [];
+          const j = (await res.json().catch(() => ({}))) as {
+            data?: Array<{ values?: Array<{ value?: Record<string, number> }> }>;
+          };
+          const vals = j.data?.[0]?.values;
+          const latest = vals?.[vals.length - 1]?.value;
+          if (!latest || typeof latest !== 'object') return [];
+          return Object.entries(latest).map(([k, v]) => [k, Number(v)]);
+        };
+        const [fbCountries, fbCities] = await Promise.all([
+          parseFbLifetimeMap(fbCountryRes),
+          parseFbLifetimeMap(fbCityRes)
+        ]);
+        if (fbCountries.length > 0 || fbCities.length > 0) {
+          fbAudience.demographics = {
+            observedAt: nowIso,
+            gender: [],
+            age: [],
+            countries: toDemographicBuckets(fbCountries, 10),
+            cities: toDemographicBuckets(fbCities, 15)
+          };
+        }
       }
       recordSyncStatus(fbSnap, nowIso, unavailable);
       return fbInsightsDenied
@@ -1861,14 +2311,16 @@ export async function syncSingleChannel(params: {
     }
 
     if (network === 'tiktok') {
-      const uRes = await fetchWithTimeout('https://open.tiktokapis.com/v2/user/info/?fields=follower_count,likes_count,video_count', {
-        headers: { Authorization: `Bearer ${cred.accessToken}` }
-      });
+      const uRes = await fetchWithTimeout(
+        'https://open.tiktokapis.com/v2/user/info/?fields=follower_count,following_count,likes_count,video_count',
+        { headers: { Authorization: `Bearer ${cred.accessToken}` } }
+      );
       if (!uRes.ok) return null;
       const uj = (await uRes.json()) as {
-        data?: { user?: { follower_count?: number; likes_count?: number } };
+        data?: { user?: { follower_count?: number; following_count?: number; likes_count?: number } };
       };
       const followers = returnedNumber(uj.data?.user?.follower_count);
+      const following = returnedNumber(uj.data?.user?.following_count);
       if (followers === undefined) unavailable.push('followers');
       let postCount = 0;
       const TIKTOK_RECENT_VIDEO_LIMIT = 15;
@@ -1876,13 +2328,20 @@ export async function syncSingleChannel(params: {
       // expose only the change observed between two consecutive daily syncs (never reach).
       invalidateLegacyDailyFields(workspace, brand.blogId, 'tiktok', ['impressions', 'reach', 'interactions'], nowIso);
       const ttSnap = getNetworkSnapshot(workspace, brand.blogId, 'tiktok');
+      if (following !== undefined) {
+        ttSnap.audience = {
+          ...(ttSnap.audience ?? {}),
+          followingCount: following,
+          followingObservedAt: nowIso
+        };
+      }
       const ttDaily: { followers?: number; impressions?: number; interactions?: number } = {};
       if (followers !== undefined) ttDaily.followers = followers;
       let ttCoverageNote = '';
 
       const ttListVideos = (cursor?: string) =>
         fetchWithTimeout(
-          'https://open.tiktokapis.com/v2/video/list/?fields=id,title,create_time,view_count,like_count,comment_count,share_count',
+          'https://open.tiktokapis.com/v2/video/list/?fields=id,title,create_time,cover_image_url,share_url,duration,view_count,like_count,comment_count,share_count',
           {
             method: 'POST',
             headers: {
@@ -1903,6 +2362,9 @@ export async function syncSingleChannel(params: {
               id: string;
               title?: string;
               create_time?: number;
+              cover_image_url?: string;
+              share_url?: string;
+              duration?: number;
               view_count?: number;
               like_count?: number;
               comment_count?: number;
@@ -1932,24 +2394,34 @@ export async function syncSingleChannel(params: {
         });
         const posts: EvolutionPostRow[] = [...ttFirstPage, ...ttOlder].map((v) => {
           const views = Number(v.view_count || 0);
-          const inter = Number(v.like_count || 0) + Number(v.comment_count || 0) + Number(v.share_count || 0);
+          const likes = Number(v.like_count || 0);
+          const comments = Number(v.comment_count || 0);
+          const shares = Number(v.share_count || 0);
+          const inter = likes + comments + shares;
           if (ttFirstPageIds.has(v.id)) ttReadings.push({ id: `video:${v.id}`, values: { views, interactions: inter } });
           const pubDate = v.create_time ? new Date(v.create_time * 1000).toISOString().slice(0, 10) : today;
           return buildPostRow({
             id: `ext-tt-${v.id}`,
             blogId: brand.blogId,
             network: 'tiktok',
-            title: (v.title || 'TikTok video').slice(0, 96),
+            title: (v.title || 'TikTok video').slice(0, 140),
             publishedAt: pubDate,
             publishedTime: v.create_time ? new Date(v.create_time * 1000).toISOString() : undefined,
             format: 'Video',
           }, {
+            contentKind: 'post',
+            thumbnailUrl: v.cover_image_url || null,
+            permalink: v.share_url || null,
+            durationSec: typeof v.duration === 'number' && Number.isFinite(v.duration) ? v.duration : null,
             // lifetime video views; shares are interactions, not link clicks
             impressions: views,
             impressionsUnit: 'views',
             reach: null,
             clicks: null,
             interactions: inter,
+            likes,
+            comments,
+            shares,
             interactionKinds: ['likes', 'comments', 'shares'],
             followersAtSync: followers ?? null,
             source: 'tiktok:video.list',

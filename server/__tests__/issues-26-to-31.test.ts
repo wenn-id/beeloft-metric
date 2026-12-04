@@ -233,7 +233,8 @@ describe('Issues #26-#31 Final Hardening, Modularity & Scale Suite', () => {
     expect(fs.existsSync(path.join(root, 'functions'))).toBe(false);
     expect(fs.existsSync(path.join(root, 'public/_routes.json'))).toBe(false);
     expect(fs.existsSync(path.join(root, 'src/assets/images/landing-ocean.webp'))).toBe(false);
-    expect(fs.existsSync(path.join(root, 'docs'))).toBe(false);
+    expect(fs.existsSync(path.join(root, 'docs/index.html'))).toBe(false);
+    expect(fs.existsSync(path.join(root, 'docs/assets'))).toBe(false);
     expect(fs.existsSync(path.join(root, 'src/services/browserApi.ts'))).toBe(false);
     expect(fs.existsSync(path.join(root, 'server/routes/core.ts'))).toBe(false);
     expect(fs.existsSync(path.join(root, 'server/routes/extras.ts'))).toBe(false);

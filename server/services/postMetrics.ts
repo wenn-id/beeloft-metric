@@ -21,22 +21,61 @@ export interface PostMeasurement {
   /** Provider endpoint/fields the values were read from. */
   source: string;
   observedAt: string;
+  /** Optional deep-dive metadata and granular per-item measurements (null = not measured). */
+  contentKind?: 'post' | 'reel' | 'story' | 'collab';
+  thumbnailUrl?: string | null;
+  permalink?: string | null;
+  likes?: number | null;
+  comments?: number | null;
+  shares?: number | null;
+  saved?: number | null;
+  reposts?: number | null;
+  replies?: number | null;
+  durationSec?: number | null;
+  avgWatchTimeSec?: number | null;
+  totalWatchTimeSec?: number | null;
+  retentionPct?: number | null;
+  tapsBack?: number | null;
+  tapsForward?: number | null;
+  exits?: number | null;
+  collaboratorHandle?: string | null;
+  promotedViews?: number | null;
 }
 
 function measured(value: number | null | undefined): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.round(value) : null;
 }
 
+function measuredDecimal(value: number | null | undefined): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Number(value.toFixed(2)) : null;
+}
+
+function cleanUrl(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return /^https:\/\//i.test(trimmed) ? trimmed : null;
+}
+
 export function buildPostRow(
   base: Pick<EvolutionPostRow, 'id' | 'blogId' | 'network' | 'title' | 'publishedAt' | 'format'> & {
     /** Provider publication timestamp as returned; stored as an ISO instant when it parses. */
     publishedTime?: string;
+    providerPostId?: string;
+    accountId?: string;
   },
   m: PostMeasurement
 ): EvolutionPostRow {
   const impressions = measured(m.impressions);
   const { publishedTime: rawTime, ...identity } = base;
   const publishedMs = rawTime ? Date.parse(rawTime) : NaN;
+  const durationSec = measuredDecimal(m.durationSec);
+  const avgWatchTimeSec = measuredDecimal(m.avgWatchTimeSec);
+  const derivedRetention =
+    m.retentionPct !== undefined
+      ? measuredDecimal(m.retentionPct)
+      : durationSec !== null && durationSec > 0 && avgWatchTimeSec !== null
+        ? Number(Math.min(100, (avgWatchTimeSec / durationSec) * 100).toFixed(1))
+        : null;
   return {
     ...identity,
     ...(Number.isFinite(publishedMs) ? { publishedTime: new Date(publishedMs).toISOString() } : {}),
@@ -52,7 +91,25 @@ export function buildPostRow(
     engagementBasis: null,
     engagementDenominator: null,
     metricsSource: m.source,
-    observedAt: m.observedAt
+    observedAt: m.observedAt,
+    ...(m.contentKind ? { contentKind: m.contentKind } : {}),
+    ...(m.thumbnailUrl !== undefined ? { thumbnailUrl: cleanUrl(m.thumbnailUrl) } : {}),
+    ...(m.permalink !== undefined ? { permalink: cleanUrl(m.permalink) } : {}),
+    ...(m.likes !== undefined ? { likes: measured(m.likes) } : {}),
+    ...(m.comments !== undefined ? { comments: measured(m.comments) } : {}),
+    ...(m.shares !== undefined ? { shares: measured(m.shares) } : {}),
+    ...(m.saved !== undefined ? { saved: measured(m.saved) } : {}),
+    ...(m.reposts !== undefined ? { reposts: measured(m.reposts) } : {}),
+    ...(m.replies !== undefined ? { replies: measured(m.replies) } : {}),
+    ...(durationSec !== null ? { durationSec } : {}),
+    ...(avgWatchTimeSec !== null ? { avgWatchTimeSec } : {}),
+    ...(m.totalWatchTimeSec !== undefined ? { totalWatchTimeSec: measuredDecimal(m.totalWatchTimeSec) } : {}),
+    ...(derivedRetention !== null ? { retentionPct: derivedRetention } : {}),
+    ...(m.tapsBack !== undefined ? { tapsBack: measured(m.tapsBack) } : {}),
+    ...(m.tapsForward !== undefined ? { tapsForward: measured(m.tapsForward) } : {}),
+    ...(m.exits !== undefined ? { exits: measured(m.exits) } : {}),
+    ...(m.collaboratorHandle ? { collaboratorHandle: m.collaboratorHandle } : {}),
+    ...(m.promotedViews !== undefined ? { promotedViews: measured(m.promotedViews) } : {})
   };
 }
 

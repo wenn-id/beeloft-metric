@@ -473,7 +473,20 @@ export function applyStoredPostInsights(
   blogId: number,
   network: NetworkKey,
   providerPostId: string,
-  patch: Partial<Pick<EvolutionPostRow, 'reach' | 'impressions' | 'impressionsUnit' | 'interactions'>>,
+  patch: Partial<
+    Pick<
+      EvolutionPostRow,
+      | 'reach'
+      | 'impressions'
+      | 'impressionsUnit'
+      | 'interactions'
+      | 'saved'
+      | 'shares'
+      | 'avgWatchTimeSec'
+      | 'totalWatchTimeSec'
+      | 'retentionPct'
+    >
+  >,
   insightSource: string,
   nowIso: string,
   extraPosts?: EvolutionPostRow[]

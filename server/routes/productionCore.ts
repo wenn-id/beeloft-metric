@@ -64,6 +64,7 @@ import {
   summarizeDayCoverage
 } from '../services/analyticsMetrics.js';
 import { resolveReportingInterval } from '../services/reportingInterval.js';
+import { buildEvolutionDeepDive } from '../services/contentInsights.js';
 import { describeTemplate, resolveReportSections } from '../services/reportSections.js';
 import { indexTaggedPublications, normalizeTag, presentHashtagTracker } from '../services/tagTrackers.js';
 import { localDateOf } from '../services/reportingDay.js';
@@ -2049,6 +2050,75 @@ export function registerProductionCoreRoutes(
         )
       }
     };
+  });
+
+  app.get('/api/v2/evolution/deep-dive', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const q = (req.query ?? {}) as {
+      blogId?: string;
+      network?: string;
+      days?: string;
+      dateFrom?: string;
+      dateTo?: string;
+      compare?: string;
+      compareFrom?: string;
+      compareTo?: string;
+      accountId?: string;
+    };
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const workspace = access.owner.workspace;
+    const brand = access.brand;
+    const network = (q.network || '').trim() as NetworkKey;
+    if (!network || !brand.connections[network]) {
+      reply.code(400);
+      return { error: 'Valid single-channel network parameter is required.' };
+    }
+
+    const interval = resolveReportingInterval({
+      days: q.days,
+      dateFrom: q.dateFrom,
+      dateTo: q.dateTo,
+      timeZone: brand.timezone
+    });
+    if (!interval.ok) {
+      reply.code(400);
+      return { error: interval.error };
+    }
+
+    let compareRange: { dateFrom: string; dateTo: string } | null = null;
+    if (q.compareFrom || q.compareTo) {
+      const parsedCompare = resolveReportingInterval({
+        dateFrom: q.compareFrom,
+        dateTo: q.compareTo,
+        timeZone: brand.timezone
+      });
+      if (!parsedCompare.ok) {
+        reply.code(400);
+        return { error: parsedCompare.error };
+      }
+      compareRange = { dateFrom: parsedCompare.dateFrom, dateTo: parsedCompare.dateTo };
+    } else if ((q.compare || 'previous').trim().toLowerCase() !== 'none') {
+      compareRange = { dateFrom: interval.prevDateFrom, dateTo: interval.prevDateTo };
+    }
+
+    const postInventory = await repo.listPostInventory(brand.blogId, { network, limit: 1000 });
+    const data = await buildEvolutionDeepDive({
+      repo,
+      workspace,
+      brand,
+      network,
+      dateFrom: interval.dateFrom,
+      dateTo: interval.dateTo,
+      compareRange,
+      accountId: (q.accountId || '').trim() || undefined,
+      postInventory
+    });
+    return { data };
   });
 
   app.get('/api/v2/hashtags/historical', async (req, reply) => {

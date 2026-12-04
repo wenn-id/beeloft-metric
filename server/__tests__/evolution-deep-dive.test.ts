@@ -1,0 +1,370 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createSyncHarness, setToday } from './auditSyncHarness.js';
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+const TODAY = '2026-12-03T10:00:00.000Z';
+
+describe('Evolution Deep-Dive (Track A backend: IG/FB/TikTok sync, D1 Story archiving, demographics, auto-hashtags, Explore Insights)', () => {
+  it('Instagram sync captures Reels watch time, Stories archived to D1, demographics, follower balance, profile activity, auto-hashtags, and Explore Insights', async () => {
+    setToday(TODAY);
+    const h = await createSyncHarness('deep-ig@beeloft.id', 'instagram');
+
+    await h.sync((url) => {
+      if (url.includes('fields=followers_count,username')) {
+        return { followers_count: 54930, follows_count: 6, username: 'beeloftbaby' };
+      }
+      if (url.includes('/media?fields=')) {
+        return {
+          data: [
+            {
+              id: 'm-post-1',
+              caption: 'Baju bayi nyaman #beeloftbaby #bajubayi',
+              media_type: 'CAROUSEL_ALBUM',
+              media_product_type: 'FEED',
+              thumbnail_url: 'https://cdn.example.com/post1.jpg',
+              permalink: 'https://instagram.com/p/post1',
+              timestamp: '2026-12-01T10:00:00+0000',
+              like_count: 210,
+              comments_count: 24
+            },
+            {
+              id: 'm-reel-1',
+              caption: 'Unboxing koleksi baru #beeloftbaby #reelsbaby',
+              media_type: 'VIDEO',
+              media_product_type: 'REELS',
+              thumbnail_url: 'https://cdn.example.com/reel1.jpg',
+              permalink: 'https://instagram.com/reel/reel1',
+              timestamp: '2026-12-02T11:00:00+0000',
+              like_count: 420,
+              comments_count: 35
+            },
+            {
+              id: 'm-post-2',
+              caption: 'Promo akhir pekan #beeloftbaby',
+              media_type: 'IMAGE',
+              media_product_type: 'FEED',
+              media_url: 'https://cdn.example.com/post2.jpg',
+              permalink: 'https://instagram.com/p/post2',
+              timestamp: '2026-11-28T03:00:00+0000',
+              like_count: 20,
+              comments_count: 2
+            }
+          ]
+        };
+      }
+      if (url.includes('/m-post-1/insights')) {
+        return {
+          data: [
+            { name: 'reach', values: [{ value: 1200 }] },
+            { name: 'views', values: [{ value: 2100 }] },
+            { name: 'saved', values: [{ value: 95 }] },
+            { name: 'shares', values: [{ value: 40 }] }
+          ]
+        };
+      }
+      if (url.includes('/m-reel-1/insights')) {
+        return {
+          data: [
+            { name: 'reach', values: [{ value: 9000 }] },
+            { name: 'views', values: [{ value: 14500 }] },
+            { name: 'saved', values: [{ value: 180 }] },
+            { name: 'shares', values: [{ value: 110 }] },
+            { name: 'ig_reels_avg_watch_time', values: [{ value: 14500 }] },
+            { name: 'ig_reels_video_view_total_time', values: [{ value: 420000 }] }
+          ]
+        };
+      }
+      if (url.includes('/m-post-2/insights')) {
+        return {
+          data: [
+            { name: 'reach', values: [{ value: 300 }] },
+            { name: 'views', values: [{ value: 450 }] },
+            { name: 'saved', values: [{ value: 4 }] },
+            { name: 'shares', values: [{ value: 1 }] }
+          ]
+        };
+      }
+      if (url.includes('/stories?fields=')) {
+        return {
+          data: [
+            {
+              id: 'st-1',
+              caption: 'Flash sale story',
+              media_type: 'VIDEO',
+              thumbnail_url: 'https://cdn.example.com/story1.jpg',
+              timestamp: '2026-12-03T04:00:00+0000'
+            }
+          ]
+        };
+      }
+      if (url.includes('/st-1/insights')) {
+        return {
+          data: [
+            { name: 'reach', values: [{ value: 780 }] },
+            { name: 'views', values: [{ value: 920 }] },
+            { name: 'replies', values: [{ value: 12 }] },
+            { name: 'taps_back', values: [{ value: 18 }] },
+            { name: 'taps_forward', values: [{ value: 410 }] },
+            { name: 'exits', values: [{ value: 45 }] }
+          ]
+        };
+      }
+      if (url.includes('metric=follows_and_unfollows')) {
+        return {
+          data: [
+            {
+              name: 'follows_and_unfollows',
+              total_value: {
+                breakdowns: [
+                  {
+                    results: [
+                      { dimension_values: ['FOLLOWER'], value: 50 },
+                      { dimension_values: ['NON_FOLLOWER_UNFOLLOW'], value: 12 }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        };
+      }
+      if (url.includes('metric=profile_views,website_clicks')) {
+        return {
+          data: [
+            { name: 'profile_views', values: [{ value: 320, end_time: '2026-12-03T08:00:00+0000' }] },
+            { name: 'website_clicks', values: [{ value: 48, end_time: '2026-12-03T08:00:00+0000' }] }
+          ]
+        };
+      }
+      if (url.includes('metric=follower_demographics') && url.includes('breakdown=age,gender')) {
+        return {
+          data: [
+            {
+              total_value: {
+                breakdowns: [
+                  {
+                    results: [
+                      { dimension_values: ['25-34', 'F'], value: 700 },
+                      { dimension_values: ['25-34', 'M'], value: 200 },
+                      { dimension_values: ['35-44', 'F'], value: 100 }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        };
+      }
+      if (url.includes('metric=follower_demographics') && url.includes('breakdown=country')) {
+        return {
+          data: [
+            {
+              total_value: {
+                breakdowns: [
+                  {
+                    results: [
+                      { dimension_values: ['ID'], value: 900 },
+                      { dimension_values: ['MY'], value: 100 }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        };
+      }
+      if (url.includes('metric=follower_demographics') && url.includes('breakdown=city')) {
+        return {
+          data: [
+            {
+              total_value: {
+                breakdowns: [
+                  {
+                    results: [
+                      { dimension_values: ['Jakarta, Indonesia'], value: 600 },
+                      { dimension_values: ['Bandung, Indonesia'], value: 400 }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        };
+      }
+      if (url.includes('metric=reach&period=day')) {
+        return { data: [{ name: 'reach', values: [{ value: 1000, end_time: '2026-12-03T08:00:00+0000' }] }] };
+      }
+      return new Response('{}', { status: 400 });
+    });
+
+    // Story is archived permanently in post_inventory.
+    const stored = await h.repo.listPostInventory(h.blogId, { network: 'instagram' });
+    const story = stored.find((r) => r.contentKind === 'story');
+    expect(story).toMatchObject({
+      format: 'Story',
+      reach: 780,
+      impressions: 920,
+      replies: 12,
+      tapsBack: 18,
+      tapsForward: 410,
+      exits: 45
+    });
+
+    const res = await h.app.inject({
+      method: 'GET',
+      url: `/api/v2/evolution/deep-dive?blogId=${h.blogId}&network=instagram&days=30&compare=previous`,
+      headers: { cookie: h.cookie }
+    });
+    expect(res.statusCode).toBe(200);
+    const data = res.json().data;
+
+    expect(data.sections).toEqual(
+      expect.arrayContaining(['community', 'demographics', 'account', 'posts', 'reels', 'stories', 'hashtags'])
+    );
+    expect(data.community).toMatchObject({
+      followers: 54930,
+      following: 6,
+      acquired: 50,
+      lost: 12,
+      postsCount: 2,
+      reelsCount: 1,
+      storiesCount: 1,
+      totalContent: 4
+    });
+    expect(data.demographics.available).toBe(true);
+    expect(data.demographics.gender[0]).toMatchObject({ label: 'Female', pct: 80 });
+    expect(data.demographics.age[0]).toMatchObject({ label: '25-34', pct: 90 });
+    expect(data.demographics.countries[0]).toMatchObject({ label: 'ID', pct: 90 });
+    expect(data.demographics.cities[0]).toMatchObject({ label: 'Jakarta, Indonesia', pct: 60 });
+
+    expect(data.accountActivity).toMatchObject({
+      available: true,
+      profileViews: 320,
+      websiteClicks: 48
+    });
+
+    // Separated Posts vs Reels vs Stories
+    expect(data.contentGroups.posts.summary.count).toBe(2);
+    expect(data.contentGroups.posts.interactions).toMatchObject({ likes: 230, comments: 26, saved: 99, shares: 41 });
+    expect(data.contentGroups.reels.summary.count).toBe(1);
+    expect(data.contentGroups.reels.items[0]).toMatchObject({
+      thumbnailUrl: 'https://cdn.example.com/reel1.jpg',
+      permalink: 'https://instagram.com/reel/reel1',
+      avgWatchTimeSec: 14.5,
+      totalWatchTimeSec: 420,
+      saved: 180,
+      shares: 110
+    });
+    expect(data.contentGroups.stories.summary.count).toBe(1);
+    expect(data.contentGroups.stories.interactions.replies).toBe(12);
+
+    // Auto-extracted hashtags
+    expect(data.autoHashtags[0]).toMatchObject({
+      hashtag: '#beeloftbaby',
+      postsCount: 3,
+      views: 17050
+    });
+
+    // Explore Insights: Reel is breakout winner vs median, bestSlot and takeaways populated
+    expect(data.exploreInsights.scoreUnit).toBe('reach');
+    expect(data.exploreInsights.formatWinners[0].format).toBe('Reel');
+    expect(data.exploreInsights.outliers.top[0].id).toBe('ext-ig-m-reel-1');
+    expect(data.exploreInsights.bestSlot).not.toBeNull();
+    expect(data.exploreInsights.takeaways.length).toBeGreaterThanOrEqual(2);
+    expect(data.compare).not.toBeNull();
+    await h.app.close();
+  });
+
+  it('TikTok sync captures thumbnails, duration, following, and computes durationSweetSpot in deep-dive', async () => {
+    setToday(TODAY);
+    const h = await createSyncHarness('deep-tt@beeloft.id', 'tiktok');
+
+    await h.sync((url) => {
+      if (url.includes('/v2/user/info/')) {
+        return { data: { user: { follower_count: 8965, following_count: 42, likes_count: 50000, video_count: 20 } } };
+      }
+      if (url.includes('/v2/video/list/')) {
+        return {
+          data: {
+            has_more: false,
+            videos: [
+              {
+                id: 'tt-1',
+                title: 'Live promo cepat #beeloft',
+                create_time: Math.floor(Date.parse('2026-12-01T09:00:00Z') / 1000),
+                cover_image_url: 'https://cdn.tiktok.example/1.jpg',
+                share_url: 'https://www.tiktok.com/@beeloft/video/tt-1',
+                duration: 22,
+                view_count: 12300,
+                like_count: 240,
+                comment_count: 15,
+                share_count: 30
+              },
+              {
+                id: 'tt-2',
+                title: 'Tutorial panjang #beeloft',
+                create_time: Math.floor(Date.parse('2026-12-02T14:00:00Z') / 1000),
+                cover_image_url: 'https://cdn.tiktok.example/2.jpg',
+                share_url: 'https://www.tiktok.com/@beeloft/video/tt-2',
+                duration: 75,
+                view_count: 1800,
+                like_count: 40,
+                comment_count: 2,
+                share_count: 5
+              }
+            ]
+          }
+        };
+      }
+      return undefined;
+    });
+
+    const res = await h.app.inject({
+      method: 'GET',
+      url: `/api/v2/evolution/deep-dive?blogId=${h.blogId}&network=tiktok&days=30`,
+      headers: { cookie: h.cookie }
+    });
+    expect(res.statusCode).toBe(200);
+    const data = res.json().data;
+    expect(data.community).toMatchObject({ followers: 8965, following: 42, postsCount: 2 });
+    expect(data.demographics.available).toBe(false);
+    const tt1 = data.contentGroups.posts.items.find((p: { id: string }) => p.id === 'ext-tt-tt-1');
+    expect(tt1).toMatchObject({
+      thumbnailUrl: 'https://cdn.tiktok.example/1.jpg',
+      durationSec: 22,
+      likes: 240,
+      comments: 15,
+      shares: 30
+    });
+    expect(data.exploreInsights.durationSweetSpot).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ bucket: '15-30s', count: 1, avgScore: 12300 }),
+        expect.objectContaining({ bucket: '60s+', count: 1, avgScore: 1800 })
+      ])
+    );
+    await h.app.close();
+  });
+
+  it('rejects unknown network or invalid date range with 400', async () => {
+    setToday(TODAY);
+    const h = await createSyncHarness('deep-400@beeloft.id', 'instagram');
+    const badNet = await h.app.inject({
+      method: 'GET',
+      url: `/api/v2/evolution/deep-dive?blogId=${h.blogId}&network=brandSummary`,
+      headers: { cookie: h.cookie }
+    });
+    expect(badNet.statusCode).toBe(400);
+
+    const badDate = await h.app.inject({
+      method: 'GET',
+      url: `/api/v2/evolution/deep-dive?blogId=${h.blogId}&network=instagram&dateFrom=2026-12-10&dateTo=2026-12-01`,
+      headers: { cookie: h.cookie }
+    });
+    expect(badDate.statusCode).toBe(400);
+    await h.app.close();
+  });
+});
