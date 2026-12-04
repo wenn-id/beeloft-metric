@@ -280,6 +280,33 @@ export interface NetworkMetricSnapshot {
   lastSync?: ChannelSyncStatus;
   /** Depth of the imported post inventory (ranking coverage). */
   postInventory?: PostInventoryState;
+  /** Audience profile snapshots (following count, demographics, daily follower balance & profile activity). */
+  audience?: NetworkAudienceSnapshot;
+}
+
+export interface AudienceDemographicBucket {
+  label: string;
+  value: number;
+  pct: number;
+}
+
+export interface NetworkAudienceSnapshot {
+  followingCount?: number | null;
+  followingObservedAt?: string | null;
+  /** Daily acquired/lost follower observations keyed by YYYY-MM-DD. */
+  dailyFollowerBalance?: Record<string, { acquired: number | null; lost: number | null }>;
+  /** Daily profile activity observations keyed by YYYY-MM-DD. */
+  dailyProfileActivity?: Record<
+    string,
+    { profileViews: number | null; websiteClicks: number | null; pageVisits: number | null }
+  >;
+  demographics?: {
+    observedAt: string;
+    gender: AudienceDemographicBucket[];
+    age: AudienceDemographicBucket[];
+    countries: AudienceDemographicBucket[];
+    cities: AudienceDemographicBucket[];
+  } | null;
 }
 
 export interface ChannelSyncStatus {
@@ -322,6 +349,257 @@ export interface EvolutionPostRow {
   publishedTime?: string;
   /** Planner post whose delivery created this publication, when it was published from the planner. */
   plannerPostId?: string;
+  /** Content bucket for deep-dive separation (Posts vs Reels vs Stories vs Collabs). */
+  contentKind?: 'post' | 'reel' | 'story' | 'collab';
+  /** Public thumbnail/cover image URL returned by the provider, when available. */
+  thumbnailUrl?: string | null;
+  /** Permalink to the published item on the provider platform. */
+  permalink?: string | null;
+  /** Granular per-item interaction breakdown; null = not measured by the provider. */
+  likes?: number | null;
+  comments?: number | null;
+  shares?: number | null;
+  saved?: number | null;
+  reposts?: number | null;
+  replies?: number | null;
+  /** Video / Reel playback measurements; null when not applicable or not returned. */
+  durationSec?: number | null;
+  avgWatchTimeSec?: number | null;
+  totalWatchTimeSec?: number | null;
+  retentionPct?: number | null;
+  /** Story navigation measurements; null when not a story or not returned. */
+  tapsBack?: number | null;
+  tapsForward?: number | null;
+  exits?: number | null;
+  /** Co-author / collaborator handle when the item is a collab post. */
+  collaboratorHandle?: string | null;
+  /** Whether the post includes paid promotion views when reported separately by the provider. */
+  promotedViews?: number | null;
+}
+
+export type EvolutionDeepDiveSectionKey =
+  | 'community'
+  | 'demographics'
+  | 'account'
+  | 'posts'
+  | 'reels'
+  | 'stories'
+  | 'collabs'
+  | 'hashtags'
+  | 'competitors';
+
+export interface EvolutionCommunityDailyPoint {
+  date: string;
+  followers: number | null;
+  followersObserved: boolean;
+  acquired: number | null;
+  lost: number | null;
+  postsCount: number;
+  reelsCount: number;
+  storiesCount: number;
+  totalContent: number;
+}
+
+export interface EvolutionCommunitySection {
+  followers: number | null;
+  following: number | null;
+  followersDelta: number | null;
+  acquired: number | null;
+  lost: number | null;
+  totalContent: number;
+  postsCount: number;
+  reelsCount: number;
+  storiesCount: number;
+  cadence: {
+    dailyFollowers: number | null;
+    followersPerPost: number | null;
+    dailyPosts: number;
+    postsPerWeek: number;
+  };
+  dailySeries: EvolutionCommunityDailyPoint[];
+}
+
+export interface EvolutionDemographicsSection {
+  available: boolean;
+  observedAt: string | null;
+  reason: string | null;
+  gender: AudienceDemographicBucket[];
+  age: AudienceDemographicBucket[];
+  countries: AudienceDemographicBucket[];
+  cities: AudienceDemographicBucket[];
+}
+
+export interface EvolutionAccountActivitySection {
+  available: boolean;
+  reason: string | null;
+  profileViews: number | null;
+  websiteClicks: number | null;
+  pageVisits: number | null;
+  dailySeries: Array<{
+    date: string;
+    profileViews: number | null;
+    websiteClicks: number | null;
+    pageVisits: number | null;
+  }>;
+}
+
+export interface EvolutionContentDailyPoint {
+  date: string;
+  count: number;
+  views: number | null;
+  impressions: number | null;
+  reach: number | null;
+  avgReach: number | null;
+  interactions: number | null;
+  engagementRate: number | null;
+  likes: number | null;
+  comments: number | null;
+  saved: number | null;
+  shares: number | null;
+  clicks: number | null;
+}
+
+export interface EvolutionContentGroup {
+  kind: 'posts' | 'reels' | 'stories' | 'collabs';
+  label: string;
+  summary: {
+    count: number;
+    views: number | null;
+    impressions: number | null;
+    reach: number | null;
+    avgReachPerItem: number | null;
+    interactions: number | null;
+    engagementRate: number | null;
+    avgWatchTimeSec: number | null;
+  };
+  interactions: {
+    likes: number | null;
+    comments: number | null;
+    saved: number | null;
+    shares: number | null;
+    reposts: number | null;
+    clicks: number | null;
+    replies: number | null;
+  };
+  cadence: {
+    dailyLikes: number | null;
+    likesPerItem: number | null;
+    dailyComments: number | null;
+    commentsPerItem: number | null;
+    dailyItems: number;
+  };
+  typeBreakdown: Array<{ label: string; count: number; pct: number }>;
+  dailySeries: EvolutionContentDailyPoint[];
+  items: EvolutionPostRow[];
+}
+
+export interface EvolutionAutoHashtagRow {
+  hashtag: string;
+  postsCount: number;
+  views: number | null;
+  impressions: number | null;
+  reach: number | null;
+  likes: number | null;
+  comments: number | null;
+  shares: number | null;
+  avgEngagementRate: number | null;
+}
+
+export interface EvolutionCompareMetric {
+  current: number | null;
+  previous: number | null;
+  deltaPct: number | null;
+}
+
+export interface EvolutionCompareSummary {
+  dateFrom: string;
+  dateTo: string;
+  metrics: {
+    impressions: EvolutionCompareMetric;
+    reach: EvolutionCompareMetric;
+    interactions: EvolutionCompareMetric;
+    followers: EvolutionCompareMetric;
+    contentCount: EvolutionCompareMetric;
+  };
+}
+
+export interface EvolutionInsightHeatmapCell {
+  /** 0 = Sunday .. 6 = Saturday in the brand's reporting timezone. */
+  dayOfWeek: number;
+  /** 0..5 representing 4-hour blocks: 00-04, 04-08, 08-12, 12-16, 16-20, 20-24. */
+  hourBlock: number;
+  count: number;
+  avgScore: number | null;
+  scoreUnit: 'reach' | 'views' | 'interactions';
+}
+
+export interface EvolutionInsightOutlier {
+  id: string;
+  title: string;
+  publishedAt: string;
+  contentKind: 'post' | 'reel' | 'story' | 'collab';
+  format: string;
+  thumbnailUrl: string | null;
+  permalink: string | null;
+  metricLabel: string;
+  value: number;
+  medianBaseline: number;
+  multiplier: number;
+  reason: string;
+}
+
+export interface EvolutionExploreInsights {
+  sampleSize: number;
+  scoreUnit: 'reach' | 'views' | 'interactions';
+  medianScore: number | null;
+  bestTimeHeatmap: EvolutionInsightHeatmapCell[];
+  bestSlot: { dayLabel: string; hourRange: string; avgScore: number; count: number } | null;
+  formatWinners: Array<{
+    format: string;
+    count: number;
+    avgScore: number | null;
+    avgEngagementRate: number | null;
+    liftPct: number | null;
+  }>;
+  durationSweetSpot: Array<{
+    bucket: '<15s' | '15-30s' | '30-60s' | '60s+';
+    count: number;
+    avgScore: number | null;
+    avgRetentionPct: number | null;
+  }>;
+  hashtagLift: Array<{
+    hashtag: string;
+    postsCount: number;
+    avgScore: number;
+    liftPct: number | null;
+  }>;
+  outliers: {
+    top: EvolutionInsightOutlier[];
+    underperforming: EvolutionInsightOutlier[];
+  };
+  takeaways: string[];
+}
+
+export interface EvolutionDeepDiveData {
+  connected: boolean;
+  network: NetworkKey;
+  networkLabel: string;
+  accountHandle: string | null;
+  brandName: string;
+  interval: { dateFrom: string; dateTo: string; days: number };
+  sections: EvolutionDeepDiveSectionKey[];
+  community: EvolutionCommunitySection;
+  demographics: EvolutionDemographicsSection;
+  accountActivity: EvolutionAccountActivitySection;
+  contentGroups: {
+    posts: EvolutionContentGroup | null;
+    reels: EvolutionContentGroup | null;
+    stories: EvolutionContentGroup | null;
+    collabs: EvolutionContentGroup | null;
+  };
+  autoHashtags: EvolutionAutoHashtagRow[];
+  compare: EvolutionCompareSummary | null;
+  exploreInsights: EvolutionExploreInsights;
 }
 
 /** What "published posts" of a period is made of. */
