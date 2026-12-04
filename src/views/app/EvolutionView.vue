@@ -1,12 +1,12 @@
 <template>
-  <AppShell class="bm-shell--analytics" :class="{ 'bm-shell--brand-summary': isBrandSummary }">
-    <div class="bm-evo-layout" :class="{ 'bm-evo-layout--brand-summary': isBrandSummary }">
+  <AppShell class="bm-shell--analytics" :class="{ 'bm-shell--brand-summary': useLiquidChrome }">
+    <div class="bm-evo-layout" :class="{ 'bm-evo-layout--brand-summary': useLiquidChrome }">
       <header class="bm-page-head">
         <div>
-          <div v-if="isBrandSummary" class="bm-bs-crumb">
+          <div v-if="useLiquidChrome" class="bm-bs-crumb">
             <span>Analytics</span>
             <span class="bm-bs-crumb__sep" aria-hidden="true">›</span>
-            <span class="bm-bs-crumb__cur">Overview</span>
+            <span class="bm-bs-crumb__cur">{{ isBrandSummary ? 'Overview' : sectionTitle }}</span>
             <span v-if="store.activeBrand?.isSample" class="bm-demo-label">Sample data</span>
           </div>
           <div v-else class="bm-page-context">
@@ -14,7 +14,7 @@
             <span v-if="store.activeBrand?.isSample" class="bm-demo-label">Sample data</span>
           </div>
           <h1 ref="pageTitle" tabindex="-1">{{ pageHeading }}</h1>
-          <p v-if="isBrandSummary && brandSummarySubtitle" class="bm-bs-subtitle">
+          <p v-if="useLiquidChrome && brandSummarySubtitle" class="bm-bs-subtitle">
             {{ brandSummarySubtitle }}
           </p>
         </div>
@@ -34,7 +34,7 @@
             class="bm-date-controls"
           >
             <label for="evo-range" class="sr-only">Date range</label>
-            <span v-if="isBrandSummary" class="bm-bs-select-pill">
+            <span v-if="useLiquidChrome" class="bm-bs-select-pill">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="3" y="4" width="18" height="18" rx="2" ry="2" />
                 <line x1="16" y1="2" x2="16" y2="6" />
@@ -56,15 +56,15 @@
               <option :value="60">Last 60 days</option>
               <option :value="90">Last 90 days</option>
             </select>
-            <div v-if="supportsDeepDive" class="bm-compare-control">
-              <label for="evo-compare">Compare Period</label>
-              <select id="evo-compare" v-model="compare" class="bm-select" @change="loadSummary">
+            <span v-if="supportsDeepDive" class="bm-bs-select-pill">
+              <label for="evo-compare" class="bm-bs-select-label">Compare</label>
+              <select id="evo-compare" v-model="compare" class="bm-bs-select" @change="loadSummary">
                 <option value="previous">Previous period</option>
                 <option value="none">No comparison</option>
               </select>
-            </div>
+            </span>
             <button
-              v-if="isBrandSummary && (summary?.connected || deepDive?.connected)"
+              v-if="useLiquidChrome && (summary?.connected || deepDive?.connected)"
               type="button"
               class="bm-bs-btn"
               :disabled="syncingLive"
@@ -86,7 +86,7 @@
               Sync live data
             </BmButton>
             <button
-              v-if="isBrandSummary && summary?.connected"
+              v-if="useLiquidChrome && summary?.connected"
               type="button"
               class="bm-bs-btn bm-bs-btn--primary"
               @click="exportCsv"
@@ -873,14 +873,16 @@ const supportsDeepDive = computed(() =>
   socialChannels.some((network) => network !== 'pinterest' && network === activeSection.value)
 );
 const isBrandSummary = computed(() => activeSection.value === 'brandSummary');
+const useLiquidChrome = computed(() => isBrandSummary.value || supportsDeepDive.value);
 
 const rangeDateFmt = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short' });
 const rangeFullDateFmt = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
 const brandSummarySubtitle = computed(() => {
   const parts: string[] = [];
+  const interval = deepDive.value?.interval;
   const series = summary.value?.series ?? [];
-  const first = series[0]?.date;
-  const last = series[series.length - 1]?.date;
+  const first = interval?.dateFrom || series[0]?.date;
+  const last = interval?.dateTo || series[series.length - 1]?.date;
   if (first && last) {
     const startMs = Date.parse(`${first}T00:00:00Z`);
     const endMs = Date.parse(`${last}T00:00:00Z`);
@@ -2183,6 +2185,12 @@ onUnmounted(() => {
   color: var(--bs-ink);
   box-shadow: 0 2px 3px rgba(36, 48, 79, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.25);
   backdrop-filter: blur(12px) saturate(140%);
+}
+
+.bm-bs-select-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--bs-muted);
 }
 
 .bm-bs-select {

@@ -4,7 +4,14 @@
       <h2 id="evolution-insights-title">Explore Insights</h2>
       <p v-if="data" class="dd-muted">Sample size {{ metric(data.sampleSize) }} · Median {{ data.scoreUnit || 'score' }} {{ metric(data.medianScore) }}</p>
     </div>
-    <p v-if="!data" class="dd-card dd-empty">Insights are unavailable for this period.</p>
+
+    <div v-if="!data" class="dd-card dd-insights__empty-note" role="status">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <circle cx="12" cy="12" r="10" /><line x1="12" y1="16" x2="12" y2="12" /><line x1="12" y1="8" x2="12.01" y2="8" />
+      </svg>
+      <span>Insights are unavailable for this period.</span>
+    </div>
+
     <template v-else>
       <div class="dd-split">
         <article class="dd-card dd-insights__card">
@@ -35,15 +42,26 @@
               </tr>
             </tbody>
           </table>
-          <p class="dd-muted">Avg. {{ data.scoreUnit || 'score' }} per item. Deeper blue marks higher averages.</p>
+          <p class="dd-muted">Avg. {{ data.scoreUnit || 'score' }} per item. Hover any cell to inspect exact post sample count.</p>
         </article>
 
         <article class="dd-card dd-insights__card">
           <h3>Key Takeaways</h3>
           <div v-if="data.bestSlot" class="dd-insights__best">
-            <span class="dd-insights__best-tag">Best slot</span>
+            <div class="dd-insights__best-top">
+              <span class="dd-insights__best-tag">Highest average slot</span>
+              <span
+                class="dd-insights__sample-badge"
+                :class="{ 'dd-insights__sample-badge--low': (data.bestSlot.count ?? 0) < 3 }"
+              >
+                n={{ metric(data.bestSlot.count) }} {{ data.bestSlot.count === 1 ? 'post' : 'posts' }}
+                <template v-if="(data.bestSlot.count ?? 0) < 3"> · Small sample</template>
+              </span>
+            </div>
             <strong>{{ data.bestSlot.dayLabel }} {{ data.bestSlot.hourRange }}</strong>
-            <span class="dd-muted">Avg. {{ data.scoreUnit }} {{ metric(data.bestSlot.avgScore) }} · {{ metric(data.bestSlot.count) }} items</span>
+            <span class="dd-muted">
+              Avg. {{ data.scoreUnit }} {{ metric(data.bestSlot.avgScore) }} based on {{ metric(data.bestSlot.count) }} {{ data.bestSlot.count === 1 ? 'post' : 'posts' }}
+            </span>
           </div>
           <ul v-if="data.takeaways?.length" class="dd-insights__takeaways" aria-label="Key takeaways">
             <li v-for="(takeaway, index) in data.takeaways" :key="index">{{ takeaway }}</li>
@@ -61,7 +79,7 @@
               <div>
                 <strong>{{ item.format }}</strong>
                 <p class="dd-muted">
-                  {{ metric(item.count) }} items · Avg. {{ data.scoreUnit }} {{ metric(item.avgScore) }} · ER {{ metric(item.avgEngagementRate, '%') }}
+                  n={{ metric(item.count) }} items · Avg. {{ data.scoreUnit }} {{ metric(item.avgScore) }} · ER {{ metric(item.avgEngagementRate, '%') }}
                 </p>
               </div>
               <span class="dd-delta" :data-sign="sign(item.liftPct)">{{ signedPercent(item.liftPct) }}</span>
@@ -72,7 +90,12 @@
 
         <article class="dd-card dd-insights__card">
           <h3>Duration Sweet Spot</h3>
-          <p v-if="!data.durationSweetSpot?.length" class="dd-empty">No video duration measurements available.</p>
+          <div v-if="!hasDurationData" class="dd-insights__empty-inline" role="status">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <circle cx="12" cy="12" r="10" /><line x1="12" y1="16" x2="12" y2="12" /><line x1="12" y1="8" x2="12.01" y2="8" />
+            </svg>
+            <span>No video duration measurements were returned for this period.</span>
+          </div>
           <table v-else class="bm-table dd-insights__duration">
             <thead>
               <tr>
@@ -86,7 +109,7 @@
               <tr v-for="item in duration" :key="item.bucket">
                 <th scope="row">
                   {{ item.bucket }}
-                  <span class="dd-muted">{{ metric(item.count) }} items</span>
+                  <span class="dd-muted">n={{ metric(item.count) }}</span>
                 </th>
                 <td>
                   {{ metric(data.scoreUnit === 'views' ? item.avgScore : null) }}
@@ -113,12 +136,12 @@
 
         <article class="dd-card dd-insights__card">
           <h3>Top Hashtag Lift</h3>
-          <p class="dd-muted">Lift vs. channel median {{ data.scoreUnit }}.</p>
+          <p class="dd-muted">Lift vs. channel median {{ data.scoreUnit }} (with post count context).</p>
           <ul v-if="data.hashtagLift?.length" class="dd-insights__ranking dd-insights__scroll">
             <li v-for="item in data.hashtagLift" :key="item.hashtag">
               <div>
                 <strong>{{ item.hashtag }}</strong>
-                <p class="dd-muted">{{ metric(item.postsCount) }} posts · Avg. {{ data.scoreUnit }} {{ metric(item.avgScore) }}</p>
+                <p class="dd-muted">n={{ metric(item.postsCount) }} posts · Avg. {{ data.scoreUnit }} {{ metric(item.avgScore) }}</p>
               </div>
               <span class="dd-delta" :data-sign="sign(item.liftPct)">{{ signedPercent(item.liftPct) }}</span>
             </li>
@@ -127,7 +150,11 @@
         </article>
 
         <article class="dd-card dd-insights__card">
-          <h3>Outliers</h3>
+          <div class="dd-head">
+            <h3>Outliers</h3>
+            <span class="dd-muted">Includes post age</span>
+          </div>
+          <p class="dd-muted">Newer posts have had less time to accumulate lifetime {{ data.scoreUnit || 'reach' }}.</p>
           <div class="dd-insights__outlier-groups">
             <div v-for="group in outliers" :key="group.title" class="dd-insights__outlier-group">
               <h4>{{ group.title }}</h4>
@@ -148,7 +175,9 @@
                       {{ compactCaption(item.title) }}
                     </strong>
                     <p class="dd-muted">
-                      {{ publicationParts(publicationLabel(item.publishedAt, null, timeZone)).date }} · {{ item.format }} · {{ item.metricLabel }} {{ metric(item.value) }} ({{ metric(item.multiplier, '×') }})
+                      {{ publicationParts(publicationLabel(item.publishedAt, null, timeZone)).date }}
+                      <span v-if="postAgeLabel(item.publishedAt)" class="dd-insights__age-pill">{{ postAgeLabel(item.publishedAt) }}</span>
+                      · {{ item.format }} · {{ item.metricLabel }} {{ metric(item.value) }} ({{ metric(item.multiplier, '×') }})
                     </p>
                   </div>
                 </li>
@@ -167,7 +196,7 @@ import type { EvolutionExploreInsights } from '@/types/api';
 import ContentThumbnail from './ContentThumbnail.vue';
 import { compactCaption, hasNumber, httpUrl, metric, publicationLabel, publicationParts, signedPercent } from './analytics';
 
-const props = defineProps<{ data?: EvolutionExploreInsights; timeZone?: string }>();
+const props = defineProps<{ data?: EvolutionExploreInsights; timeZone?: string; referenceDate?: string }>();
 const hours = [0, 4, 8, 12, 16, 20];
 const weekdays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const pad = (hour: number) => String(hour).padStart(2, '0');
@@ -175,6 +204,15 @@ const hourRange = (hour: number) => pad(hour) + ':00-' + pad(hour + 4) + ':00';
 const compact = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
 const compactMetric = (value: number | null | undefined) => hasNumber(value) ? compact.format(value) : '-';
 const sign = (value: number | null) => hasNumber(value) && value !== 0 ? value > 0 ? 'up' : 'down' : undefined;
+
+function postAgeLabel(publishedAt: string): string {
+  const pubMs = Date.parse(publishedAt.includes('T') ? publishedAt : `${publishedAt.slice(0, 10)}T12:00:00Z`);
+  if (!Number.isFinite(pubMs)) return '';
+  const refMs = props.referenceDate ? Date.parse(`${props.referenceDate.slice(0, 10)}T23:59:59Z`) : Date.now();
+  const diffDays = Math.max(0, Math.floor((refMs - pubMs) / 86400000));
+  if (diffDays === 0) return '<1d old';
+  return `${diffDays}d old`;
+}
 
 const grid = computed(() => {
   const cells = props.data?.bestTimeHeatmap ?? [];
@@ -194,7 +232,7 @@ const grid = computed(() => {
       const score = cell?.avgScore;
       const isBest = best?.dayLabel.slice(0, 3).toLowerCase() === label.toLowerCase() && !!bestHour && Number(bestHour[1]) === hour;
       const description = label + ' ' + hourRange(hour) + ' · ' + (cell?.scoreUnit ?? props.data?.scoreUnit ?? 'Score')
-        + ' ' + metric(score) + ' · ' + metric(cell?.count) + ' items' + (isBest ? ' · Best slot' : '');
+        + ' ' + metric(score) + ' · n=' + metric(cell?.count) + ' posts' + (isBest ? ' · Highest avg slot' : '');
       return { hour, score, best: isBest, intensity: hasNumber(score) ? 14 + 44 * Math.max(0, score) / peak : 0, description };
     })
   }));
@@ -205,6 +243,9 @@ const duration = computed(() => buckets.map((bucket) =>
   props.data?.durationSweetSpot?.find((item) => item.bucket === bucket)
     ?? { bucket, count: null, avgScore: null, avgRetentionPct: null }
 ));
+const hasDurationData = computed(() =>
+  (props.data?.durationSweetSpot ?? []).some((item) => (item.count ?? 0) > 0 || hasNumber(item.avgScore))
+);
 const durationPeak = computed(() => Math.max(1, ...duration.value.map((item) => item.avgScore).filter(hasNumber)));
 const durationScoreWidth = (score: number) => Math.max(0, score) / durationPeak.value * 100 + '%';
 const outliers = computed(() => [
@@ -215,47 +256,81 @@ const outliers = computed(() => [
 
 <style scoped>
 .dd-insights__card { display: grid; gap: 10px; align-content: start; min-width: 0; }
-.dd-insights__best {
-  display: grid;
-  gap: 2px;
+.dd-insights__empty-note,
+.dd-insights__empty-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.8125rem;
+  color: var(--bs-muted, var(--bm-text-muted));
+}
+.dd-insights__empty-inline {
   padding: 10px 12px;
   border-radius: 10px;
-  border: 1px solid color-mix(in srgb, var(--dd-series-1, #3b82f6) 35%, var(--bm-divider));
-  background: color-mix(in srgb, var(--dd-series-1, #3b82f6) 7%, var(--bm-elevated));
+  background: var(--bs-bg, var(--bm-subtle));
+  border: 1px solid var(--bs-line, var(--bm-divider));
+}
+.dd-insights__best {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--dd-series-1, #3759e8) 32%, var(--bs-line, var(--bm-divider)));
+  background: color-mix(in srgb, var(--dd-series-1, #3759e8) 7%, var(--bs-surface, var(--bm-elevated)));
   font-size: 0.8125rem;
+}
+.dd-insights__best-top {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
 }
 .dd-insights__best-tag {
   font-size: 0.6875rem;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  color: var(--dd-series-1, #3b82f6);
+  color: var(--bs-accent-strong, var(--dd-series-1, #3759e8));
 }
-.dd-insights__takeaways { display: grid; gap: 7px; list-style: none; font-size: 0.8125rem; line-height: 1.4; }
+.dd-insights__sample-badge {
+  padding: 1px 7px;
+  border-radius: 99px;
+  background: var(--bs-accent-soft, var(--bm-accent-soft));
+  color: var(--bs-accent-strong, var(--bm-accent));
+  font-size: 0.7rem;
+  font-weight: 680;
+}
+.dd-insights__sample-badge--low {
+  background: var(--bs-warn-bg, var(--bm-warning-bg));
+  color: var(--bs-warn, var(--bm-warning-text));
+}
+
+.dd-insights__takeaways { display: grid; gap: 7px; list-style: none; font-size: 0.8125rem; line-height: 1.45; }
 .dd-insights__takeaways li {
-  border-inline-start: 2.5px solid var(--dd-series-1, #3b82f6);
+  border-inline-start: 2.5px solid var(--dd-series-1, #3759e8);
   padding-inline-start: 10px;
   overflow-wrap: anywhere;
 }
 
 .dd-insights__heatmap { width: 100%; table-layout: fixed; border-spacing: 3px; font-size: 0.75rem; }
-.dd-insights__heatmap th { color: var(--bm-text-muted); font-weight: 600; text-align: center; padding-bottom: 2px; }
+.dd-insights__heatmap th { color: var(--bs-muted, var(--bm-text-muted)); font-weight: 600; text-align: center; padding-bottom: 2px; }
 .dd-insights__heatmap td {
   height: 29px;
   padding: 0 2px;
   border-radius: 6px;
   text-align: center;
-  background: var(--bm-subtle);
-  color: var(--bm-text-muted);
+  background: var(--bs-bg, var(--bm-subtle));
+  color: var(--bs-muted, var(--bm-text-muted));
   font-weight: 500;
 }
 .dd-insights__heatmap td.dd-insights__heatmap-filled {
-  background: color-mix(in srgb, var(--dd-series-1, #3b82f6) var(--heat), var(--bm-subtle));
-  color: var(--bm-text);
+  background: color-mix(in srgb, var(--dd-series-1, #3759e8) var(--heat), var(--bs-bg, var(--bm-subtle)));
+  color: var(--bs-ink, var(--bm-text));
   font-weight: 650;
 }
 .dd-insights__heatmap td.dd-insights__heatmap-best {
-  outline: 2px solid var(--dd-series-1, #3b82f6);
+  outline: 2px solid var(--dd-series-1, #3759e8);
   outline-offset: -1px;
 }
 
@@ -267,7 +342,7 @@ const outliers = computed(() => [
   align-items: center;
   gap: 8px;
   padding-block: 6px;
-  border-bottom: 1px solid var(--bm-divider);
+  border-bottom: 1px solid var(--bs-line, var(--bm-divider));
   font-size: 0.8125rem;
 }
 .dd-insights__ranking li:last-child, .dd-insights__outliers li:last-child { border-bottom: 0; }
@@ -280,7 +355,7 @@ const outliers = computed(() => [
   align-items: center;
   gap: 8px;
   padding-block: 6px;
-  border-bottom: 1px solid var(--bm-divider);
+  border-bottom: 1px solid var(--bs-line, var(--bm-divider));
   font-size: 0.8125rem;
 }
 .dd-insights__outlier-body { min-width: 0; flex: 1; display: grid; gap: 2px; }
@@ -289,12 +364,24 @@ const outliers = computed(() => [
   -webkit-line-clamp: 1;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  font-weight: 600;
-  color: var(--bm-text);
+  font-weight: 620;
+  color: var(--bs-ink, var(--bm-text));
   text-decoration: none;
 }
-a.dd-insights__outlier-title { color: var(--bm-accent); }
+a.dd-insights__outlier-title { color: var(--bs-accent, var(--bm-accent)); }
 a.dd-insights__outlier-title:hover { text-decoration: underline; }
+
+.dd-insights__age-pill {
+  display: inline-block;
+  margin-inline: 3px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: var(--bs-bg, var(--bm-subtle));
+  border: 1px solid var(--bs-line, var(--bm-divider));
+  font-size: 0.6875rem;
+  font-weight: 620;
+  color: var(--bs-body, var(--bm-text));
+}
 
 .dd-insights__duration { table-layout: fixed; }
 .dd-insights__duration :is(td, th) { padding: 6px 6px; overflow-wrap: anywhere; }
@@ -304,14 +391,14 @@ a.dd-insights__outlier-title:hover { text-decoration: underline; }
   margin-top: 4px;
   height: 5px;
   border-radius: 99px;
-  background: var(--bm-subtle);
+  background: var(--bs-bg, var(--bm-subtle));
   overflow: hidden;
 }
 .dd-insights__track i {
   display: block;
   height: 100%;
   border-radius: inherit;
-  background: var(--dd-series-1, #3b82f6);
+  background: var(--dd-series-1, #3759e8);
 }
 .dd-insights__track--ret i {
   background: var(--dd-series-2, #10b981);

@@ -1,6 +1,27 @@
 <template>
   <div class="dd-combo">
-    <div class="dd-combo__metrics" :aria-label="label + ' metrics'">
+    <div
+      v-if="legendMode === 'inline'"
+      class="dd-combo__inline-legend"
+      :aria-label="label + ' series'"
+    >
+      <button
+        v-for="(item, index) in metrics"
+        :key="item.key"
+        type="button"
+        class="dd-combo__legend-chip"
+        :aria-pressed="isPlottable(item.key) ? !hidden.includes(item.key) : undefined"
+        :disabled="!isPlottable(item.key)"
+        :style="{ '--series-color': seriesColor(item, index) }"
+        @click="toggle(item.key)"
+      >
+        <i :class="{ 'dd-combo__line': item.kind !== 'bar' }" aria-hidden="true"></i>
+        <span>{{ item.label }}</span>
+        <strong v-if="hasNumber(item.value)" class="tabular-nums">{{ metric(item.value, item.unit) }}</strong>
+      </button>
+    </div>
+
+    <div v-else class="dd-combo__metrics" :aria-label="label + ' metrics'">
       <button
         v-for="(item, index) in metrics"
         :key="item.key"
@@ -8,7 +29,7 @@
         class="dd-combo__pill"
         :aria-pressed="isPlottable(item.key) ? !hidden.includes(item.key) : undefined"
         :disabled="!isPlottable(item.key)"
-        :style="{ '--series-color': color(index) }"
+        :style="{ '--series-color': seriesColor(item, index) }"
         @click="toggle(item.key)"
       >
         <span class="dd-combo__label">
@@ -50,10 +71,10 @@
             :class="level === 0 ? 'dd-combo__baseline' : 'dd-combo__grid'"
           />
           <text v-if="leftMetrics.length" :x="left - 7" :y="axisY(level)" text-anchor="end">
-            {{ compact.format(leftMax * level) }}
+            {{ formatAxisValue(leftRange.min + (leftRange.max - leftRange.min) * level) }}
           </text>
           <text v-if="rightMetrics.length" :x="right + 7" :y="axisY(level)">
-            {{ compact.format(rightMax * level) }}{{ rightAxisUnit }}
+            {{ formatAxisValue(rightRange.min + (rightRange.max - rightRange.min) * level) }}{{ rightAxisUnit }}
           </text>
         </g>
 
@@ -102,7 +123,7 @@
               :cx="pointX(activeIndex)"
               :cy="dot.y"
               r="4"
-              fill="var(--bm-elevated)"
+              fill="var(--bs-surface, var(--bm-elevated))"
               :stroke="dot.color"
               stroke-width="2.25"
             />
@@ -131,7 +152,7 @@
     </div>
     <p v-else class="dd-empty">No daily measurements available.</p>
 
-    <div v-if="activeDay" class="dd-combo__readout">
+    <div v-if="activeDay && !hideReadout" class="dd-combo__readout">
       <select v-model.number="selected" class="bm-select dd-combo__day-select" :aria-label="label + ' chart day'">
         <option v-for="(day, index) in days" :key="day.date" :value="index">{{ day.date }}</option>
       </select>
@@ -157,6 +178,12 @@ const props = defineProps<{
   details?: ChartMetric[];
   comparisonPeriod?: string;
   compactHeight?: boolean;
+  shortHeight?: boolean;
+  legendMode?: 'pills' | 'inline';
+  fixedAxisGutter?: boolean;
+  tightLineScale?: boolean;
+  hideReadout?: boolean;
+  colorOffset?: number;
 }>();
 
 const instanceId = Math.random().toString(36).slice(2, 8);
@@ -164,12 +191,14 @@ const gradId = (key: string) => `dd-grad-${instanceId}-${key}`;
 const plot = ref<HTMLDivElement | null>(null);
 const width = ref(640);
 const height = computed(() => {
+  if (props.shortHeight) return width.value < 480 ? 136 : 152;
   if (props.compactHeight) return width.value < 480 ? 156 : 176;
   return width.value < 480 ? 168 : 196;
 });
 const top = 12;
 const bottom = computed(() => height.value - 24);
 const compact = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
+const exactFmt = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
 const levels = [0, 0.5, 1];
 const hidden = ref<string[]>([]);
 const selected = ref(0);
@@ -181,22 +210,24 @@ const available = computed(() => new Set(props.metrics.filter((item) =>
   props.days.some((day) => hasNumber(day.values[item.key]))
 ).map((item) => item.key)));
 
-const color = (index: number) => chartColors[index % chartColors.length];
+const seriesColor = (_item: ChartMetric, index: number) =>
+  chartColors[(index + (props.colorOffset ?? 0)) % chartColors.length];
+
 const colorMap = computed(() => {
   const map = new Map<string, string>();
-  props.metrics.forEach((item, index) => map.set(item.key, color(index)));
+  props.metrics.forEach((item, index) => map.set(item.key, seriesColor(item, index)));
   return map;
 });
 const colorForKey = (key: string) => colorMap.value.get(key) ?? chartColors[0];
 
 const isPlottable = (key: string) => available.value.has(key);
-const visible = computed(() => props.metrics.map((item, index) => ({ ...item, color: color(index) }))
+const visible = computed(() => props.metrics.map((item, index) => ({ ...item, color: seriesColor(item, index) }))
   .filter((item) => isPlottable(item.key) && !hidden.value.includes(item.key)));
 const leftMetrics = computed(() => visible.value.filter((item) => item.axis !== 'right'));
 const rightMetrics = computed(() => visible.value.filter((item) => item.axis === 'right'));
 const rightAxisUnit = computed(() => rightMetrics.value.every((item) => item.unit === '%') ? '%' : '');
-const left = computed(() => leftMetrics.value.length ? 44 : 12);
-const right = computed(() => width.value - (rightMetrics.value.length ? 44 : 12));
+const left = computed(() => (props.fixedAxisGutter || leftMetrics.value.length ? 50 : 12));
+const right = computed(() => width.value - (props.fixedAxisGutter ? 18 : rightMetrics.value.length ? 44 : 12));
 const step = computed(() => (right.value - left.value) / Math.max(1, props.days.length));
 const barWidth = computed(() => Math.max(4, Math.min(18, step.value * 0.58)));
 const dateLabels = computed(() => {
@@ -206,9 +237,19 @@ const dateLabels = computed(() => {
   );
 });
 
-function maxForAxis(items: ChartMetric[]) {
-  if (!items.length) return 1;
+function rangeForAxis(items: ChartMetric[]): { min: number; max: number } {
+  if (!items.length) return { min: 0, max: 1 };
   const counts = items.filter((item) => item.kind === 'bar');
+  const lineValues = items.filter((item) => item.kind !== 'bar').flatMap((item) => props.days.map((day) => day.values[item.key])).filter(hasNumber);
+  if (props.tightLineScale && counts.length === 0 && lineValues.length > 0) {
+    const rawMin = Math.min(...lineValues);
+    const rawMax = Math.max(...lineValues);
+    const span = rawMax - rawMin;
+    if (rawMin > 100 && span < rawMax * 0.15) {
+      const pad = Math.max(5, Math.ceil((span || rawMax * 0.002) * 0.35));
+      return { min: Math.max(0, Math.floor(rawMin - pad)), max: Math.ceil(rawMax + pad) };
+    }
+  }
   const values = props.days.flatMap((day) => [
     counts.reduce((sum, item) => {
       const value = day.values[item.key];
@@ -218,16 +259,23 @@ function maxForAxis(items: ChartMetric[]) {
   ]);
   if (items.every((item) => item.unit === '%')) {
     const max = Math.max(0, ...values.filter(hasNumber));
-    return max > 0 ? max * 1.15 : 1;
+    return { min: 0, max: max > 0 ? max * 1.15 : 1 };
   }
-  return chartAxisMax(values);
+  return { min: 0, max: chartAxisMax(values) };
 }
 
-const leftMax = computed(() => maxForAxis(leftMetrics.value));
-const rightMax = computed(() => maxForAxis(rightMetrics.value));
+const leftRange = computed(() => rangeForAxis(leftMetrics.value));
+const rightRange = computed(() => rangeForAxis(rightMetrics.value));
+const formatAxisValue = (val: number) => (props.tightLineScale && leftRange.value.min > 0 ? exactFmt.format(Math.round(val)) : compact.format(val));
+
 const pointX = (index: number) => left.value + (index + 0.5) * step.value;
 const axisY = (level: number) => bottom.value - level * (bottom.value - top);
-const y = (value: number, item: ChartMetric) => axisY(value / (item.axis === 'right' ? rightMax.value : leftMax.value));
+const y = (value: number, item: ChartMetric) => {
+  const range = item.axis === 'right' ? rightRange.value : leftRange.value;
+  const denom = Math.max(1e-6, range.max - range.min);
+  const ratio = Math.min(1, Math.max(0, (value - range.min) / denom));
+  return axisY(ratio);
+};
 
 function barRectPath(x: number, topY: number, w: number, h: number, roundTop: boolean): string {
   const safeH = Math.max(1.5, h);
@@ -357,6 +405,62 @@ onBeforeUnmount(() => resize?.disconnect());
 <style scoped>
 .dd-combo { display: grid; gap: 10px; }
 
+.dd-combo__inline-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.dd-combo__legend-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border: 1px solid var(--bs-line, var(--bm-divider));
+  border-radius: 8px;
+  background: var(--bs-bg, var(--bm-subtle));
+  color: var(--bs-body, var(--bm-text));
+  font-size: 0.75rem;
+  font-weight: 580;
+  cursor: pointer;
+  transition: opacity 130ms ease, border-color 130ms ease, background-color 130ms ease;
+}
+
+.dd-combo__legend-chip[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--series-color) 9%, var(--bs-surface, var(--bm-elevated)));
+  border-color: color-mix(in srgb, var(--series-color) 42%, var(--bs-line, var(--bm-divider)));
+}
+
+.dd-combo__legend-chip[aria-pressed="false"] {
+  opacity: 0.48;
+}
+
+.dd-combo__legend-chip:disabled {
+  cursor: default;
+  opacity: 0.72;
+}
+
+.dd-combo__legend-chip strong {
+  color: var(--bs-ink, var(--bm-text));
+  font-weight: 700;
+}
+
+.dd-combo__legend-chip i {
+  border: 1.5px solid var(--series-color);
+  background: var(--series-color);
+  border-radius: 3px;
+  width: 8px;
+  height: 8px;
+  flex-shrink: 0;
+}
+
+.dd-combo__legend-chip i.dd-combo__line {
+  height: 3px;
+  width: 11px;
+  border-radius: 99px;
+}
+
 .dd-combo__metrics {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(108px, 1fr));
@@ -370,25 +474,25 @@ onBeforeUnmount(() => resize?.disconnect());
   text-align: start;
   min-width: 0;
   padding: 7px 10px;
-  color: var(--bm-text);
-  border: 1px solid var(--bm-divider);
+  color: var(--bs-ink, var(--bm-text));
+  border: 1px solid var(--bs-line, var(--bm-divider));
   border-radius: 10px;
-  background: var(--bm-elevated);
+  background: var(--bs-surface, var(--bm-elevated));
   cursor: pointer;
   transition: border-color 140ms ease, background-color 140ms ease, opacity 140ms ease;
 }
 
 .dd-combo__pill:hover:not(:disabled) {
-  background: var(--bm-subtle);
+  background: var(--bs-bg, var(--bm-subtle));
 }
 
 .dd-combo__pill[aria-pressed="true"] {
-  background: color-mix(in srgb, var(--series-color) 7%, var(--bm-elevated));
-  border-color: color-mix(in srgb, var(--series-color) 55%, var(--bm-divider));
+  background: color-mix(in srgb, var(--series-color) 7%, var(--bs-surface, var(--bm-elevated)));
+  border-color: color-mix(in srgb, var(--series-color) 52%, var(--bs-line, var(--bm-divider)));
 }
 
 .dd-combo__pill[aria-pressed="false"] {
-  opacity: 0.56;
+  opacity: 0.54;
 }
 
 .dd-combo__pill[aria-pressed="false"] i { background: transparent; }
@@ -413,7 +517,7 @@ onBeforeUnmount(() => resize?.disconnect());
   display: flex;
   align-items: center;
   gap: 5px;
-  color: var(--bm-text-muted);
+  color: var(--bs-muted, var(--bm-text-muted));
   font-size: 0.75rem;
   line-height: 1.2;
 }
@@ -440,12 +544,12 @@ onBeforeUnmount(() => resize?.disconnect());
 
 .dd-combo__plot { position: relative; min-width: 0; }
 .dd-combo__plot svg { display: block; width: 100%; cursor: crosshair; }
-.dd-combo__plot text { fill: var(--bm-text-muted); dominant-baseline: middle; font-size: 10.5px; }
-.dd-combo__grid { stroke: var(--bm-divider); stroke-dasharray: 3 4; opacity: 0.85; }
-.dd-combo__baseline { stroke: var(--bm-divider); stroke-width: 1; }
-.dd-combo__hover-band { fill: var(--bm-accent); fill-opacity: 0.06; pointer-events: none; }
+.dd-combo__plot text { fill: var(--bs-muted, var(--bm-text-muted)); dominant-baseline: middle; font-size: 10.5px; }
+.dd-combo__grid { stroke: var(--bs-line, var(--bm-divider)); stroke-dasharray: 3 4; opacity: 0.85; }
+.dd-combo__baseline { stroke: var(--bs-line, var(--bm-divider)); stroke-width: 1; }
+.dd-combo__hover-band { fill: var(--bs-accent, var(--bm-accent)); fill-opacity: 0.08; pointer-events: none; }
 .dd-combo__bar { transition: fill-opacity 130ms ease; }
-.dd-combo__cursor { stroke: var(--bm-accent); stroke-dasharray: 3 3; opacity: 0.55; }
+.dd-combo__cursor { stroke: var(--bs-accent, var(--bm-accent)); stroke-dasharray: 3 3; opacity: 0.55; }
 
 .dd-combo__tooltip {
   position: absolute;
@@ -455,24 +559,24 @@ onBeforeUnmount(() => resize?.disconnect());
   min-width: 156px;
   max-width: calc(100% - 12px);
   pointer-events: none;
-  border: 1px solid var(--bm-divider);
+  border: 1px solid var(--bs-line, var(--bm-divider));
   padding: 8px 10px;
   border-radius: 10px;
-  background: color-mix(in srgb, var(--bm-elevated) 95%, transparent);
+  background: color-mix(in srgb, var(--bs-surface, var(--bm-elevated)) 95%, transparent);
   backdrop-filter: blur(8px);
   box-shadow: var(--bm-shadow-lift);
   font-size: 0.75rem;
 }
 
 .dd-combo__tooltip--left { inset-inline: 6px auto; }
-.dd-combo__tooltip strong { display: block; font-size: 0.75rem; margin-bottom: 4px; color: var(--bm-text); }
+.dd-combo__tooltip strong { display: block; font-size: 0.75rem; margin-bottom: 4px; color: var(--bs-ink, var(--bm-text)); }
 .dd-combo__tooltip dl { display: grid; gap: 2px; }
 .dd-combo__tooltip dl > div { display: flex; justify-content: space-between; align-items: center; gap: 14px; }
 .dd-combo__tooltip dt, .dd-combo__readout dt {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  color: var(--bm-text-muted);
+  color: var(--bs-muted, var(--bm-text-muted));
 }
 .dd-combo__tooltip dt i, .dd-combo__readout dt i {
   width: 6px;
@@ -487,9 +591,9 @@ onBeforeUnmount(() => resize?.disconnect());
   flex-wrap: wrap;
   gap: 6px 12px;
   padding: 5px 10px;
-  border: 1px solid var(--bm-divider);
+  border: 1px solid var(--bs-line, var(--bm-divider));
   border-radius: 9px;
-  background: var(--bm-subtle);
+  background: var(--bs-bg, var(--bm-subtle));
 }
 
 .dd-combo__day-select {
@@ -508,14 +612,14 @@ onBeforeUnmount(() => resize?.disconnect());
 }
 
 .dd-combo__readout dl > div { display: flex; align-items: center; gap: 4px; }
-.dd-combo__readout dd, .dd-combo__tooltip dd { font-weight: 650; color: var(--bm-text); }
+.dd-combo__readout dd, .dd-combo__tooltip dd { font-weight: 650; color: var(--bs-ink, var(--bm-text)); }
 
 .dd-combo__message {
   position: absolute;
   top: 44%;
   inset-inline: 0;
   text-align: center;
-  color: var(--bm-text-muted);
+  color: var(--bs-muted, var(--bm-text-muted));
   font-size: 0.8125rem;
   pointer-events: none;
 }

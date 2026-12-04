@@ -27,6 +27,7 @@ const active = ref<EvolutionDeepDiveSectionKey>();
 const bar = ref<HTMLElement | null>(null);
 const links = ref<HTMLElement | null>(null);
 let frame = 0;
+let lockUntil = 0;
 let topbar: HTMLElement | null;
 let resize: ResizeObserver;
 
@@ -36,13 +37,24 @@ function target(key: EvolutionDeepDiveSectionKey) {
 
 function updateActive() {
   frame = 0;
-  if (!bar.value) return;
-  const limit = bar.value.getBoundingClientRect().bottom + 20;
-  const reached = props.sections.map((key) => ({ key, el: target(key) }))
-    .filter(({ el }) => el && el.getBoundingClientRect().top <= limit)
-    .sort((a, b) => b.el!.getBoundingClientRect().top - a.el!.getBoundingClientRect().top);
-  const atEnd = window.scrollY > 0 && window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2;
-  active.value = atEnd ? props.sections.at(-1) : reached[0]?.key ?? props.sections[0];
+  if (!bar.value || Date.now() < lockUntil) return;
+  const barBottom = bar.value.getBoundingClientRect().bottom;
+  // Trigger active tab as soon as a section enters the upper third of the viewport below the sticky bar.
+  const triggerLine = barBottom + Math.min(240, Math.max(90, window.innerHeight * 0.3));
+  const atEnd = window.scrollY > 40 && window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 4;
+  if (atEnd) {
+    active.value = props.sections.at(-1);
+    return;
+  }
+  let current: EvolutionDeepDiveSectionKey | undefined = props.sections[0];
+  for (const key of props.sections) {
+    const el = target(key);
+    if (!el) continue;
+    if (el.getBoundingClientRect().top <= triggerLine) {
+      current = key;
+    }
+  }
+  active.value = current;
 }
 
 function scheduleActive() {
@@ -52,7 +64,9 @@ function scheduleActive() {
 function jump(key: EvolutionDeepDiveSectionKey) {
   const el = target(key);
   if (!el || !bar.value) return;
-  const offset = (topbar?.offsetHeight ?? 0) + bar.value.offsetHeight + 12;
+  active.value = key;
+  lockUntil = Date.now() + 450;
+  const offset = (topbar?.offsetHeight ?? 0) + bar.value.offsetHeight + 14;
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   el.focus({ preventScroll: true });
   window.scrollTo({ top: window.scrollY + el.getBoundingClientRect().top - offset, behavior: reduced ? 'instant' : 'smooth' });
@@ -99,18 +113,25 @@ onBeforeUnmount(() => {
 .dd-jump {
   position: sticky;
   top: var(--dd-jump-top, 68px);
-  z-index: 10;
+  z-index: 12;
   min-width: 0;
-  background: color-mix(in srgb, var(--bm-bg) 90%, transparent);
-  backdrop-filter: blur(8px);
-  border-bottom: 1px solid var(--bm-divider);
+  margin-inline: -4px;
+  padding: 4px 6px;
+  border-radius: 12px;
+  border: 1px solid var(--bs-line, var(--bm-divider));
+  background: var(--bs-glass, color-mix(in srgb, var(--bm-bg) 88%, transparent));
+  backdrop-filter: blur(18px) saturate(145%);
+  -webkit-backdrop-filter: blur(18px) saturate(145%);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.05);
 }
 .dd-jump__links {
   display: flex;
   gap: 4px;
   overflow-x: auto;
-  scrollbar-width: thin;
-  padding: 5px 0;
+  scrollbar-width: none;
+}
+.dd-jump__links::-webkit-scrollbar {
+  display: none;
 }
 .dd-jump a {
   flex: none;
@@ -118,16 +139,20 @@ onBeforeUnmount(() => {
   align-items: center;
   min-height: 32px;
   padding: 0 12px;
-  border-radius: var(--bm-radius-pill);
-  color: var(--bm-text-muted);
+  border-radius: 8px;
+  color: var(--bs-body, var(--bm-text-muted));
   font-weight: 600;
   font-size: 0.8125rem;
   text-decoration: none;
   transition: background-color 120ms ease, color 120ms ease;
 }
-.dd-jump a:hover { background: var(--bm-subtle); color: var(--bm-text); }
+.dd-jump a:hover {
+  background: color-mix(in srgb, var(--bs-accent-soft, var(--bm-subtle)) 70%, transparent);
+  color: var(--bs-ink, var(--bm-text));
+}
 .dd-jump a[aria-current] {
-  color: var(--bm-accent-soft-text);
-  background: var(--bm-accent-soft);
+  color: var(--bs-accent-strong, var(--bm-accent-soft-text));
+  background: var(--bs-accent-soft, var(--bm-accent-soft));
+  font-weight: 700;
 }
 </style>
