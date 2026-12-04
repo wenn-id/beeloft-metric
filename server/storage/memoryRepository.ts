@@ -1,4 +1,5 @@
 import { referrerHostLabel } from '../services/referrerHost.js';
+import { mergePostRowPair, postInstant, postInventoryKeyOf } from '../services/postInventory.js';
 import {
   WEB_FACT_BUCKET_MS,
   factBucketOf,
@@ -31,6 +32,7 @@ import {
   type BrandMembershipRow,
   type DailyMetricPoint,
   type DeletedBrandAdminEntry,
+  type EvolutionPostRow,
   type FlowDeliveryReceiptRow,
   type InvitationRow,
   type InvoiceItem,
@@ -67,6 +69,8 @@ export interface PlatformSnapshot {
   /** Additive facts of removed raw web events, keyed `${blogId}|${bucketIso}` (see webEventFacts.ts). */
   webEventFacts?: Record<string, { impressions: number; interactions: number; clicks: number }>;
   webHistoryRetainedFromIso?: string | null;
+  /** Dedicated per-brand post inventory keyed `${blogId}|${network}|${postKey}` (#138). */
+  postInventory?: Record<string, EvolutionPostRow>;
   oauthStates: OAuthStateRow[];
   oauthCredentials: OAuthCredentialRow[];
   mediaAssets: MediaAssetRow[];
@@ -601,6 +605,37 @@ export class MemoryPlatformRepository implements PlatformRepository {
   async getWebHistoryCoverage(): Promise<{ retainedFromIso: string | null }> {
     await this.ensureReady();
     return { retainedFromIso: this.data.webHistoryRetainedFromIso ?? null };
+  }
+
+  async upsertPostInventory(_userId: number, rows: EvolutionPostRow[]): Promise<void> {
+    if (rows.length === 0) return;
+    await this.ensureReady();
+    const store = (this.data.postInventory ??= {});
+    for (const row of rows) {
+      const key = `${row.blogId}|${row.network}|${postInventoryKeyOf(row)}`;
+      const prev = store[key];
+      store[key] = prev ? mergePostRowPair(prev, { ...row }) : { ...row };
+    }
+    await this.flush();
+  }
+
+  async listPostInventory(
+    blogId: number,
+    options?: { network?: NetworkKey; sinceIso?: string; untilIso?: string; limit?: number }
+  ): Promise<EvolutionPostRow[]> {
+    await this.ensureReady();
+    const limit = Math.max(1, Math.min(2000, Math.floor(options?.limit ?? 1000)));
+    const out: EvolutionPostRow[] = [];
+    for (const row of Object.values(this.data.postInventory ?? {})) {
+      if (row.blogId !== blogId) continue;
+      if (options?.network && row.network !== options.network) continue;
+      const instant = postInstant(row);
+      if (options?.sinceIso && instant < options.sinceIso) continue;
+      if (options?.untilIso && instant > options.untilIso) continue;
+      out.push({ ...row });
+    }
+    out.sort((a, b) => postInstant(b).localeCompare(postInstant(a)));
+    return out.slice(0, limit);
   }
 
   async insertWebEventOnce(ev: WebEventRow): Promise<boolean> {

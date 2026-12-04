@@ -1,4 +1,4 @@
-import { providerPostIdOf } from './postInventory.js';
+import { mergePostInventoryRows, providerPostIdOf } from './postInventory.js';
 import { brandDayOfTimestamp } from './reportingDay.js';
 import type {
   BeeloftDatabase,
@@ -55,13 +55,17 @@ interface TaggedPublication {
  * One pass over the brand's planner records (trash included: a publication is an immutable fact)
  * and its post rows: every successful publication, indexed by each hashtag token of its post.
  */
-export function indexTaggedPublications(workspace: BeeloftDatabase, brand: Brand): Map<string, TaggedPublication[]> {
+export function indexTaggedPublications(
+  workspace: BeeloftDatabase,
+  brand: Brand,
+  extraPosts?: EvolutionPostRow[]
+): Map<string, TaggedPublication[]> {
   const blogId = brand.blogId;
   // Post rows by the stable ids a delivery shares with them.
   const rowByPlanner = new Map<string, EvolutionPostRow>();
   const rowByProviderId = new Map<string, EvolutionPostRow>();
   const legacyRows: EvolutionPostRow[] = [];
-  for (const row of workspace.topPosts ?? []) {
+  for (const row of mergePostInventoryRows(workspace.topPosts ?? [], extraPosts)) {
     if (row.blogId !== blogId) continue;
     if (row.plannerPostId) rowByPlanner.set(`${row.network}|${row.plannerPostId}`, row);
     const pid = providerPostIdOf(row);

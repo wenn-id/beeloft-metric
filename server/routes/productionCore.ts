@@ -1679,8 +1679,16 @@ export function registerProductionCoreRoutes(
     const rangeDays = interval.days;
     const { dateFrom, dateTo, prevDateFrom, prevDateTo } = interval;
 
+    // Dedicated post_inventory rows (1 indexed query) survive workspace JSON trimming (#138).
+    const postInventory = await repo.listPostInventory(brand.blogId, { limit: 1000 });
     // How far back each channel's post list has been read, against the start of this window.
-    const brandPostCoverage = describePostInventoryCoverage(workspace, brand, POST_INVENTORY_NETWORKS, dateFrom);
+    const brandPostCoverage = describePostInventoryCoverage(
+      workspace,
+      brand,
+      POST_INVENTORY_NETWORKS,
+      dateFrom,
+      postInventory
+    );
     const channelPostCoverage = brandPostCoverage.filter((c) => c.network === network);
 
     const current = await computeCanonicalBrandMetrics({
@@ -1691,7 +1699,8 @@ export function registerProductionCoreRoutes(
       dateFrom,
       dateTo,
       fillMissingDates: true,
-      accountId: network === 'brandSummary' ? undefined : q.accountId
+      accountId: network === 'brandSummary' ? undefined : q.accountId,
+      postInventory
     });
     // Accounts behind the figures: a past period keeps the account it was measured for (#128).
     const accountsInWindow = current.accounts.map((a) => ({
@@ -1765,7 +1774,8 @@ export function registerProductionCoreRoutes(
         network: 'brandSummary',
         dateFrom: prevDateFrom,
         dateTo: prevDateTo,
-        fillMissingDates: false
+        fillMissingDates: false,
+        postInventory
       });
 
       // Channels that are connected but import no daily analytics are named, not counted as zeros.
@@ -1799,10 +1809,15 @@ export function registerProductionCoreRoutes(
         if (comparison.basis === 'full') {
           comparisonText = `${signed} vs previous ${rangeDays} days`;
         } else {
-          const unit = comparison.channels > 1 ? 'channel-days' : 'days';
-          const [done, all] =
+          const unit =
             comparison.channels > 1
-              ? [comparison.comparedChannelDays, comparison.observedChannelDays]
+              ? 'channel-days'
+              : comparison.accounts > 1
+                ? 'account-days'
+                : 'days';
+          const [done, all] =
+            comparison.channels > 1 || comparison.accounts > 1
+              ? [comparison.comparedAccountDays, comparison.observedAccountDays]
               : [comparison.comparedDays, comparison.periodDays];
           comparisonText = `${signed} vs previous ${rangeDays} days, like for like on the ${done} of ${all} ${unit} measured in both periods (${comparison.currentValue.toLocaleString('en-US')} vs ${comparison.previousValue.toLocaleString('en-US')}); the rest is not comparable`;
         }
@@ -1887,7 +1902,7 @@ export function registerProductionCoreRoutes(
           topPostsCoverage: brandPostCoverage,
           topPostsNotice: postInventoryNotice(brand, brandPostCoverage),
           topPosts: presentPostRows(
-            selectPostsPublishedInWindow(workspace, brand, null, dateFrom, dateTo),
+            selectPostsPublishedInWindow(workspace, brand, null, dateFrom, dateTo, postInventory),
             brand.engagementRatioMode
           )
         }
@@ -1958,25 +1973,32 @@ export function registerProductionCoreRoutes(
           {
             id: 'reach',
             // Website: distinct visitors over the whole window when raw events cover it.
-            // Social and paid: the provider's daily reach added up, which is not period-unique.
+            // Social and paid: provider period-unique reach when an imported range matches the window,
+            // otherwise the provider's daily reach summed (explicitly labelled not period-unique).
             label:
               network === 'web'
                 ? current.webUniqueVisitors?.basis === 'period_distinct'
                   ? 'Unique Visitors'
                   : 'Daily Visitors (summed)'
-                : 'Daily Reach (summed)',
+                : current.providerPeriodReach
+                  ? 'Unique Reach (Period)'
+                  : 'Daily Reach (summed)',
             value: notImported('reach')
               ? '—'
               : network === 'web' && current.webUniqueVisitors
                 ? current.webUniqueVisitors.value
-                : current.reach,
+                : current.providerPeriodReach
+                  ? current.providerPeriodReach.value
+                  : current.reach,
             deltaText: notImported('reach')
               ? notImportedText
               : network === 'web'
                 ? current.webUniqueVisitors?.basis === 'period_distinct'
                   ? `Distinct visitors over the whole period · ${targetConn.accountHandle ?? 'website'}`
                   : `Sum of daily visitor counts (raw events no longer cover the period) · ${targetConn.accountHandle ?? 'website'}`
-                : `Sum of daily reach; not unique people for the period · ${targetConn.accountHandle ?? (accountsInWindow.map(describeAccount).join(', ') || 'stored history')}`
+                : current.providerPeriodReach
+                  ? `Provider period-unique reach (${current.providerPeriodReach.since} to ${current.providerPeriodReach.until}; ${current.providerPeriodReach.metric}) · summed daily reach: ${current.reach.toLocaleString('en-US')}`
+                  : `Sum of daily reach; not unique people for the period · ${targetConn.accountHandle ?? (accountsInWindow.map(describeAccount).join(', ') || 'stored history')}`
           },
           {
             id: 'followers',
@@ -2011,6 +2033,7 @@ export function registerProductionCoreRoutes(
         interval: { dateFrom, dateTo, days: rangeDays },
         engagement: current.engagement,
         reachBasis: current.reachBasis,
+        providerPeriodReach: current.providerPeriodReach,
         dayConvention: current.dayConvention,
         webCoverage: current.webCoverage,
         webUniqueVisitors: current.webUniqueVisitors,
@@ -2021,7 +2044,7 @@ export function registerProductionCoreRoutes(
         topPostsCoverage: channelPostCoverage,
         topPostsNotice: postInventoryNotice(brand, channelPostCoverage),
         topPosts: presentPostRows(
-          selectPostsPublishedInWindow(workspace, brand, network as NetworkKey, dateFrom, dateTo),
+          selectPostsPublishedInWindow(workspace, brand, network as NetworkKey, dateFrom, dateTo, postInventory),
           brand.engagementRatioMode
         )
       }
@@ -2038,7 +2061,8 @@ export function registerProductionCoreRoutes(
       return { error: access.error };
     }
     // Figures are recomputed on every read, against the tracker's own network (#148).
-    const tagIndex = indexTaggedPublications(access.owner.workspace, access.brand);
+    const postInventory = await repo.listPostInventory(access.brand.blogId, { limit: 1000 });
+    const tagIndex = indexTaggedPublications(access.owner.workspace, access.brand, postInventory);
     return {
       data: access.owner.workspace.hashtags
         .filter((h) => h.blogId === access.brand.blogId)
@@ -2084,7 +2108,8 @@ export function registerProductionCoreRoutes(
     };
     access.owner.workspace.hashtags.unshift(created);
     await repo.saveUser(access.owner);
-    return { data: presentHashtagTracker(created, indexTaggedPublications(access.owner.workspace, access.brand)) };
+    const postInventory = await repo.listPostInventory(access.brand.blogId, { limit: 1000 });
+    return { data: presentHashtagTracker(created, indexTaggedPublications(access.owner.workspace, access.brand, postInventory)) };
   });
 
   // ==========================================
@@ -3605,7 +3630,13 @@ export function registerProductionCoreRoutes(
   app.get('/api/v2/advertising/campaigns', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
-    const q = (req.query ?? {}) as { blogId?: string; platform?: string };
+    const q = (req.query ?? {}) as {
+      blogId?: string;
+      platform?: string;
+      days?: string;
+      dateFrom?: string;
+      dateTo?: string;
+    };
     const access = await resolveBrandAccess(repo, user, q.blogId);
     if (!access.ok) {
       reply.code(access.status);
@@ -3613,6 +3644,21 @@ export function registerProductionCoreRoutes(
     }
     const brand = access.brand;
     const blogId = brand.blogId;
+    const hasIntervalRequest = Boolean(q.days || q.dateFrom || q.dateTo);
+    let requestedInterval: { dateFrom: string; dateTo: string; days: number } | null = null;
+    if (hasIntervalRequest) {
+      const parsed = resolveReportingInterval({
+        days: q.days,
+        dateFrom: q.dateFrom,
+        dateTo: q.dateTo,
+        timeZone: brand.timezone
+      });
+      if (!parsed.ok) {
+        reply.code(400);
+        return { error: parsed.error };
+      }
+      requestedInterval = { dateFrom: parsed.dateFrom, dateTo: parsed.dateTo, days: parsed.days };
+    }
     const connectedAdPlatforms = (['metaAds', 'googleAds', 'tiktokAds'] as const).filter(
       (p) => brand.connections[p]?.connected
     );
@@ -3626,7 +3672,7 @@ export function registerProductionCoreRoutes(
         const unmeasuredConversions = imported && c.platform === 'metaAds' && !c.conversionDefinition;
         // Which import the figures belong to. Only a completed import is reported as current.
         const published = c.platform === 'metaAds' ? brand.metaAdsImport?.generationId : undefined;
-        const metricsStatus: 'current' | 'pending' | 'stale' | 'window_unknown' | 'local' = !imported
+        let metricsStatus: 'current' | 'pending' | 'stale' | 'window_unknown' | 'window_mismatch' | 'local' = !imported
           ? 'local'
           : !c.importGeneration || !c.metricsWindow
             ? 'window_unknown'
@@ -3635,7 +3681,59 @@ export function registerProductionCoreRoutes(
               : pendingGeneration && c.importGeneration === pendingGeneration
                 ? 'pending'
                 : 'stale';
-        const measured = unmeasuredConversions ? { ...c, conversions: null, revenue: null } : c;
+        let measured = unmeasuredConversions ? { ...c, conversions: null, revenue: null } : { ...c };
+        if (requestedInterval && imported && metricsStatus === 'current') {
+          const { dateFrom: winFrom, dateTo: winTo, days: winDays } = requestedInterval;
+          const exactWindowMatch =
+            c.metricsWindow?.since === winFrom && c.metricsWindow?.until === winTo;
+          if (!exactWindowMatch) {
+            const hasDailySeries = Array.isArray(c.dailyMetrics) && c.dailyMetrics.length > 0;
+            const windowCoversRequest = Boolean(
+              c.metricsWindow?.since &&
+                c.metricsWindow?.until &&
+                c.metricsWindow.since <= winFrom &&
+                c.metricsWindow.until >= winTo
+            );
+            const zeroDeliveryWithinWindow =
+              windowCoversRequest && c.spend === 0 && c.impressions === 0 && c.clicks === 0;
+            if (hasDailySeries) {
+              const inWin = c.dailyMetrics!.filter((pt) => pt.date >= winFrom && pt.date <= winTo);
+              const spend = Number(inWin.reduce((s, pt) => s + pt.spend, 0).toFixed(2));
+              const impressions = inWin.reduce((s, pt) => s + pt.impressions, 0);
+              const clicks = inWin.reduce((s, pt) => s + pt.clicks, 0);
+              const convRows = inWin.filter((pt) => pt.conversions !== null);
+              const revRows = inWin.filter((pt) => pt.revenue !== null);
+              const conversions =
+                convRows.length > 0
+                  ? convRows.reduce((s, pt) => s + (pt.conversions ?? 0), 0)
+                  : c.conversionDefinition && inWin.length === 0
+                    ? 0
+                    : null;
+              const revenue =
+                revRows.length > 0
+                  ? Number(revRows.reduce((s, pt) => s + (pt.revenue ?? 0), 0).toFixed(2))
+                  : c.conversionDefinition && inWin.length === 0
+                    ? 0
+                    : null;
+              measured = {
+                ...measured,
+                spend,
+                impressions,
+                clicks,
+                conversions,
+                revenue,
+                metricsWindow: { since: winFrom, until: winTo, preset: q.dateFrom ? 'custom' : `last_${winDays}d` }
+              };
+            } else if (zeroDeliveryWithinWindow) {
+              measured = {
+                ...measured,
+                metricsWindow: { since: winFrom, until: winTo, preset: q.dateFrom ? 'custom' : `last_${winDays}d` }
+              };
+            } else {
+              metricsStatus = 'window_mismatch';
+            }
+          }
+        }
         return {
           ...measured,
           metricsStatus,
@@ -3651,8 +3749,10 @@ export function registerProductionCoreRoutes(
       campaigns = campaigns.filter((c) => c.platform === q.platform);
     }
     // Totals: one row per currency, never face values of different currencies added together, and
-    // only rows of the completed import (rows of a running or superseded import are left out).
-    const counted = campaigns.filter((c) => c.metricsStatus !== 'pending' && c.metricsStatus !== 'stale');
+    // only rows of the completed import matching the requested window.
+    const counted = campaigns.filter(
+      (c) => c.metricsStatus !== 'pending' && c.metricsStatus !== 'stale' && c.metricsStatus !== 'window_mismatch'
+    );
     const byCurrency = new Map<
       string,
       {
@@ -3754,8 +3854,10 @@ export function registerProductionCoreRoutes(
           windowUnknownCampaigns,
           excluded: {
             pending: campaigns.filter((c) => c.metricsStatus === 'pending').length,
-            stale: campaigns.filter((c) => c.metricsStatus === 'stale').length
-          }
+            stale: campaigns.filter((c) => c.metricsStatus === 'stale').length,
+            windowMismatch: campaigns.filter((c) => c.metricsStatus === 'window_mismatch').length
+          },
+          requestedInterval
         }
       }
     };

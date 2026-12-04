@@ -45,6 +45,29 @@ export function providerPostIdOf(row: Pick<EvolutionPostRow, 'id' | 'providerPos
   return m ? m[1] : undefined;
 }
 
+/** Stable primary key inside a (blogId, network) post inventory partition. */
+export function postInventoryKeyOf(row: Pick<EvolutionPostRow, 'id' | 'providerPostId'>): string {
+  const pid = providerPostIdOf(row);
+  return pid ? `pid:${pid}` : `row:${row.id}`;
+}
+
+/** Stamps connected account and provider post identity onto rows observed from a connector. */
+export function normalizeObservedPostRows(
+  brand: Brand | undefined,
+  network: NetworkKey,
+  rows: EvolutionPostRow[]
+): EvolutionPostRow[] {
+  const accountId = connectedAccountKey(brand, network);
+  return rows.map((row) => {
+    const providerPostId = providerPostIdOf(row);
+    return {
+      ...row,
+      ...(accountId ? { accountId } : {}),
+      ...(providerPostId ? { providerPostId } : {})
+    };
+  });
+}
+
 /** Publication instant of a row (date-only legacy rows resolve to their UTC midnight). */
 export function postInstant(row: Pick<EvolutionPostRow, 'publishedAt' | 'publishedTime'>): string {
   if (row.publishedTime && Number.isFinite(Date.parse(row.publishedTime))) return row.publishedTime;
@@ -145,6 +168,66 @@ function trimPostRows(workspace: BeeloftDatabase): void {
 }
 
 /**
+ * Merges two observations of the same post. An imported observation replaces an unmeasured
+ * receipt (keeping the planner link); an unmeasured receipt never replaces measurements that
+ * were already imported.
+ */
+export function mergePostRowPair(prev: EvolutionPostRow, incoming: EvolutionPostRow): EvolutionPostRow {
+  const carried = {
+    plannerPostId: incoming.plannerPostId ?? prev.plannerPostId,
+    accountId: incoming.accountId ?? prev.accountId,
+    providerPostId: incoming.providerPostId ?? prev.providerPostId,
+    publishedTime: incoming.publishedTime ?? prev.publishedTime
+  };
+  const base = isUnmeasuredReceipt(incoming) && !isUnmeasuredReceipt(prev) ? prev : incoming;
+  const merged: EvolutionPostRow = { ...base };
+  for (const [field, value] of Object.entries(carried)) {
+    if (value !== undefined) (merged as unknown as Record<string, unknown>)[field] = value;
+  }
+  return merged;
+}
+
+/**
+ * Combines workspace JSON mirror rows and dedicated `post_inventory` table rows into one
+ * deduplicated list (newest first). Measured rows win over unmeasured receipts; when both sides
+ * are measured (or both unmeasured), the fresher `observedAt` wins, with `workspaceRows` winning
+ * ties so in-memory edits saved directly to the workspace stay visible.
+ */
+export function mergePostInventoryRows(
+  workspaceRows: EvolutionPostRow[],
+  tableRows?: EvolutionPostRow[] | null
+): EvolutionPostRow[] {
+  if (!tableRows || tableRows.length === 0) return workspaceRows;
+  const byKey = new Map<string, EvolutionPostRow>();
+  const keyOf = (row: EvolutionPostRow) => `${row.blogId}|${row.network}|${postInventoryKeyOf(row)}`;
+  for (const row of tableRows) {
+    const k = keyOf(row);
+    const prev = byKey.get(k);
+    byKey.set(k, prev ? mergePostRowPair(prev, row) : row);
+  }
+  for (const row of workspaceRows) {
+    const k = keyOf(row);
+    const prev = byKey.get(k);
+    if (!prev) {
+      byKey.set(k, row);
+      continue;
+    }
+    const prevUnmeasured = isUnmeasuredReceipt(prev);
+    const wsUnmeasured = isUnmeasuredReceipt(row);
+    if (prevUnmeasured && !wsUnmeasured) {
+      byKey.set(k, mergePostRowPair(prev, row));
+    } else if (!prevUnmeasured && wsUnmeasured) {
+      byKey.set(k, mergePostRowPair(row, prev));
+    } else if ((prev.observedAt ?? '') > (row.observedAt ?? '')) {
+      byKey.set(k, mergePostRowPair(row, prev));
+    } else {
+      byKey.set(k, mergePostRowPair(prev, row));
+    }
+  }
+  return Array.from(byKey.values()).sort((a, b) => postInstant(b).localeCompare(postInstant(a)));
+}
+
+/**
  * Keyed merge of observed posts into the inventory. An imported observation replaces the earlier
  * row of the same provider post (keeping the planner link); an unmeasured receipt never replaces
  * measurements that were already imported.
@@ -158,19 +241,7 @@ export function mergePostRows(workspace: BeeloftDatabase, incoming: EvolutionPos
       rows.push(row);
       continue;
     }
-    const prev = rows[idx];
-    const carried = {
-      plannerPostId: row.plannerPostId ?? prev.plannerPostId,
-      accountId: row.accountId ?? prev.accountId,
-      providerPostId: row.providerPostId ?? prev.providerPostId,
-      publishedTime: row.publishedTime ?? prev.publishedTime
-    };
-    const base = isUnmeasuredReceipt(row) && !isUnmeasuredReceipt(prev) ? prev : row;
-    const merged: EvolutionPostRow = { ...base };
-    for (const [field, value] of Object.entries(carried)) {
-      if (value !== undefined) (merged as unknown as Record<string, unknown>)[field] = value;
-    }
-    rows[idx] = merged;
+    rows[idx] = mergePostRowPair(rows[idx], row);
   }
   trimPostRows(workspace);
 }
@@ -182,18 +253,7 @@ export function storeObservedPosts(
   network: NetworkKey,
   rows: EvolutionPostRow[]
 ): void {
-  const accountId = connectedAccountKey(brand, network);
-  mergePostRows(
-    workspace,
-    rows.map((row) => {
-      const providerPostId = providerPostIdOf(row);
-      return {
-        ...row,
-        ...(accountId ? { accountId } : {}),
-        ...(providerPostId ? { providerPostId } : {})
-      };
-    })
-  );
+  mergePostRows(workspace, normalizeObservedPostRows(brand, network, rows));
 }
 
 /**
@@ -213,9 +273,9 @@ export function recordPublishedDeliveries(
     deliveries: PostDeliveryResult[];
     fallbackIso: string;
   }
-): void {
+): EvolutionPostRow[] {
   const published = params.deliveries.filter((d) => d.status === 'PUBLISHED');
-  if (published.length === 0) return;
+  if (published.length === 0) return [];
   const brand = workspace.brands.find((b) => b.blogId === params.blogId);
   const observedAt = new Date().toISOString();
   const rows = published.map((dest) => {
@@ -239,6 +299,7 @@ export function recordPublishedDeliveries(
     return row;
   });
   mergePostRows(workspace, rows);
+  return rows;
 }
 
 export function getPostInventoryState(
@@ -389,11 +450,13 @@ export function storedPostsAwaitingInsights(
   fetchedProviderIds: Set<string>,
   insightSource: string,
   nowIso: string,
-  rowIdPrefix: string
+  rowIdPrefix: string,
+  extraPosts?: EvolutionPostRow[]
 ): Array<{ id: string; rowId: string }> {
   const boundary = new Date(Date.parse(nowIso) - POST_INVENTORY_LOOKBACK_DAYS * 86400000).toISOString();
   const out: Array<{ id: string; rowId: string }> = [];
-  for (const row of workspace.topPosts) {
+  const allRows = mergePostInventoryRows(workspace.topPosts, extraPosts);
+  for (const row of allRows) {
     if (row.blogId !== blogId || row.network !== network) continue;
     if (row.metricsSource === insightSource) continue;
     const pid = providerPostIdOf(row);
@@ -412,13 +475,21 @@ export function applyStoredPostInsights(
   providerPostId: string,
   patch: Partial<Pick<EvolutionPostRow, 'reach' | 'impressions' | 'impressionsUnit' | 'interactions'>>,
   insightSource: string,
-  nowIso: string
-): void {
+  nowIso: string,
+  extraPosts?: EvolutionPostRow[]
+): EvolutionPostRow | null {
   const row = workspace.topPosts.find(
     (r) => r.blogId === blogId && r.network === network && providerPostIdOf(r) === providerPostId
   );
-  if (!row) return;
-  Object.assign(row, patch, { metricsSource: insightSource, observedAt: nowIso });
+  if (row) {
+    Object.assign(row, patch, { metricsSource: insightSource, observedAt: nowIso });
+    return row;
+  }
+  const tableRow = extraPosts?.find(
+    (r) => r.blogId === blogId && r.network === network && providerPostIdOf(r) === providerPostId
+  );
+  if (!tableRow) return null;
+  return { ...tableRow, ...patch, metricsSource: insightSource, observedAt: nowIso };
 }
 
 /** Continuation of a Meta-style `paging` object, reduced to its pagination parameters (no token). */
@@ -455,7 +526,8 @@ export function describePostInventoryCoverage(
   workspace: BeeloftDatabase,
   brand: Brand,
   networks: NetworkKey[],
-  dateFrom: string
+  dateFrom: string,
+  extraPosts?: EvolutionPostRow[]
 ): PostInventoryCoverage[] {
   const out: PostInventoryCoverage[] = [];
   for (const network of networks) {
@@ -469,7 +541,15 @@ export function describePostInventoryCoverage(
     // A day counts as covered only when the list was read back to before that day began.
     const bounds: string[] = [];
     if (!state.complete && state.coveredFrom) bounds.push(state.coveredFrom);
-    if (state.retainedFrom) bounds.push(state.retainedFrom);
+    if (state.retainedFrom) {
+      // Dedicated post_inventory rows survive workspace JSON trimming; only enforce retainedFrom
+      // when the dedicated table does not hold rows beyond the trimmed workspace slice.
+      const tableCount = extraPosts
+        ? extraPosts.filter((r) => r.blogId === brand.blogId && r.network === network).length
+        : 0;
+      const wsCount = workspace.topPosts.filter((r) => r.blogId === brand.blogId && r.network === network).length;
+      if (tableCount <= wsCount) bounds.push(state.retainedFrom);
+    }
     if (bounds.length === 0) {
       out.push({ network, status: 'complete', coveredFrom: null });
       continue;
@@ -516,10 +596,12 @@ export function selectPostsPublishedInWindow(
   brand: Brand,
   network: NetworkKey | null,
   dateFrom: string,
-  dateTo: string
+  dateTo: string,
+  extraPosts?: EvolutionPostRow[]
 ): EvolutionPostRow[] {
   const out: EvolutionPostRow[] = [];
-  for (const row of workspace.topPosts) {
+  const rows = mergePostInventoryRows(workspace.topPosts, extraPosts);
+  for (const row of rows) {
     if (row.blogId !== brand.blogId) continue;
     if (network && row.network !== network) continue;
     const day = postLocalDate(row, brand.timezone);
@@ -554,7 +636,8 @@ export function countPublicationsInRange(
   blogId: number,
   dateFrom: string,
   dateTo: string,
-  timeZone?: string | null
+  timeZone?: string | null,
+  extraPosts?: EvolutionPostRow[]
 ): PublicationCounts {
   const inRange = (day: string) => day >= dateFrom && day <= dateTo;
   // alias -> canonical publication key
@@ -633,7 +716,7 @@ export function countPublicationsInRange(
   };
 
   let importedOnly = 0;
-  for (const row of workspace.topPosts ?? []) {
+  for (const row of mergePostInventoryRows(workspace.topPosts ?? [], extraPosts)) {
     if (row.blogId !== blogId) continue;
     const pid = providerPostIdOf(row);
     const receiptKeys = [

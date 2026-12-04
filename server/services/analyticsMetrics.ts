@@ -1,5 +1,5 @@
 import { POST_INVENTORY_NETWORKS, countPublicationsInRange, describePostInventoryCoverage } from './postInventory.js';
-import type { BeeloftDatabase, Brand, DailyMetricPoint, NetworkKey, PlatformRepository, PublicationBreakdown } from '../types.js';
+import type { BeeloftDatabase, Brand, DailyMetricPoint, EvolutionPostRow, NetworkKey, PlatformRepository, PublicationBreakdown } from '../types.js';
 import { analyticsImportReason, importsMetric, unavailableFields, type CoverageField } from './metricCoverage.js';
 import { UNATTRIBUTED_ACCOUNT, connectedAccountKey, listMetricAccounts, rowAccountKey } from './metricAccounts.js';
 import {
@@ -301,10 +301,22 @@ export interface CanonicalBrandMetrics {
     web: EngagementSet | null;
   };
   /**
-   * `reach` is additive: daily reach summed over dates and channels. The same person reached on two
-   * days or on two channels is counted twice, so it is not a count of unique people for the period.
+   * `daily_sum`: daily reach summed over dates and channels (not unique people for the period).
+   * `provider_period_unique`: single-channel period-unique reach imported directly from the provider.
    */
-  reachBasis: 'daily_sum';
+  reachBasis: 'daily_sum' | 'provider_period_unique';
+  /**
+   * Provider-deduplicated period-unique reach for a single channel when an imported range snapshot
+   * matches the requested window (e.g., Instagram/Facebook days_28 or Meta Ads last_30d).
+   */
+  providerPeriodReach: {
+    value: number;
+    basis: 'provider_period_unique';
+    since: string;
+    until: string;
+    metric: string;
+    network: NetworkKey;
+  } | null;
   /**
    * Website visitors of the window. `period_distinct` = one COUNT(DISTINCT visitor) over the whole
    * interval; `daily_sum` = retained raw events do not cover the window, so only daily counts exist.
@@ -352,6 +364,11 @@ export interface CanonicalBrandMetrics {
    * the brand summary, are absent. Used to compare periods like for like.
    */
   impressionsByNetworkDay: Record<string, Record<string, number>>;
+  /**
+   * Impressions actually measured, per provider account (`${network}::${accountKey}`) and day.
+   * Ensures like-for-like period comparisons never pair two different accounts on the same channel.
+   */
+  impressionsByAccountDay: Record<string, Record<string, number>>;
 }
 
 /**
@@ -426,10 +443,14 @@ export async function computeCanonicalBrandMetrics(params: {
   fillMissingDates?: boolean;
   /** Restrict a single-network read to one provider account. */
   accountId?: string;
+  /** Pre-fetched dedicated post_inventory rows for this brand to avoid repeated reads. */
+  postInventory?: EvolutionPostRow[];
 }): Promise<CanonicalBrandMetrics> {
   const { repo, workspace, brand, dateFrom, dateTo } = params;
   const network = (params.network || 'brandSummary').trim();
   const fillMissingDates = params.fillMissingDates === true;
+  const postInventory =
+    params.postInventory ?? (await repo.listPostInventory(brand.blogId, { limit: 1000 }));
 
   const hasLiveWeb =
     Boolean(brand.connections.web?.connected) || (await repo.hasBrandWebEvents(brand.blogId));
@@ -455,12 +476,23 @@ export async function computeCanonicalBrandMetrics(params: {
   // Publications are immutable facts: successful delivery receipts (trash included) merged, by
   // provider post ID, with the dated provider inventory. A post published natively on a connected
   // channel counts; moving a planner item to trash changes nothing.
-  const publicationCounts = countPublicationsInRange(workspace, brand.blogId, dateFrom, dateTo, brand.timezone);
+  const publicationCounts = countPublicationsInRange(
+    workspace,
+    brand.blogId,
+    dateFrom,
+    dateTo,
+    brand.timezone,
+    postInventory
+  );
   const postsPublished = publicationCounts.plannerPosts + publicationCounts.importedOnly;
   const deliveriesPublished = publicationCounts.plannerDeliveries;
-  const publicationCoverage = describePostInventoryCoverage(workspace, brand, POST_INVENTORY_NETWORKS, dateFrom).filter(
-    (c) => c.status !== 'complete'
-  );
+  const publicationCoverage = describePostInventoryCoverage(
+    workspace,
+    brand,
+    POST_INVENTORY_NETWORKS,
+    dateFrom,
+    postInventory
+  ).filter((c) => c.status !== 'complete');
   const publications: PublicationBreakdown = {
     posts: postsPublished,
     plannerPosts: publicationCounts.plannerPosts,
@@ -498,6 +530,7 @@ export async function computeCanonicalBrandMetrics(params: {
           web: null
         },
         reachBasis: 'daily_sum',
+        providerPeriodReach: null,
         webUniqueVisitors: null,
         paid: null,
         webVisitorsLatestDay: null,
@@ -514,7 +547,8 @@ export async function computeCanonicalBrandMetrics(params: {
         historicalNetworks: [],
         dayConvention: describeDayConvention(brand, []),
         webCoverage: null,
-        impressionsByNetworkDay: {}
+        impressionsByNetworkDay: {},
+        impressionsByAccountDay: {}
       };
     }
     selectedNetworks = [...connectedNetworks, ...historicalNetworks];
@@ -549,6 +583,7 @@ export async function computeCanonicalBrandMetrics(params: {
           web: null
         },
         reachBasis: 'daily_sum',
+        providerPeriodReach: null,
         webUniqueVisitors: null,
         paid: null,
         webVisitorsLatestDay: null,
@@ -565,7 +600,8 @@ export async function computeCanonicalBrandMetrics(params: {
         historicalNetworks: [],
         dayConvention: describeDayConvention(brand, []),
         webCoverage: null,
-        impressionsByNetworkDay: {}
+        impressionsByNetworkDay: {},
+        impressionsByAccountDay: {}
       };
     }
     selectedNetworks = [network as NetworkKey];
@@ -605,6 +641,7 @@ export async function computeCanonicalBrandMetrics(params: {
   };
 
   const impressionsByNetworkDay: CanonicalBrandMetrics['impressionsByNetworkDay'] = {};
+  const impressionsByAccountDay: CanonicalBrandMetrics['impressionsByAccountDay'] = {};
   const byDate = new Map<string, DailyMetricPoint>();
   if (fillMissingDates) {
     for (const d of enumerateDatesInclusive(dateFrom, dateTo)) {
@@ -774,9 +811,14 @@ export async function computeCanonicalBrandMetrics(params: {
     if (!missing.includes('impressions') && !(separatePaid && isPaidNetwork(net))) {
       const days: Record<string, number> = {};
       for (const [accountKey, byAccountDate] of perAccount) {
+        const acctDays: Record<string, number> = {};
         for (const pt of byAccountDate.values()) {
           if (impressionsMeasured.get(`${accountKey}|${pt.date}`) === false) continue;
           days[pt.date] = (days[pt.date] ?? 0) + pt.impressions;
+          acctDays[pt.date] = (acctDays[pt.date] ?? 0) + pt.impressions;
+        }
+        if (Object.keys(acctDays).length > 0) {
+          impressionsByAccountDay[`${net}::${accountKey}`] = acctDays;
         }
       }
       impressionsByNetworkDay[net] = days;
@@ -901,6 +943,46 @@ export async function computeCanonicalBrandMetrics(params: {
   const interactions = series.reduce((sum, pt) => sum + pt.interactions, 0);
   const clicks = series.reduce((sum, pt) => sum + pt.clicks, 0);
 
+  // Resolve provider-deduplicated period-unique reach for single-channel views when a stored
+  // snapshot covers the requested date window closely (never show a 28d/30d figure on a 7d query).
+  let providerPeriodReach: CanonicalBrandMetrics['providerPeriodReach'] = null;
+  if (network !== 'brandSummary' && network !== 'web' && selectedNetworks.length === 1) {
+    const net = selectedNetworks[0];
+    const snap = workspace.metricSnapshots?.[String(brand.blogId)]?.[net];
+    const currentAcctKey = connectedAccountKey(brand, net);
+    const filterAllowsCurrent = !accountFilter || !currentAcctKey || accountFilter === currentAcctKey;
+    if (snap && filterAllowsCurrent) {
+      const reqStartMs = Date.parse(`${dateFrom}T00:00:00.000Z`);
+      const reqEndMs = Date.parse(`${dateTo}T00:00:00.000Z`);
+      const reqDays = Math.round((reqEndMs - reqStartMs) / 86400000) + 1;
+      const candidates = [snap.totals?.period_reach_30d, snap.totals?.period_reach_28d].filter(
+        (t): t is NonNullable<typeof t> =>
+          Boolean(t && typeof t.value === 'number' && Number.isFinite(t.value) && t.intervalStart && t.intervalEnd)
+      );
+      for (const cand of candidates) {
+        const sinceDay = cand.intervalStart!.slice(0, 10);
+        const untilDay = cand.intervalEnd!.slice(0, 10);
+        const candStartMs = Date.parse(`${sinceDay}T00:00:00.000Z`);
+        const candEndMs = Date.parse(`${untilDay}T00:00:00.000Z`);
+        if (!Number.isFinite(candStartMs) || !Number.isFinite(candEndMs)) continue;
+        const candDays = Math.round((candEndMs - candStartMs) / 86400000) + 1;
+        const endDiffDays = Math.abs(Math.round((reqEndMs - candEndMs) / 86400000));
+        const lenDiffDays = Math.abs(reqDays - candDays);
+        if (endDiffDays <= 1 && lenDiffDays <= 2) {
+          providerPeriodReach = {
+            value: cand.value,
+            basis: 'provider_period_unique',
+            since: sinceDay,
+            until: untilDay,
+            metric: cand.metric,
+            network: net
+          };
+          break;
+        }
+      }
+    }
+  }
+
   return {
     connected: true,
     connectedNetworks,
@@ -933,7 +1015,8 @@ export async function computeCanonicalBrandMetrics(params: {
       paid: paidSet.networks.length > 0 ? finishEngagement(paidSet, 'No paid impressions were reported') : null,
       web: webSet.networks.length > 0 ? finishEngagement(webSet, 'No pageviews were recorded') : null
     },
-    reachBasis: 'daily_sum',
+    reachBasis: providerPeriodReach ? 'provider_period_unique' : 'daily_sum',
+    providerPeriodReach,
     webUniqueVisitors,
     paid: paidNetworks.length > 0 ? paid : null,
     webVisitorsLatestDay,
@@ -950,62 +1033,70 @@ export async function computeCanonicalBrandMetrics(params: {
     historicalNetworks: historicalNetworks.filter((net) => selectedNetworks.includes(net)),
     dayConvention: describeDayConvention(brand, selectedNetworks),
     webCoverage: liveWeb.coverage,
-    impressionsByNetworkDay
+    impressionsByNetworkDay,
+    impressionsByAccountDay
   };
 }
 
 export interface PeriodComparison {
   metric: 'impressions';
   /**
-   * full = every channel-day measured in either period is measured in both;
+   * full = every account-day measured in either period is measured in both;
    * subset = only part of the period is measured in both, and only that part is compared;
-   * unavailable = nothing comparable (no channel-day measured in both, or a zero baseline).
+   * unavailable = nothing comparable (no account-day measured in both, or a zero baseline).
    */
   basis: 'full' | 'subset' | 'unavailable';
-  /** Percentage change over the compared channel-days; null when unavailable. */
+  /** Percentage change over the compared account-days; null when unavailable. */
   changePct: number | null;
-  /** Sums over the compared channel-days only (equal to the period totals when basis is full). */
+  /** Sums over the compared account-days only (equal to the period totals when basis is full). */
   currentValue: number;
   previousValue: number;
-  /** Channel-days measured in both periods / channel-days measured in at least one of them. */
+  /** Account-days measured in both periods / account-days measured in at least one of them. */
   comparedChannelDays: number;
   observedChannelDays: number;
-  /** Distinct day offsets with at least one compared channel, out of the period length. */
+  comparedAccountDays: number;
+  observedAccountDays: number;
+  /** Distinct day offsets with at least one compared account, out of the period length. */
   comparedDays: number;
   periodDays: number;
-  /** Channel-days measured only now / only before: what makes the two periods unequal. */
+  /** Account-days measured only now / only before: what makes the two periods unequal. */
   currentOnlyChannelDays: number;
   previousOnlyChannelDays: number;
+  currentOnlyAccountDays: number;
+  previousOnlyAccountDays: number;
   channels: number;
+  accounts: number;
 }
 
 /**
  * Compares two periods of equal length like for like. Day N of the current period is paired with
- * day N of the previous one, per channel, and a pair counts only when both sides were measured. A
- * previous period that was only partly imported therefore never makes flat performance look like
- * growth: the missing days are left out of both sides and the coverage is stated. Works on rows
- * already loaded for the two periods (no additional query).
+ * day N of the previous one, per provider account (never pairing two different accounts on the
+ * same channel), and a pair counts only when both sides were measured. Works on rows already loaded
+ * for the two periods (no additional query).
  */
 export function comparePeriodsLikeForLike(
-  current: Pick<CanonicalBrandMetrics, 'dateFrom' | 'impressionsByNetworkDay'>,
-  previous: Pick<CanonicalBrandMetrics, 'dateFrom' | 'impressionsByNetworkDay'>,
+  current: Pick<CanonicalBrandMetrics, 'dateFrom' | 'impressionsByNetworkDay'> &
+    Partial<Pick<CanonicalBrandMetrics, 'impressionsByAccountDay'>>,
+  previous: Pick<CanonicalBrandMetrics, 'dateFrom' | 'impressionsByNetworkDay'> &
+    Partial<Pick<CanonicalBrandMetrics, 'impressionsByAccountDay'>>,
   periodDays: number
 ): PeriodComparison {
-  const networks = new Set([
-    ...Object.keys(current.impressionsByNetworkDay),
-    ...Object.keys(previous.impressionsByNetworkDay)
-  ]);
+  const useAccountKeys = Boolean(current.impressionsByAccountDay || previous.impressionsByAccountDay);
+  const curMap = useAccountKeys ? (current.impressionsByAccountDay ?? {}) : current.impressionsByNetworkDay;
+  const prevMap = useAccountKeys ? (previous.impressionsByAccountDay ?? {}) : previous.impressionsByNetworkDay;
+  const keys = new Set([...Object.keys(curMap), ...Object.keys(prevMap)]);
   let currentValue = 0;
   let previousValue = 0;
   let compared = 0;
   let observed = 0;
   let currentOnly = 0;
   let previousOnly = 0;
-  let channels = 0;
+  let accounts = 0;
+  const observedChannels = new Set<string>();
   const comparedOffsets = new Set<number>();
-  for (const net of networks) {
-    const cur = current.impressionsByNetworkDay[net] ?? {};
-    const prev = previous.impressionsByNetworkDay[net] ?? {};
+  for (const key of keys) {
+    const cur = curMap[key] ?? {};
+    const prev = prevMap[key] ?? {};
     let any = false;
     for (let offset = 0; offset < periodDays; offset += 1) {
       const c = cur[shiftIsoDate(current.dateFrom, offset)];
@@ -1024,7 +1115,11 @@ export function comparePeriodsLikeForLike(
         previousOnly += 1;
       }
     }
-    if (any) channels += 1;
+    if (any) {
+      accounts += 1;
+      const channelName = useAccountKeys ? key.split('::')[0] : key;
+      observedChannels.add(channelName);
+    }
   }
   const comparable = compared > 0 && previousValue > 0;
   return {
@@ -1035,11 +1130,16 @@ export function comparePeriodsLikeForLike(
     previousValue,
     comparedChannelDays: compared,
     observedChannelDays: observed,
+    comparedAccountDays: compared,
+    observedAccountDays: observed,
     comparedDays: comparedOffsets.size,
     periodDays,
     currentOnlyChannelDays: currentOnly,
     previousOnlyChannelDays: previousOnly,
-    channels
+    currentOnlyAccountDays: currentOnly,
+    previousOnlyAccountDays: previousOnly,
+    channels: observedChannels.size,
+    accounts
   };
 }
 

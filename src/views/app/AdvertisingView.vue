@@ -8,6 +8,18 @@
           <p class="bm-page-sub">Track spend, performance, and campaigns across Meta, Google, and TikTok Ads.</p>
         </div>
         <div v-if="connectedPlatforms.length > 0" class="bm-head-actions">
+          <select
+            v-if="activeTab === 'campaigns'"
+            v-model="selectedDays"
+            class="bm-select"
+            aria-label="Campaign date window"
+            @change="loadAds"
+          >
+            <option value="import">Imported 30d window</option>
+            <option value="7">Last 7 days</option>
+            <option value="14">Last 14 days</option>
+            <option value="30">Last 30 days</option>
+          </select>
           <BmButton v-if="activeTab === 'campaigns'" variant="primary" @click="modalOpen = true">
             + New campaign
           </BmButton>
@@ -635,8 +647,13 @@ const metricsWindowNotes = computed(() => {
     (w) =>
       `Imported figures cover ${w.preset === 'last_30d' ? 'the last 30 days' : w.preset}` +
       (w.since && w.until ? ` (${w.since} to ${w.until})` : '') +
-      `, read ${fmtDay(w.asOf)}. They do not follow the date range selected elsewhere.`
+      `, read ${fmtDay(w.asOf)}.`
   );
+  if ((t.excluded.windowMismatch ?? 0) > 0) {
+    notes.push(
+      `${t.excluded.windowMismatch} campaign(s) lack daily rows for this window and are excluded until the next sync imports daily insights.`
+    );
+  }
   if (t.windowUnknownCampaigns > 0) {
     notes.push(
       `${t.windowUnknownCampaigns} imported campaign(s) have no recorded date window yet; it is set by the next completed import.`
@@ -657,11 +674,14 @@ function campaignWindowLabel(c: AdCampaign): string {
   if (c.metricsStatus === 'pending') return 'Import in progress';
   if (c.metricsStatus === 'stale') return 'Not in latest import';
   if (c.metricsStatus === 'window_unknown') return 'Date window unknown';
+  if (c.metricsStatus === 'window_mismatch') return 'No daily rows for window';
   if (c.metricsStatus === 'current' && c.metricsWindow?.since && c.metricsWindow.until) {
     return `${c.metricsWindow.since} to ${c.metricsWindow.until}`;
   }
   return c.metricsStatus === 'current' ? 'Last 30 days' : '';
 }
+
+const selectedDays = ref<'import' | '7' | '14' | '30'>('import');
 
 // Advertising responses are applied only for the brand on screen (#149).
 const adRequests = createLatestRequestGuard();
@@ -680,7 +700,8 @@ async function loadAds(): Promise<void> {
   // The brand this load is for. All five results are applied together, and only while that brand
   // is still the one on screen: a slow answer for another brand must never replace these figures.
   const blogId = store.activeBlogId;
-  const ticket = adRequests.begin(String(blogId));
+  const rangeParam = selectedDays.value === 'import' ? '' : `&days=${selectedDays.value}`;
+  const ticket = adRequests.begin(`${blogId}:${selectedDays.value}`);
   if (ticket.scopeChanged) clearAds();
   loading.value = true;
   errorMsg.value = '';
@@ -689,7 +710,7 @@ async function loadAds(): Promise<void> {
       apiRequest<{
         data: { connectedPlatforms: AdCampaign['platform'][]; campaigns: AdCampaign[]; totals?: AdCampaignTotals };
       }>(
-        `/api/v2/advertising/campaigns?blogId=${blogId}`
+        `/api/v2/advertising/campaigns?blogId=${blogId}${rangeParam}`
       ),
       apiRequest<{ data: AdGroup[] }>(`/api/v2/advertising/adgroups?blogId=${blogId}`),
       apiRequest<{ data: AdCreative[] }>(`/api/v2/advertising/ads?blogId=${blogId}`),

@@ -402,14 +402,22 @@ export interface AdCampaign {
   providerManageUrl?: string;
   currency?: string;
   currencyOffset?: number;
-  metricsWindow?: { since: string | null; until: string | null; preset: 'last_30d' };
+  metricsWindow?: { since: string | null; until: string | null; preset: string };
+  dailyMetrics?: Array<{
+    date: string;
+    spend: number;
+    impressions: number;
+    clicks: number;
+    conversions: number | null;
+    revenue: number | null;
+  }>;
   metricsAsOf?: string;
   /**
    * current = from the last completed import; pending = written by an import still in progress;
    * stale = not returned by the last completed import; window_unknown = imported before windows
-   * were stored; local = a local plan with no provider metrics.
+   * were stored; window_mismatch = no daily rows cover the requested window; local = a local plan.
    */
-  metricsStatus?: 'current' | 'pending' | 'stale' | 'window_unknown' | 'local';
+  metricsStatus?: 'current' | 'pending' | 'stale' | 'window_unknown' | 'window_mismatch' | 'local';
   /** Spend per click of this row; null = no click recorded. */
   cpc?: number | null;
   /** Spend per conversion of this row; null = conversions not reported or zero. */
@@ -442,7 +450,8 @@ export interface AdCampaignTotals {
   blendedRoasNote: string | null;
   windows: Array<{ platform: string; since: string | null; until: string | null; preset: string; asOf: string | null }>;
   windowUnknownCampaigns: number;
-  excluded: { pending: number; stale: number };
+  excluded: { pending: number; stale: number; windowMismatch?: number };
+  requestedInterval?: { dateFrom: string; dateTo: string; days: number } | null;
 }
 
 export interface AttributionEvent {

@@ -412,7 +412,7 @@ export async function runScheduledJobs(
           }
         }
 
-        recordPublishedDeliveries(fresh.workspace, {
+        const publishedRows = recordPublishedDeliveries(fresh.workspace, {
           blogId: dispatchedSnapshot.blogId,
           plannerPostId: due.postId,
           rowIdStem: concurrentlyEdited || !targetPost ? `tp-${due.postId}-${revShort}` : `tp-${due.postId}`,
@@ -426,11 +426,16 @@ export async function runScheduledJobs(
           fresh.workspace.notifications.unshift(notification);
         }
         fresh.workspace.notifications = fresh.workspace.notifications.slice(0, 50);
-        return { save: true, value: { rescheduleAtIso } };
+        return { save: true, value: { rescheduleAtIso, publishedRows } };
       },
       { hydration: { chunks: ['plannerPosts', 'deletedPosts'] } }
     );
     estStmts += 13;
+
+    if (persisted?.value?.publishedRows && persisted.value.publishedRows.length > 0) {
+      await repo.upsertPostInventory(due.userId, persisted.value.publishedRows);
+      estStmts += 2;
+    }
 
     const rescheduleAtIso = persisted?.value?.rescheduleAtIso ?? null;
     if (rescheduleAtIso) {

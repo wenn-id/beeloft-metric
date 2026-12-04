@@ -1,4 +1,10 @@
 import { referrerHostSql } from '../services/referrerHost.js';
+import {
+  mergePostRowPair,
+  postInstant,
+  postInventoryKeyOf,
+  providerPostIdOf
+} from '../services/postInventory.js';
 import { FACT_BUCKET_SQL, factBucketOf, resolveRetentionWindow } from '../services/webEventFacts.js';
 import { localDaySqlExpr } from '../services/reportingDay.js';
 import {
@@ -35,6 +41,7 @@ import {
   type D1DatabaseLike,
   type DailyMetricPoint,
   type DeletedBrandAdminEntry,
+  type EvolutionPostRow,
   type FlowDeliveryReceiptRow,
   type InboxMessage,
   type InvitationRow,
@@ -375,6 +382,20 @@ const SCHEMA_STATEMENTS = [
     finalized_at TEXT NOT NULL,
     PRIMARY KEY (blog_id, bucket)
   )`,
+  `CREATE TABLE IF NOT EXISTS post_inventory (
+    user_id INTEGER NOT NULL,
+    blog_id INTEGER NOT NULL,
+    network TEXT NOT NULL,
+    post_key TEXT NOT NULL,
+    provider_post_id TEXT,
+    account_id TEXT,
+    published_time TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (blog_id, network, post_key)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_post_inventory_brand_time ON post_inventory(blog_id, published_time DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_post_inventory_brand_net_time ON post_inventory(blog_id, network, published_time DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)`,
   `CREATE INDEX IF NOT EXISTS idx_rate_limits_reset ON rate_limits(reset_at)`,
   `CREATE TABLE IF NOT EXISTS user_revisions (
@@ -3518,6 +3539,163 @@ export class D1PlatformRepository implements PlatformRepository {
     } catch {
       return { retainedFromIso: null };
     }
+  }
+
+  /**
+   * `post_inventory` is created by migration 0010 and by the fresh schema. Like `web_event_facts`,
+   * it is created lazily on first use if absent instead of replaying the full schema batch on cold start.
+   */
+  private async withPostInventoryTable<T>(run: () => Promise<T>): Promise<T> {
+    try {
+      return await run();
+    } catch (err) {
+      if (!/no such table: post_inventory/i.test(err instanceof Error ? err.message : String(err))) throw err;
+      await this.db.batch(
+        SCHEMA_STATEMENTS.filter((sql) => /post_inventory|idx_post_inventory_/.test(sql)).map((sql) =>
+          this.db.prepare(sql)
+        )
+      );
+      return run();
+    }
+  }
+
+  async upsertPostInventory(userId: number, rows: EvolutionPostRow[]): Promise<void> {
+    if (rows.length === 0) return;
+    await this.ensureReady();
+
+    // Collapse duplicates within the incoming batch first so each key is written once.
+    const groups = new Map<string, { blogId: number; network: NetworkKey; byKey: Map<string, EvolutionPostRow> }>();
+    for (const row of rows) {
+      const groupKey = `${row.blogId}|${row.network}`;
+      let group = groups.get(groupKey);
+      if (!group) {
+        group = { blogId: row.blogId, network: row.network, byKey: new Map() };
+        groups.set(groupKey, group);
+      }
+      const postKey = postInventoryKeyOf(row);
+      const prev = group.byKey.get(postKey);
+      group.byKey.set(postKey, prev ? mergePostRowPair(prev, row) : row);
+    }
+
+    const nowIso = new Date().toISOString();
+    const writeStmts: ReturnType<D1DatabaseLike['prepare']>[] = [];
+
+    for (const group of groups.values()) {
+      const keys = Array.from(group.byKey.keys());
+      const existingByKey = new Map<string, EvolutionPostRow>();
+      for (const keyChunk of chunkArray(keys, MAX_SQL_IN_PARAMS)) {
+        const placeholders = keyChunk.map(() => '?').join(', ');
+        const res = await this.withPostInventoryTable(() =>
+          this.db
+            .prepare(
+              `SELECT post_key, payload_json FROM post_inventory
+               WHERE blog_id = ? AND network = ? AND post_key IN (${placeholders})`
+            )
+            .bind(group.blogId, group.network, ...keyChunk)
+            .all<{ post_key: string; payload_json: string }>()
+        );
+        for (const r of res.results) {
+          try {
+            existingByKey.set(String(r.post_key), JSON.parse(String(r.payload_json)) as EvolutionPostRow);
+          } catch {
+            // Ignore malformed legacy payload; incoming row replaces it.
+          }
+        }
+      }
+
+      const mergedEntries: Array<{ postKey: string; row: EvolutionPostRow }> = [];
+      for (const [postKey, incoming] of group.byKey.entries()) {
+        const prev = existingByKey.get(postKey);
+        mergedEntries.push({
+          postKey,
+          row: prev ? mergePostRowPair(prev, incoming) : incoming
+        });
+      }
+
+      // 9 bound params per row: 10 rows = 90 params (strictly under Cloudflare D1's 100-param limit).
+      for (const chunk of chunkArray(mergedEntries, 10)) {
+        const valuesSql = chunk.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
+        const binds: unknown[] = [];
+        for (const { postKey, row } of chunk) {
+          binds.push(
+            userId,
+            row.blogId,
+            row.network,
+            postKey,
+            providerPostIdOf(row) ?? null,
+            row.accountId ?? null,
+            postInstant(row),
+            JSON.stringify(row),
+            nowIso
+          );
+        }
+        writeStmts.push(
+          this.db
+            .prepare(
+              `INSERT INTO post_inventory
+                 (user_id, blog_id, network, post_key, provider_post_id, account_id, published_time, payload_json, updated_at)
+               VALUES ${valuesSql}
+               ON CONFLICT(blog_id, network, post_key) DO UPDATE SET
+                 user_id = excluded.user_id,
+                 provider_post_id = COALESCE(excluded.provider_post_id, post_inventory.provider_post_id),
+                 account_id = COALESCE(excluded.account_id, post_inventory.account_id),
+                 published_time = excluded.published_time,
+                 payload_json = excluded.payload_json,
+                 updated_at = excluded.updated_at`
+            )
+            .bind(...binds)
+        );
+      }
+    }
+
+    if (writeStmts.length > 0) {
+      await this.withPostInventoryTable(() => this.db.batch(writeStmts));
+    }
+  }
+
+  async listPostInventory(
+    blogId: number,
+    options?: { network?: NetworkKey; sinceIso?: string; untilIso?: string; limit?: number }
+  ): Promise<EvolutionPostRow[]> {
+    await this.ensureReady();
+    const limit = Math.max(1, Math.min(2000, Math.floor(options?.limit ?? 1000)));
+    const clauses = ['blog_id = ?'];
+    const binds: unknown[] = [blogId];
+    if (options?.network) {
+      clauses.push('network = ?');
+      binds.push(options.network);
+    }
+    if (options?.sinceIso) {
+      clauses.push('published_time >= ?');
+      binds.push(options.sinceIso);
+    }
+    if (options?.untilIso) {
+      clauses.push('published_time <= ?');
+      binds.push(options.untilIso);
+    }
+    binds.push(limit);
+
+    const res = await this.withPostInventoryTable(() =>
+      this.db
+        .prepare(
+          `SELECT payload_json FROM post_inventory
+           WHERE ${clauses.join(' AND ')}
+           ORDER BY published_time DESC
+           LIMIT ?`
+        )
+        .bind(...binds)
+        .all<{ payload_json: string }>()
+    );
+
+    const out: EvolutionPostRow[] = [];
+    for (const r of res.results) {
+      try {
+        out.push(JSON.parse(String(r.payload_json)) as EvolutionPostRow);
+      } catch {
+        // Skip corrupt row
+      }
+    }
+    return out;
   }
 
   async listRecentBrandEvents(blogIds: number[], limit = 15): Promise<WebEventRow[]> {

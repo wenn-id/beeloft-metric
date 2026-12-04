@@ -87,11 +87,19 @@ describe('audit #121: Facebook Page Insights failures are reported, never read a
     expect((await h.series()).find((r) => r.date === DAY)).toMatchObject({ impressions: 900, reach: 600, interactions: 50 });
     const insightCalls = h.seenUrls.filter((u) => u.includes('/insights'));
     expect(insightCalls.length).toBeGreaterThanOrEqual(3);
-    for (const call of insightCalls) {
+    // The provider-deduplicated 28-day unique viewers request (#125) is the only one that is not a
+    // daily series: Meta defines it by period=days_28 and takes no since/until.
+    const dailyCalls = insightCalls.filter((u) => new URL(u).searchParams.get('period') === 'day');
+    const periodCalls = insightCalls.filter((u) => new URL(u).searchParams.get('period') === 'days_28');
+    expect(dailyCalls.length).toBeGreaterThanOrEqual(3);
+    expect(periodCalls).toHaveLength(1);
+    expect(insightCalls).toHaveLength(dailyCalls.length + periodCalls.length);
+    for (const call of [...dailyCalls, ...periodCalls]) {
+      expect(new URL(call).searchParams.get('metric')!.includes(',')).toBe(false);
+    }
+    for (const call of dailyCalls) {
       const q = new URL(call).searchParams;
-      expect(q.get('metric')!.includes(',')).toBe(false);
       expect(Number(q.get('until')) - Number(q.get('since'))).toBe(28 * 86400);
-      expect(q.get('period')).toBe('day');
     }
     expect(note).not.toContain('partial sync');
     expect((await h.snapshot())?.lastSync).toMatchObject({ status: 'complete' });

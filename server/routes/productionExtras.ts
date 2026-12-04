@@ -2435,7 +2435,8 @@ export function registerProductionExtraRoutes(
     }
     // Figures are recomputed on every read against the tracker's dates (#148): exact tag tokens,
     // successful publications only, measured post values joined by stable id.
-    const tagIndex = indexTaggedPublications(access.owner.workspace, access.brand);
+    const postInventory = await repo.listPostInventory(access.brand.blogId, { limit: 1000 });
+    const tagIndex = indexTaggedPublications(access.owner.workspace, access.brand, postInventory);
     return {
       data: access.owner.workspace.campaignsDashboard
         .filter((c) => c.blogId === access.brand.blogId)
@@ -2494,7 +2495,8 @@ export function registerProductionExtraRoutes(
     };
     access.owner.workspace.campaignsDashboard.unshift(item);
     await repo.saveUser(access.owner);
-    return { data: presentCampaignTracker(item, indexTaggedPublications(access.owner.workspace, access.brand)) };
+    const postInventory = await repo.listPostInventory(access.brand.blogId, { limit: 1000 });
+    return { data: presentCampaignTracker(item, indexTaggedPublications(access.owner.workspace, access.brand, postInventory)) };
   });
 
   app.patch('/api/v2/reporting/campaigns-dashboard/:id/archive', async (req, reply) => {
@@ -2517,9 +2519,12 @@ export function registerProductionExtraRoutes(
     found.item.archived = !found.item.archived;
     await repo.saveUser(found.owner);
     const trackerBrand = found.owner.workspace.brands.find((b) => b.blogId === found.item.blogId);
+    const postInventory = trackerBrand
+      ? await repo.listPostInventory(trackerBrand.blogId, { limit: 1000 })
+      : [];
     return {
       data: trackerBrand
-        ? presentCampaignTracker(found.item, indexTaggedPublications(found.owner.workspace, trackerBrand))
+        ? presentCampaignTracker(found.item, indexTaggedPublications(found.owner.workspace, trackerBrand, postInventory))
         : found.item
     };
   });

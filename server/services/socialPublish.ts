@@ -668,7 +668,7 @@ export async function publishPostToConnectedNetworks(params: {
 
   const deliveryResults = snapshotReceipts();
   const publishedDestinations = deliveryResults.filter((d) => d.status === 'PUBLISHED');
-  recordPublishedDeliveries(params.workspace, {
+  const publishedRows = recordPublishedDeliveries(params.workspace, {
     blogId: params.post.blogId,
     plannerPostId: params.post.id,
     rowIdStem: `tp-${params.post.id}`,
@@ -677,6 +677,12 @@ export async function publishPostToConnectedNetworks(params: {
     deliveries: publishedDestinations,
     fallbackIso: nowIso
   });
+  if (publishedRows.length > 0) {
+    const ownerUserId = params.workspace.brands.find((b) => b.blogId === params.post.blogId)?.userId;
+    if (ownerUserId) {
+      await params.repo.upsertPostInventory(ownerUserId, publishedRows);
+    }
+  }
 
   const allSucceeded = !anyFailure && publishedDestinations.length > 0;
   params.post.status = allSucceeded ? 'PUBLISHED' : 'FAILED';

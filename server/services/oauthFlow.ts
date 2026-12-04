@@ -246,7 +246,7 @@ export async function buildOAuthAuthorizeUrl(params: {
     }
     const scope =
       network === 'youtube'
-        ? 'https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/youtube.upload'
+        ? 'https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/yt-analytics.readonly'
         : network === 'gmb'
           ? 'https://www.googleapis.com/auth/business.manage https://www.googleapis.com/auth/userinfo.email'
           : 'https://www.googleapis.com/auth/adwords https://www.googleapis.com/auth/userinfo.email';

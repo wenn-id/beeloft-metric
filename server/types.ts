@@ -675,6 +675,15 @@ export interface SmartLink {
   retiredClicks?: number;
 }
 
+export interface AdCampaignDailyPoint {
+  date: string;
+  spend: number;
+  impressions: number;
+  clicks: number;
+  conversions: number | null;
+  revenue: number | null;
+}
+
 export interface AdCampaign {
   id: string;
   blogId: number;
@@ -698,7 +707,9 @@ export interface AdCampaign {
   currency?: string;
   currencyOffset?: number;
   /** Imported rows: the interval spend/impressions/clicks/conversions/revenue cover. */
-  metricsWindow?: { since: string | null; until: string | null; preset: 'last_30d' };
+  metricsWindow?: { since: string | null; until: string | null; preset: string };
+  /** Daily per-campaign performance series imported from the provider for selectable windows (#124). */
+  dailyMetrics?: AdCampaignDailyPoint[];
   /** When those metrics were read from the provider. */
   metricsAsOf?: string;
   /** Import generation that wrote the metrics. */
@@ -1355,6 +1366,20 @@ export interface PlatformRepository {
   ): Promise<Array<{ date: string; impressions: number; interactions: number; clicks: number }>>;
   /** Since when website history is retained (raw or materialised). */
   getWebHistoryCoverage(): Promise<{ retainedFromIso: string | null }>;
+  /**
+   * Upserts a batch of post inventory rows into dedicated per-brand storage (outside the user
+   * workspace JSON blob), preserving planner links and never letting an unmeasured receipt
+   * overwrite measured metrics (#138).
+   */
+  upsertPostInventory(userId: number, rows: EvolutionPostRow[]): Promise<void>;
+  /**
+   * Lists stored post inventory rows for a brand (optionally filtered by network and ISO time
+   * bounds), ordered newest publication first (#138).
+   */
+  listPostInventory(
+    blogId: number,
+    options?: { network?: NetworkKey; sinceIso?: string; untilIso?: string; limit?: number }
+  ): Promise<EvolutionPostRow[]>;
   listRecentBrandEvents(blogIds: number[], limit?: number): Promise<WebEventRow[]>;
   countUniqueVisitorsSince(blogId: number, sinceIso: string): Promise<number>;
   /** Distinct visitors over the whole interval (one aggregate), same event filter as the daily series. */

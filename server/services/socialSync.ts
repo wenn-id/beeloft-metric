@@ -1,4 +1,10 @@
-import { applyStoredPostInsights, continuePostInventory, metaPagingCursor, storedPostsAwaitingInsights } from './postInventory.js';
+import {
+  applyStoredPostInsights,
+  continuePostInventory,
+  metaPagingCursor,
+  normalizeObservedPostRows,
+  storedPostsAwaitingInsights
+} from './postInventory.js';
 import { META_REPORTING_TIME_ZONE, localDateOf, providerDayClosedBy } from './reportingDay.js';
 import { fetchWithTimeout, sanitizePublicHttpsUrl } from '../security/authGuard.js';
 import { randomToken } from '../security/crypto.js';
@@ -63,6 +69,11 @@ export async function syncSingleChannel(params: {
   const unavailable: string[] = [];
   const count = (value: number | undefined, noun: string) =>
     value === undefined ? `${noun} unavailable` : `${value.toLocaleString()} ${noun}`;
+  const persistObservedPosts = async (rows: EvolutionPostRow[]): Promise<void> => {
+    if (rows.length === 0) return;
+    upsertTopPosts(workspace, rows);
+    await params.repo.upsertPostInventory(cred.userId, normalizeObservedPostRows(brand, network, rows));
+  };
 
   try {
     if (network === 'instagram' && (cred.accessToken.startsWith('igdirect:') || cred.accountId)) {
@@ -106,12 +117,15 @@ export async function syncSingleChannel(params: {
       );
       const reachBuckets = new Map<string, { reach: number; endSec: number }>();
 
-      const [reachRes, viewsRes] = await Promise.all([
+      const [reachRes, viewsRes, periodReachRes] = await Promise.all([
         fetchWithTimeout(
           `${graphBase}/${targetNode}/insights?metric=reach&period=day&metric_type=time_series&since=${sinceSec}&until=${untilSec}&access_token=${encodeURIComponent(rawToken)}`
         ).catch(() => null),
         fetchWithTimeout(
           `${graphBase}/${targetNode}/insights?metric=views&period=day&metric_type=total_value&since=${sinceSec}&until=${untilSec}&access_token=${encodeURIComponent(rawToken)}`
+        ).catch(() => null),
+        fetchWithTimeout(
+          `${graphBase}/${targetNode}/insights?metric=reach&period=days_28&metric_type=total_value&access_token=${encodeURIComponent(rawToken)}`
         ).catch(() => null)
       ]);
 
@@ -156,6 +170,31 @@ export async function syncSingleChannel(params: {
         }
       } else {
         unavailable.push('views (28-day total)');
+      }
+
+      if (periodReachRes?.ok) {
+        const prj = (await periodReachRes.json().catch(() => ({}))) as {
+          data?: Array<{
+            name: string;
+            total_value?: { value?: number };
+            values?: Array<{ value?: number; end_time?: string }>;
+          }>;
+        };
+        const prMetric = (prj.data ?? []).find((m) => m.name === 'reach');
+        const prVal =
+          returnedNumber(prMetric?.total_value?.value) ??
+          returnedNumber(prMetric?.values?.[prMetric.values.length - 1]?.value);
+        if (prVal !== undefined) {
+          recordMetricTotal(igSnap, 'period_reach_28d', {
+            metric: 'insights.reach (period=days_28)',
+            value: prVal,
+            unit: 'unique accounts',
+            kind: 'range_total',
+            intervalStart: new Date(sinceSec * 1000).toISOString(),
+            intervalEnd: new Date(untilSec * 1000).toISOString(),
+            observedAt: nowIso
+          });
+        }
       }
 
       // The profile count is an observation of today only; it is never copied onto the reach days.
@@ -285,6 +324,7 @@ export async function syncSingleChannel(params: {
         const IG_MEDIA_INSIGHT_SOURCE = 'instagram:/{media-id}/insights';
         const IG_MEDIA_INSIGHT_BUDGET = 8;
         // Stored posts this sync did not list again still compete for the insights budget.
+        const igTablePosts = await params.repo.listPostInventory(brand.blogId, { network: 'instagram', limit: 500 });
         const igStoredOnly = storedPostsAwaitingInsights(
           workspace,
           brand.blogId,
@@ -292,7 +332,8 @@ export async function syncSingleChannel(params: {
           new Set(mediaItems.map((m) => m.id)),
           IG_MEDIA_INSIGHT_SOURCE,
           nowIso,
-          'ext-ig-'
+          'ext-ig-',
+          igTablePosts
         );
         const insightTargets = pickInsightTargets(
           [...mediaItems, ...igStoredOnly],
@@ -355,19 +396,25 @@ export async function syncSingleChannel(params: {
           );
         });
         postCount = igFirstPage.length;
-        upsertTopPosts(workspace, posts);
+        await persistObservedPosts(posts);
+        const igInsightUpdates: EvolutionPostRow[] = [];
         for (const stored of igStoredOnly) {
           const fresh = mediaInsights.get(stored.rowId);
           if (!fresh) continue;
-          applyStoredPostInsights(
+          const updated = applyStoredPostInsights(
             workspace,
             brand.blogId,
             'instagram',
             stored.id,
             { reach: fresh.reach, impressions: fresh.views, impressionsUnit: fresh.views === null ? null : 'views' },
             IG_MEDIA_INSIGHT_SOURCE,
-            nowIso
+            nowIso,
+            igTablePosts
           );
+          if (updated) igInsightUpdates.push(updated);
+        }
+        if (igInsightUpdates.length > 0) {
+          await params.repo.upsertPostInventory(cred.userId, igInsightUpdates);
         }
         // like/comment counts are lifetime totals of each post: they are kept as per-post snapshots and
         // never stamped on the sync date. Dated account insights (total_interactions per provider day,
@@ -484,6 +531,37 @@ export async function syncSingleChannel(params: {
           uniqueMetricName = 'page_impressions_unique';
         }
       }
+      // Provider-deduplicated 28-day unique viewers (period=days_28).
+      const fbPeriodReachRes = await fetchWithTimeout(
+        metaGraphUrl(
+          `${encodeURIComponent(cred.accountId)}/insights?metric=${uniqueMetricName}&period=days_28&access_token=${encodeURIComponent(cred.accessToken)}`,
+          params.env
+        )
+      ).catch(() => null);
+      if (fbPeriodReachRes?.ok) {
+        const prj = (await fbPeriodReachRes.json().catch(() => ({}))) as {
+          data?: Array<{ name: string; values?: Array<{ value?: unknown; end_time?: string }> }>;
+        };
+        const series = (prj.data ?? []).find((m) => m.name === uniqueMetricName);
+        const latest = series?.values?.[series.values.length - 1];
+        const prVal = returnedNumber(latest?.value);
+        if (prVal !== undefined) {
+          const endDay = latest?.end_time ? (providerDayClosedBy(latest.end_time) ?? today) : today;
+          const endMs = Date.parse(`${endDay}T00:00:00.000Z`);
+          const startIso = Number.isFinite(endMs)
+            ? new Date(endMs - 27 * 86400000).toISOString()
+            : new Date(fbSinceSec * 1000).toISOString();
+          recordMetricTotal(fbSnap, 'period_reach_28d', {
+            metric: `insights.${uniqueMetricName} (period=days_28)`,
+            value: prVal,
+            unit: 'unique accounts',
+            kind: 'range_total',
+            intervalStart: startIso,
+            intervalEnd: `${endDay}T23:59:59.999Z`,
+            observedAt: nowIso
+          });
+        }
+      }
 
       const fbDaily = new Map<string, { impressions?: number; reach?: number; interactions?: number }>();
       const mergeMetric = (
@@ -571,7 +649,7 @@ export async function syncSingleChannel(params: {
             }
           )
         );
-        upsertTopPosts(workspace, rows);
+        await persistObservedPosts(rows);
       } else {
         unavailable.push('posts');
       }
@@ -656,6 +734,31 @@ export async function syncSingleChannel(params: {
         insightPage = nextRes?.ok ? ((await nextRes.json().catch(() => null)) as MetaAccountInsightsPage | null) : null;
       }
       if (!insightsComplete) unavailable.push('account daily insights (later pages)');
+      // Deduplicated 30-day account-level unique reach (no time_increment=1).
+      const metaPeriodReachRes = await fetchWithTimeout(
+        metaGraphUrl(
+          `${encodeURIComponent(cred.accountId)}/insights?fields=reach,impressions&date_preset=last_30d&access_token=${encodeURIComponent(cred.accessToken)}`,
+          params.env
+        )
+      ).catch(() => null);
+      if (metaPeriodReachRes?.ok) {
+        const prj = (await metaPeriodReachRes.json().catch(() => ({}))) as {
+          data?: Array<{ reach?: string; date_start?: string; date_stop?: string }>;
+        };
+        const firstRow = prj.data?.[0];
+        const prVal = returnedNumber(firstRow?.reach);
+        if (prVal !== undefined && firstRow?.date_start && firstRow?.date_stop) {
+          recordMetricTotal(metaSnap, 'period_reach_30d', {
+            metric: 'adaccount.insights.reach (date_preset=last_30d)',
+            value: prVal,
+            unit: 'unique accounts',
+            kind: 'range_total',
+            intervalStart: `${firstRow.date_start.slice(0, 10)}T00:00:00.000Z`,
+            intervalEnd: `${firstRow.date_stop.slice(0, 10)}T23:59:59.999Z`,
+            observedAt: nowIso
+          });
+        }
+      }
       recordCoverage(
         metaSnap,
         'dated_provider_report',
@@ -903,6 +1006,88 @@ export async function syncSingleChannel(params: {
       const generationRows = workspace.adCampaigns.filter(
         (a) => a.blogId === brand.blogId && a.platform === 'metaAds' && a.importGeneration === generationId
       );
+
+      // Import per-campaign daily insights (level=campaign&time_increment=1) so selectable Advertising
+      // date windows (7d, 14d, custom) match Evolution instead of reusing the 30-day total (#124).
+      type MetaCampaignDailyPage = {
+        data?: Array<{
+          campaign_id?: string;
+          date_start?: string;
+          impressions?: string;
+          clicks?: string;
+          spend?: string;
+          account_currency?: string;
+          actions?: Array<{ action_type?: string; value?: string }>;
+          action_values?: Array<{ action_type?: string; value?: string }>;
+        }>;
+        paging?: { next?: string };
+      };
+      const dailyByCampaign = new Map<string, Map<string, {
+        date: string;
+        spend: number;
+        impressions: number;
+        clicks: number;
+        conversions: number | null;
+        revenue: number | null;
+      }>>();
+      let campDailyUrl: string | null = metaGraphUrl(
+        `${encodeURIComponent(cred.accountId)}/insights?level=campaign&fields=campaign_id,date_start,impressions,clicks,spend,actions,action_values,account_currency&time_increment=1&date_preset=last_30d&limit=500&access_token=${encodeURIComponent(cred.accessToken)}`,
+        params.env
+      );
+      let campDailyPages = 0;
+      let campDailySucceeded = false;
+      while (campDailyUrl && campDailyPages < 4) {
+        const cdRes = await fetchWithTimeout(campDailyUrl).catch(() => null);
+        if (!cdRes?.ok) break;
+        const cdJson = (await cdRes.json().catch(() => null)) as MetaCampaignDailyPage | null;
+        if (!cdJson || !Array.isArray(cdJson.data)) break;
+        campDailySucceeded = true;
+        for (const row of cdJson.data) {
+          const cid = row.campaign_id?.trim();
+          const day = row.date_start?.slice(0, 10);
+          if (!cid || !day) continue;
+          let dConv: number | null = null;
+          let dRev: number | null = null;
+          if (Array.isArray(row.actions)) {
+            const pType = META_PURCHASE_ACTION_TYPES.find((t) => row.actions!.some((a) => a.action_type === t));
+            if (pType) {
+              dConv = returnedNumber(row.actions.find((a) => a.action_type === pType)?.value) ?? null;
+              dRev = returnedNumber((row.action_values ?? []).find((a) => a.action_type === pType)?.value) ?? null;
+            } else {
+              dConv = 0;
+              dRev = 0;
+            }
+          }
+          let byDay = dailyByCampaign.get(cid);
+          if (!byDay) {
+            byDay = new Map();
+            dailyByCampaign.set(cid, byDay);
+          }
+          byDay.set(day, {
+            date: day,
+            spend: Number(row.spend || 0),
+            impressions: Number(row.impressions || 0),
+            clicks: Number(row.clicks || 0),
+            conversions: dConv,
+            revenue: dRev
+          });
+        }
+        campDailyPages += 1;
+        campDailyUrl = cdJson.paging?.next?.trim() || null;
+      }
+      if (campDailySucceeded && dailyByCampaign.size > 0) {
+        for (const r of generationRows) {
+          if (!r.externalId) continue;
+          const freshDays = dailyByCampaign.get(r.externalId);
+          const merged = new Map((r.dailyMetrics ?? []).map((pt) => [pt.date, pt]));
+          if (freshDays) {
+            for (const [d, pt] of freshDays) merged.set(d, pt);
+          }
+          r.dailyMetrics = Array.from(merged.values())
+            .sort((a, b) => a.date.localeCompare(b.date))
+            .slice(-90);
+        }
+      }
       const windowKeys = new Set(
         generationRows
           .filter((r) => r.metricsWindow?.since && r.metricsWindow?.until)
@@ -1039,7 +1224,7 @@ export async function syncSingleChannel(params: {
                 });
               });
               syncedVideos = posts.length;
-              upsertTopPosts(workspace, posts);
+              await persistObservedPosts(posts);
             }
           }
         }
@@ -1077,6 +1262,58 @@ export async function syncSingleChannel(params: {
           ytDaily.interactions = videoDelta.delta.interactions;
         }
         ytCoverageNote += `; interactions: ${describeCoverage(videoDelta, 'videos', YT_RECENT_VIDEO_LIMIT)}`;
+      }
+
+      // Dated YouTube Analytics (OAuth owners with the yt-analytics.readonly scope): views, likes,
+      // comments and shares for each day. These are the authoritative daily values, so the counter
+      // deltas above are dropped for the same days and a day is never written twice. A view does not
+      // identify a unique viewer, so no reach is derived from them.
+      if (!isApiKey) {
+        const ytEnd = localDateOf(Date.now(), META_REPORTING_TIME_ZONE);
+        const ytStart = localDateOf(Date.now() - 27 * 86400000, META_REPORTING_TIME_ZONE);
+        const anaRes = await fetchWithTimeout(
+          `https://youtubeanalytics.googleapis.com/v2/reports?ids=channel==MINE&startDate=${ytStart}&endDate=${ytEnd}&dimensions=day&metrics=views,likes,comments,shares&sort=day`,
+          { headers: chHeaders }
+        ).catch(() => null);
+        if (anaRes?.ok) {
+          const aj = (await anaRes.json().catch(() => null)) as {
+            columnHeaders?: Array<{ name?: string }>;
+            rows?: Array<Array<string | number>>;
+          } | null;
+          const cols = (aj?.columnHeaders ?? []).map((c) => c.name ?? '');
+          const idx = (name: string) => cols.indexOf(name);
+          const dayIdx = idx('day');
+          const viewsIdx = idx('views');
+          if (dayIdx >= 0 && viewsIdx >= 0 && Array.isArray(aj?.rows)) {
+            let analyticsDays = 0;
+            for (const row of aj!.rows!) {
+              const day = String(row[dayIdx] ?? '').slice(0, 10);
+              const views = returnedNumber(row[viewsIdx] as number);
+              if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || views === undefined) continue;
+              const patch: { impressions: number; interactions?: number } = { impressions: views };
+              const parts = ['likes', 'comments', 'shares']
+                .map((n) => (idx(n) >= 0 ? returnedNumber(row[idx(n)] as number) : undefined))
+                .filter((v): v is number => v !== undefined);
+              if (parts.length > 0) patch.interactions = parts.reduce((a, b) => a + b, 0);
+              upsertDailyPoint(workspace, brand.blogId, 'youtube', day, patch);
+              analyticsDays += 1;
+            }
+            if (analyticsDays > 0) {
+              delete ytDaily.impressions;
+              delete ytDaily.interactions;
+              recordCoverage(
+                ytSnap,
+                'dated_provider_report',
+                null,
+                { objectsObserved: 28, objectsCovered: analyticsDays },
+                nowIso
+              );
+              ytCoverageNote = `${analyticsDays} days of dated YouTube Analytics (views, likes, comments, shares); reach is not provided`;
+            }
+          }
+        } else if (anaRes && (anaRes.status === 401 || anaRes.status === 403)) {
+          unavailable.push('YouTube Analytics (reconnect YouTube to grant analytics access)');
+        }
       }
       upsertDailyPoint(workspace, brand.blogId, 'youtube', today, ytDaily);
       recordSyncStatus(ytSnap, nowIso, unavailable);
@@ -1181,7 +1418,7 @@ export async function syncSingleChannel(params: {
           });
         });
         postCount = posts.length;
-        upsertTopPosts(workspace, posts);
+        await persistObservedPosts(posts);
         // Bluesky exposes no impressions or reach and no dated account insights: the only daily fact
         // is the observed change of the authored posts' lifetime counters between two daily syncs.
         const bskyDelta = observeCounters(bskySnap, today, nowIso, bskyReadings);
@@ -1292,7 +1529,7 @@ export async function syncSingleChannel(params: {
             });
           });
           postCount = xFirstPage.length;
-          upsertTopPosts(workspace, posts);
+          await persistObservedPosts(posts);
           // public_metrics are cumulative per post: the creation date never receives later activity.
           // The observation day gets one aggregated upsert with the change since yesterday's sync.
           const xDelta = observeCounters(xSnap, today, nowIso, xReadings);
@@ -1406,7 +1643,7 @@ export async function syncSingleChannel(params: {
           });
         });
         postCount = ttFirstPage.length;
-        upsertTopPosts(workspace, posts);
+        await persistObservedPosts(posts);
         const ttDelta = observeCounters(ttSnap, today, nowIso, ttReadings);
         recordCoverage(ttSnap, 'recent_objects', TIKTOK_RECENT_VIDEO_LIMIT, ttDelta, nowIso);
         if (typeof ttDelta.delta.views === 'number') ttDaily.impressions = ttDelta.delta.views;
@@ -1451,6 +1688,7 @@ export async function syncSingleChannel(params: {
         idOf: (p) => p.id
       });
       const thItems = [...thFirstPage, ...thOlder].map((p) => ({ ...p, rowId: `ext-th-${p.id}` }));
+      const thTablePosts = await params.repo.listPostInventory(brand.blogId, { network: 'threads', limit: 500 });
       const thStoredOnly = storedPostsAwaitingInsights(
         workspace,
         brand.blogId,
@@ -1458,7 +1696,8 @@ export async function syncSingleChannel(params: {
         new Set(thItems.map((p) => p.id)),
         TH_INSIGHT_SOURCE,
         nowIso,
-        'ext-th-'
+        'ext-th-',
+        thTablePosts
       );
       const thTargets = pickInsightTargets(
         [...thItems, ...thStoredOnly],
@@ -1516,19 +1755,25 @@ export async function syncSingleChannel(params: {
           }
         );
       });
-      upsertTopPosts(workspace, posts);
+      await persistObservedPosts(posts);
+      const thInsightUpdates: EvolutionPostRow[] = [];
       for (const stored of thStoredOnly) {
         const fresh = thInsights.get(stored.rowId);
         if (!fresh) continue;
-        applyStoredPostInsights(
+        const updated = applyStoredPostInsights(
           workspace,
           brand.blogId,
           'threads',
           stored.id,
           { impressions: fresh.views, impressionsUnit: fresh.views === null ? null : 'views', interactions: fresh.interactions },
           TH_INSIGHT_SOURCE,
-          nowIso
+          nowIso,
+          thTablePosts
         );
+        if (updated) thInsightUpdates.push(updated);
+      }
+      if (thInsightUpdates.length > 0) {
+        await params.repo.upsertPostInventory(cred.userId, thInsightUpdates);
       }
 
       // Account insights (threads_manage_insights): `views` is a dated daily series; follower_count
@@ -1725,7 +1970,7 @@ export async function syncSingleChannel(params: {
             }
           );
         });
-        upsertTopPosts(workspace, posts);
+        await persistObservedPosts(posts);
         recordMetricTotal(twSnap, 'recent_vod_lifetime_views', {
           metric: 'videos.view_count (sum of recent VODs)',
           value: viewsSum,
