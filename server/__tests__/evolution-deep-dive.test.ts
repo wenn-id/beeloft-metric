@@ -486,4 +486,84 @@ describe('Evolution Deep-Dive (Track A backend: IG/FB/TikTok sync, D1 Story arch
     expect(data.contentGroups.posts.items.some((p: { id: string }) => p.id === 'ext-ig-oct-1')).toBe(true);
     await h.app.close();
   });
+
+  it('Facebook Page sync avoids deprecated StoryAttachment.type, falls back cleanly on /posts, paginates Reels, and reads v25 follower balance & demographics', async () => {
+    setToday(TODAY);
+    const h = await createSyncHarness('deep-fb-v25@beeloft.id', 'facebook');
+    const seenUrls: string[] = [];
+
+    await h.sync((url) => {
+      seenUrls.push(url);
+      if (url.includes('fields=followers_count,fan_count,name')) {
+        return { followers_count: 413, fan_count: 400, name: 'Beeloft FB' };
+      }
+      if (url.includes('/posts?')) {
+        // Simulate Meta v25 rejecting attachments{media_type} on first try, succeeding on leaner field set
+        if (url.includes('attachments')) return new Response('{"error":{"code":100}}', { status: 400 });
+        return {
+          data: [
+            {
+              id: 'fb-p1',
+              message: 'Mirrored Christmas dress #beeloft',
+              created_time: '2026-12-02T09:00:00+0000',
+              full_picture: 'https://cdn.fb.example/p1.jpg',
+              permalink_url: 'https://facebook.com/p/fb-p1',
+              shares: { count: 4 },
+              reactions: { summary: { total_count: 35 } },
+              comments: { summary: { total_count: 6 } }
+            }
+          ],
+          paging: {}
+        };
+      }
+      if (url.includes('/video_reels?')) {
+        if (url.includes('page=2')) {
+          return {
+            data: [{ id: 'r2', description: 'Older Reel', created_time: '2026-10-20T09:00:00+0000', length: 24 }],
+            paging: {}
+          };
+        }
+        return {
+          data: [{ id: 'r1', description: 'Recent Reel', created_time: '2026-11-28T09:00:00+0000', length: 18 }],
+          paging: { next: 'https://graph.facebook.com/v25.0/page/video_reels?page=2' }
+        };
+      }
+      if (url.includes('/insights?')) {
+        const metric = new URL(url).searchParams.get('metric');
+        if (metric === 'page_media_view') return { data: [{ name: metric, values: [{ value: 900, end_time: '2026-12-03T08:00:00+0000' }] }] };
+        if (metric === 'page_total_media_view_unique') return { data: [{ name: metric, values: [{ value: 610, end_time: '2026-12-03T08:00:00+0000' }] }] };
+        if (metric === 'page_post_engagements') return { data: [{ name: metric, values: [{ value: 45, end_time: '2026-12-03T08:00:00+0000' }] }] };
+        if (metric === 'page_follows') return { data: [{ name: metric, values: [{ value: 410, end_time: '2026-12-02T08:00:00+0000' }, { value: 413, end_time: '2026-12-03T08:00:00+0000' }] }] };
+        if (metric === 'page_daily_follows_unique') return { data: [{ name: metric, values: [{ value: 9, end_time: '2026-12-03T08:00:00+0000' }] }] };
+        if (metric === 'page_daily_unfollows_unique') return { data: [{ name: metric, values: [{ value: 2, end_time: '2026-12-03T08:00:00+0000' }] }] };
+        if (metric === 'page_follows_country') return { data: [{ name: metric, values: [{ value: { ID: 380, SG: 20 } }] }] };
+        if (metric === 'page_follows_city') return { data: [{ name: metric, values: [{ value: { 'Jakarta, Indonesia': 210 } }] }] };
+        return new Response('{}', { status: 400 });
+      }
+      return undefined;
+    });
+
+    expect(seenUrls.some((u) => u.includes('attachments{media_type,type}'))).toBe(false);
+    expect(seenUrls.some((u) => u.includes('/video_reels?') && u.includes('limit=50'))).toBe(true);
+
+    const res = await h.app.inject({
+      method: 'GET',
+      url: `/api/v2/evolution/deep-dive?blogId=${h.blogId}&network=facebook&days=90`,
+      headers: { cookie: h.cookie }
+    });
+    expect(res.statusCode).toBe(200);
+    const data = res.json().data;
+    expect(data.community).toMatchObject({
+      followers: 413,
+      postsCount: 1,
+      reelsCount: 2,
+      acquired: 9,
+      lost: 2
+    });
+    expect(data.demographics.available).toBe(true);
+    expect(data.demographics.countries[0]).toMatchObject({ label: 'ID', value: 380 });
+    expect(data.contentGroups.posts.items[0]).toMatchObject({ id: 'ext-fb-fb-p1', likes: 35, comments: 6, shares: 4 });
+    expect(data.contentGroups.reels.items).toHaveLength(2);
+    await h.app.close();
+  });
 });

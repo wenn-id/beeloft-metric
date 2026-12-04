@@ -904,11 +904,13 @@ export async function syncSingleChannel(params: {
       const fbUntilSec = Math.floor(Date.now() / 1000);
       const fbSinceSec = fbUntilSec - FB_INSIGHT_DAYS * 86400;
       const fetchPageMetric = async (
-        metric: string
+        metric: string,
+        windowSinceSec = fbSinceSec,
+        windowUntilSec = fbUntilSec
       ): Promise<{ values: Map<string, number>; complete: boolean } | null> => {
         const values = new Map<string, number>();
         let url: string | null = metaGraphUrl(
-          `${encodeURIComponent(cred.accountId!)}/insights?metric=${metric}&period=day&since=${fbSinceSec}&until=${fbUntilSec}&access_token=${encodeURIComponent(cred.accessToken)}`,
+          `${encodeURIComponent(cred.accountId!)}/insights?metric=${metric}&period=day&since=${windowSinceSec}&until=${windowUntilSec}&access_token=${encodeURIComponent(cred.accessToken)}`,
           params.env
         );
         let pages = 0;
@@ -928,7 +930,7 @@ export async function syncSingleChannel(params: {
             const endSec = Math.floor(Date.parse(v.end_time || '') / 1000);
             const value = returnedNumber(v.value);
             if (!Number.isFinite(endSec) || value === undefined) continue;
-            if (endSec <= fbSinceSec || endSec > fbUntilSec + 86400) continue;
+            if (endSec <= windowSinceSec || endSec > windowUntilSec + 86400) continue;
             const providerDay = providerDayClosedBy(v.end_time!);
             if (!providerDay) continue;
             values.set(providerDay, value);
@@ -1027,12 +1029,30 @@ export async function syncSingleChannel(params: {
         `${engagementMetric ? engagementMetric.values.size : 'no'} days of post engagements`;
       const fbInsightsDenied = !viewsMetric && !uniqueMetric && !engagementMetric;
 
-      const fbPostsUrl = metaGraphUrl(
-        `${encodeURIComponent(cred.accountId)}/posts?fields=id,message,created_time,shares,full_picture,permalink_url,attachments{media_type,type},reactions.summary(total_count).limit(0),comments.summary(total_count).limit(0)&limit=10&access_token=${encodeURIComponent(cred.accessToken)}`,
-        params.env
-      );
-      const postsRes = await fetchWithTimeout(fbPostsUrl);
-      if (postsRes.ok) {
+      // Avoid deprecated StoryAttachment.type (removed in Graph API v3.3+); progressively fall back
+      // to leaner field sets if any optional field is rejected on a Page token.
+      const fbPostFieldSets = [
+        'id,message,created_time,shares,full_picture,permalink_url,attachments{media_type},reactions.summary(total_count).limit(0),comments.summary(total_count).limit(0)',
+        'id,message,created_time,shares,full_picture,permalink_url,reactions.summary(total_count).limit(0),comments.summary(total_count).limit(0)',
+        'id,message,created_time,full_picture,permalink_url'
+      ];
+      let activeFbFields = fbPostFieldSets[0];
+      const buildFbPostsUrl = (fields: string, limit: number) =>
+        metaGraphUrl(
+          `${encodeURIComponent(cred.accountId!)}/posts?fields=${fields}&limit=${limit}&access_token=${encodeURIComponent(cred.accessToken)}`,
+          params.env
+        );
+      let postsRes: Response | null = null;
+      for (const fields of fbPostFieldSets) {
+        activeFbFields = fields;
+        const candidate = await fetchWithTimeout(buildFbPostsUrl(fields, 25)).catch(() => null);
+        if (candidate?.ok) {
+          postsRes = candidate;
+          break;
+        }
+        postsRes = candidate;
+      }
+      if (postsRes?.ok) {
         type FbPostsPage = {
           data?: Array<{
             id: string;
@@ -1041,7 +1061,7 @@ export async function syncSingleChannel(params: {
             shares?: { count?: number };
             full_picture?: string;
             permalink_url?: string;
-            attachments?: { data?: Array<{ media_type?: string; type?: string }> };
+            attachments?: { data?: Array<{ media_type?: string }> };
             reactions?: { summary?: { total_count?: number } };
             comments?: { summary?: { total_count?: number } };
           }>;
@@ -1049,6 +1069,8 @@ export async function syncSingleChannel(params: {
         };
         const poJson = (await postsRes.json()) as FbPostsPage;
         const fbFirstPage = poJson.data ?? [];
+        const fbTablePosts = await params.repo.listPostInventory(brand.blogId, { network: 'facebook', limit: 500 });
+        const fbBackfillBase = buildFbPostsUrl(activeFbFields, 50);
         const fbOlder = await continuePostInventory({
           workspace,
           blogId: brand.blogId,
@@ -1056,13 +1078,14 @@ export async function syncSingleChannel(params: {
           nowIso,
           firstPage: { items: fbFirstPage, next: metaPagingCursor(poJson.paging) },
           fetchPage: async (cursor) => {
-            const res = await fetchWithTimeout(`${fbPostsUrl}&${cursor}`);
+            const res = await fetchWithTimeout(`${fbBackfillBase}&${cursor}`);
             if (!res.ok) return null;
             const page = (await res.json()) as FbPostsPage;
             return { items: page.data ?? [], next: metaPagingCursor(page.paging) };
           },
           timeOf: (p) => p.created_time,
-          idOf: (p) => p.id
+          idOf: (p) => p.id,
+          extraPosts: fbTablePosts
         });
         const rows: EvolutionPostRow[] = [...fbFirstPage, ...fbOlder].map((p) => {
           const likes = returnedNumber(p.reactions?.summary?.total_count) ?? null;
@@ -1070,7 +1093,7 @@ export async function syncSingleChannel(params: {
           const shares = returnedNumber(p.shares?.count) ?? null;
           const hasReactionsOrComments = likes !== null || comments !== null;
           const inter = hasReactionsOrComments ? (likes ?? 0) + (comments ?? 0) + (shares ?? 0) : null;
-          const attType = String(p.attachments?.data?.[0]?.media_type || p.attachments?.data?.[0]?.type || '').toLowerCase();
+          const attType = String(p.attachments?.data?.[0]?.media_type || '').toLowerCase();
           const formatLabel = attType.includes('album')
             ? 'Album'
             : attType.includes('video')
@@ -1111,41 +1134,76 @@ export async function syncSingleChannel(params: {
       }
       // Best-effort Facebook Page Reels & audience balance/demographics when insights are permitted.
       if (!fbInsightsDenied) {
-        const [fbReelsRes, fbAddsMetric, fbRemMetric, fbVisitsMetric, fbCountryRes, fbCityRes] = await Promise.all([
+        const fetchFbLifetime = (metric: string) =>
           fetchWithTimeout(
             metaGraphUrl(
-              `${encodeURIComponent(cred.accountId)}/video_reels?fields=id,description,created_time,length,permalink_url,thumbnails&limit=15&access_token=${encodeURIComponent(cred.accessToken)}`,
+              `${encodeURIComponent(cred.accountId!)}/insights?metric=${metric}&period=lifetime&access_token=${encodeURIComponent(cred.accessToken)}`,
+              params.env
+            )
+          ).catch(() => null);
+        const [
+          fbReelsRes,
+          fbFollowsSeries,
+          fbAddsNew,
+          fbRemNew,
+          fbVisitsMetric,
+          fbCountryNew,
+          fbCityNew
+        ] = await Promise.all([
+          fetchWithTimeout(
+            metaGraphUrl(
+              `${encodeURIComponent(cred.accountId)}/video_reels?fields=id,description,created_time,length,permalink_url,thumbnails&limit=50&access_token=${encodeURIComponent(cred.accessToken)}`,
               params.env
             )
           ).catch(() => null),
-          fetchPageMetric('page_fan_adds_unique'),
-          fetchPageMetric('page_fan_removes_unique'),
+          fetchPageMetric('page_follows'),
+          fetchPageMetric('page_daily_follows_unique'),
+          fetchPageMetric('page_daily_unfollows_unique'),
           fetchPageMetric('page_views_total'),
-          fetchWithTimeout(
-            metaGraphUrl(
-              `${encodeURIComponent(cred.accountId)}/insights?metric=page_fans_country&period=lifetime&access_token=${encodeURIComponent(cred.accessToken)}`,
-              params.env
-            )
-          ).catch(() => null),
-          fetchWithTimeout(
-            metaGraphUrl(
-              `${encodeURIComponent(cred.accountId)}/insights?metric=page_fans_city&period=lifetime&access_token=${encodeURIComponent(cred.accessToken)}`,
-              params.env
-            )
-          ).catch(() => null)
+          fetchFbLifetime('page_follows_country'),
+          fetchFbLifetime('page_follows_city')
         ]);
+        const [fbAddsMetric, fbRemMetric] = await Promise.all([
+          fbAddsNew ? Promise.resolve(fbAddsNew) : fetchPageMetric('page_fan_adds_unique'),
+          fbRemNew ? Promise.resolve(fbRemNew) : fetchPageMetric('page_fan_removes_unique')
+        ]);
+
+        // Historical daily followers from Meta page_follows (fills blue Followers trend line across days).
+        if (fbFollowsSeries) {
+          for (const [d, fVal] of fbFollowsSeries.values.entries()) {
+            upsertDailyPoint(workspace, brand.blogId, 'facebook', d, { followers: fVal });
+          }
+        }
+
+        // Paginate Facebook Reels up to 90 days (up to 2 extra pages of 50).
         if (fbReelsRes?.ok) {
-          const rj = (await fbReelsRes.json().catch(() => ({}))) as {
-            data?: Array<{
-              id: string;
-              description?: string;
-              created_time?: string;
-              length?: number;
-              permalink_url?: string;
-              thumbnails?: { data?: Array<{ uri?: string }> };
-            }>;
+          type FbReelItem = {
+            id: string;
+            description?: string;
+            created_time?: string;
+            length?: number;
+            permalink_url?: string;
+            thumbnails?: { data?: Array<{ uri?: string }> };
           };
-          const reelRows = (rj.data ?? []).map((r) =>
+          type FbReelsPage = { data?: FbReelItem[]; paging?: { next?: string } };
+          const rj = (await fbReelsRes.json().catch(() => ({}))) as FbReelsPage;
+          const allReels: FbReelItem[] = [...(rj.data ?? [])];
+          const ninetyDaysCutoff = new Date(Date.now() - 90 * 86400 * 1000).toISOString();
+          let nextReelsUrl = rj.paging?.next ?? null;
+          let reelPages = 0;
+          while (nextReelsUrl && reelPages < 2) {
+            const oldestReel = allReels[allReels.length - 1]?.created_time;
+            if (oldestReel && oldestReel < ninetyDaysCutoff) break;
+            reelPages += 1;
+            const nextRes = await fetchWithTimeout(nextReelsUrl).catch(() => null);
+            if (!nextRes?.ok) break;
+            const nextJson = (await nextRes.json().catch(() => ({}))) as FbReelsPage;
+            const batch = nextJson.data ?? [];
+            if (batch.length === 0) break;
+            allReels.push(...batch);
+            nextReelsUrl = nextJson.paging?.next ?? null;
+          }
+          const reelRows = allReels.map((r) =>
             buildPostRow(
               {
                 id: `ext-fb-reel-${r.id}`,
@@ -1170,20 +1228,26 @@ export async function syncSingleChannel(params: {
           if (reelRows.length > 0) await persistObservedPosts(reelRows);
         }
         const fbAudience = (fbSnap.audience ??= {});
-        if (fbAddsMetric || fbRemMetric) {
+        const ingestFbBalance = (
+          adds: { values: Map<string, number> } | null,
+          rems: { values: Map<string, number> } | null
+        ) => {
+          if (!adds && !rems) return;
           fbAudience.dailyFollowerBalance ??= {};
-          const days = new Set([...(fbAddsMetric?.values.keys() ?? []), ...(fbRemMetric?.values.keys() ?? [])]);
+          const days = new Set([...(adds?.values.keys() ?? []), ...(rems?.values.keys() ?? [])]);
           for (const d of days) {
             fbAudience.dailyFollowerBalance[d] = {
-              acquired: fbAddsMetric?.values.get(d) ?? null,
-              lost: fbRemMetric?.values.get(d) ?? null
+              acquired: adds?.values.get(d) ?? fbAudience.dailyFollowerBalance[d]?.acquired ?? null,
+              lost: rems?.values.get(d) ?? fbAudience.dailyFollowerBalance[d]?.lost ?? null
             };
           }
           trimDayMap(fbAudience.dailyFollowerBalance, 90);
-        }
-        if (fbVisitsMetric) {
+        };
+        ingestFbBalance(fbAddsMetric, fbRemMetric);
+        const ingestFbVisits = (visits: { values: Map<string, number> } | null) => {
+          if (!visits) return;
           fbAudience.dailyProfileActivity ??= {};
-          for (const [d, v] of fbVisitsMetric.values.entries()) {
+          for (const [d, v] of visits.values.entries()) {
             const cur = fbAudience.dailyProfileActivity[d] ?? {
               profileViews: null,
               websiteClicks: null,
@@ -1193,7 +1257,66 @@ export async function syncSingleChannel(params: {
             fbAudience.dailyProfileActivity[d] = cur;
           }
           trimDayMap(fbAudience.dailyProfileActivity, 90);
+        };
+        ingestFbVisits(fbVisitsMetric);
+
+        // One-time historical 84-day backfill (2 older 28-day windows, cached 7 days) for FB Page Insights.
+        const fbBackfillAgeMs = fbSnap.totals['fb_backfill_84d']
+          ? Date.now() - Date.parse(fbSnap.totals['fb_backfill_84d'].observedAt)
+          : Infinity;
+        if (!Number.isFinite(fbBackfillAgeMs) || fbBackfillAgeMs > 7 * 86400 * 1000) {
+          const olderWindows: Array<[number, number]> = [
+            [fbSinceSec - 28 * 86400, fbSinceSec],
+            [fbSinceSec - 56 * 86400, fbSinceSec - 28 * 86400]
+          ];
+          const addsName = fbAddsNew ? 'page_daily_follows_unique' : fbAddsMetric ? 'page_fan_adds_unique' : null;
+          const remName = fbRemNew ? 'page_daily_unfollows_unique' : fbRemMetric ? 'page_fan_removes_unique' : null;
+          let backfilledPoints = 0;
+          for (const [wSince, wUntil] of olderWindows) {
+            const [ov, ou, oe, ofol, oadd, orem, ovis] = await Promise.all([
+              viewsMetric ? fetchPageMetric('page_media_view', wSince, wUntil) : Promise.resolve(null),
+              uniqueMetric ? fetchPageMetric(uniqueMetricName, wSince, wUntil) : Promise.resolve(null),
+              engagementMetric ? fetchPageMetric('page_post_engagements', wSince, wUntil) : Promise.resolve(null),
+              fbFollowsSeries ? fetchPageMetric('page_follows', wSince, wUntil) : Promise.resolve(null),
+              addsName ? fetchPageMetric(addsName, wSince, wUntil) : Promise.resolve(null),
+              remName ? fetchPageMetric(remName, wSince, wUntil) : Promise.resolve(null),
+              fbVisitsMetric ? fetchPageMetric('page_views_total', wSince, wUntil) : Promise.resolve(null)
+            ]);
+            const olderDaily = new Map<string, { impressions?: number; reach?: number; interactions?: number; followers?: number }>();
+            const putOlder = (
+              res: { values: Map<string, number> } | null,
+              field: 'impressions' | 'reach' | 'interactions' | 'followers'
+            ) => {
+              if (!res) return;
+              for (const [d, v] of res.values.entries()) {
+                if (fbDaily.has(d)) continue;
+                const cur = olderDaily.get(d) ?? {};
+                cur[field] = v;
+                olderDaily.set(d, cur);
+              }
+            };
+            putOlder(ov, 'impressions');
+            putOlder(ou, 'reach');
+            putOlder(oe, 'interactions');
+            putOlder(ofol, 'followers');
+            for (const [d, vals] of olderDaily.entries()) {
+              upsertDailyPoint(workspace, brand.blogId, 'facebook', d, vals);
+              backfilledPoints += 1;
+            }
+            ingestFbBalance(oadd, orem);
+            ingestFbVisits(ovis);
+          }
+          recordMetricTotal(fbSnap, 'fb_backfill_84d', {
+            metric: 'facebook.insights (historical backfill 84d)',
+            value: backfilledPoints,
+            unit: 'days',
+            kind: 'range_total',
+            intervalStart: new Date((fbSinceSec - 56 * 86400) * 1000).toISOString(),
+            intervalEnd: new Date(fbSinceSec * 1000).toISOString(),
+            observedAt: nowIso
+          });
         }
+
         const parseFbLifetimeMap = async (res: Response | null): Promise<Array<[string, number]>> => {
           if (!res?.ok) return [];
           const j = (await res.json().catch(() => ({}))) as {
@@ -1204,10 +1327,18 @@ export async function syncSingleChannel(params: {
           if (!latest || typeof latest !== 'object') return [];
           return Object.entries(latest).map(([k, v]) => [k, Number(v)]);
         };
-        const [fbCountries, fbCities] = await Promise.all([
-          parseFbLifetimeMap(fbCountryRes),
-          parseFbLifetimeMap(fbCityRes)
+        let [fbCountries, fbCities] = await Promise.all([
+          parseFbLifetimeMap(fbCountryNew),
+          parseFbLifetimeMap(fbCityNew)
         ]);
+        if (fbCountries.length === 0 || fbCities.length === 0) {
+          const [fbCountryLegacy, fbCityLegacy] = await Promise.all([
+            fbCountries.length === 0 ? fetchFbLifetime('page_fans_country') : Promise.resolve(null),
+            fbCities.length === 0 ? fetchFbLifetime('page_fans_city') : Promise.resolve(null)
+          ]);
+          if (fbCountries.length === 0) fbCountries = await parseFbLifetimeMap(fbCountryLegacy);
+          if (fbCities.length === 0) fbCities = await parseFbLifetimeMap(fbCityLegacy);
+        }
         if (fbCountries.length > 0 || fbCities.length > 0) {
           fbAudience.demographics = {
             observedAt: nowIso,
