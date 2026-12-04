@@ -3671,7 +3671,12 @@ export function registerProductionCoreRoutes(
         // measurements: they are unavailable until the next sync reads the purchase actions.
         const unmeasuredConversions = imported && c.platform === 'metaAds' && !c.conversionDefinition;
         // Which import the figures belong to. Only a completed import is reported as current.
-        const published = c.platform === 'metaAds' ? brand.metaAdsImport?.generationId : undefined;
+        const published =
+          c.platform === 'metaAds'
+            ? brand.metaAdsImport?.generationId
+            : c.platform === 'googleAds'
+              ? brand.googleAdsImport?.generationId
+              : undefined;
         let metricsStatus: 'current' | 'pending' | 'stale' | 'window_unknown' | 'window_mismatch' | 'local' = !imported
           ? 'local'
           : !c.importGeneration || !c.metricsWindow

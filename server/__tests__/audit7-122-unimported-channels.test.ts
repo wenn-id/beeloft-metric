@@ -39,7 +39,7 @@ describe('audit #122: channels without an analytics import show unavailable, not
     vi.useRealTimers();
   });
 
-  for (const network of ['linkedin', 'gmb', 'googleAds', 'tiktokAds'] as NetworkKey[]) {
+  for (const network of ['linkedin', 'gmb', 'tiktokAds'] as NetworkKey[]) {
     it(`${network}: impressions, reach and engagement are unavailable instead of 0`, async () => {
       setToday('2026-12-03T10:00:00.000Z');
       const h = await createSyncHarness(`a122-${network.toLowerCase()}@beeloft.id`, network);
@@ -73,13 +73,13 @@ describe('audit #122: channels without an analytics import show unavailable, not
     await h.app.close();
   });
 
-  it('GMB, Google Ads and TikTok Ads report "analytics unavailable" rather than a provider failure', async () => {
-    const h = await createSyncHarness('a122-skip@beeloft.id', 'googleAds');
-    await connect(h, ['gmb', 'googleAds', 'tiktokAds']);
+  it('GMB and TikTok Ads report "analytics unavailable" rather than a provider failure', async () => {
+    const h = await createSyncHarness('a122-skip@beeloft.id', 'gmb');
+    await connect(h, ['gmb', 'tiktokAds']);
     const user = (await h.repo.getUserById(h.userId))!;
     const brand = user.workspace.brands.find((b) => b.blogId === h.blogId)!;
     const result = await syncBrandChannelMetrics({ repo: h.repo, workspace: user.workspace, brand });
-    for (const n of ['gmb', 'googleAds', 'tiktokAds']) {
+    for (const n of ['gmb', 'tiktokAds']) {
       expect(result.skippedNetworks).toContain(n);
       expect(result.details[n]).toContain('Analytics unavailable');
       expect(result.details[n]).not.toContain('check token scope');

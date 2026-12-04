@@ -110,6 +110,213 @@ export function resolveProviderCredentials(
 }
 
 export const DEFAULT_META_GRAPH_VERSION = 'v25.0';
+export const DEFAULT_GOOGLE_ADS_API_VERSION = 'v26';
+
+export function resolveGoogleAdsApiVersion(env?: EdgeEnv): string {
+  const raw = env?.GOOGLE_ADS_API_VERSION?.trim();
+  if (raw && /^v\d+$/.test(raw)) return raw;
+  return DEFAULT_GOOGLE_ADS_API_VERSION;
+}
+
+export function googleAdsApiUrl(path: string, env?: EdgeEnv): string {
+  return `https://googleads.googleapis.com/${resolveGoogleAdsApiVersion(env)}/${path.replace(/^\/+/, '')}`;
+}
+
+export function normalizeGoogleAdsCustomerId(raw: string | null | undefined): string {
+  if (!raw) return '';
+  const digits = raw.replace(/^customers\//i, '').replace(/\D+/g, '');
+  return /^\d{10}$/.test(digits) ? digits : '';
+}
+
+export function resolveGoogleAdsDeveloperToken(env?: EdgeEnv): string {
+  return env?.GOOGLE_ADS_DEVELOPER_TOKEN?.trim() || '';
+}
+
+export function resolveGoogleAdsLoginCustomerId(env?: EdgeEnv): string {
+  return normalizeGoogleAdsCustomerId(env?.GOOGLE_ADS_LOGIN_CUSTOMER_ID);
+}
+
+export function buildGoogleAdsHeaders(params: {
+  accessToken: string;
+  developerToken: string;
+  loginCustomerId?: string | null;
+}): Record<string, string> {
+  const loginCid = normalizeGoogleAdsCustomerId(params.loginCustomerId);
+  return {
+    Authorization: `Bearer ${params.accessToken}`,
+    'developer-token': params.developerToken,
+    'Content-Type': 'application/json',
+    ...(loginCid ? { 'login-customer-id': loginCid } : {})
+  };
+}
+
+export interface GoogleAdsDiscoveredCustomer {
+  customerId: string;
+  descriptiveName: string;
+  currencyCode: string;
+  loginCustomerId?: string;
+}
+
+export async function runGoogleAdsSearchStream<T>(params: {
+  customerId: string;
+  query: string;
+  accessToken: string;
+  developerToken: string;
+  loginCustomerId?: string | null;
+  env?: EdgeEnv;
+}): Promise<{ ok: true; rows: T[] } | { ok: false; status: number; message: string }> {
+  const cid = normalizeGoogleAdsCustomerId(params.customerId);
+  if (!cid) return { ok: false, status: 400, message: 'Invalid Google Ads customer ID' };
+  const res = await fetchWithTimeout(
+    googleAdsApiUrl(`customers/${cid}/googleAds:searchStream`, params.env),
+    {
+      method: 'POST',
+      headers: buildGoogleAdsHeaders({
+        accessToken: params.accessToken,
+        developerToken: params.developerToken,
+        loginCustomerId: params.loginCustomerId
+      }),
+      body: JSON.stringify({ query: params.query })
+    }
+  ).catch((err) => {
+    return new Response(JSON.stringify({ error: { message: err instanceof Error ? err.message : 'Network error' } }), {
+      status: 503
+    });
+  });
+
+  const payload = (await res.json().catch(() => null)) as
+    | Array<{ results?: T[]; error?: { message?: string } }>
+    | { results?: T[]; error?: { message?: string } }
+    | null;
+
+  if (!res.ok) {
+    const firstErr = Array.isArray(payload) ? payload[0]?.error?.message : payload?.error?.message;
+    return {
+      ok: false,
+      status: res.status,
+      message: firstErr || `HTTP ${res.status}`
+    };
+  }
+
+  const rows: T[] = [];
+  if (Array.isArray(payload)) {
+    for (const chunk of payload) {
+      if (Array.isArray(chunk?.results)) rows.push(...chunk.results);
+    }
+  } else if (payload && Array.isArray(payload.results)) {
+    rows.push(...payload.results);
+  }
+  return { ok: true, rows };
+}
+
+/**
+ * Discovers a non-manager Google Ads client customer ID accessible by the OAuth token.
+ * Checks direct accessible customers first; when an accessible customer is an MCC manager account,
+ * lists its enabled non-manager child accounts using that MCC as login-customer-id.
+ */
+export async function discoverGoogleAdsCustomer(params: {
+  accessToken: string;
+  developerToken: string;
+  preferredLoginCustomerId?: string | null;
+  env?: EdgeEnv;
+}): Promise<GoogleAdsDiscoveredCustomer | null> {
+  const envLogin = normalizeGoogleAdsCustomerId(params.preferredLoginCustomerId);
+  const listRes = await fetchWithTimeout(
+    googleAdsApiUrl('customers:listAccessibleCustomers', params.env),
+    {
+      headers: buildGoogleAdsHeaders({
+        accessToken: params.accessToken,
+        developerToken: params.developerToken
+      })
+    }
+  ).catch(() => null);
+  if (!listRes?.ok) return null;
+  const listJson = (await listRes.json().catch(() => ({}))) as { resourceNames?: string[] };
+  const candidateIds = (listJson.resourceNames ?? [])
+    .map((rn) => normalizeGoogleAdsCustomerId(rn))
+    .filter(Boolean)
+    .slice(0, 10);
+
+  const managerIds: string[] = [];
+  for (const cid of candidateIds) {
+    const info = await runGoogleAdsSearchStream<{
+      customer?: {
+        id?: string | number;
+        descriptiveName?: string;
+        descriptive_name?: string;
+        currencyCode?: string;
+        currency_code?: string;
+        manager?: boolean;
+      };
+    }>({
+      customerId: cid,
+      query:
+        'SELECT customer.id, customer.descriptive_name, customer.currency_code, customer.manager FROM customer LIMIT 1',
+      accessToken: params.accessToken,
+      developerToken: params.developerToken,
+      loginCustomerId: envLogin || cid,
+      env: params.env
+    });
+    if (!info.ok || !info.rows[0]?.customer) continue;
+    const c = info.rows[0].customer;
+    const isManager = Boolean(c.manager);
+    if (!isManager) {
+      return {
+        customerId: normalizeGoogleAdsCustomerId(String(c.id ?? cid)) || cid,
+        descriptiveName: (c.descriptiveName || c.descriptive_name || `Google Ads ${cid}`).trim(),
+        currencyCode: (c.currencyCode || c.currency_code || '').trim().toUpperCase(),
+        ...(envLogin && envLogin !== cid ? { loginCustomerId: envLogin } : {})
+      };
+    }
+    managerIds.push(cid);
+  }
+
+  for (const mccId of envLogin ? [envLogin, ...managerIds.filter((id) => id !== envLogin)] : managerIds) {
+    const children = await runGoogleAdsSearchStream<{
+      customerClient?: {
+        id?: string | number;
+        descriptiveName?: string;
+        descriptive_name?: string;
+        currencyCode?: string;
+        currency_code?: string;
+        manager?: boolean;
+        status?: string;
+      };
+      customer_client?: {
+        id?: string | number;
+        descriptiveName?: string;
+        descriptive_name?: string;
+        currencyCode?: string;
+        currency_code?: string;
+        manager?: boolean;
+        status?: string;
+      };
+    }>({
+      customerId: mccId,
+      query:
+        "SELECT customer_client.id, customer_client.descriptive_name, customer_client.currency_code, customer_client.manager, customer_client.status FROM customer_client WHERE customer_client.manager = FALSE AND customer_client.status = 'ENABLED' LIMIT 10",
+      accessToken: params.accessToken,
+      developerToken: params.developerToken,
+      loginCustomerId: mccId,
+      env: params.env
+    });
+    if (!children.ok) continue;
+    for (const row of children.rows) {
+      const cc = row.customerClient ?? row.customer_client;
+      if (!cc || cc.manager) continue;
+      const childId = normalizeGoogleAdsCustomerId(String(cc.id ?? ''));
+      if (!childId) continue;
+      return {
+        customerId: childId,
+        descriptiveName: (cc.descriptiveName || cc.descriptive_name || `Google Ads ${childId}`).trim(),
+        currencyCode: (cc.currencyCode || cc.currency_code || '').trim().toUpperCase(),
+        loginCustomerId: mccId
+      };
+    }
+  }
+
+  return null;
+}
 
 // Authoritative Meta Marketing API offset=1 currencies (no subunit multiplication).
 // Reference: https://developers.facebook.com/documentation/ads-commerce/marketing-api/currencies

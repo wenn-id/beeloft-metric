@@ -106,6 +106,17 @@ export interface Brand {
   } | null;
   /** Refreshed values of already-published campaigns, held until the running import completes. */
   metaAdsStaging?: AdCampaign[];
+  /** The last Google Ads campaign import that finished cleanly. Only its rows are reported as current. */
+  googleAdsImport?: {
+    generationId: string;
+    completedAt: string;
+    since: string | null;
+    until: string | null;
+    preset: 'last_30d';
+    campaigns: number;
+  } | null;
+  /** Optional MCC manager customer ID (10 digits) required as login-customer-id when querying this client account. */
+  googleAdsLoginCustomerId?: string | null;
 }
 
 export interface UserProfile {
@@ -979,6 +990,9 @@ export interface EdgeEnv {
   TIKTOK_CLIENT_SECRET?: string;
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
+  GOOGLE_ADS_DEVELOPER_TOKEN?: string;
+  GOOGLE_ADS_LOGIN_CUSTOMER_ID?: string;
+  GOOGLE_ADS_API_VERSION?: string;
   X_CLIENT_ID?: string;
   X_CLIENT_SECRET?: string;
   LINKEDIN_CLIENT_ID?: string;

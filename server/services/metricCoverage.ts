@@ -26,8 +26,9 @@ export const LIMITED_ANALYTICS_IMPORT: Partial<Record<NetworkKey, { imported: Co
     reason: 'Google Business Profile performance metrics (Business Profile Performance API) are not imported yet.'
   },
   googleAds: {
-    imported: [],
-    reason: 'Google Ads reporting (Google Ads API with a developer token) is not imported yet.'
+    imported: ['impressions', 'clicks', 'interactions'],
+    reason:
+      'Google Ads reports dated daily impressions, clicks, interactions, spend and conversions; unique reach and followers are not imported for Google Ads accounts.'
   },
   tiktokAds: {
     imported: [],

@@ -83,6 +83,10 @@ export function resolveCampaignSpendSection(params: {
       notCurrent += 1;
       continue;
     }
+    if (c.platform === 'googleAds' && c.importGeneration !== brand.googleAdsImport?.generationId) {
+      notCurrent += 1;
+      continue;
+    }
     if (c.metricsWindow.since !== dateFrom || c.metricsWindow.until !== dateTo) {
       const key = `${c.metricsWindow.since} to ${c.metricsWindow.until}`;
       otherWindows.set(key, (otherWindows.get(key) ?? 0) + 1);

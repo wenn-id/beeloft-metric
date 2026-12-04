@@ -5,9 +5,13 @@ import { syncSingleChannel } from './socialSync.js';
 import { importsMetric } from './metricCoverage.js';
 import { beginMetricAccount } from './metricAccounts.js';
 import {
+  discoverGoogleAdsCustomer,
   getInstagramGraphBase,
   metaGraphUrl,
+  normalizeGoogleAdsCustomerId,
   recordInitialMetricSnapshot,
+  resolveGoogleAdsDeveloperToken,
+  resolveGoogleAdsLoginCustomerId,
   returnedNumber,
   resolveMetaGraphVersion,
   resolveMetaInstagramUnifiedConfigId,
@@ -364,6 +368,7 @@ export async function exchangeOAuthCallback(params: {
   let accountId = `${params.network}-${Date.now()}`;
   let accountHandle = `@${params.network}_connected`;
   let initialFollowers: number | null = null;
+  let googleAdsLoginCustomerId: string | null = null;
 
   try {
     if (params.network === 'instagram' && isIgUnified) {
@@ -622,6 +627,30 @@ export async function exchangeOAuthCallback(params: {
             initialFollowers = returnedNumber(ch.statistics?.subscriberCount) ?? null;
           }
         }
+      } else if (params.network === 'googleAds') {
+        const devToken = resolveGoogleAdsDeveloperToken(env);
+        const discovered = devToken
+          ? await discoverGoogleAdsCustomer({
+              accessToken,
+              developerToken: devToken,
+              preferredLoginCustomerId: resolveGoogleAdsLoginCustomerId(env),
+              env
+            })
+          : null;
+        if (discovered) {
+          accountId = discovered.customerId;
+          accountHandle = discovered.descriptiveName || `Google Ads ${discovered.customerId}`;
+          googleAdsLoginCustomerId = discovered.loginCustomerId ?? null;
+        } else {
+          const uiRes = await fetchWithTimeout('https://www.googleapis.com/oauth2/v3/userinfo', {
+            headers: { Authorization: `Bearer ${accessToken}` }
+          });
+          if (uiRes.ok) {
+            const ui = (await uiRes.json()) as { sub?: string; email?: string; name?: string };
+            if (ui.sub) accountId = ui.sub;
+            if (ui.email || ui.name) accountHandle = ui.email || ui.name || accountHandle;
+          }
+        }
       } else {
         const uiRes = await fetchWithTimeout('https://www.googleapis.com/oauth2/v3/userinfo', {
           headers: { Authorization: `Bearer ${accessToken}` }
@@ -849,6 +878,9 @@ export async function exchangeOAuthCallback(params: {
     brand.connections[params.network].accountId = accountId;
     brand.connections[params.network].accountHandle = accountHandle;
     brand.connections[params.network].lastSync = nowIso;
+    if (params.network === 'googleAds') {
+      brand.googleAdsLoginCustomerId = googleAdsLoginCustomerId;
+    }
     // An identity-time profile count is only an audience for channels that import followers
     // (TikTok Ads signs in with the consumer TikTok profile: its followers are not an ad audience).
     recordInitialMetricSnapshot(
@@ -1267,15 +1299,44 @@ export async function verifyAndConnectRealChannel(params: {
       if (!rawToken) {
         return { ok: false, error: `Real ${network} connection requires Google OAuth2 or a valid Google Access Token.` };
       }
-      const r = await fetchWithTimeout('https://www.googleapis.com/oauth2/v3/userinfo', {
-        headers: { Authorization: `Bearer ${rawToken}` }
-      });
-      const j = (await r.json().catch(() => ({}))) as { sub?: string; email?: string; name?: string };
-      if (!r.ok || !j.sub) {
-        return { ok: false, error: `Google rejected the access token for ${network} (HTTP ${r.status}).` };
+      if (network === 'googleAds') {
+        const explicitCid = normalizeGoogleAdsCustomerId(rawAccountId);
+        const devToken = resolveGoogleAdsDeveloperToken(env);
+        const discovered =
+          !explicitCid && devToken
+            ? await discoverGoogleAdsCustomer({
+                accessToken: rawToken,
+                developerToken: devToken,
+                preferredLoginCustomerId: resolveGoogleAdsLoginCustomerId(env),
+                env
+              })
+            : null;
+        if (discovered) {
+          verifiedAccountId = discovered.customerId;
+          verifiedHandle = rawHandle || discovered.descriptiveName || `Google Ads ${discovered.customerId}`;
+          brand.googleAdsLoginCustomerId = discovered.loginCustomerId ?? null;
+        } else {
+          const r = await fetchWithTimeout('https://www.googleapis.com/oauth2/v3/userinfo', {
+            headers: { Authorization: `Bearer ${rawToken}` }
+          });
+          const j = (await r.json().catch(() => ({}))) as { sub?: string; email?: string; name?: string };
+          if (!r.ok || !j.sub) {
+            return { ok: false, error: `Google rejected the access token for ${network} (HTTP ${r.status}).` };
+          }
+          verifiedAccountId = explicitCid || rawAccountId || j.sub;
+          verifiedHandle = rawHandle || j.email || j.name || j.sub;
+        }
+      } else {
+        const r = await fetchWithTimeout('https://www.googleapis.com/oauth2/v3/userinfo', {
+          headers: { Authorization: `Bearer ${rawToken}` }
+        });
+        const j = (await r.json().catch(() => ({}))) as { sub?: string; email?: string; name?: string };
+        if (!r.ok || !j.sub) {
+          return { ok: false, error: `Google rejected the access token for ${network} (HTTP ${r.status}).` };
+        }
+        verifiedAccountId = rawAccountId || j.sub;
+        verifiedHandle = j.email || j.name || rawHandle || j.sub;
       }
-      verifiedAccountId = rawAccountId || j.sub;
-      verifiedHandle = j.email || j.name || rawHandle || j.sub;
     }
   } catch (err) {
     return {

@@ -5,16 +5,22 @@ import {
   normalizeObservedPostRows,
   storedPostsAwaitingInsights
 } from './postInventory.js';
-import { META_REPORTING_TIME_ZONE, localDateOf, providerDayClosedBy } from './reportingDay.js';
+import { META_REPORTING_TIME_ZONE, localDateOf, providerDayClosedBy, shiftIsoDate } from './reportingDay.js';
+import { beginMetricAccount } from './metricAccounts.js';
 import { fetchWithTimeout, sanitizePublicHttpsUrl } from '../security/authGuard.js';
 import { randomToken } from '../security/crypto.js';
 import {
+  discoverGoogleAdsCustomer,
   ensureFreshOAuthCredential,
   getMetaCurrencyOffset,
   metaGraphUrl,
+  normalizeGoogleAdsCustomerId,
+  resolveGoogleAdsDeveloperToken,
+  resolveGoogleAdsLoginCustomerId,
   resolveInstagramGraphContext,
   resolveProviderCredentials,
   returnedNumber,
+  runGoogleAdsSearchStream,
   upsertDailyPoint,
   upsertTopPosts,
   type ChannelSyncSummary,
@@ -1114,6 +1120,310 @@ export async function syncSingleChannel(params: {
       };
       brand.metaAdsSyncCursor = null;
       return `${totalImpr.toLocaleString()} ad impressions (30d: ${insightNote}), ${totalSyncedAcrossBatches} campaigns synced${currencyNote}`;
+    }
+
+    if (network === 'googleAds') {
+      const gadsSnap = getNetworkSnapshot(workspace, brand.blogId, 'googleAds');
+      const devToken = resolveGoogleAdsDeveloperToken(params.env);
+      if (!devToken) {
+        recordSyncStatus(gadsSnap, nowIso, ['impressions', 'clicks', 'interactions', 'campaigns']);
+        return 'Google Ads analytics unavailable (configure GOOGLE_ADS_DEVELOPER_TOKEN in Cloudflare secrets, then sync again)';
+      }
+
+      let customerId = normalizeGoogleAdsCustomerId(cred.accountId);
+      let loginCustomerId =
+        normalizeGoogleAdsCustomerId(brand.googleAdsLoginCustomerId) ||
+        resolveGoogleAdsLoginCustomerId(params.env);
+      let accountCurrency = '';
+
+      if (!customerId) {
+        const discovered = await discoverGoogleAdsCustomer({
+          accessToken: cred.accessToken,
+          developerToken: devToken,
+          preferredLoginCustomerId: loginCustomerId,
+          env: params.env
+        });
+        if (!discovered) {
+          recordSyncStatus(gadsSnap, nowIso, ['impressions', 'clicks', 'interactions', 'campaigns']);
+          return 'Google Ads connected without an active client ad account (link a non-manager customer account or set GOOGLE_ADS_LOGIN_CUSTOMER_ID, then sync again)';
+        }
+        customerId = discovered.customerId;
+        accountCurrency = discovered.currencyCode;
+        if (discovered.loginCustomerId) {
+          loginCustomerId = discovered.loginCustomerId;
+          brand.googleAdsLoginCustomerId = discovered.loginCustomerId;
+        }
+        const nextHandle = discovered.descriptiveName || `Google Ads ${customerId}`;
+        cred.accountId = customerId;
+        cred.accountHandle = nextHandle;
+        cred.updatedAt = nowIso;
+        await params.repo.saveOAuthCredential(cred);
+        beginMetricAccount(workspace, brand, 'googleAds', customerId, nextHandle, nowIso);
+        brand.connections.googleAds.accountId = customerId;
+        brand.connections.googleAds.accountHandle = nextHandle;
+      }
+
+      const untilDate = today;
+      const sinceDate = shiftIsoDate(today, -29);
+      const microsToAmount = (raw: string | number | undefined): number => {
+        const n = returnedNumber(raw);
+        if (n === undefined) return 0;
+        return Number((n / 1_000_000).toFixed(2));
+      };
+
+      type GoogleAdsCustomerDailyRow = {
+        customer?: {
+          id?: string | number;
+          descriptiveName?: string;
+          descriptive_name?: string;
+          currencyCode?: string;
+          currency_code?: string;
+        };
+        segments?: { date?: string };
+        metrics?: {
+          impressions?: string | number;
+          clicks?: string | number;
+          interactions?: string | number;
+          costMicros?: string | number;
+          cost_micros?: string | number;
+          conversions?: string | number;
+          conversionsValue?: string | number;
+          conversions_value?: string | number;
+        };
+      };
+
+      const dailyQuery =
+        `SELECT customer.id, customer.descriptive_name, customer.currency_code, segments.date, ` +
+        `metrics.impressions, metrics.clicks, metrics.interactions, metrics.cost_micros ` +
+        `FROM customer WHERE segments.date BETWEEN '${sinceDate}' AND '${untilDate}' ORDER BY segments.date ASC`;
+
+      const dailyRes = await runGoogleAdsSearchStream<GoogleAdsCustomerDailyRow>({
+        customerId,
+        query: dailyQuery,
+        accessToken: cred.accessToken,
+        developerToken: devToken,
+        loginCustomerId: loginCustomerId || undefined,
+        env: params.env
+      });
+
+      if (!dailyRes.ok) {
+        if (dailyRes.status === 401 || dailyRes.status === 403) {
+          recordSyncStatus(gadsSnap, nowIso, ['impressions', 'clicks', 'interactions', 'campaigns']);
+          return `Google Ads API denied access (${dailyRes.message}; check developer token, MCC login-customer-id, or reconnect Google Ads)`;
+        }
+        return null;
+      }
+
+      let totalImpr = 0;
+      let totalClicks = 0;
+      let insightDays = 0;
+      for (const row of dailyRes.rows) {
+        const curCode = (row.customer?.currencyCode || row.customer?.currency_code || '').trim().toUpperCase();
+        if (!accountCurrency && curCode) accountCurrency = curCode;
+        const name = (row.customer?.descriptiveName || row.customer?.descriptive_name || '').trim();
+        if (name && (!brand.connections.googleAds.accountHandle || brand.connections.googleAds.accountHandle.includes('@'))) {
+          brand.connections.googleAds.accountHandle = name;
+        }
+        const date = row.segments?.date?.slice(0, 10);
+        if (!date) continue;
+        const impr = returnedNumber(row.metrics?.impressions);
+        const clicks = returnedNumber(row.metrics?.clicks);
+        const inter = returnedNumber(row.metrics?.interactions) ?? clicks;
+        const patch: { impressions?: number; clicks?: number; interactions?: number } = {};
+        if (impr !== undefined) patch.impressions = impr;
+        if (clicks !== undefined) patch.clicks = clicks;
+        if (inter !== undefined) patch.interactions = inter;
+        totalImpr += impr ?? 0;
+        totalClicks += clicks ?? 0;
+        insightDays += 1;
+        upsertDailyPoint(workspace, brand.blogId, 'googleAds', date, patch);
+      }
+
+      type GoogleAdsCampaignMetaRow = {
+        campaign?: {
+          id?: string | number;
+          name?: string;
+          status?: string;
+          advertisingChannelType?: string;
+          advertising_channel_type?: string;
+        };
+        campaignBudget?: { amountMicros?: string | number; amount_micros?: string | number };
+        campaign_budget?: { amountMicros?: string | number; amount_micros?: string | number };
+        customer?: { currencyCode?: string; currency_code?: string };
+      };
+      type GoogleAdsCampaignDailyRow = {
+        campaign?: { id?: string | number };
+        segments?: { date?: string };
+        metrics?: {
+          impressions?: string | number;
+          clicks?: string | number;
+          costMicros?: string | number;
+          cost_micros?: string | number;
+          conversions?: string | number;
+          conversionsValue?: string | number;
+          conversions_value?: string | number;
+        };
+      };
+
+      const [campMetaRes, campDailyRes] = await Promise.all([
+        runGoogleAdsSearchStream<GoogleAdsCampaignMetaRow>({
+          customerId,
+          query:
+            `SELECT campaign.id, campaign.name, campaign.status, campaign.advertising_channel_type, ` +
+            `campaign_budget.amount_micros, customer.currency_code ` +
+            `FROM campaign WHERE campaign.status IN ('ENABLED', 'PAUSED') ORDER BY campaign.id ASC LIMIT 250`,
+          accessToken: cred.accessToken,
+          developerToken: devToken,
+          loginCustomerId: loginCustomerId || undefined,
+          env: params.env
+        }),
+        runGoogleAdsSearchStream<GoogleAdsCampaignDailyRow>({
+          customerId,
+          query:
+            `SELECT campaign.id, segments.date, metrics.impressions, metrics.clicks, ` +
+            `metrics.cost_micros, metrics.conversions, metrics.conversions_value ` +
+            `FROM campaign WHERE campaign.status IN ('ENABLED', 'PAUSED') ` +
+            `AND segments.date BETWEEN '${sinceDate}' AND '${untilDate}' ORDER BY segments.date ASC`,
+          accessToken: cred.accessToken,
+          developerToken: devToken,
+          loginCustomerId: loginCustomerId || undefined,
+          env: params.env
+        })
+      ]);
+
+      if (!campMetaRes.ok) {
+        unavailable.push('campaigns');
+        recordSyncStatus(gadsSnap, nowIso, unavailable);
+        return `${totalImpr.toLocaleString('en-US')} ad impressions (${insightDays} days, ${totalClicks.toLocaleString('en-US')} clicks); campaign sync failed (${campMetaRes.message})${partialNote(unavailable)}`;
+      }
+
+      const dailyByCampaign = new Map<
+        string,
+        Map<string, { date: string; spend: number; impressions: number; clicks: number; conversions: number; revenue: number }>
+      >();
+      if (campDailyRes.ok) {
+        for (const row of campDailyRes.rows) {
+          const cid = row.campaign?.id !== undefined ? String(row.campaign.id) : '';
+          const date = row.segments?.date?.slice(0, 10) || '';
+          if (!cid || !date) continue;
+          let byDate = dailyByCampaign.get(cid);
+          if (!byDate) {
+            byDate = new Map();
+            dailyByCampaign.set(cid, byDate);
+          }
+          const spend = microsToAmount(row.metrics?.costMicros ?? row.metrics?.cost_micros);
+          const impressions = returnedNumber(row.metrics?.impressions) ?? 0;
+          const clicks = returnedNumber(row.metrics?.clicks) ?? 0;
+          const conversions = Number((returnedNumber(row.metrics?.conversions) ?? 0).toFixed(2));
+          const revenue = Number(
+            (returnedNumber(row.metrics?.conversionsValue ?? row.metrics?.conversions_value) ?? 0).toFixed(2)
+          );
+          const prev = byDate.get(date);
+          if (prev) {
+            prev.spend = Number((prev.spend + spend).toFixed(2));
+            prev.impressions += impressions;
+            prev.clicks += clicks;
+            prev.conversions = Number((prev.conversions + conversions).toFixed(2));
+            prev.revenue = Number((prev.revenue + revenue).toFixed(2));
+          } else {
+            byDate.set(date, { date, spend, impressions, clicks, conversions, revenue });
+          }
+        }
+      } else {
+        unavailable.push('campaign daily breakdown');
+      }
+
+      const generationId = randomToken('gads', 6);
+      const seenCampaignIds = new Set<string>();
+      let campaignsSynced = 0;
+
+      for (const row of campMetaRes.rows) {
+        const c = row.campaign;
+        if (!c?.id) continue;
+        const extId = String(c.id);
+        if (seenCampaignIds.has(extId)) continue;
+        seenCampaignIds.add(extId);
+
+        const rowCurrency =
+          (row.customer?.currencyCode || row.customer?.currency_code || accountCurrency || '').trim().toUpperCase();
+        if (!accountCurrency && rowCurrency) accountCurrency = rowCurrency;
+
+        const budgetMicros =
+          row.campaignBudget?.amountMicros ??
+          row.campaignBudget?.amount_micros ??
+          row.campaign_budget?.amountMicros ??
+          row.campaign_budget?.amount_micros;
+        const dailyBudget = microsToAmount(budgetMicros);
+        const dailyMap = dailyByCampaign.get(extId);
+        const freshDaily = dailyMap
+          ? Array.from(dailyMap.values()).sort((a, b) => a.date.localeCompare(b.date))
+          : [];
+
+        const spend = Number(freshDaily.reduce((s, pt) => s + pt.spend, 0).toFixed(2));
+        const impressions = freshDaily.reduce((s, pt) => s + pt.impressions, 0);
+        const clicks = freshDaily.reduce((s, pt) => s + pt.clicks, 0);
+        const conversions = Number(freshDaily.reduce((s, pt) => s + pt.conversions, 0).toFixed(2));
+        const revenue = Number(freshDaily.reduce((s, pt) => s + pt.revenue, 0).toFixed(2));
+
+        const id = `google-${brand.blogId}-${extId}`;
+        const idx = workspace.adCampaigns.findIndex(
+          (a) =>
+            a.blogId === brand.blogId &&
+            a.platform === 'googleAds' &&
+            (a.id === id || a.externalId === extId)
+        );
+        const existing = idx >= 0 ? workspace.adCampaigns[idx] : undefined;
+
+        const mergedDaily = new Map<string, NonNullable<typeof existing>['dailyMetrics'] extends Array<infer T> | undefined ? T : never>();
+        for (const pt of existing?.dailyMetrics ?? []) mergedDaily.set(pt.date, pt);
+        for (const pt of freshDaily) mergedDaily.set(pt.date, pt);
+        const dailyMetrics = Array.from(mergedDaily.values())
+          .sort((a, b) => a.date.localeCompare(b.date))
+          .slice(-90);
+
+        const record = {
+          id,
+          externalId: extId,
+          source: 'imported' as const,
+          providerManageUrl: 'https://ads.google.com/',
+          ...(rowCurrency ? { currency: rowCurrency } : existing?.currency ? { currency: existing.currency } : {}),
+          blogId: brand.blogId,
+          platform: 'googleAds' as const,
+          name: (c.name || `Campaign ${extId}`).trim(),
+          objective: (c.advertisingChannelType || c.advertising_channel_type || 'SEARCH').trim(),
+          status: (c.status === 'ENABLED' ? 'ACTIVE' : 'PAUSED') as 'ACTIVE' | 'PAUSED',
+          dailyBudget,
+          spend,
+          impressions,
+          clicks,
+          conversions,
+          revenue,
+          conversionDefinition: 'google_ads:metrics.conversions',
+          metricsWindow: {
+            since: sinceDate,
+            until: untilDate,
+            preset: 'last_30d' as const
+          },
+          metricsAsOf: nowIso,
+          importGeneration: generationId,
+          dailyMetrics
+        };
+
+        if (idx >= 0) workspace.adCampaigns[idx] = { ...existing, ...record };
+        else workspace.adCampaigns.unshift(record);
+        campaignsSynced += 1;
+      }
+
+      brand.googleAdsImport = {
+        generationId,
+        completedAt: nowIso,
+        since: sinceDate,
+        until: untilDate,
+        preset: 'last_30d',
+        campaigns: campaignsSynced
+      };
+      recordSyncStatus(gadsSnap, nowIso, unavailable);
+      return `${totalImpr.toLocaleString('en-US')} ad impressions (${insightDays} days, ${totalClicks.toLocaleString('en-US')} clicks), ${campaignsSynced} Google Ads campaigns synced${partialNote(unavailable)}`;
     }
 
     if (network === 'youtube') {
