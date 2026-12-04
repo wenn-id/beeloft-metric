@@ -686,9 +686,10 @@ export async function computeCanonicalBrandMetrics(params: {
   const webSet = newSet('pageviews', false);
 
   for (const net of selectedNetworks) {
-    const missing = unavailableFields(net);
+    const netAccountId = brand.connections[net]?.accountId;
+    const missing = unavailableFields(net, netAccountId);
     if (missing.length > 0) {
-      unavailable.push({ network: net, metrics: missing, reason: analyticsImportReason(net) ?? '' });
+      unavailable.push({ network: net, metrics: missing, reason: analyticsImportReason(net, netAccountId) ?? '' });
     }
     const rawPts = net === 'web' ? liveWebSeries : (brandSeriesMap[net] ?? []);
     const currentKey = connectedAccountKey(brand, net);
@@ -833,14 +834,14 @@ export async function computeCanonicalBrandMetrics(params: {
         webSet.denominator = (webSet.denominator ?? 0) + pt.impressions;
       }
     } else if (isPaidNetwork(net)) {
-      if (importsMetric(net, 'interactions') && importsMetric(net, 'impressions')) {
+      if (importsMetric(net, 'interactions', netAccountId) && importsMetric(net, 'impressions', netAccountId)) {
         paidSet.networks.push(net);
         for (const pt of cleanChannelPts) {
           paidSet.numerator += pt.interactions;
           paidSet.denominator = (paidSet.denominator ?? 0) + pt.impressions;
         }
       }
-    } else if (importsMetric(net, 'interactions')) {
+    } else if (importsMetric(net, 'interactions', netAccountId)) {
       organicSet.networks.push(net);
       if (engagementMode === 'REACH') {
         // A day counts only when its reach was measured. Interactions of a day without reach have
@@ -905,7 +906,12 @@ export async function computeCanonicalBrandMetrics(params: {
       }
     }
 
-    if (net !== 'web' && (importsMetric(net, 'interactions') || importsMetric(net, 'reach') || importsMetric(net, 'followers'))) {
+    if (
+      net !== 'web' &&
+      (importsMetric(net, 'interactions', netAccountId) ||
+        importsMetric(net, 'reach', netAccountId) ||
+        importsMetric(net, 'followers', netAccountId))
+    ) {
       hasSocialChannels = true;
       socialReach += chanReach;
       socialInteractions += chanInteractions;

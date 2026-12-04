@@ -22,8 +22,9 @@ export const LIMITED_ANALYTICS_IMPORT: Partial<Record<NetworkKey, { imported: Co
       'LinkedIn sign-in only verifies the member profile; post and page statistics need LinkedIn Community Management API access, which is not connected.'
   },
   gmb: {
-    imported: [],
-    reason: 'Google Business Profile performance metrics (Business Profile Performance API) are not imported yet.'
+    imported: ['impressions', 'clicks', 'interactions'],
+    reason:
+      'Google Business Profile reports dated daily Search and Maps impressions, website/call/direction clicks and conversations; unique reach and followers are not imported.'
   },
   googleAds: {
     imported: ['impressions', 'clicks', 'interactions'],
@@ -31,25 +32,32 @@ export const LIMITED_ANALYTICS_IMPORT: Partial<Record<NetworkKey, { imported: Co
       'Google Ads reports dated daily impressions, clicks, interactions, spend and conversions; unique reach and followers are not imported for Google Ads accounts.'
   },
   tiktokAds: {
-    imported: [],
+    imported: ['impressions', 'reach', 'clicks', 'interactions'],
     reason:
-      'TikTok Ads is authenticated against the consumer TikTok login; TikTok Business API reporting is not imported yet.'
+      'TikTok Ads (Marketing API) reports dated daily impressions, reach, clicks, spend and conversions; ad accounts do not have follower counts.'
   }
 };
 
-export function importsMetric(network: NetworkKey, field: CoverageField): boolean {
+function isLinkedInOrganizationAccount(accountId?: string | null): boolean {
+  return typeof accountId === 'string' && accountId.trim().startsWith('urn:li:organization:');
+}
+
+export function importsMetric(network: NetworkKey, field: CoverageField, accountId?: string | null): boolean {
+  if (network === 'linkedin' && isLinkedInOrganizationAccount(accountId)) return true;
   const limited = LIMITED_ANALYTICS_IMPORT[network];
   return !limited || limited.imported.includes(field);
 }
 
-export function unavailableFields(network: NetworkKey): CoverageField[] {
-  return COVERAGE_FIELDS.filter((field) => !importsMetric(network, field));
+export function unavailableFields(network: NetworkKey, accountId?: string | null): CoverageField[] {
+  return COVERAGE_FIELDS.filter((field) => !importsMetric(network, field, accountId));
 }
 
-export function hasNoAnalyticsImport(network: NetworkKey): boolean {
+export function hasNoAnalyticsImport(network: NetworkKey, accountId?: string | null): boolean {
+  if (network === 'linkedin' && isLinkedInOrganizationAccount(accountId)) return false;
   return LIMITED_ANALYTICS_IMPORT[network]?.imported.length === 0;
 }
 
-export function analyticsImportReason(network: NetworkKey): string | null {
+export function analyticsImportReason(network: NetworkKey, accountId?: string | null): string | null {
+  if (network === 'linkedin' && isLinkedInOrganizationAccount(accountId)) return null;
   return LIMITED_ANALYTICS_IMPORT[network]?.reason ?? null;
 }

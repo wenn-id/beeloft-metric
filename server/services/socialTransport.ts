@@ -318,6 +318,107 @@ export async function discoverGoogleAdsCustomer(params: {
   return null;
 }
 
+export interface GoogleBusinessDiscoveredLocation {
+  locationName: string;
+  title: string;
+}
+
+/**
+ * Discovers the first verified/accessible Google Business Profile location (`locations/{id}`)
+ * using the Account Management API v1 and Business Information API v1.
+ */
+export async function discoverGoogleBusinessLocation(
+  accessToken: string
+): Promise<GoogleBusinessDiscoveredLocation | null> {
+  const accRes = await fetchWithTimeout('https://mybusinessaccountmanagement.googleapis.com/v1/accounts', {
+    headers: { Authorization: `Bearer ${accessToken}` }
+  }).catch(() => null);
+  if (!accRes?.ok) return null;
+  const accJson = (await accRes.json().catch(() => ({}))) as {
+    accounts?: Array<{ name?: string; accountName?: string }>;
+  };
+  for (const acc of (accJson.accounts ?? []).slice(0, 5)) {
+    if (!acc.name) continue;
+    const locRes = await fetchWithTimeout(
+      `https://mybusinessbusinessinformation.googleapis.com/v1/${acc.name}/locations?readMask=name,title&pageSize=10`,
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    ).catch(() => null);
+    if (!locRes?.ok) continue;
+    const locJson = (await locRes.json().catch(() => ({}))) as {
+      locations?: Array<{ name?: string; title?: string }>;
+    };
+    const first = locJson.locations?.find((l) => Boolean(l?.name));
+    if (first?.name) {
+      return {
+        locationName: first.name,
+        title: (first.title || acc.accountName || first.name).trim()
+      };
+    }
+  }
+  return null;
+}
+
+export function resolveTikTokAdsCredentials(env?: EdgeEnv): {
+  appId: string;
+  secret: string;
+  configured: boolean;
+} {
+  const appId = env?.TIKTOK_ADS_APP_ID?.trim() || '';
+  const secret = env?.TIKTOK_ADS_APP_SECRET?.trim() || '';
+  return { appId, secret, configured: Boolean(appId && secret) };
+}
+
+export const DEFAULT_LINKEDIN_API_VERSION = '202505';
+
+export function resolveLinkedInApiVersion(env?: EdgeEnv): string {
+  const raw = env?.LINKEDIN_API_VERSION?.trim();
+  if (raw && /^\d{6}$/.test(raw)) return raw;
+  return DEFAULT_LINKEDIN_API_VERSION;
+}
+
+export function resolveLinkedInCommunityCredentials(env?: EdgeEnv): {
+  clientId: string;
+  clientSecret: string;
+  configured: boolean;
+} {
+  const clientId = env?.LINKEDIN_COMMUNITY_CLIENT_ID?.trim() || '';
+  const clientSecret = env?.LINKEDIN_COMMUNITY_CLIENT_SECRET?.trim() || '';
+  return { clientId, clientSecret, configured: Boolean(clientId && clientSecret) };
+}
+
+export async function discoverLinkedInOrganization(
+  accessToken: string,
+  env?: EdgeEnv
+): Promise<{ orgUrn: string; name: string } | null> {
+  const headers = {
+    Authorization: `Bearer ${accessToken}`,
+    'Linkedin-Version': resolveLinkedInApiVersion(env),
+    'X-Restli-Protocol-Version': '2.0.0'
+  };
+  const aclRes = await fetchWithTimeout(
+    'https://api.linkedin.com/rest/organizationAcls?q=roleAssignee&role=ADMINISTRATOR&state=APPROVED',
+    { headers }
+  ).catch(() => null);
+  if (!aclRes?.ok) return null;
+  const aclJson = (await aclRes.json().catch(() => ({}))) as {
+    elements?: Array<{ organization?: string }>;
+  };
+  const orgUrn = aclJson.elements?.find((el) => el.organization?.startsWith('urn:li:organization:'))?.organization;
+  if (!orgUrn) return null;
+  const orgId = orgUrn.split(':').pop() || '';
+  let name = orgUrn;
+  if (orgId) {
+    const orgRes = await fetchWithTimeout(`https://api.linkedin.com/rest/organizations/${encodeURIComponent(orgId)}`, {
+      headers
+    }).catch(() => null);
+    if (orgRes?.ok) {
+      const orgJson = (await orgRes.json().catch(() => ({}))) as { localizedName?: string; vanityName?: string };
+      name = (orgJson.localizedName || orgJson.vanityName || orgUrn).trim();
+    }
+  }
+  return { orgUrn, name };
+}
+
 // Authoritative Meta Marketing API offset=1 currencies (no subunit multiplication).
 // Reference: https://developers.facebook.com/documentation/ads-commerce/marketing-api/currencies
 // All other Meta-supported currencies (including USD, EUR, GBP, BHD, JOD) use offset=100.

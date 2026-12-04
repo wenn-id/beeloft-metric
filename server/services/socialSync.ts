@@ -11,6 +11,8 @@ import { fetchWithTimeout, sanitizePublicHttpsUrl } from '../security/authGuard.
 import { randomToken } from '../security/crypto.js';
 import {
   discoverGoogleAdsCustomer,
+  discoverGoogleBusinessLocation,
+  discoverLinkedInOrganization,
   ensureFreshOAuthCredential,
   getMetaCurrencyOffset,
   metaGraphUrl,
@@ -18,7 +20,9 @@ import {
   resolveGoogleAdsDeveloperToken,
   resolveGoogleAdsLoginCustomerId,
   resolveInstagramGraphContext,
+  resolveLinkedInApiVersion,
   resolveProviderCredentials,
+  resolveTikTokAdsCredentials,
   returnedNumber,
   runGoogleAdsSearchStream,
   upsertDailyPoint,
@@ -2307,14 +2311,463 @@ export async function syncSingleChannel(params: {
       return `${count(followers, 'followers')}, ${viewsSum.toLocaleString()} lifetime VOD views${twCoverageNote}${partialNote(unavailable)}`;
     }
 
+    if (network === 'gmb') {
+      const gmbSnap = getNetworkSnapshot(workspace, brand.blogId, 'gmb');
+      let locationName = cred.accountId?.startsWith('locations/') ? cred.accountId : '';
+      if (!locationName) {
+        const discovered = await discoverGoogleBusinessLocation(cred.accessToken);
+        if (!discovered) {
+          recordSyncStatus(gmbSnap, nowIso, ['impressions', 'clicks', 'interactions']);
+          return 'Google Business Profile connected without an accessible location (verify GBP API access approval or business location ownership, then sync again)';
+        }
+        locationName = discovered.locationName;
+        cred.accountId = locationName;
+        cred.accountHandle = discovered.title;
+        cred.updatedAt = nowIso;
+        await params.repo.saveOAuthCredential(cred);
+        beginMetricAccount(workspace, brand, 'gmb', locationName, discovered.title, nowIso);
+        brand.connections.gmb.accountId = locationName;
+        brand.connections.gmb.accountHandle = discovered.title;
+      }
+
+      const untilDate = today;
+      const sinceDate = shiftIsoDate(today, -29);
+      const [sy, sm, sd] = sinceDate.split('-').map(Number);
+      const [ey, em, ed] = untilDate.split('-').map(Number);
+      const perfUrl = new URL(
+        `https://businessprofileperformance.googleapis.com/v1/${locationName}:fetchMultiDailyMetricsTimeSeries`
+      );
+      const metricNames = [
+        'BUSINESS_IMPRESSIONS_DESKTOP_MAPS',
+        'BUSINESS_IMPRESSIONS_DESKTOP_SEARCH',
+        'BUSINESS_IMPRESSIONS_MOBILE_MAPS',
+        'BUSINESS_IMPRESSIONS_MOBILE_SEARCH',
+        'WEBSITE_CLICKS',
+        'CALL_CLICKS',
+        'BUSINESS_DIRECTION_REQUESTS',
+        'BUSINESS_CONVERSATIONS'
+      ];
+      for (const m of metricNames) perfUrl.searchParams.append('dailyMetrics', m);
+      perfUrl.searchParams.set('daily_range.start_date.year', String(sy));
+      perfUrl.searchParams.set('daily_range.start_date.month', String(sm));
+      perfUrl.searchParams.set('daily_range.start_date.day', String(sd));
+      perfUrl.searchParams.set('daily_range.end_date.year', String(ey));
+      perfUrl.searchParams.set('daily_range.end_date.month', String(em));
+      perfUrl.searchParams.set('daily_range.end_date.day', String(ed));
+
+      const perfRes = await fetchWithTimeout(perfUrl.toString(), {
+        headers: { Authorization: `Bearer ${cred.accessToken}` }
+      });
+      if (!perfRes.ok) {
+        if (perfRes.status === 401 || perfRes.status === 403 || perfRes.status === 429) {
+          recordSyncStatus(gmbSnap, nowIso, ['impressions', 'clicks', 'interactions']);
+          return `Google Business Profile Performance API unavailable (HTTP ${perfRes.status}; verify GBP API approval/quota or reconnect Google Business Profile)`;
+        }
+        return null;
+      }
+
+      const perfJson = (await perfRes.json().catch(() => ({}))) as {
+        multiDailyMetricTimeSeries?: Array<{
+          dailyMetricTimeSeries?: Array<{
+            dailyMetric?: string;
+            timeSeries?: {
+              datedValues?: Array<{
+                date?: { year?: number; month?: number; day?: number };
+                value?: string | number;
+              }>;
+            };
+          }>;
+        }>;
+      };
+
+      const byDay = new Map<string, { impressions: number; clicks: number; interactions: number; hasImpr: boolean; hasClicks: boolean; hasInter: boolean }>();
+      const IMPR_METRICS = new Set([
+        'BUSINESS_IMPRESSIONS_DESKTOP_MAPS',
+        'BUSINESS_IMPRESSIONS_DESKTOP_SEARCH',
+        'BUSINESS_IMPRESSIONS_MOBILE_MAPS',
+        'BUSINESS_IMPRESSIONS_MOBILE_SEARCH'
+      ]);
+      const CLICK_METRICS = new Set(['WEBSITE_CLICKS', 'CALL_CLICKS', 'BUSINESS_DIRECTION_REQUESTS']);
+      const INTER_ONLY_METRICS = new Set(['BUSINESS_CONVERSATIONS']);
+
+      for (const group of perfJson.multiDailyMetricTimeSeries ?? []) {
+        for (const series of group.dailyMetricTimeSeries ?? []) {
+          const metric = series.dailyMetric || '';
+          for (const entry of series.timeSeries?.datedValues ?? []) {
+            const y = entry.date?.year;
+            const m = entry.date?.month;
+            const d = entry.date?.day;
+            if (!y || !m || !d) continue;
+            const val = returnedNumber(entry.value);
+            if (val === undefined) continue;
+            const isoDay = `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+            const cur = byDay.get(isoDay) ?? {
+              impressions: 0,
+              clicks: 0,
+              interactions: 0,
+              hasImpr: false,
+              hasClicks: false,
+              hasInter: false
+            };
+            if (IMPR_METRICS.has(metric)) {
+              cur.impressions += val;
+              cur.hasImpr = true;
+            } else if (CLICK_METRICS.has(metric)) {
+              cur.clicks += val;
+              cur.interactions += val;
+              cur.hasClicks = true;
+              cur.hasInter = true;
+            } else if (INTER_ONLY_METRICS.has(metric)) {
+              cur.interactions += val;
+              cur.hasInter = true;
+            }
+            byDay.set(isoDay, cur);
+          }
+        }
+      }
+
+      let totalImpr = 0;
+      let totalClicks = 0;
+      for (const [date, stats] of Array.from(byDay.entries()).sort((a, b) => a[0].localeCompare(b[0]))) {
+        const patch: { impressions?: number; clicks?: number; interactions?: number } = {};
+        if (stats.hasImpr) {
+          patch.impressions = stats.impressions;
+          totalImpr += stats.impressions;
+        }
+        if (stats.hasClicks) {
+          patch.clicks = stats.clicks;
+          totalClicks += stats.clicks;
+        }
+        if (stats.hasInter) patch.interactions = stats.interactions;
+        if (Object.keys(patch).length > 0) {
+          upsertDailyPoint(workspace, brand.blogId, 'gmb', date, patch);
+        }
+      }
+      recordSyncStatus(gmbSnap, nowIso, unavailable);
+      return `${totalImpr.toLocaleString('en-US')} Search & Maps impressions (${byDay.size} days, ${totalClicks.toLocaleString('en-US')} clicks)${partialNote(unavailable)}`;
+    }
+
+    if (network === 'tiktokAds') {
+      const ttAdsSnap = getNetworkSnapshot(workspace, brand.blogId, 'tiktokAds');
+      const ttAdsCfg = resolveTikTokAdsCredentials(params.env);
+      const advertiserId = cred.accountId && /^\d+$/.test(cred.accountId.trim()) ? cred.accountId.trim() : '';
+      if (!advertiserId) {
+        recordSyncStatus(ttAdsSnap, nowIso, ['impressions', 'reach', 'clicks', 'interactions', 'campaigns']);
+        return ttAdsCfg.configured
+          ? 'TikTok Ads account is not linked to a TikTok Business Advertiser ID (reconnect TikTok Ads via Marketing API, then sync again)'
+          : 'TikTok Ads analytics unavailable (configure TIKTOK_ADS_APP_ID + TIKTOK_ADS_APP_SECRET in Cloudflare secrets and reconnect TikTok Ads)';
+      }
+
+      const headers = { 'Access-Token': cred.accessToken };
+      const untilDate = today;
+      const sinceDate = shiftIsoDate(today, -29);
+      let accountCurrency = '';
+
+      const advRes = await fetchWithTimeout(
+        `https://business-api.tiktok.com/open_api/v1.3/advertiser/info/?advertiser_ids=${encodeURIComponent(JSON.stringify([advertiserId]))}`,
+        { headers }
+      ).catch(() => null);
+      if (advRes?.ok) {
+        const advJson = (await advRes.json().catch(() => ({}))) as {
+          data?: { list?: Array<{ currency?: string; name?: string }> };
+        };
+        const adv = advJson.data?.list?.[0];
+        if (adv?.currency) accountCurrency = adv.currency.trim().toUpperCase();
+        if (adv?.name) brand.connections.tiktokAds.accountHandle = adv.name;
+      }
+
+      const dailyUrl = new URL('https://business-api.tiktok.com/open_api/v1.3/report/integrated/get/');
+      dailyUrl.searchParams.set('advertiser_id', advertiserId);
+      dailyUrl.searchParams.set('report_type', 'BASIC');
+      dailyUrl.searchParams.set('data_level', 'AUCTION_ADVERTISER');
+      dailyUrl.searchParams.set('dimensions', JSON.stringify(['stat_time_day']));
+      dailyUrl.searchParams.set('metrics', JSON.stringify(['impressions', 'reach', 'clicks', 'spend', 'conversion']));
+      dailyUrl.searchParams.set('start_date', sinceDate);
+      dailyUrl.searchParams.set('end_date', untilDate);
+      dailyUrl.searchParams.set('page_size', '100');
+
+      const dailyRes = await fetchWithTimeout(dailyUrl.toString(), { headers });
+      if (!dailyRes.ok) return null;
+      const dailyJson = (await dailyRes.json().catch(() => ({}))) as {
+        code?: number;
+        message?: string;
+        data?: {
+          list?: Array<{
+            dimensions?: { stat_time_day?: string };
+            metrics?: { impressions?: string; reach?: string; clicks?: string; spend?: string; conversion?: string };
+          }>;
+        };
+      };
+      if (dailyJson.code && dailyJson.code !== 0) {
+        recordSyncStatus(ttAdsSnap, nowIso, ['impressions', 'reach', 'clicks', 'interactions', 'campaigns']);
+        return `TikTok Marketing API rejected request (${dailyJson.message || `code ${dailyJson.code}`})`;
+      }
+
+      let totalImpr = 0;
+      let insightDays = 0;
+      for (const row of dailyJson.data?.list ?? []) {
+        const date = row.dimensions?.stat_time_day?.slice(0, 10);
+        if (!date) continue;
+        const impr = returnedNumber(row.metrics?.impressions);
+        const reach = returnedNumber(row.metrics?.reach);
+        const clicks = returnedNumber(row.metrics?.clicks);
+        const patch: { impressions?: number; reach?: number; clicks?: number; interactions?: number } = {};
+        if (impr !== undefined) patch.impressions = impr;
+        if (reach !== undefined) patch.reach = reach;
+        if (clicks !== undefined) {
+          patch.clicks = clicks;
+          patch.interactions = clicks;
+        }
+        totalImpr += impr ?? 0;
+        insightDays += 1;
+        upsertDailyPoint(workspace, brand.blogId, 'tiktokAds', date, patch);
+      }
+
+      const campListUrl = new URL('https://business-api.tiktok.com/open_api/v1.3/campaign/get/');
+      campListUrl.searchParams.set('advertiser_id', advertiserId);
+      campListUrl.searchParams.set('page_size', '100');
+
+      const campDailyUrl = new URL('https://business-api.tiktok.com/open_api/v1.3/report/integrated/get/');
+      campDailyUrl.searchParams.set('advertiser_id', advertiserId);
+      campDailyUrl.searchParams.set('report_type', 'BASIC');
+      campDailyUrl.searchParams.set('data_level', 'AUCTION_CAMPAIGN');
+      campDailyUrl.searchParams.set('dimensions', JSON.stringify(['campaign_id', 'stat_time_day']));
+      campDailyUrl.searchParams.set(
+        'metrics',
+        JSON.stringify(['spend', 'impressions', 'clicks', 'conversion', 'total_complete_payment_value'])
+      );
+      campDailyUrl.searchParams.set('start_date', sinceDate);
+      campDailyUrl.searchParams.set('end_date', untilDate);
+      campDailyUrl.searchParams.set('page_size', '1000');
+
+      const [campRes, campDailyRes] = await Promise.all([
+        fetchWithTimeout(campListUrl.toString(), { headers }).catch(() => null),
+        fetchWithTimeout(campDailyUrl.toString(), { headers }).catch(() => null)
+      ]);
+
+      let campaignsSynced = 0;
+      if (campRes?.ok) {
+        const campJson = (await campRes.json().catch(() => ({}))) as {
+          code?: number;
+          data?: {
+            list?: Array<{
+              campaign_id?: string;
+              campaign_name?: string;
+              objective_type?: string;
+              operation_status?: string;
+              budget?: number | string;
+            }>;
+          };
+        };
+        const dailyByCamp = new Map<
+          string,
+          Map<string, { date: string; spend: number; impressions: number; clicks: number; conversions: number; revenue: number }>
+        >();
+        if (campDailyRes?.ok) {
+          const cdJson = (await campDailyRes.json().catch(() => ({}))) as {
+            data?: {
+              list?: Array<{
+                dimensions?: { campaign_id?: string; stat_time_day?: string };
+                metrics?: {
+                  spend?: string;
+                  impressions?: string;
+                  clicks?: string;
+                  conversion?: string;
+                  total_complete_payment_value?: string;
+                };
+              }>;
+            };
+          };
+          for (const row of cdJson.data?.list ?? []) {
+            const cid = row.dimensions?.campaign_id ? String(row.dimensions.campaign_id) : '';
+            const date = row.dimensions?.stat_time_day?.slice(0, 10) || '';
+            if (!cid || !date) continue;
+            const map = dailyByCamp.get(cid) ?? new Map();
+            dailyByCamp.set(cid, map);
+            map.set(date, {
+              date,
+              spend: Number((returnedNumber(row.metrics?.spend) ?? 0).toFixed(2)),
+              impressions: returnedNumber(row.metrics?.impressions) ?? 0,
+              clicks: returnedNumber(row.metrics?.clicks) ?? 0,
+              conversions: Number((returnedNumber(row.metrics?.conversion) ?? 0).toFixed(2)),
+              revenue: Number((returnedNumber(row.metrics?.total_complete_payment_value) ?? 0).toFixed(2))
+            });
+          }
+        } else {
+          unavailable.push('campaign daily breakdown');
+        }
+
+        const generationId = randomToken('ttads', 6);
+        for (const c of campJson.data?.list ?? []) {
+          if (!c.campaign_id) continue;
+          const extId = String(c.campaign_id);
+          const freshDaily = Array.from(dailyByCamp.get(extId)?.values() ?? []).sort((a, b) =>
+            a.date.localeCompare(b.date)
+          );
+          const spend = Number(freshDaily.reduce((s, p) => s + p.spend, 0).toFixed(2));
+          const impressions = freshDaily.reduce((s, p) => s + p.impressions, 0);
+          const clicks = freshDaily.reduce((s, p) => s + p.clicks, 0);
+          const conversions = Number(freshDaily.reduce((s, p) => s + p.conversions, 0).toFixed(2));
+          const revenue = Number(freshDaily.reduce((s, p) => s + p.revenue, 0).toFixed(2));
+          const id = `tiktok-${brand.blogId}-${extId}`;
+          const idx = workspace.adCampaigns.findIndex(
+            (a) => a.blogId === brand.blogId && a.platform === 'tiktokAds' && (a.id === id || a.externalId === extId)
+          );
+          const existing = idx >= 0 ? workspace.adCampaigns[idx] : undefined;
+          const mergedDaily = new Map<string, { date: string; spend: number; impressions: number; clicks: number; conversions: number | null; revenue: number | null }>();
+          for (const pt of existing?.dailyMetrics ?? []) mergedDaily.set(pt.date, pt);
+          for (const pt of freshDaily) mergedDaily.set(pt.date, pt);
+          const record = {
+            id,
+            externalId: extId,
+            source: 'imported' as const,
+            providerManageUrl: 'https://ads.tiktok.com/',
+            ...(accountCurrency ? { currency: accountCurrency } : existing?.currency ? { currency: existing.currency } : {}),
+            blogId: brand.blogId,
+            platform: 'tiktokAds' as const,
+            name: (c.campaign_name || `Campaign ${extId}`).trim(),
+            objective: (c.objective_type || 'TRAFFIC').trim(),
+            status: (c.operation_status === 'ENABLE' ? 'ACTIVE' : 'PAUSED') as 'ACTIVE' | 'PAUSED',
+            dailyBudget: Number((returnedNumber(c.budget) ?? 0).toFixed(2)),
+            spend,
+            impressions,
+            clicks,
+            conversions,
+            revenue,
+            conversionDefinition: 'tiktok_ads:conversion',
+            metricsWindow: { since: sinceDate, until: untilDate, preset: 'last_30d' as const },
+            metricsAsOf: nowIso,
+            importGeneration: generationId,
+            dailyMetrics: Array.from(mergedDaily.values()).sort((a, b) => a.date.localeCompare(b.date)).slice(-90)
+          };
+          if (idx >= 0) workspace.adCampaigns[idx] = { ...existing, ...record };
+          else workspace.adCampaigns.unshift(record);
+          campaignsSynced += 1;
+        }
+        brand.tiktokAdsImport = {
+          generationId,
+          completedAt: nowIso,
+          since: sinceDate,
+          until: untilDate,
+          preset: 'last_30d',
+          campaigns: campaignsSynced
+        };
+      } else {
+        unavailable.push('campaigns');
+      }
+      recordSyncStatus(ttAdsSnap, nowIso, unavailable);
+      return `${totalImpr.toLocaleString('en-US')} TikTok ad impressions (${insightDays} days), ${campaignsSynced} campaigns synced${partialNote(unavailable)}`;
+    }
+
     if (network === 'linkedin') {
+      const liSnap = getNetworkSnapshot(workspace, brand.blogId, 'linkedin');
+      let orgUrn = cred.accountId?.startsWith('urn:li:organization:') ? cred.accountId : '';
+      if (!orgUrn && params.env?.LINKEDIN_COMMUNITY_CLIENT_ID?.trim()) {
+        const discovered = await discoverLinkedInOrganization(cred.accessToken, params.env);
+        if (discovered) {
+          orgUrn = discovered.orgUrn;
+          cred.accountId = orgUrn;
+          cred.accountHandle = discovered.name;
+          cred.updatedAt = nowIso;
+          await params.repo.saveOAuthCredential(cred);
+          beginMetricAccount(workspace, brand, 'linkedin', orgUrn, discovered.name, nowIso);
+          brand.connections.linkedin.accountId = orgUrn;
+          brand.connections.linkedin.accountHandle = discovered.name;
+        }
+      }
+
+      if (orgUrn) {
+        const headers = {
+          Authorization: `Bearer ${cred.accessToken}`,
+          'Linkedin-Version': resolveLinkedInApiVersion(params.env),
+          'X-Restli-Protocol-Version': '2.0.0'
+        };
+        const endMs = Date.parse(`${today}T23:59:59.999Z`);
+        const startMs = Date.parse(`${shiftIsoDate(today, -29)}T00:00:00.000Z`);
+        const statsUrl =
+          `https://api.linkedin.com/rest/organizationalEntityShareStatistics?q=organizationalEntity` +
+          `&organizationalEntity=${encodeURIComponent(orgUrn)}` +
+          `&timeIntervals.timeGranularityType=DAY` +
+          `&timeIntervals.timeRange.start=${startMs}&timeIntervals.timeRange.end=${endMs}`;
+        const followersUrl = `https://api.linkedin.com/rest/networkSizes/${encodeURIComponent(orgUrn)}?edgeType=COMPANY_FOLLOWED_BY_MEMBER`;
+
+        const [statsRes, folRes] = await Promise.all([
+          fetchWithTimeout(statsUrl, { headers }).catch(() => null),
+          fetchWithTimeout(followersUrl, { headers }).catch(() => null)
+        ]);
+
+        let followers: number | undefined;
+        if (folRes?.ok) {
+          const fj = (await folRes.json().catch(() => ({}))) as { firstDegreeSize?: number };
+          followers = returnedNumber(fj.firstDegreeSize);
+        }
+        if (followers === undefined) unavailable.push('followers');
+
+        let totalImpr = 0;
+        let syncedDays = 0;
+        if (statsRes?.ok) {
+          const sj = (await statsRes.json().catch(() => ({}))) as {
+            elements?: Array<{
+              timeRange?: { start?: number };
+              totalShareStatistics?: {
+                impressionCount?: number;
+                uniqueImpressionsCount?: number;
+                clickCount?: number;
+                likeCount?: number;
+                commentCount?: number;
+                shareCount?: number;
+              };
+            }>;
+          };
+          for (const el of sj.elements ?? []) {
+            const startTs = el.timeRange?.start;
+            if (typeof startTs !== 'number' || !Number.isFinite(startTs)) continue;
+            const day = new Date(startTs).toISOString().slice(0, 10);
+            const st = el.totalShareStatistics;
+            if (!st) continue;
+            const impr = returnedNumber(st.impressionCount);
+            const reach = returnedNumber(st.uniqueImpressionsCount);
+            const clicks = returnedNumber(st.clickCount);
+            const likes = returnedNumber(st.likeCount) ?? 0;
+            const comments = returnedNumber(st.commentCount) ?? 0;
+            const shares = returnedNumber(st.shareCount) ?? 0;
+            const patch: { impressions?: number; reach?: number; clicks?: number; interactions?: number } = {};
+            if (impr !== undefined) {
+              patch.impressions = impr;
+              totalImpr += impr;
+            }
+            if (reach !== undefined) patch.reach = reach;
+            if (clicks !== undefined) patch.clicks = clicks;
+            if (
+              st.likeCount !== undefined ||
+              st.commentCount !== undefined ||
+              st.shareCount !== undefined ||
+              st.clickCount !== undefined
+            ) {
+              patch.interactions = likes + comments + shares + (clicks ?? 0);
+            }
+            if (Object.keys(patch).length > 0) {
+              upsertDailyPoint(workspace, brand.blogId, 'linkedin', day, patch);
+              syncedDays += 1;
+            }
+          }
+        } else {
+          unavailable.push('daily share statistics');
+        }
+        if (followers !== undefined) {
+          upsertDailyPoint(workspace, brand.blogId, 'linkedin', today, { followers });
+        }
+        recordSyncStatus(liSnap, nowIso, unavailable);
+        return `${count(followers, 'followers')}, ${totalImpr.toLocaleString('en-US')} impressions (${syncedDays} days)${partialNote(unavailable)}`;
+      }
+
       const r = await fetchWithTimeout('https://api.linkedin.com/v2/userinfo', {
         headers: { Authorization: `Bearer ${cred.accessToken}` }
       });
       if (!r.ok) return null;
       // /v2/userinfo proves the member identity only; it carries no analytics.
       const liUnavailable = ['impressions', 'reach', 'interactions', 'clicks', 'followers'];
-      recordSyncStatus(getNetworkSnapshot(workspace, brand.blogId, 'linkedin'), nowIso, liUnavailable);
+      recordSyncStatus(liSnap, nowIso, liUnavailable);
       return `LinkedIn profile verified; analytics unavailable (${analyticsImportReason('linkedin')})`;
     }
   } catch {

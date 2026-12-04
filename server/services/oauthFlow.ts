@@ -6,12 +6,16 @@ import { importsMetric } from './metricCoverage.js';
 import { beginMetricAccount } from './metricAccounts.js';
 import {
   discoverGoogleAdsCustomer,
+  discoverGoogleBusinessLocation,
+  discoverLinkedInOrganization,
   getInstagramGraphBase,
   metaGraphUrl,
   normalizeGoogleAdsCustomerId,
   recordInitialMetricSnapshot,
   resolveGoogleAdsDeveloperToken,
   resolveGoogleAdsLoginCustomerId,
+  resolveLinkedInCommunityCredentials,
+  resolveTikTokAdsCredentials,
   returnedNumber,
   resolveMetaGraphVersion,
   resolveMetaInstagramUnifiedConfigId,
@@ -224,7 +228,20 @@ export async function buildOAuthAuthorizeUrl(params: {
     u.searchParams.set('response_type', 'code');
     u.searchParams.set('state', state);
     authorizeUrl = u.toString();
-  } else if (network === 'tiktok' || network === 'tiktokAds') {
+  } else if (network === 'tiktokAds') {
+    const ttAds = resolveTikTokAdsCredentials(env);
+    if (!ttAds.configured) {
+      return {
+        error:
+          'TikTok Ads (Marketing API) is not activated yet. Add TIKTOK_ADS_APP_ID + TIKTOK_ADS_APP_SECRET in Cloudflare secrets.'
+      };
+    }
+    const u = new URL('https://business-api.tiktok.com/portal/auth');
+    u.searchParams.set('app_id', ttAds.appId);
+    u.searchParams.set('state', state);
+    u.searchParams.set('redirect_uri', callbackUri);
+    authorizeUrl = u.toString();
+  } else if (network === 'tiktok') {
     const tt = resolveProviderCredentials('tiktok', env, globalMeta);
     if (!tt.clientId || !tt.clientSecret) {
       return {
@@ -283,11 +300,12 @@ export async function buildOAuthAuthorizeUrl(params: {
     u.searchParams.set('code_challenge_method', 'S256');
     authorizeUrl = u.toString();
   } else if (network === 'linkedin') {
-    const li = resolveProviderCredentials('linkedin', env, globalMeta);
+    const liComm = resolveLinkedInCommunityCredentials(env);
+    const li = liComm.configured ? liComm : resolveProviderCredentials('linkedin', env, globalMeta);
     if (!li.clientId || !li.clientSecret) {
       return {
         error:
-          'LinkedIn OAuth2 is not activated yet. Add LINKEDIN_CLIENT_ID + LINKEDIN_CLIENT_SECRET in Backoffice OAuth2 Providers or Cloudflare secrets.'
+          'LinkedIn OAuth2 is not activated yet. Add LINKEDIN_CLIENT_ID + LINKEDIN_CLIENT_SECRET (or LINKEDIN_COMMUNITY_CLIENT_ID + LINKEDIN_COMMUNITY_CLIENT_SECRET for Organization analytics) in Backoffice OAuth2 Providers or Cloudflare secrets.'
       };
     }
     const u = new URL('https://www.linkedin.com/oauth/v2/authorization');
@@ -295,7 +313,12 @@ export async function buildOAuthAuthorizeUrl(params: {
     u.searchParams.set('client_id', li.clientId);
     u.searchParams.set('redirect_uri', callbackUri);
     u.searchParams.set('state', state);
-    u.searchParams.set('scope', 'openid profile email w_member_social');
+    u.searchParams.set(
+      'scope',
+      liComm.configured
+        ? 'openid profile email r_organization_social rw_organization_admin r_organization_followers w_organization_social'
+        : 'openid profile email w_member_social'
+    );
     authorizeUrl = u.toString();
   } else if (network === 'pinterest') {
     const pi = resolveProviderCredentials('pinterest', env, globalMeta);
@@ -565,7 +588,51 @@ export async function exchangeOAuthCallback(params: {
           initialFollowers = assigned.followersCount;
         }
       }
-    } else if (params.network === 'tiktok' || params.network === 'tiktokAds') {
+    } else if (params.network === 'tiktokAds') {
+      const ttAds = resolveTikTokAdsCredentials(env);
+      if (!ttAds.configured) {
+        return {
+          error: 'TikTok Ads (Marketing API) credentials are not configured.',
+          popup: isPopup
+        };
+      }
+      const tRes = await fetchWithTimeout('https://business-api.tiktok.com/open_api/v1.3/oauth2/access_token/', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          app_id: ttAds.appId,
+          secret: ttAds.secret,
+          auth_code: params.code,
+          grant_type: 'authorization_code'
+        })
+      });
+      const tJson = (await tRes.json().catch(() => ({}))) as {
+        code?: number;
+        message?: string;
+        data?: { access_token?: string; advertiser_ids?: string[] };
+      };
+      if (!tRes.ok || !tJson.data?.access_token) {
+        return { error: tJson.message || 'TikTok Marketing API token exchange failed.', popup: isPopup };
+      }
+      accessToken = tJson.data.access_token;
+      expiresInSec = null;
+      const firstAdvId = tJson.data.advertiser_ids?.[0];
+      if (firstAdvId) {
+        accountId = String(firstAdvId);
+        accountHandle = `TikTok Ads ${firstAdvId}`;
+        const infoRes = await fetchWithTimeout(
+          `https://business-api.tiktok.com/open_api/v1.3/advertiser/info/?advertiser_ids=${encodeURIComponent(JSON.stringify([String(firstAdvId)]))}`,
+          { headers: { 'Access-Token': accessToken } }
+        ).catch(() => null);
+        if (infoRes?.ok) {
+          const infoJson = (await infoRes.json().catch(() => ({}))) as {
+            data?: { list?: Array<{ advertiser_id?: string; name?: string }> };
+          };
+          const adv = infoJson.data?.list?.[0];
+          if (adv?.name) accountHandle = adv.name;
+        }
+      }
+    } else if (params.network === 'tiktok') {
       const tt = resolveProviderCredentials('tiktok', env, globalMeta);
       const tRes = await fetchWithTimeout('https://open.tiktokapis.com/v2/oauth/token/', {
         method: 'POST',
@@ -651,6 +718,21 @@ export async function exchangeOAuthCallback(params: {
             if (ui.email || ui.name) accountHandle = ui.email || ui.name || accountHandle;
           }
         }
+      } else if (params.network === 'gmb') {
+        const discovered = await discoverGoogleBusinessLocation(accessToken);
+        if (discovered) {
+          accountId = discovered.locationName;
+          accountHandle = discovered.title;
+        } else {
+          const uiRes = await fetchWithTimeout('https://www.googleapis.com/oauth2/v3/userinfo', {
+            headers: { Authorization: `Bearer ${accessToken}` }
+          });
+          if (uiRes.ok) {
+            const ui = (await uiRes.json()) as { sub?: string; email?: string; name?: string };
+            if (ui.sub) accountId = ui.sub;
+            if (ui.email || ui.name) accountHandle = ui.email || ui.name || accountHandle;
+          }
+        }
       } else {
         const uiRes = await fetchWithTimeout('https://www.googleapis.com/oauth2/v3/userinfo', {
           headers: { Authorization: `Bearer ${accessToken}` }
@@ -697,7 +779,8 @@ export async function exchangeOAuthCallback(params: {
         }
       }
     } else if (params.network === 'linkedin') {
-      const li = resolveProviderCredentials('linkedin', env, globalMeta);
+      const liComm = resolveLinkedInCommunityCredentials(env);
+      const li = liComm.configured ? liComm : resolveProviderCredentials('linkedin', env, globalMeta);
       const tRes = await fetchWithTimeout('https://www.linkedin.com/oauth/v2/accessToken', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -714,13 +797,19 @@ export async function exchangeOAuthCallback(params: {
       accessToken = tJson.access_token;
       expiresInSec = tJson.expires_in || 5184000;
 
-      const uRes = await fetchWithTimeout('https://api.linkedin.com/v2/userinfo', {
-        headers: { Authorization: `Bearer ${accessToken}` }
-      });
-      if (uRes.ok) {
-        const uJson = (await uRes.json()) as { sub?: string; name?: string };
-        if (uJson.sub) accountId = uJson.sub;
-        if (uJson.name) accountHandle = uJson.name;
+      const org = liComm.configured ? await discoverLinkedInOrganization(accessToken, env) : null;
+      if (org) {
+        accountId = org.orgUrn;
+        accountHandle = org.name;
+      } else {
+        const uRes = await fetchWithTimeout('https://api.linkedin.com/v2/userinfo', {
+          headers: { Authorization: `Bearer ${accessToken}` }
+        });
+        if (uRes.ok) {
+          const uJson = (await uRes.json()) as { sub?: string; name?: string };
+          if (uJson.sub) accountId = uJson.sub;
+          if (uJson.name) accountHandle = uJson.name;
+        }
       }
     } else if (params.network === 'threads') {
       const th = resolveProviderCredentials('threads', env, globalMeta);
@@ -881,14 +970,11 @@ export async function exchangeOAuthCallback(params: {
     if (params.network === 'googleAds') {
       brand.googleAdsLoginCustomerId = googleAdsLoginCustomerId;
     }
-    // An identity-time profile count is only an audience for channels that import followers
-    // (TikTok Ads signs in with the consumer TikTok profile: its followers are not an ad audience).
-    recordInitialMetricSnapshot(
-      user.workspace,
-      brand,
-      params.network,
-      importsMetric(params.network, 'followers') ? initialFollowers : null
-    );
+    // Only seed a connect-day follower row for channels that actually import followers; paid/local
+    // channels without followers must never seed a synthetic zero row before real daily rows arrive.
+    if (importsMetric(params.network, 'followers', accountId)) {
+      recordInitialMetricSnapshot(user.workspace, brand, params.network, initialFollowers);
+    }
     await syncSingleChannel({
       repo: params.repo,
       env,
@@ -1367,7 +1453,9 @@ export async function verifyAndConnectRealChannel(params: {
   conn.accountHandle = verifiedHandle;
   conn.lastSync = nowIso;
 
-  recordInitialMetricSnapshot(workspace, brand, network, importsMetric(network, 'followers') ? initialFollowers : null);
+  if (importsMetric(network, 'followers', verifiedAccountId)) {
+    recordInitialMetricSnapshot(workspace, brand, network, initialFollowers);
+  }
   const syncDetail = await syncSingleChannel({
     repo,
     env,

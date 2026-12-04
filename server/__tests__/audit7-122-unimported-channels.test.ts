@@ -39,8 +39,8 @@ describe('audit #122: channels without an analytics import show unavailable, not
     vi.useRealTimers();
   });
 
-  for (const network of ['linkedin', 'gmb', 'tiktokAds'] as NetworkKey[]) {
-    it(`${network}: impressions, reach and engagement are unavailable instead of 0`, async () => {
+  for (const network of ['linkedin'] as NetworkKey[]) {
+    it(`${network} (member-only): impressions, reach and engagement are unavailable instead of 0`, async () => {
       setToday('2026-12-03T10:00:00.000Z');
       const h = await createSyncHarness(`a122-${network.toLowerCase()}@beeloft.id`, network);
       // zero-filled connect-day row, as the connect flow writes it
@@ -73,17 +73,29 @@ describe('audit #122: channels without an analytics import show unavailable, not
     await h.app.close();
   });
 
-  it('GMB and TikTok Ads report "analytics unavailable" rather than a provider failure', async () => {
+  it('GMB without locations and TikTok Ads without Marketing API advertiser ID report actionable partial notices (never fake zeros)', async () => {
     const h = await createSyncHarness('a122-skip@beeloft.id', 'gmb');
     await connect(h, ['gmb', 'tiktokAds']);
+    await h.repo.saveOAuthCredential({
+      blogId: h.blogId,
+      userId: h.userId,
+      network: 'tiktokAds',
+      accessToken: 'consumer-token',
+      refreshToken: null,
+      expiresAt: null,
+      accountId: 'open-id-non-numeric',
+      accountHandle: '@consumer',
+      updatedAt: '2026-12-03T10:00:00.000Z'
+    });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 403 }));
     const user = (await h.repo.getUserById(h.userId))!;
     const brand = user.workspace.brands.find((b) => b.blogId === h.blogId)!;
     const result = await syncBrandChannelMetrics({ repo: h.repo, workspace: user.workspace, brand });
-    for (const n of ['gmb', 'tiktokAds']) {
-      expect(result.skippedNetworks).toContain(n);
-      expect(result.details[n]).toContain('Analytics unavailable');
-      expect(result.details[n]).not.toContain('check token scope');
-    }
+    expect(result.details.gmb).toContain('without an accessible location');
+    expect(result.details.tiktokAds).toContain('TIKTOK_ADS_APP_ID');
+    expect(result.partialNetworks).toEqual(expect.arrayContaining(['gmb', 'tiktokAds']));
+    expect(user.workspace.metricsSeries[String(h.blogId)]?.gmb ?? []).toEqual([]);
+    expect(user.workspace.metricsSeries[String(h.blogId)]?.tiktokAds ?? []).toEqual([]);
     await h.app.close();
   });
 
@@ -108,7 +120,7 @@ describe('audit #122: channels without an analytics import show unavailable, not
     const data = await summaryFor(h, 'brandSummary');
     expect(data.kpis.find((k) => k.id === 'followers')!.value).toBe(100);
     expect(data.unavailableChannels?.map((u) => u.network)).toContain('tiktokAds');
-    expect(data.analyticsNotice).toContain('no analytics import');
+    expect(data.analyticsNotice).toContain('followers');
     await h.app.close();
   });
 

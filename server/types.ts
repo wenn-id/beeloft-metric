@@ -117,6 +117,15 @@ export interface Brand {
   } | null;
   /** Optional MCC manager customer ID (10 digits) required as login-customer-id when querying this client account. */
   googleAdsLoginCustomerId?: string | null;
+  /** The last TikTok Ads (Marketing API) campaign import that finished cleanly. */
+  tiktokAdsImport?: {
+    generationId: string;
+    completedAt: string;
+    since: string | null;
+    until: string | null;
+    preset: 'last_30d';
+    campaigns: number;
+  } | null;
 }
 
 export interface UserProfile {
@@ -988,6 +997,8 @@ export interface EdgeEnv {
   INSTAGRAM_GRAPH_API_VERSION?: string;
   TIKTOK_CLIENT_KEY?: string;
   TIKTOK_CLIENT_SECRET?: string;
+  TIKTOK_ADS_APP_ID?: string;
+  TIKTOK_ADS_APP_SECRET?: string;
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
   GOOGLE_ADS_DEVELOPER_TOKEN?: string;
@@ -997,6 +1008,9 @@ export interface EdgeEnv {
   X_CLIENT_SECRET?: string;
   LINKEDIN_CLIENT_ID?: string;
   LINKEDIN_CLIENT_SECRET?: string;
+  LINKEDIN_COMMUNITY_CLIENT_ID?: string;
+  LINKEDIN_COMMUNITY_CLIENT_SECRET?: string;
+  LINKEDIN_API_VERSION?: string;
   INSTAGRAM_APP_ID?: string;
   INSTAGRAM_APP_SECRET?: string;
   THREADS_APP_ID?: string;

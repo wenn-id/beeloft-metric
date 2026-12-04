@@ -3676,7 +3676,9 @@ export function registerProductionCoreRoutes(
             ? brand.metaAdsImport?.generationId
             : c.platform === 'googleAds'
               ? brand.googleAdsImport?.generationId
-              : undefined;
+              : c.platform === 'tiktokAds'
+                ? brand.tiktokAdsImport?.generationId
+                : undefined;
         let metricsStatus: 'current' | 'pending' | 'stale' | 'window_unknown' | 'window_mismatch' | 'local' = !imported
           ? 'local'
           : !c.importGeneration || !c.metricsWindow

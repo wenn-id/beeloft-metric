@@ -699,12 +699,19 @@ export function registerProductionExtraRoutes(
 
   app.get('/api/v2/oauth/:network/callback', async (req, reply) => {
     const { network } = req.params as { network: NetworkKey };
-    const q = (req.query ?? {}) as { code?: string; state?: string; error?: string; error_description?: string };
+    const q = (req.query ?? {}) as {
+      code?: string;
+      auth_code?: string;
+      state?: string;
+      error?: string;
+      error_description?: string;
+    };
     const origin = getRequestOrigin(req).replace(/\/+$/, '');
     const stateStr = q.state || '';
     const isPopup = stateStr.startsWith('oasp');
+    const authCode = q.code || q.auth_code;
 
-    if (q.error || !q.code || !q.state) {
+    if (q.error || !authCode || !q.state) {
       const reason = q.error_description || q.error || 'cancelled';
       const fallbackUrl = `${origin}/brands/connections?oauth=error&network=${encodeURIComponent(network)}&reason=${encodeURIComponent(reason)}`;
       if (isPopup) {
@@ -724,7 +731,7 @@ export function registerProductionExtraRoutes(
       repo,
       env: req.env,
       network,
-      code: q.code,
+      code: authCode,
       state: q.state
     });
 
