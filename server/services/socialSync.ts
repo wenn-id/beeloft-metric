@@ -245,6 +245,50 @@ export async function syncSingleChannel(params: {
         upsertDailyPoint(workspace, brand.blogId, 'instagram', d, { reach: bucket.reach });
       }
 
+      // One-time historical reach backfill for days 29..84 (2 extra 28-day Meta windows, cached 7 days).
+      const reachBackfillAgeMs = igSnap.totals['reach_backfill_84d']
+        ? Date.now() - Date.parse(igSnap.totals['reach_backfill_84d'].observedAt)
+        : Infinity;
+      if (reachRes?.ok && (!Number.isFinite(reachBackfillAgeMs) || reachBackfillAgeMs > 7 * 86400 * 1000)) {
+        const olderWindows: Array<[number, number]> = [
+          [sinceSec - 28 * 86400, sinceSec],
+          [sinceSec - 56 * 86400, sinceSec - 28 * 86400]
+        ];
+        const olderReachResponses = await Promise.all(
+          olderWindows.map(([wSince, wUntil]) =>
+            fetchWithTimeout(
+              `${graphBase}/${targetNode}/insights?metric=reach&period=day&metric_type=time_series&since=${wSince}&until=${wUntil}&access_token=${encodeURIComponent(rawToken)}`
+            ).catch(() => null)
+          )
+        );
+        let backfilledDays = 0;
+        for (const olderRes of olderReachResponses) {
+          if (!olderRes?.ok) continue;
+          const orj = (await olderRes.json().catch(() => ({}))) as {
+            data?: Array<{ name: string; values?: Array<{ value: number; end_time: string }> }>;
+          };
+          for (const metric of orj.data ?? []) {
+            if (metric.name !== 'reach' || !Array.isArray(metric.values)) continue;
+            for (const v of metric.values) {
+              const reach = returnedNumber(v.value);
+              const providerDay = v.end_time ? providerDayClosedBy(v.end_time) : null;
+              if (!providerDay || reach === undefined || reachBuckets.has(providerDay)) continue;
+              upsertDailyPoint(workspace, brand.blogId, 'instagram', providerDay, { reach });
+              backfilledDays += 1;
+            }
+          }
+        }
+        recordMetricTotal(igSnap, 'reach_backfill_84d', {
+          metric: 'insights.reach (historical backfill 84d)',
+          value: backfilledDays,
+          unit: 'days',
+          kind: 'range_total',
+          intervalStart: new Date((sinceSec - 56 * 86400) * 1000).toISOString(),
+          intervalEnd: new Date(sinceSec * 1000).toISOString(),
+          observedAt: nowIso
+        });
+      }
+
       // Exact per-day totals, newest first, a bounded batch per invocation; older days are backfilled
       // by later syncs. Each fetched day is stored with its interval so it is requested only once.
       const IG_DAY_TOTAL_BUDGET = 6;
@@ -348,6 +392,8 @@ export async function syncSingleChannel(params: {
         // to the 15 newest posts.
         const igFirstPage = mj.data ?? [];
         const igFirstPageIds = new Set(igFirstPage.map((m) => m.id));
+        const igTablePosts = await params.repo.listPostInventory(brand.blogId, { network: 'instagram', limit: 500 });
+        const igMediaBackfillUrl = igMediaUrl.replace('&limit=15&', '&limit=50&');
         const igOlder = await continuePostInventory({
           workspace,
           blogId: brand.blogId,
@@ -355,18 +401,19 @@ export async function syncSingleChannel(params: {
           nowIso,
           firstPage: { items: igFirstPage, next: metaPagingCursor(mj.paging) },
           fetchPage: async (cursor) => {
-            const res = await fetchWithTimeout(`${igMediaUrl}&${cursor}`);
+            const res = await fetchWithTimeout(`${igMediaBackfillUrl}&${cursor}`);
             if (!res.ok) return null;
             const page = (await res.json()) as IgMediaPage;
             return { items: page.data ?? [], next: metaPagingCursor(page.paging) };
           },
           timeOf: (m) => m.timestamp,
-          idOf: (m) => m.id
+          idOf: (m) => m.id,
+          extraPosts: igTablePosts
         });
         const mediaItems = [...igFirstPage, ...igOlder].map((m) => ({ ...m, rowId: `ext-ig-${m.id}` }));
         const IG_MEDIA_INSIGHT_SOURCE = 'instagram:/{media-id}/insights';
         const IG_MEDIA_INSIGHT_BUDGET = 8;
-        const igTablePosts = await params.repo.listPostInventory(brand.blogId, { network: 'instagram', limit: 500 });
+        const igTableById = new Map(igTablePosts.map((r) => [r.id, r]));
         const igStoredOnly = storedPostsAwaitingInsights(
           workspace,
           brand.blogId,
@@ -379,7 +426,7 @@ export async function syncSingleChannel(params: {
         );
         const insightTargets = pickInsightTargets(
           [...mediaItems, ...igStoredOnly],
-          (rowId) => findStoredPost(workspace, brand.blogId, 'instagram', rowId),
+          (rowId) => findStoredPost(workspace, brand.blogId, 'instagram', rowId) ?? igTableById.get(rowId),
           IG_MEDIA_INSIGHT_SOURCE,
           IG_MEDIA_INSIGHT_BUDGET
         );
@@ -615,24 +662,51 @@ export async function syncSingleChannel(params: {
           }
         }
         // Best-effort audience balance, profile activity & follower demographics (never fails core sync).
-        const [followBalRes, profActRes, demoAgeGenderRes, demoCountryRes, demoCityRes] = await Promise.all([
-          fetchWithTimeout(
-            `${graphBase}/${targetNode}/insights?metric=follows_and_unfollows&period=day&metric_type=total_value&breakdown=follow_type&since=${sinceSec}&until=${untilSec}&access_token=${encodeURIComponent(rawToken)}`
-          ).catch(() => null),
-          fetchWithTimeout(
-            `${graphBase}/${targetNode}/insights?metric=profile_views,website_clicks&period=day&since=${sinceSec}&until=${untilSec}&access_token=${encodeURIComponent(rawToken)}`
-          ).catch(() => null),
-          fetchWithTimeout(
-            `${graphBase}/${targetNode}/insights?metric=follower_demographics&period=lifetime&metric_type=total_value&timeframe=last_30_days&breakdown=age,gender&access_token=${encodeURIComponent(rawToken)}`
-          ).catch(() => null),
-          fetchWithTimeout(
-            `${graphBase}/${targetNode}/insights?metric=follower_demographics&period=lifetime&metric_type=total_value&timeframe=last_30_days&breakdown=country&access_token=${encodeURIComponent(rawToken)}`
-          ).catch(() => null),
-          fetchWithTimeout(
-            `${graphBase}/${targetNode}/insights?metric=follower_demographics&period=lifetime&metric_type=total_value&timeframe=last_30_days&breakdown=city&access_token=${encodeURIComponent(rawToken)}`
-          ).catch(() => null)
-        ]);
+        // `follower_count` (period=day) returns true daily acquired followers for the past 28-30 days;
+        // `follows_and_unfollows` (total_value) is scoped to today's calendar day so a multi-day sum is never
+        // misattributed onto today.
+        const todayStartSec = Math.floor(Date.parse(`${today}T00:00:00.000Z`) / 1000);
+        const daySinceSec = Number.isFinite(todayStartSec) && untilSec - todayStartSec >= 60 ? todayStartSec : untilSec - 3600;
+        const [dailyFollowerCountRes, followBalRes, profActRes, demoAgeGenderRes, demoCountryRes, demoCityRes] =
+          await Promise.all([
+            fetchWithTimeout(
+              `${graphBase}/${targetNode}/insights?metric=follower_count&period=day&since=${sinceSec}&until=${untilSec}&access_token=${encodeURIComponent(rawToken)}`
+            ).catch(() => null),
+            fetchWithTimeout(
+              `${graphBase}/${targetNode}/insights?metric=follows_and_unfollows&period=day&metric_type=total_value&breakdown=follow_type&since=${daySinceSec}&until=${untilSec}&access_token=${encodeURIComponent(rawToken)}`
+            ).catch(() => null),
+            fetchWithTimeout(
+              `${graphBase}/${targetNode}/insights?metric=profile_views,website_clicks&period=day&since=${sinceSec}&until=${untilSec}&access_token=${encodeURIComponent(rawToken)}`
+            ).catch(() => null),
+            fetchWithTimeout(
+              `${graphBase}/${targetNode}/insights?metric=follower_demographics&period=lifetime&metric_type=total_value&timeframe=last_30_days&breakdown=age,gender&access_token=${encodeURIComponent(rawToken)}`
+            ).catch(() => null),
+            fetchWithTimeout(
+              `${graphBase}/${targetNode}/insights?metric=follower_demographics&period=lifetime&metric_type=total_value&timeframe=last_30_days&breakdown=country&access_token=${encodeURIComponent(rawToken)}`
+            ).catch(() => null),
+            fetchWithTimeout(
+              `${graphBase}/${targetNode}/insights?metric=follower_demographics&period=lifetime&metric_type=total_value&timeframe=last_30_days&breakdown=city&access_token=${encodeURIComponent(rawToken)}`
+            ).catch(() => null)
+          ]);
         const audience = (igSnap.audience ??= {});
+        if (dailyFollowerCountRes?.ok) {
+          const fcj = (await dailyFollowerCountRes.json().catch(() => ({}))) as {
+            data?: Array<{ name?: string; values?: Array<{ value?: number; end_time?: string }> }>;
+          };
+          audience.dailyFollowerBalance ??= {};
+          for (const series of fcj.data ?? []) {
+            if (series.name !== 'follower_count') continue;
+            for (const v of series.values ?? []) {
+              if (!v.end_time) continue;
+              const d = providerDayClosedBy(v.end_time, META_REPORTING_TIME_ZONE);
+              const val = returnedNumber(v.value);
+              if (!d || val === undefined) continue;
+              const prevBal = audience.dailyFollowerBalance[d];
+              audience.dailyFollowerBalance[d] = { acquired: val, lost: prevBal?.lost ?? null };
+            }
+          }
+          trimDayMap(audience.dailyFollowerBalance, 90);
+        }
         if (followBalRes?.ok) {
           const fj = (await followBalRes.json().catch(() => ({}))) as {
             data?: Array<{
@@ -658,11 +732,13 @@ export async function syncSingleChannel(params: {
             trimDayMap(audience.dailyFollowerBalance, 90);
           }
         }
-        if (profActRes?.ok) {
-          const pj = (await profActRes.json().catch(() => ({}))) as {
+        const ingestProfileActivity = async (res: Response | null): Promise<number> => {
+          if (!res?.ok) return 0;
+          const pj = (await res.json().catch(() => ({}))) as {
             data?: Array<{ name?: string; values?: Array<{ value?: number; end_time?: string }> }>;
           };
           audience.dailyProfileActivity ??= {};
+          let written = 0;
           for (const series of pj.data ?? []) {
             for (const v of series.values ?? []) {
               if (!v.end_time) continue;
@@ -677,9 +753,38 @@ export async function syncSingleChannel(params: {
               if (series.name === 'profile_views') cur.profileViews = val;
               if (series.name === 'website_clicks') cur.websiteClicks = val;
               audience.dailyProfileActivity[d] = cur;
+              written += 1;
             }
           }
-          trimDayMap(audience.dailyProfileActivity, 90);
+          return written;
+        };
+        if (profActRes?.ok) {
+          await ingestProfileActivity(profActRes);
+          const profBackfillAgeMs = igSnap.totals['profile_backfill_84d']
+            ? Date.now() - Date.parse(igSnap.totals['profile_backfill_84d'].observedAt)
+            : Infinity;
+          if (!Number.isFinite(profBackfillAgeMs) || profBackfillAgeMs > 7 * 86400 * 1000) {
+            const olderProfResponses = await Promise.all([
+              fetchWithTimeout(
+                `${graphBase}/${targetNode}/insights?metric=profile_views,website_clicks&period=day&since=${sinceSec - 28 * 86400}&until=${sinceSec}&access_token=${encodeURIComponent(rawToken)}`
+              ).catch(() => null),
+              fetchWithTimeout(
+                `${graphBase}/${targetNode}/insights?metric=profile_views,website_clicks&period=day&since=${sinceSec - 56 * 86400}&until=${sinceSec - 28 * 86400}&access_token=${encodeURIComponent(rawToken)}`
+              ).catch(() => null)
+            ]);
+            let backfilledProf = 0;
+            for (const r of olderProfResponses) backfilledProf += await ingestProfileActivity(r);
+            recordMetricTotal(igSnap, 'profile_backfill_84d', {
+              metric: 'insights.profile_views,website_clicks (historical backfill 84d)',
+              value: backfilledProf,
+              unit: 'points',
+              kind: 'range_total',
+              intervalStart: new Date((sinceSec - 56 * 86400) * 1000).toISOString(),
+              intervalEnd: new Date(sinceSec * 1000).toISOString(),
+              observedAt: nowIso
+            });
+          }
+          if (audience.dailyProfileActivity) trimDayMap(audience.dailyProfileActivity, 90);
         }
         const parseIgBreakdown = async (res: Response | null): Promise<Array<{ dims: string[]; value: number }>> => {
           if (!res?.ok) return [];

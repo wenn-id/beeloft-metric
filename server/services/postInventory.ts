@@ -26,8 +26,10 @@ export const POST_INVENTORY_NETWORKS: NetworkKey[] = [
   'twitch'
 ];
 
-/** Rows kept per brand and channel (newest first). */
+/** Rows kept per brand and channel inside workspace JSON mirror (newest first). */
 export const POST_ROWS_PER_CHANNEL = 60;
+/** Rows backfilled per brand and channel into dedicated D1 post_inventory (covers full 90d window). */
+export const POST_INVENTORY_TABLE_CAP = 300;
 /** How far back a connector pages the provider inventory. */
 export const POST_INVENTORY_LOOKBACK_DAYS = 90;
 /** Continuation pages requested per sync, after the newest page. */
@@ -360,6 +362,8 @@ export async function continuePostInventory<T>(params: {
   fetchPage: (cursor: string) => Promise<InventoryPage<T> | null>;
   timeOf: (item: T) => string | undefined;
   idOf: (item: T) => string | undefined;
+  extraPosts?: EvolutionPostRow[];
+  maxRows?: number;
 }): Promise<T[]> {
   const { workspace, blogId, network, nowIso, firstPage } = params;
   const state = getPostInventoryState(workspace, blogId, network, true)!;
@@ -394,9 +398,13 @@ export async function continuePostInventory<T>(params: {
   if (newestFirst && (!state.newestSeen || newestFirst > state.newestSeen)) state.newestSeen = newestFirst;
 
   const boundary = new Date(Date.parse(nowIso) - POST_INVENTORY_LOOKBACK_DAYS * 86400000).toISOString();
-  // Distinct posts already known for this channel (stored rows plus the newest page just read).
+  const maxRows = params.maxRows ?? POST_INVENTORY_TABLE_CAP;
+  // Distinct posts already known for this channel (workspace mirror, dedicated table, and newest page).
   const known = new Set<string>();
   for (const row of workspace.topPosts) {
+    if (row.blogId === blogId && row.network === network) known.add(providerPostIdOf(row) ?? row.id);
+  }
+  for (const row of params.extraPosts ?? []) {
     if (row.blogId === blogId && row.network === network) known.add(providerPostIdOf(row) ?? row.id);
   }
   for (const item of firstPage.items) {
@@ -410,7 +418,7 @@ export async function continuePostInventory<T>(params: {
     !state.complete &&
     state.cursor &&
     (state.coveredFrom === null || state.coveredFrom > boundary) &&
-    known.size + older.length < POST_ROWS_PER_CHANNEL
+    known.size + older.length < maxRows
   ) {
     pages += 1;
     const cursorUsed = state.cursor;

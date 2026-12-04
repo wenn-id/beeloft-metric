@@ -367,4 +367,123 @@ describe('Evolution Deep-Dive (Track A backend: IG/FB/TikTok sync, D1 Story arch
     expect(badDate.statusCode).toBe(400);
     await h.app.close();
   });
+
+  it('Instagram 90d backfill spreads follower_count daily, scopes follows_and_unfollows to 24h, uses limit=50 on continuation, and caches 84d reach/profile backfill', async () => {
+    setToday(TODAY);
+    const h = await createSyncHarness('deep-ig-90d@beeloft.id', 'instagram');
+    const seenUrls: string[] = [];
+
+    const fixture = (url: string) => {
+      seenUrls.push(url);
+      if (url.includes('fields=followers_count,username')) {
+        return { followers_count: 54911, follows_count: 6, username: 'beeloft' };
+      }
+      if (url.includes('/media?fields=')) {
+        const after = new URL(url).searchParams.get('after');
+        if (!after) {
+          return {
+            data: Array.from({ length: 15 }, (_, i) => ({
+              id: `recent-${i + 1}`,
+              caption: `Recent ${i + 1}`,
+              media_type: 'IMAGE',
+              timestamp: new Date(Date.parse('2026-12-03T06:00:00Z') - i * 24 * 3600000).toISOString(),
+              like_count: 10,
+              comments_count: 1
+            })),
+            paging: { cursors: { after: 'page2' }, next: 'https://graph.facebook.com/v25.0/x/media?after=page2' }
+          };
+        }
+        return {
+          data: [
+            {
+              id: 'oct-1',
+              caption: 'October post',
+              media_type: 'IMAGE',
+              timestamp: '2026-10-15T06:00:00+0000',
+              like_count: 25,
+              comments_count: 3
+            }
+          ],
+          paging: {}
+        };
+      }
+      if (url.includes('metric=follower_count&period=day')) {
+        return {
+          data: [
+            {
+              name: 'follower_count',
+              values: [
+                { value: 24, end_time: '2026-12-01T08:00:00+0000' },
+                { value: 31, end_time: '2026-12-02T08:00:00+0000' },
+                { value: 19, end_time: '2026-12-03T08:00:00+0000' }
+              ]
+            }
+          ]
+        };
+      }
+      if (url.includes('metric=follows_and_unfollows')) {
+        const u = new URL(url);
+        const span = Number(u.searchParams.get('until')) - Number(u.searchParams.get('since'));
+        expect(span).toBeGreaterThan(0);
+        expect(span).toBeLessThanOrEqual(86400);
+        return {
+          data: [
+            {
+              name: 'follows_and_unfollows',
+              total_value: {
+                breakdowns: [{ results: [{ dimension_values: ['FOLLOWER'], value: 18 }, { dimension_values: ['UNFOLLOW'], value: 4 }] }]
+              }
+            }
+          ]
+        };
+      }
+      if (url.includes('metric=reach&period=day&metric_type=time_series')) {
+        const since = Number(new URL(url).searchParams.get('since'));
+        const dayIso = new Date((since + 86400) * 1000).toISOString().slice(0, 10);
+        return { data: [{ name: 'reach', values: [{ value: 420, end_time: `${dayIso}T08:00:00+0000` }] }] };
+      }
+      if (url.includes('metric=profile_views,website_clicks')) {
+        const since = Number(new URL(url).searchParams.get('since'));
+        const dayIso = new Date((since + 86400) * 1000).toISOString().slice(0, 10);
+        return {
+          data: [
+            { name: 'profile_views', values: [{ value: 110, end_time: `${dayIso}T08:00:00+0000` }] },
+            { name: 'website_clicks', values: [{ value: 12, end_time: `${dayIso}T08:00:00+0000` }] }
+          ]
+        };
+      }
+      return undefined;
+    };
+
+    await h.sync(fixture);
+
+    // Continuation page requested limit=50 while newest page kept limit=15
+    const mediaUrls = seenUrls.filter((u) => u.includes('/media?fields='));
+    expect(mediaUrls[0]).toContain('limit=15');
+    expect(mediaUrls[1]).toContain('limit=50');
+
+    // First sync fetched 3 reach windows (recent 28d + 2 older backfill windows)
+    const reachCallsFirst = seenUrls.filter((u) => u.includes('metric=reach&period=day&metric_type=time_series')).length;
+    expect(reachCallsFirst).toBe(3);
+
+    // Second sync reuses cached 84d backfill markers -> only 1 recent reach call
+    seenUrls.length = 0;
+    await h.sync(fixture);
+    const reachCallsSecond = seenUrls.filter((u) => u.includes('metric=reach&period=day&metric_type=time_series')).length;
+    expect(reachCallsSecond).toBe(1);
+
+    const res = await h.app.inject({
+      method: 'GET',
+      url: `/api/v2/evolution/deep-dive?blogId=${h.blogId}&network=instagram&days=90`,
+      headers: { cookie: h.cookie }
+    });
+    expect(res.statusCode).toBe(200);
+    const data = res.json().data;
+    // Daily follower balance has multiple distinct days (not dumped on a single day)
+    const acquiredDays = data.community.dailySeries.filter((d: { acquired: number | null }) => d.acquired !== null);
+    expect(acquiredDays.length).toBeGreaterThanOrEqual(3);
+    // October post from continuation page is present in 90-day view
+    expect(data.contentGroups.posts.items.some((p: { id: string }) => p.id === 'ext-ig-oct-1')).toBe(true);
+    await h.app.close();
+  });
 });

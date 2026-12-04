@@ -114,12 +114,13 @@ describe('audit #138: post inventory follows provider cursors in bounded steps',
     expect(recent.topPostsCoverage?.[0].status).toBe('complete');
     expect(recent.topPostsNotice ?? null).toBeNull();
 
-    // next sync resumes from the stored cursor (no re-read of pages 2-3) until retention is full
+    // next sync resumes from the stored cursor (no re-read of pages 2-3) and continues into dedicated post_inventory beyond 60 rows
     await h.sync(fixture);
-    expect(mediaCalls()).toBe(5); // newest page + page 4 (retention of 60 rows per channel then stops the walk)
+    expect(mediaCalls()).toBe(6); // newest page + pages 4-5 (2 continuation pages per sync)
     state = (await h.snapshot())?.postInventory;
-    expect(state?.cursor).toBe('after=60');
-    expect(await h.posts()).toHaveLength(60);
+    expect(state?.cursor).toBe('after=75');
+    expect(await h.posts()).toHaveLength(60); // workspace JSON mirror stays bounded at 60 rows
+    expect((await summaryOf(h, 'days=30')).topPosts).toHaveLength(75); // dedicated post_inventory serves all 75 rows
     await h.app.close();
   });
 
