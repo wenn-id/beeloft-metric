@@ -39,6 +39,11 @@
             provider days ({{ Array.from(new Set(summary.dayConvention.providerDays.map((p) => p.timeZone))).join(', ') }}).
           </template>
         </p>
+        <ul v-if="kpiMethodologyNotes.length" class="bs-coverage__notes">
+          <li v-for="item in kpiMethodologyNotes" :key="item.id">
+            <strong>{{ item.label }}:</strong> {{ item.detail }}
+          </li>
+        </ul>
       </div>
     </details>
 
@@ -76,16 +81,16 @@
               <path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z" />
             </svg>
           </span>
-          <span class="bs-metric__label">{{ kpi.label }}</span>
+          <span class="bs-metric__label" :title="kpi.label">{{ shortKpiLabel(kpi) }}</span>
         </dt>
         <dd class="bs-metric__value tabular-nums">
           <AnimatedNumber :value="kpi.value" />
         </dd>
-        <dd class="bs-metric__note">
-          <template v-if="splitDelta(kpi.deltaText).lead">
-            <span :class="splitDelta(kpi.deltaText).tone">{{ splitDelta(kpi.deltaText).lead }}</span>{{ splitDelta(kpi.deltaText).rest }}
+        <dd class="bs-metric__note" :title="kpi.deltaText">
+          <template v-if="compactKpiNote(kpi).lead">
+            <span :class="compactKpiNote(kpi).tone">{{ compactKpiNote(kpi).lead }}</span>{{ compactKpiNote(kpi).rest }}
           </template>
-          <template v-else>{{ kpi.deltaText }}</template>
+          <template v-else>{{ compactKpiNote(kpi).rest }}</template>
         </dd>
       </div>
     </dl>
@@ -359,21 +364,91 @@ const coverageHeadline = computed(() => {
 
 function kpiIconType(kpi: KpiItem, index: number): 'impressions' | 'reach' | 'audience' | 'engagement' {
   const id = `${kpi.id} ${kpi.label}`.toLowerCase();
-  if (id.includes('impress') || id.includes('view')) return 'impressions';
-  if (id.includes('reach')) return 'reach';
-  if (id.includes('follow') || id.includes('audience')) return 'audience';
   if (id.includes('engag') || id.includes('interact')) return 'engagement';
+  if (id.includes('follow') || id.includes('audience')) return 'audience';
+  if (id.includes('reach')) return 'reach';
+  if (id.includes('impress') || id.includes('view')) return 'impressions';
   return (['impressions', 'reach', 'audience', 'engagement'] as const)[index % 4];
 }
 
-function splitDelta(text: string): { lead: string; rest: string; tone: string } {
-  const match = (text || '').match(/^([+\u2212-]\d[\d.,]*%?)(\s.*)$/);
-  if (!match) return { lead: '', rest: text || '', tone: '' };
-  const lead = match[1];
-  const rest = match[2];
-  const tone = lead.startsWith('+') ? 'bs-delta--up' : 'bs-delta--down';
-  return { lead, rest, tone };
+function shortKpiLabel(kpi: KpiItem): string {
+  const type = kpiIconType(kpi, 0);
+  if (type === 'impressions') return 'Total impressions';
+  if (type === 'reach') return 'Daily reach';
+  if (type === 'audience') return 'Audience';
+  if (type === 'engagement') return 'Engagement rate';
+  return kpi.label;
 }
+
+function formatSignedPercentToken(raw: string): string {
+  const sign = raw.startsWith('+') ? '+' : raw.startsWith('-') || raw.startsWith('\u2212') ? '-' : '';
+  const numeric = Number(raw.replace(/[^0-9.]/g, ''));
+  if (!Number.isFinite(numeric)) return raw;
+  const formatted = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 }).format(numeric);
+  return `${sign}${formatted}%`;
+}
+
+function compactKpiNote(kpi: KpiItem): { lead: string; rest: string; tone: string } {
+  const raw = (kpi.deltaText || '').trim();
+  if (!raw) return { lead: '', rest: '-', tone: '' };
+  const type = kpiIconType(kpi, 0);
+
+  if (type === 'impressions') {
+    const pctMatch = raw.match(/^([+\u2212-]\d[\d.,]*%)/);
+    if (pctMatch) {
+      const lead = formatSignedPercentToken(pctMatch[1]);
+      const tone = lead.startsWith('+') ? 'bs-delta--up' : 'bs-delta--down';
+      const comparable = /like for like|comparable/i.test(raw);
+      return { lead, rest: comparable ? ' on comparable days' : ' vs previous period', tone };
+    }
+  }
+
+  if (type === 'reach') {
+    const chMatch = raw.match(/across\s+(\d+)\s+channel/i);
+    if (chMatch) {
+      const n = Number(chMatch[1]);
+      return { lead: '', rest: `Sum across ${n} ${n === 1 ? 'channel' : 'channels'}`, tone: '' };
+    }
+  }
+
+  if (type === 'audience') {
+    const netMatch = raw.match(/^([+\u2212-]?\d[\d.,]*)\s*net/i);
+    const asOfMatch = raw.match(/as of\s+(\d{4}-\d{2}-\d{2})/i);
+    if (netMatch) {
+      const netRaw = netMatch[1];
+      const lead = `${netRaw} net`;
+      const tone = netRaw.startsWith('+') ? 'bs-delta--up' : netRaw.startsWith('-') || netRaw.startsWith('\u2212') ? 'bs-delta--down' : '';
+      const datePart = asOfMatch ? ` · As of ${shortDate(asOfMatch[1])}` : '';
+      return { lead, rest: datePart, tone };
+    }
+    if (asOfMatch) {
+      return { lead: '', rest: `As of ${shortDate(asOfMatch[1])}`, tone: '' };
+    }
+  }
+
+  if (type === 'engagement') {
+    const interMatch = raw.match(/^([\d,]+)\s+interactions\s*[÷/]\s*[\d,]+\s+([a-z\s]+)/i);
+    if (interMatch) {
+      const basis = interMatch[2].trim().replace(/\s*·.*$/, '');
+      return { lead: '', rest: `${interMatch[1]} interactions ÷ ${basis}`, tone: '' };
+    }
+  }
+
+  const concise = raw.split(/[;·]/)[0].trim();
+  const leadMatch = concise.match(/^([+\u2212-]\d[\d.,]*%?)(\s.*)$/);
+  if (leadMatch) {
+    const lead = leadMatch[1].endsWith('%') ? formatSignedPercentToken(leadMatch[1]) : leadMatch[1];
+    const tone = lead.startsWith('+') ? 'bs-delta--up' : 'bs-delta--down';
+    return { lead, rest: leadMatch[2], tone };
+  }
+  return { lead: '', rest: concise, tone: '' };
+}
+
+const kpiMethodologyNotes = computed(() =>
+  props.summary.kpis
+    .filter((kpi) => (kpi.deltaText || '').length > 52)
+    .map((kpi) => ({ id: kpi.id, label: shortKpiLabel(kpi), detail: kpi.deltaText }))
+);
 
 function validUrl(value: string | null | undefined): string | undefined {
   if (!value) return undefined;
@@ -589,11 +664,18 @@ const visiblePosts = computed(() =>
 .bs-coverage__body {
   display: grid;
   gap: 8px;
-  padding: 0 14px 12px 38px;
+  padding: 10px 14px 12px 38px;
   border-top: 1px solid color-mix(in srgb, var(--bs-warn-line) 70%, transparent);
-  padding-top: 10px;
   font-size: 12.5px;
   line-height: 1.5;
+}
+
+.bs-coverage__notes {
+  margin: 2px 0 0;
+  padding-left: 16px;
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
 }
 
 .bs-coverage__auth {
@@ -643,8 +725,8 @@ const visiblePosts = computed(() =>
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 14px 15px;
-  min-height: 112px;
+  padding: 14px 16px;
+  min-height: 108px;
   transition: border-color 150ms ease, transform 150ms ease;
 }
 
@@ -694,6 +776,9 @@ const visiblePosts = computed(() =>
   font-size: 12px;
   line-height: 1.4;
   color: var(--bs-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .bs-delta--up {
