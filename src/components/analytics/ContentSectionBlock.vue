@@ -6,18 +6,23 @@
         <h3>Summary</h3>
         <InteractiveComboChart :label="labels[kind] + ' summary'" :metrics="summaryMetrics" :days="summaryDays" />
       </article>
-      <article class="dd-card dd-content__card">
-        <h3>Interactions breakdown</h3>
-        <InteractiveComboChart :label="labels[kind] + ' interactions'" :metrics="interactionMetrics" :days="interactionDays" />
-        <dl class="dd-strip" aria-label="Interaction cadence">
-          <div v-for="item in cadence" :key="item.label"><dt>{{ item.label }}</dt><dd>{{ metric(item.value) }}</dd></div>
-        </dl>
-      </article>
-      <article class="dd-card dd-content__card">
-        <h3>Types</h3>
-        <BreakdownDonut v-if="types.length" :rows="types" show-count />
-        <p v-else class="dd-empty">No content types recorded for this period.</p>
-      </article>
+
+      <div class="dd-split">
+        <article class="dd-card dd-content__card">
+          <h3>Interactions breakdown</h3>
+          <InteractiveComboChart :label="labels[kind] + ' interactions'" :metrics="interactionMetrics" :days="interactionDays" compact-height />
+          <dl class="dd-strip" aria-label="Interaction cadence">
+            <div v-for="item in cadence" :key="item.label"><dt>{{ item.label }}</dt><dd>{{ metric(item.value) }}</dd></div>
+          </dl>
+        </article>
+
+        <article class="dd-card dd-content__card">
+          <h3>Types</h3>
+          <BreakdownDonut v-if="types.length" :rows="types" show-count />
+          <p v-else class="dd-empty">No content types recorded for this period.</p>
+        </article>
+      </div>
+
       <article class="dd-card dd-content__card">
         <div class="dd-head">
           <h3>Published {{ labels[kind].toLowerCase() }}</h3>
@@ -39,10 +44,37 @@
           <template #primary="{ row }">
             <div class="dd-content__item">
               <ContentThumbnail :src="row.thumbnailUrl" />
-              <div>
-                <strong>{{ row.title || 'Untitled' }}</strong>
-                <a v-if="httpUrl(row.permalink)" :href="httpUrl(row.permalink)" target="_blank" rel="noopener noreferrer">Open original</a>
+              <div class="dd-content__meta">
+                <span class="dd-content__caption" :title="row.title || 'Untitled'">
+                  {{ compactCaption(row.title) }}
+                </span>
+                <div class="dd-content__sub">
+                  <span v-if="row.format" class="dd-content__format">{{ row.format }}</span>
+                  <a
+                    v-if="httpUrl(row.permalink)"
+                    class="dd-content__ext"
+                    :href="httpUrl(row.permalink)"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    aria-label="Open original post"
+                    title="Open original"
+                  >
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                      <polyline points="15 3 21 3 21 9" />
+                      <line x1="10" y1="14" x2="21" y2="3" />
+                    </svg>
+                    <span>Open</span>
+                  </a>
+                </div>
               </div>
+            </div>
+          </template>
+
+          <template #cell-published="{ row }">
+            <div class="dd-content__date">
+              <span>{{ publicationParts(published(row)).date }}</span>
+              <small v-if="publicationParts(published(row)).time">{{ publicationParts(published(row)).time }}</small>
             </div>
           </template>
         </AnalyticsDataTable>
@@ -59,7 +91,17 @@ import AnalyticsDataTable from './AnalyticsDataTable.vue';
 import BreakdownDonut from './BreakdownDonut.vue';
 import ContentThumbnail from './ContentThumbnail.vue';
 import InteractiveComboChart from './InteractiveComboChart.vue';
-import { hasNumber, httpUrl, metric, publicationLabel, type ChartMetric, type TableColumn, type TableValue } from './analytics';
+import {
+  compactCaption,
+  hasNumber,
+  httpUrl,
+  metric,
+  publicationLabel,
+  publicationParts,
+  type ChartMetric,
+  type TableColumn,
+  type TableValue
+} from './analytics';
 
 const props = defineProps<{ kind: EvolutionContentGroup['kind']; group?: EvolutionContentGroup | null; timeZone?: string }>();
 const labels = { posts: 'Posts', reels: 'Reels', stories: 'Stories', collabs: 'Collabs' };
@@ -68,7 +110,7 @@ const summaryMetrics = computed<ChartMetric[]>(() => {
   return [
     { key: 'engagementRate', label: 'Engagement', value: summary?.engagementRate, unit: '%', axis: 'right' },
     { key: 'interactions', label: 'Interactions', value: summary?.interactions },
-    { key: 'avgReach', label: 'Avg. reach per item', value: summary?.avgReachPerItem },
+    { key: 'avgReach', label: 'Avg. reach/item', value: summary?.avgReachPerItem },
     { key: 'views', label: 'Views', value: summary?.views },
     { key: 'count', label: 'Count', value: summary?.count, kind: 'bar' }
   ];
@@ -143,25 +185,25 @@ function published(row: EvolutionPostRow) {
 
 const withUnit = (unit: string) => (value: TableValue) => metric(hasNumber(value) ? value : null, unit);
 const columns: TableColumn<EvolutionPostRow>[] = [
-  { key: 'title', label: 'Content', value: row => row.title || 'Untitled' },
-  { key: 'published', label: 'Published', value: published },
-  { key: 'reach', label: 'Reach', value: row => row.reach },
-  { key: 'views', label: 'Views', value: row => row.impressionsUnit === 'views' ? row.impressions : null },
-  { key: 'impressions', label: 'Impressions', value: row => row.impressionsUnit === 'impressions' ? row.impressions : null },
-  { key: 'interactions', label: 'Interactions', value: row => row.interactions },
-  { key: 'likes', label: 'Likes', value: row => row.likes },
-  { key: 'comments', label: 'Comments', value: row => row.comments },
-  { key: 'saved', label: 'Saved', value: row => row.saved },
-  { key: 'shares', label: 'Shares', value: row => row.shares },
-  { key: 'engagementRate', label: 'Engagement %', value: row => row.engagementRate, display: withUnit('%') },
-  { key: 'duration', label: 'Duration (s)', value: row => row.durationSec, display: withUnit(' s') },
-  { key: 'avgWatchTime', label: 'Avg Watch Time (s)', value: row => row.avgWatchTimeSec, display: withUnit(' s') },
-  { key: 'totalWatchTime', label: 'Total Watch Time (s)', value: row => row.totalWatchTimeSec, display: withUnit(' s') },
-  { key: 'retention', label: 'Retention %', value: row => row.retentionPct, display: withUnit('%') },
-  { key: 'tapsBack', label: 'Taps Back', value: row => row.tapsBack },
-  { key: 'tapsForward', label: 'Taps Forward', value: row => row.tapsForward },
-  { key: 'exits', label: 'Exits', value: row => row.exits },
-  { key: 'collaborator', label: 'Collaborator', value: row => row.collaboratorHandle || null }
+  { key: 'title', label: 'Content', value: row => row.title || 'Untitled', align: 'left' },
+  { key: 'published', label: 'Date', value: published, align: 'left' },
+  { key: 'reach', label: 'Reach', value: row => row.reach, align: 'right' },
+  { key: 'views', label: 'Views', value: row => row.impressionsUnit === 'views' ? row.impressions : null, align: 'right' },
+  { key: 'impressions', label: 'Impressions', value: row => row.impressionsUnit === 'impressions' ? row.impressions : null, align: 'right' },
+  { key: 'interactions', label: 'Interactions', value: row => row.interactions, align: 'right' },
+  { key: 'likes', label: 'Likes', value: row => row.likes, align: 'right' },
+  { key: 'comments', label: 'Comments', value: row => row.comments, align: 'right' },
+  { key: 'saved', label: 'Saved', value: row => row.saved, align: 'right' },
+  { key: 'shares', label: 'Shares', value: row => row.shares, align: 'right' },
+  { key: 'engagementRate', label: 'Engagement', value: row => row.engagementRate, display: withUnit('%'), align: 'right' },
+  { key: 'duration', label: 'Duration', value: row => row.durationSec, display: withUnit(' s'), align: 'right' },
+  { key: 'avgWatchTime', label: 'Avg Watch', value: row => row.avgWatchTimeSec, display: withUnit(' s'), align: 'right' },
+  { key: 'totalWatchTime', label: 'Total Watch', value: row => row.totalWatchTimeSec, display: withUnit(' s'), align: 'right' },
+  { key: 'retention', label: 'Retention', value: row => row.retentionPct, display: withUnit('%'), align: 'right' },
+  { key: 'tapsBack', label: 'Taps Back', value: row => row.tapsBack, align: 'right' },
+  { key: 'tapsForward', label: 'Taps Forward', value: row => row.tapsForward, align: 'right' },
+  { key: 'exits', label: 'Exits', value: row => row.exits, align: 'right' },
+  { key: 'collaborator', label: 'Collaborator', value: row => row.collaboratorHandle || null, align: 'left' }
 ];
 const primaryCsv: TableColumn<EvolutionPostRow>[] = [
   columns[0],
@@ -177,9 +219,55 @@ const initialColumns = computed(() => ({
 </script>
 
 <style scoped>
-.dd-content__card { display: grid; gap: var(--spacing-12); }
-.dd-content__item { display: flex; align-items: flex-start; gap: var(--spacing-8); min-width: 145px; max-width: 300px; }
-.dd-content__item > div { min-width: 0; }
-.dd-content__item strong { display: block; overflow-wrap: anywhere; white-space: pre-line; }
-.dd-content__item a { color: var(--bm-accent); font-size: 0.8125rem; }
+.dd-content__card { display: grid; gap: 10px; }
+.dd-content__item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 210px;
+  max-width: 310px;
+}
+.dd-content__meta { min-width: 0; flex: 1; display: grid; gap: 3px; }
+.dd-content__caption {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 0.8125rem;
+  font-weight: 550;
+  line-height: 1.3;
+  color: var(--bm-text);
+  word-break: break-word;
+}
+.dd-content__sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.7rem;
+}
+.dd-content__format {
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: var(--bm-subtle);
+  border: 1px solid var(--bm-divider);
+  color: var(--bm-text-muted);
+  font-weight: 600;
+  text-transform: capitalize;
+}
+.dd-content__ext {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--bm-accent);
+  text-decoration: none;
+  font-weight: 550;
+}
+.dd-content__ext:hover { text-decoration: underline; }
+
+.dd-content__date {
+  display: grid;
+  line-height: 1.25;
+}
+.dd-content__date span { font-size: 0.8125rem; font-weight: 550; }
+.dd-content__date small { font-size: 0.72rem; color: var(--bm-text-muted); }
 </style>

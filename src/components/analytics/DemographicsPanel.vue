@@ -14,26 +14,36 @@
           </BmButton>
         </div>
         <p v-if="!card.rows.length" class="dd-empty">No data available.</p>
-        <table v-else-if="isTable(card.key)" class="bm-table dd-demographic__table">
-          <thead><tr><th scope="col">{{ card.column }}</th><th scope="col">Followers</th><th scope="col">%</th></tr></thead>
-          <tbody>
-            <tr v-for="row in card.rows" :key="row.label">
-              <th scope="row">{{ row.label }}</th>
-              <td>{{ metric(row.value) }}</td>
-              <td>{{ metric(row.pct, '%') }}</td>
-            </tr>
-          </tbody>
-        </table>
-        <BreakdownDonut v-else-if="card.key === 'gender' || card.key === 'countries'" :rows="card.rows" />
-        <dl v-else class="dd-demographic__bars">
-          <div v-for="row in card.rows" :key="row.label">
-            <dt>{{ row.label }}</dt>
-            <span aria-hidden="true" class="dd-demographic__track">
-              <i v-if="hasNumber(row.pct)" :style="{ width: Math.min(100, Math.max(0, row.pct)) + '%' }"></i>
-            </span>
-            <dd>{{ metric(row.pct, '%') }}</dd>
-          </div>
-        </dl>
+        <div v-else-if="isTable(card.key)" class="dd-demographic__scroll">
+          <table class="bm-table dd-demographic__table">
+            <thead>
+              <tr>
+                <th scope="col">{{ card.column }}</th>
+                <th scope="col" class="dd-demographic__num">Followers</th>
+                <th scope="col" class="dd-demographic__num">%</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="row in card.rows" :key="row.label">
+                <th scope="row">{{ row.label }}</th>
+                <td class="dd-demographic__num">{{ metric(row.value) }}</td>
+                <td class="dd-demographic__num">{{ metric(row.pct, '%') }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <BreakdownDonut v-else-if="card.key === 'gender' || card.key === 'countries'" :rows="card.rows.slice(0, 6)" />
+        <div v-else class="dd-demographic__scroll">
+          <dl class="dd-demographic__bars">
+            <div v-for="row in card.rows" :key="row.label">
+              <dt :title="row.label">{{ row.label }}</dt>
+              <span aria-hidden="true" class="dd-demographic__track">
+                <i v-if="hasNumber(row.pct)" :style="{ width: Math.min(100, Math.max(0, row.pct)) + '%' }"></i>
+              </span>
+              <dd>{{ metric(row.pct, '%') }}</dd>
+            </div>
+          </dl>
+        </div>
       </article>
     </div>
   </section>
@@ -80,18 +90,36 @@ function toggle(key: CardKey) {
 </script>
 
 <style scoped>
-.dd-demographic { display: grid; gap: var(--spacing-12); align-content: start; }
+.dd-demographic { display: grid; gap: 10px; align-content: start; }
+.dd-demographic__scroll { max-height: 215px; overflow-y: auto; padding-inline-end: 2px; }
 .dd-demographic__table { width: 100%; table-layout: fixed; }
-.dd-demographic__table :is(th, td) { padding: 6px; overflow-wrap: anywhere; }
-.dd-demographic__table :is(th, td):first-child { width: 48%; }
-.dd-demographic__bars { display: grid; gap: var(--spacing-8); }
+.dd-demographic__table :is(th, td) { padding: 5px 6px; overflow-wrap: anywhere; }
+.dd-demographic__table :is(th, td):first-child { width: 52%; font-weight: 500; }
+.dd-demographic__num { text-align: end !important; }
+.dd-demographic__bars { display: grid; gap: 7px; font-size: 0.8125rem; }
 .dd-demographic__bars > div {
   display: grid;
-  grid-template-columns: minmax(55px, 1fr) minmax(40px, 2fr) auto;
+  grid-template-columns: minmax(58px, 1fr) minmax(60px, 2.2fr) 44px;
   align-items: center;
-  gap: var(--spacing-8);
+  gap: 8px;
 }
-.dd-demographic__bars dt { overflow-wrap: anywhere; }
-.dd-demographic__track { border-radius: var(--bm-radius-pill); height: 8px; background: var(--bm-surface); }
-.dd-demographic__track i { display: block; height: 100%; border-radius: inherit; background: var(--bm-chart-bar); }
+.dd-demographic__bars dt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--bm-text);
+}
+.dd-demographic__bars dd { text-align: end; font-weight: 600; }
+.dd-demographic__track {
+  border-radius: 99px;
+  height: 7px;
+  background: var(--bm-subtle);
+  overflow: hidden;
+}
+.dd-demographic__track i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--dd-series-1, #3b82f6), var(--dd-series-6, #06b6d4));
+}
 </style>

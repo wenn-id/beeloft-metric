@@ -52,7 +52,7 @@ function scheduleActive() {
 function jump(key: EvolutionDeepDiveSectionKey) {
   const el = target(key);
   if (!el || !bar.value) return;
-  const offset = (topbar?.offsetHeight ?? 0) + bar.value.offsetHeight + 14;
+  const offset = (topbar?.offsetHeight ?? 0) + bar.value.offsetHeight + 12;
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   el.focus({ preventScroll: true });
   window.scrollTo({ top: window.scrollY + el.getBoundingClientRect().top - offset, behavior: reduced ? 'instant' : 'smooth' });
@@ -101,32 +101,33 @@ onBeforeUnmount(() => {
   top: var(--dd-jump-top, 68px);
   z-index: 10;
   min-width: 0;
-  background: var(--bm-bg);
+  background: color-mix(in srgb, var(--bm-bg) 90%, transparent);
+  backdrop-filter: blur(8px);
   border-bottom: 1px solid var(--bm-divider);
 }
 .dd-jump__links {
   display: flex;
-  gap: var(--spacing-4);
+  gap: 4px;
   overflow-x: auto;
   scrollbar-width: thin;
-  padding: 4px;
+  padding: 5px 0;
 }
 .dd-jump a {
   flex: none;
   display: inline-flex;
   align-items: center;
-  min-height: 44px;
-  padding: 0 var(--spacing-12);
+  min-height: 32px;
+  padding: 0 12px;
   border-radius: var(--bm-radius-pill);
   color: var(--bm-text-muted);
   font-weight: 600;
-  font-size: 0.875rem;
+  font-size: 0.8125rem;
   text-decoration: none;
+  transition: background-color 120ms ease, color 120ms ease;
 }
-.dd-jump a:hover { background: var(--bm-subtle); }
+.dd-jump a:hover { background: var(--bm-subtle); color: var(--bm-text); }
 .dd-jump a[aria-current] {
   color: var(--bm-accent-soft-text);
   background: var(--bm-accent-soft);
-  box-shadow: inset 0 -2px var(--bm-accent);
 }
 </style>

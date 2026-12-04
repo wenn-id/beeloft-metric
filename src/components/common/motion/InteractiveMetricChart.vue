@@ -63,7 +63,7 @@
             :width="barWidth"
             :height="bar(pt.impressions).height"
             :fill="highlightedIndex === idx ? 'var(--bm-chart-bar)' : 'var(--bm-chart-bar-muted)'"
-            rx="2"
+            rx="4"
             class="bm-ic-bar"
           />
           <text
@@ -148,7 +148,7 @@ const props = defineProps<{
 
 const plotBox = ref<HTMLDivElement | null>(null);
 const width = ref(760);
-const height = computed(() => width.value < 520 ? 170 : 250);
+const height = computed(() => width.value < 520 ? 162 : 210);
 const plotLeft = 46;
 const plotRight = computed(() => width.value - 20);
 const plotTop = 18;
@@ -202,7 +202,7 @@ const slotStep = computed(() => {
   return (plotRight.value - plotLeft) / n;
 });
 
-const barWidth = computed(() => Math.max(1, Math.min(24, Math.floor(slotStep.value * 0.56))));
+const barWidth = computed(() => Math.max(2, Math.min(18, Math.floor(slotStep.value * 0.52))));
 const labelStride = computed(() => Math.max(1, Math.ceil(props.series.length / (width.value < 520 ? 3 : 6))));
 function slotLeft(idx: number): number {
   return plotLeft + idx * slotStep.value;

@@ -1,6 +1,6 @@
 <template>
   <div class="dd-table">
-    <div class="dd-head">
+    <div class="dd-table__toolbar">
       <input v-model="query" type="search" class="bm-input dd-table__search" :aria-label="searchLabel" :placeholder="searchLabel" />
       <div class="dd-table__actions">
         <details v-if="initialColumns" ref="picker" class="dd-table__picker" @keydown.esc.stop="closePicker" @focusout="closeWhenLeaving">
@@ -21,22 +21,30 @@
         <thead>
           <tr>
             <th
-              v-for="column in activeColumns"
+              v-for="(column, index) in activeColumns"
               :key="column.key"
               scope="col"
+              :class="{ 'dd-table__num': isNumericColumn(column, index) }"
               :aria-sort="sortKey === column.key ? descending ? 'descending' : 'ascending' : undefined"
             >
               <button type="button" @click="sort(column.key)">
-                {{ column.label }} <span aria-hidden="true">{{ sortKey === column.key ? descending ? '↓' : '↑' : '↕' }}</span>
+                {{ column.label }}
+                <span aria-hidden="true">{{ sortKey === column.key ? descending ? '↓' : '↑' : '↕' }}</span>
               </button>
             </th>
           </tr>
         </thead>
         <tbody>
           <tr v-for="row in pageRows" :key="rowKey(row)">
-            <td v-for="(column, index) in activeColumns" :key="column.key">
+            <td
+              v-for="(column, index) in activeColumns"
+              :key="column.key"
+              :class="{ 'dd-table__num': isNumericColumn(column, index) }"
+            >
               <slot v-if="index === 0" name="primary" :row="row">{{ display(column, row) }}</slot>
-              <template v-else>{{ display(column, row) }}</template>
+              <slot v-else :name="'cell-' + column.key" :row="row" :value="column.value(row)">
+                {{ display(column, row) }}
+              </slot>
             </td>
           </tr>
         </tbody>
@@ -44,17 +52,17 @@
     </div>
     <p v-else class="dd-empty" role="status">{{ rows.length ? 'No matches for this search.' : emptyText }}</p>
 
-    <div v-if="rows.length" class="dd-head dd-table__pages">
-      <label>
-        Rows per page
+    <div v-if="rows.length" class="dd-table__footer">
+      <label class="dd-table__size">
+        <span>Items per page</span>
         <select v-model.number="pageSize" class="bm-select">
           <option v-for="size in [5, 10, 25]" :key="size" :value="size">{{ size }}</option>
         </select>
       </label>
-      <div class="dd-table__actions">
-        <BmButton variant="secondary" size="sm" :disabled="page <= 1" @click="page--">Previous</BmButton>
-        <span role="status">{{ sortedRows.length ? page + ' / ' + pageCount : '0 results' }}</span>
-        <BmButton variant="secondary" size="sm" :disabled="page >= pageCount" @click="page++">Next</BmButton>
+      <div class="dd-table__pager">
+        <span class="dd-table__range" role="status">{{ rangeText }}</span>
+        <button type="button" class="dd-table__page-btn" aria-label="Previous page" :disabled="page <= 1" @click="page--">‹</button>
+        <button type="button" class="dd-table__page-btn" aria-label="Next page" :disabled="page >= pageCount" @click="page++">›</button>
       </div>
     </div>
   </div>
@@ -81,7 +89,7 @@ const props = defineProps<{
 
 const query = ref('');
 const page = ref(1);
-const pageSize = ref(10);
+const pageSize = ref(5);
 const sortKey = ref(props.defaultSort);
 const descending = ref(true);
 const visibleKeys = ref(props.initialColumns?.slice() ?? props.columns.map((column) => column.key));
@@ -107,6 +115,18 @@ const sortedRows = computed(() => {
 
 const pageCount = computed(() => Math.max(1, Math.ceil(sortedRows.value.length / pageSize.value)));
 const pageRows = computed(() => sortedRows.value.slice((page.value - 1) * pageSize.value, page.value * pageSize.value));
+const rangeText = computed(() => {
+  const total = sortedRows.value.length;
+  if (!total) return '0 results';
+  const start = (page.value - 1) * pageSize.value + 1;
+  const end = Math.min(total, page.value * pageSize.value);
+  return `${start}-${end} of ${total}`;
+});
+
+function isNumericColumn(column: TableColumn<Row>, index: number) {
+  if (column.align) return column.align === 'right';
+  return index > 0 && column.key !== 'published' && column.key !== 'collaborator';
+}
 
 watch([query, pageSize], () => { page.value = 1; });
 watch(pageCount, (count) => { page.value = Math.min(page.value, count); });
@@ -129,7 +149,7 @@ function display(column: TableColumn<Row>, row: Row) {
 }
 
 function sort(key: string) {
-  descending.value = sortKey.value === key ? !descending.value : false;
+  descending.value = sortKey.value === key ? !descending.value : true;
   sortKey.value = key;
   page.value = 1;
 }
@@ -154,58 +174,125 @@ function exportCsv() {
 </script>
 
 <style scoped>
-.dd-table { display: grid; gap: var(--spacing-12); min-width: 0; }
-.dd-table__search { width: min(100%, 260px); }
-.dd-table__actions, .dd-table__pages label { display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-8); }
-.dd-table__pages { color: var(--bm-text-muted); font-size: 0.875rem; }
-.dd-table__pages select { width: auto; }
-.dd-table__scroll { overflow-x: auto; max-width: 100%; border: 1px solid var(--bm-divider); border-radius: var(--bm-radius-md); }
-.dd-table__scroll :deep(th), .dd-table__scroll :deep(td) { padding: 8px 12px; }
+.dd-table { display: grid; gap: 10px; min-width: 0; }
+.dd-table__toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.dd-table__search {
+  width: min(100%, 280px);
+  min-height: 34px;
+  padding: 5px 11px;
+  font-size: 0.8125rem;
+}
+.dd-table__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.dd-table__scroll {
+  overflow-x: auto;
+  max-width: 100%;
+  border: 1px solid var(--bm-divider);
+  border-radius: 10px;
+}
+.dd-table__scroll :deep(th), .dd-table__scroll :deep(td) { padding: 7px 10px; }
 .dd-table__scroll th { white-space: nowrap; }
 .dd-table__scroll th button {
   padding: 0;
-  min-height: 44px;
+  min-height: 28px;
   border: 0;
   background: transparent;
   color: inherit;
   font: inherit;
-  text-align: start;
+  text-align: inherit;
+  cursor: pointer;
 }
-.dd-table__scroll th button span { color: var(--bm-text-muted); padding-inline-start: 4px; }
+.dd-table__scroll th button span { color: var(--bm-text-muted); padding-inline-start: 3px; font-size: 0.7rem; }
 .dd-table__scroll td:not(:first-child) { white-space: nowrap; }
+.dd-table__scroll :deep(.dd-table__num) { text-align: end; }
+.dd-table__scroll td.dd-table__num { font-weight: 550; }
+
 .dd-table__picker { position: relative; }
 .dd-table__picker summary {
   display: flex;
   align-items: center;
-  gap: 6px;
-  min-height: 44px;
-  padding: 0 14px;
+  gap: 5px;
+  min-height: 32px;
+  padding: 0 11px;
   border: 1px solid var(--bm-control-border);
   border-radius: var(--bm-radius-pill);
   color: var(--bm-text);
   background: var(--bm-elevated);
   cursor: pointer;
-  font-size: 0.875rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
 }
 .dd-table__picker summary::-webkit-details-marker { display: none; }
-.dd-table__picker summary::after { content: '⌄'; }
+.dd-table__picker summary::after { content: '⌄'; font-size: 0.75rem; }
 .dd-table__options {
   position: absolute;
-  z-index: 5;
-  min-width: 182px;
-  max-height: min(350px, 60dvh);
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 6;
+  min-width: 180px;
+  max-height: min(300px, 55dvh);
   overflow: auto;
   padding: 6px;
   border: 1px solid var(--bm-control-border);
-  border-radius: var(--bm-radius-md);
+  border-radius: 10px;
   background: var(--bm-elevated);
   box-shadow: var(--bm-shadow-lift);
 }
-.dd-table__options label { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 8px; cursor: pointer; }
+.dd-table__options label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 0.8125rem;
+  cursor: pointer;
+}
 .dd-table__options label:hover { background: var(--bm-subtle); }
 .dd-table__options input { accent-color: var(--bm-accent); }
 
-@media (max-width: 440px) {
+.dd-table__footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px 16px;
+  color: var(--bm-text-muted);
+  font-size: 0.75rem;
+}
+.dd-table__size { display: inline-flex; align-items: center; gap: 6px; }
+.dd-table__size select {
+  width: auto;
+  min-height: 30px;
+  padding: 2px 8px;
+  font-size: 0.75rem;
+}
+.dd-table__pager { display: inline-flex; align-items: center; gap: 6px; }
+.dd-table__range { min-width: 68px; text-align: end; }
+.dd-table__page-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 1px solid var(--bm-control-border);
+  border-radius: 50%;
+  background: var(--bm-elevated);
+  color: var(--bm-text);
+  font-size: 1rem;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+.dd-table__page-btn:hover:not(:disabled) { background: var(--bm-subtle); }
+.dd-table__page-btn:disabled { opacity: 0.4; cursor: default; }
+
+@media (max-width: 480px) {
   .dd-table__search { width: 100%; }
+  .dd-table__footer { justify-content: space-between; }
 }
 </style>

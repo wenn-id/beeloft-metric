@@ -1,16 +1,24 @@
 <template>
   <div class="dd-donut">
-    <svg v-if="slices.length" viewBox="0 0 120 120" aria-hidden="true">
-      <circle cx="60" cy="60" r="46" fill="none" stroke="var(--bm-divider)" stroke-width="16" />
-      <circle
-        v-for="slice in slices"
-        :key="slice.index"
-        cx="60" cy="60" r="46" pathLength="100" fill="none"
-        :stroke="color(slice.index)" stroke-width="16"
-        :stroke-dasharray="slice.pct + ' ' + (100 - slice.pct)"
-        :stroke-dashoffset="-slice.offset" transform="rotate(-90 60 60)"
-      />
-    </svg>
+    <div v-if="slices.length" class="dd-donut__ring">
+      <svg viewBox="0 0 120 120" aria-hidden="true">
+        <circle cx="60" cy="60" r="46" fill="none" stroke="var(--bm-subtle)" stroke-width="12" />
+        <circle
+          v-for="slice in slices"
+          :key="slice.index"
+          cx="60" cy="60" r="46" pathLength="100" fill="none"
+          :stroke="color(slice.index)" stroke-width="12"
+          :stroke-dasharray="Math.max(0.5, slice.pct - gap) + ' ' + (100 - Math.max(0.5, slice.pct - gap))"
+          :stroke-dashoffset="-slice.offset"
+          stroke-linecap="round"
+          transform="rotate(-90 60 60)"
+        />
+      </svg>
+      <div v-if="leader" class="dd-donut__center" aria-hidden="true">
+        <strong>{{ metric(leader.pct, '%') }}</strong>
+        <span>{{ leader.label }}</span>
+      </div>
+    </div>
     <dl>
       <div v-for="(row, index) in rows" :key="row.label">
         <dt><i :style="{ background: color(index) }" aria-hidden="true"></i>{{ row.label }}</dt>
@@ -40,14 +48,46 @@ const slices = computed(() => {
     return [slice];
   });
 });
+const gap = computed(() => slices.value.length > 1 ? 1.4 : 0);
+const leader = computed(() => {
+  const valid = props.rows.filter((row) => hasNumber(row.pct) && row.pct > 0);
+  return valid.sort((a, b) => (b.pct ?? 0) - (a.pct ?? 0))[0] ?? null;
+});
 </script>
 
 <style scoped>
-.dd-donut { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--spacing-16); }
-.dd-donut svg { flex: none; width: min(124px, 100%); }
-.dd-donut dl { min-width: 0; flex: 1 1 160px; }
-.dd-donut dl > div { display: flex; justify-content: space-between; gap: 8px; border-bottom: 1px solid var(--bm-divider); padding-block: 4px; }
-.dd-donut dt { display: flex; align-items: baseline; gap: 8px; overflow-wrap: anywhere; }
+.dd-donut { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
+.dd-donut__ring { position: relative; flex: none; width: 108px; height: 108px; }
+.dd-donut__ring svg { display: block; width: 100%; height: 100%; }
+.dd-donut__center {
+  position: absolute;
+  inset: 16px;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  text-align: center;
+  pointer-events: none;
+}
+.dd-donut__center strong { font-size: 0.9375rem; font-weight: 700; line-height: 1.1; }
+.dd-donut__center span {
+  max-width: 72px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.6875rem;
+  color: var(--bm-text-muted);
+}
+.dd-donut dl { min-width: 0; flex: 1 1 140px; font-size: 0.8125rem; }
+.dd-donut dl > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 1px solid var(--bm-divider);
+  padding-block: 5px;
+}
+.dd-donut dl > div:last-child { border-bottom: 0; }
+.dd-donut dt { display: flex; align-items: center; gap: 7px; overflow-wrap: anywhere; }
 .dd-donut dt i { flex: 0 0 8px; height: 8px; border-radius: 50%; }
-.dd-donut dd { font-weight: 600; white-space: nowrap; }
+.dd-donut dd { font-weight: 650; white-space: nowrap; }
 </style>

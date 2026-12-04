@@ -680,7 +680,11 @@
                   </thead>
                   <tbody>
                     <tr v-for="post in summary.topPosts" :key="post.id">
-                      <td>{{ post.title }}</td>
+                      <td>
+                        <span class="bm-post-title-clamp" :title="post.title">
+                          {{ (post.title || 'Untitled').replace(/\s+/g, ' ').trim() }}
+                        </span>
+                      </td>
                       <td><NetworkBadge :network="post.network" /></td>
                       <td class="tabular-nums">{{ post.publishedAt.slice(0, 10) }}</td>
                       <td>{{ post.format }}</td>
@@ -1555,10 +1559,20 @@ onUnmounted(() => {
 
 .bm-table th,
 .bm-table td {
-  padding: 12px 10px;
+  padding: 8px 10px;
   border-bottom: 1px solid var(--bm-divider);
   text-align: left;
   font-size: 13px;
+}
+
+.bm-post-title-clamp {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  max-width: 300px;
+  line-height: 1.3;
+  word-break: break-word;
 }
 
 .bm-table th {
