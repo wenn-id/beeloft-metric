@@ -29,9 +29,18 @@
               <option :value="7">Last 7 days</option>
               <option :value="14">Last 14 days</option>
               <option :value="30">Last 30 days</option>
+              <option :value="60">Last 60 days</option>
+              <option :value="90">Last 90 days</option>
             </select>
+            <div v-if="supportsDeepDive" class="bm-compare-control">
+              <label for="evo-compare">Compare Period</label>
+              <select id="evo-compare" v-model="compare" class="bm-select" @change="loadSummary">
+                <option value="previous">Previous period</option>
+                <option value="none">No comparison</option>
+              </select>
+            </div>
             <BmButton
-              v-if="summary?.connected"
+              v-if="summary?.connected || deepDive?.connected"
               variant="secondary"
               size="sm"
               :loading="syncingLive"
@@ -47,8 +56,8 @@
             >
               Export CSV
             </BmButton>
-            <span role="status" :class="loading && summary?.connected ? 'bm-date-status' : 'sr-only'">
-              {{ loading && summary?.connected ? 'Updating metrics…' : '' }}
+            <span role="status" :class="(loading || deepLoading) && summary?.connected ? 'bm-date-status' : 'sr-only'">
+              {{ (loading || deepLoading) && summary?.connected ? 'Updating metrics…' : '' }}
             </span>
           </div>
         </div>
@@ -466,8 +475,21 @@
 
         <!-- Evolution Analytics Mode -->
         <template v-else>
+          <div v-if="syncFeedback && (summary?.connected || deepDive?.connected)" class="bm-sync-banner" role="status">
+            <span>{{ syncFeedback }}</span>
+            <button type="button" class="bm-sync-banner__close" aria-label="Dismiss notification" @click="clearSyncFeedback">✕</button>
+          </div>
+
+          <EvolutionDeepDive
+            v-if="deepDive"
+            :key="store.activeBlogId + ':' + activeSection"
+            :data="deepDive"
+            :blog-id="store.activeBlogId"
+            :time-zone="store.activeBrand?.timezone"
+          />
+
           <BmStateView
-            v-if="loading && !summary?.connected"
+            v-else-if="(loading || deepLoading) && !summary?.connected"
             kind="loading"
             title="Loading channel analytics"
             description="Fetching metric series and top posts for the selected period."
@@ -503,7 +525,7 @@
               <article class="bm-card bm-connect-preview">
                 <h3>Get to know your audience</h3>
                 <p>
-                  Monitor follower growth, daily reach, and engagement rate across 7, 14, and 30 day windows in real time.
+                  Monitor follower growth, daily reach, and engagement rate across windows from 7 to 90 days.
                 </p>
               </article>
               <article class="bm-card bm-connect-preview">
@@ -525,17 +547,6 @@
           />
 
           <template v-else-if="summary">
-            <div v-if="syncFeedback" class="bm-sync-banner" role="status">
-              <span>{{ syncFeedback }}</span>
-              <button
-                type="button"
-                class="bm-sync-banner__close"
-                aria-label="Dismiss notification"
-                @click="clearSyncFeedback"
-              >
-                ✕
-              </button>
-            </div>
             <div v-if="unverifiedChannels.length > 0 && activeSection === 'brandSummary'" class="bm-auth-notice" role="status">
               <div>
                 <strong>{{ unverifiedChannels.length }} channel(s) need OAuth sign-in</strong>
@@ -573,7 +584,7 @@
                 <dd class="bm-kpi-card__value tabular-nums">
                   <AnimatedNumber :value="kpi.value" />
                 </dd>
-                <dd class="bm-kpi-card__delta">{{ kpi.deltaText }}</dd>
+                <dd v-if="!supportsDeepDive || compare === 'previous'" class="bm-kpi-card__delta">{{ kpi.deltaText }}</dd>
               </div>
             </dl>
 
@@ -711,6 +722,7 @@ import NetworkBadge from '@/components/common/designSystem/atoms/NetworkBadge.vu
 import SocialOAuthModal from '@/components/common/SocialOAuthModal.vue';
 import AnimatedNumber from '@/components/common/motion/AnimatedNumber.vue';
 import InteractiveMetricChart from '@/components/common/motion/InteractiveMetricChart.vue';
+import EvolutionDeepDive from '@/components/analytics/EvolutionDeepDive.vue';
 import TiltSurface from '@/components/common/motion/TiltSurface.vue';
 import { useAppStore } from '@/stores/appStore';
 import { apiRequest } from '@/services/api';
@@ -730,6 +742,7 @@ const RealtimeGlobe3D = defineAsyncComponent({
 });
 import type {
   CompetitorProfile,
+  EvolutionDeepDiveData,
   EvolutionPostRow,
   EvolutionSummaryResponse,
   HashtagTrack,
@@ -760,7 +773,9 @@ const socialChannels: NetworkKey[] = [
 const adChannels: NetworkKey[] = ['metaAds', 'googleAds', 'tiktokAds'];
 
 const days = ref(30);
+const compare = ref<'previous' | 'none'>('previous');
 const loading = ref(true);
+const deepLoading = ref(false);
 const syncingLive = ref(false);
 const syncFeedback = ref('');
 let latestSummaryRequest = 0;
@@ -768,6 +783,7 @@ let latestSummaryRequest = 0;
 const liveRequests = createLatestRequestGuard();
 const errorMsg = ref('');
 const summary = ref<EvolutionSummaryResponse | null>(null);
+const deepDive = ref<EvolutionDeepDiveData | null>(null);
 const realtime = ref<RealtimeOverview | null>(null);
 const competitors = ref<CompetitorProfile[]>([]);
 const hashtags = ref<HashtagTrack[]>([]);
@@ -787,6 +803,10 @@ const activeSection = computed(() => {
   return net;
 });
 
+const supportsDeepDive = computed(() =>
+  socialChannels.some((network) => network !== 'pinterest' && network === activeSection.value)
+);
+
 const brandName = computed(() => {
   const brand = store.activeBrand;
   if (!brand) return 'Loading…';
@@ -802,19 +822,19 @@ const showChannelOverview = computed(
 
 /** Post metrics are nullable: null means the provider did not measure it, shown as a dash. */
 function formatPostMetric(value: number | null | undefined): string {
-  return typeof value === 'number' ? value.toLocaleString() : '—';
+  return typeof value === 'number' && Number.isFinite(value) ? value.toLocaleString() : '-';
 }
 
 function formatPostEngagement(post: EvolutionPostRow): string {
-  return typeof post.engagementRate === 'number' ? `${post.engagementRate}%` : '—';
+  return typeof post.engagementRate === 'number' && Number.isFinite(post.engagementRate) ? `${post.engagementRate}%` : '-';
 }
 
 function postEngagementTitle(post: EvolutionPostRow): string {
-  if (typeof post.engagementRate !== 'number') {
+  if (!Number.isFinite(post.engagementRate)) {
     return 'Not available: interactions or the engagement denominator were not measured for this post';
   }
   const basis = post.engagementBasis === 'followers' ? 'followers at sync' : 'post reach';
-  return `${post.interactions ?? 0} interactions / ${(post.engagementDenominator ?? 0).toLocaleString()} ${basis}`;
+  return `${formatPostMetric(post.interactions)} interactions / ${formatPostMetric(post.engagementDenominator)} ${basis}`;
 }
 
 function channelLabel(net: string): string {
@@ -888,20 +908,41 @@ async function loadSummary(): Promise<void> {
   }
 
   const request = ++latestSummaryRequest;
+  const selectedDays = days.value;
+  const selectedCompare = compare.value;
+  const isCurrent = () => request === latestSummaryRequest && blogId === store.activeBlogId &&
+    section === activeSection.value && selectedDays === days.value && selectedCompare === compare.value;
+  const query = new URLSearchParams({ blogId: String(blogId), network: section, days: String(selectedDays) });
+  const deepQuery = new URLSearchParams(query);
+  deepQuery.set('compare', selectedCompare);
   loading.value = true;
   errorMsg.value = '';
+  deepDive.value = null;
+  deepLoading.value = supportsDeepDive.value;
+  const deepRequest = supportsDeepDive.value
+    ? apiRequest<{ data: EvolutionDeepDiveData }>(`/api/v2/evolution/deep-dive?${deepQuery}`)
+      .then((res) => {
+        const data = res?.data;
+        if (isCurrent() && data?.connected && data.network === section && Array.isArray(data.sections) && data.sections.length) {
+          deepDive.value = selectedCompare === 'none' ? { ...data, compare: null } : data;
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => { if (isCurrent()) deepLoading.value = false; })
+    : undefined;
   try {
     const res = await apiRequest<{ data: EvolutionSummaryResponse }>(
-      `/api/v2/evolution/summary?blogId=${blogId}&network=${section}&days=${days.value}`
+      `/api/v2/evolution/summary?${query}`
     );
-    if (request === latestSummaryRequest) summary.value = res.data;
+    if (isCurrent()) summary.value = res.data;
   } catch (err) {
-    if (request === latestSummaryRequest) {
+    if (isCurrent()) {
       errorMsg.value = err instanceof Error ? err.message : 'Unable to load summary.';
     }
   } finally {
-    if (request === latestSummaryRequest) loading.value = false;
+    if (isCurrent()) loading.value = false;
   }
+  await deepRequest;
 }
 
 async function connectWebNow(): Promise<void> {
@@ -1045,6 +1086,8 @@ watch([() => store.activeBlogId, activeSection], ([blogId], previous) => {
   liveRequests.invalidate();
   clearSyncFeedback();
   summary.value = null;
+  deepDive.value = null;
+  deepLoading.value = false;
   if (blogId !== previous?.[0]) {
     // Another brand: nothing loaded for the previous one may stay on screen while this one loads.
     realtime.value = null;
@@ -1062,6 +1105,7 @@ onMounted(() => {
 });
 onUnmounted(() => {
   if (rtTimer) clearInterval(rtTimer);
+  latestSummaryRequest += 1;
   liveRequests.invalidate();
   clearSyncFeedback();
 });
@@ -1233,6 +1277,16 @@ onUnmounted(() => {
   width: auto;
   min-width: 140px;
   border-radius: 8px;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.bm-compare-control {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--bm-text-muted);
   font-size: 13px;
   font-weight: 500;
 }
