@@ -1,5 +1,5 @@
 <template>
-  <div class="bm-ic-wrap">
+  <div class="bm-ic-wrap" :class="{ 'bm-ic-wrap--liquid': liquidStyle }">
     <div v-if="activePoint" class="bm-ic-readout tabular-nums">
       <select
         :value="pointIndex"
@@ -7,14 +7,23 @@
         aria-label="Day shown in chart"
         @change="selectDay"
       >
-        <option v-for="(day, index) in series" :key="day.date" :value="index">{{ day.date }}</option>
+        <option v-for="(day, index) in series" :key="day.date" :value="index">
+          {{ liquidStyle ? shortDayLabel(day.date) : day.date }}
+        </option>
       </select>
       <div class="bm-ic-readout__metrics" aria-live="polite">
-        <span>Impressions: <strong>{{ activePoint.impressions === null ? '—' : activePoint.impressions.toLocaleString() }}</strong></span>
-        <span>Reach: <strong>{{ activePoint.reach === null ? '—' : activePoint.reach.toLocaleString() }}</strong></span>
+        <span v-if="showBars">
+          Impressions <strong>{{ activePoint.impressions === null ? '-' : activePoint.impressions.toLocaleString() }}</strong>
+        </span>
+        <span v-if="showLine">
+          Reach <strong>{{ activePoint.reach === null ? '-' : activePoint.reach.toLocaleString() }}</strong>
+        </span>
         <span v-if="activePoint.measured === false" class="bm-ic-readout__nodata">No data recorded for this day</span>
-        <span :title="activePoint.followersAsOf ? `Last observed ${activePoint.followersAsOf}` : undefined">
-          Followers: <strong>{{ activePoint.followersObserved === false ? '—' : activePoint.followers.toLocaleString() }}</strong>
+        <span
+          v-if="!liquidStyle || activePoint.followersObserved !== false"
+          :title="activePoint.followersAsOf ? `Last observed ${activePoint.followersAsOf}` : undefined"
+        >
+          Followers <strong>{{ activePoint.followersObserved === false ? '-' : activePoint.followers.toLocaleString() }}</strong>
         </span>
       </div>
     </div>
@@ -29,7 +38,7 @@
       >
         <defs>
           <linearGradient :id="gradId" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="var(--bm-chart-line)" stop-opacity="0.16" />
+            <stop offset="0%" stop-color="var(--bm-chart-line)" :stop-opacity="liquidStyle ? 0.1 : 0.16" />
             <stop offset="100%" stop-color="var(--bm-chart-line)" stop-opacity="0.0" />
           </linearGradient>
         </defs>
@@ -42,60 +51,77 @@
             :y1="valY(maxVal * level)"
             :y2="valY(maxVal * level)"
             stroke="var(--bm-divider)"
-            stroke-dasharray="3 4"
+            :stroke-dasharray="level === 0 && liquidStyle ? undefined : '4 4'"
           />
           <text
             :x="plotLeft - 9"
             :y="valY(maxVal * level)"
             text-anchor="end"
             dominant-baseline="middle"
-            font-size="12"
+            font-size="11"
             fill="var(--bm-text-muted)"
           >{{ axisNumber.format(maxVal * level) }}</text>
         </g>
 
+        <!-- Selected / hovered vertical highlight band (Liquid Glass mode) -->
+        <rect
+          v-if="liquidStyle && activePoint"
+          :x="slotLeft(pointIndex) + Math.max(1, slotStep * 0.08)"
+          :y="plotTop - 4"
+          :width="Math.max(barWidth + 6, slotStep * 0.84)"
+          :height="plotBottom - plotTop + 6"
+          rx="5"
+          class="bm-ic-band"
+          aria-hidden="true"
+        />
+
         <!-- Impressions bars -->
         <g v-for="(pt, idx) in series" :key="pt.date">
           <rect
-            v-if="pt.impressions !== null"
+            v-if="showBars && pt.impressions !== null"
             :x="barX(idx)"
             :y="bar(pt.impressions).y"
             :width="barWidth"
             :height="bar(pt.impressions).height"
-            :fill="highlightedIndex === idx ? 'var(--bm-chart-bar)' : 'var(--bm-chart-bar-muted)'"
+            :fill="liquidStyle
+              ? (pointIndex === idx ? 'var(--bm-chart-bar-active, var(--bm-chart-bar))' : 'var(--bm-chart-bar)')
+              : (highlightedIndex === idx ? 'var(--bm-chart-bar)' : 'var(--bm-chart-bar-muted)')"
             rx="4"
             class="bm-ic-bar"
           />
           <text
-            v-if="idx % labelStride === 0"
+            v-if="idx % labelStride === 0 || (liquidStyle && idx === series.length - 1 && (series.length - 1) % labelStride > 1)"
             :x="pointX(idx)"
             :y="height - 8"
             text-anchor="middle"
             font-size="11"
             fill="var(--bm-text-muted)"
           >
-            {{ pt.date.slice(5) }}
+            {{ liquidStyle ? shortDayLabel(pt.date) : pt.date.slice(5) }}
           </text>
         </g>
 
         <!-- Smooth Reach area & curve -->
-        <path v-if="areaPath" :d="areaPath" :fill="`url(#${gradId})`" />
-        <path
-          v-if="curvePath"
-          :d="curvePath"
-          fill="none"
-          stroke="var(--bm-chart-line)"
-          stroke-width="2.75"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          class="bm-ic-line"
-        />
+        <template v-if="showLine">
+          <path v-if="areaPath" :d="areaPath" :fill="`url(#${gradId})`" />
+          <path
+            v-if="curvePath"
+            :d="curvePath"
+            fill="none"
+            stroke="var(--bm-chart-line)"
+            :stroke-width="liquidStyle ? 2.4 : 2.75"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            class="bm-ic-line"
+          />
+        </template>
 
         <!-- Magnetic crosshair & active dot -->
-        <g v-if="highlightedIndex !== null && activePoint" aria-hidden="true">
+        <g v-if="(highlightedIndex !== null || liquidStyle) && activePoint" aria-hidden="true">
           <line
-            :x1="pointX(highlightedIndex)"
-            :x2="pointX(highlightedIndex)"
+            v-if="!liquidStyle && highlightedIndex !== null"
+            :x1="pointX(pointIndex)"
+            :x2="pointX(pointIndex)"
             y1="14"
             :y2="plotBottom"
             stroke="var(--bm-accent)"
@@ -103,13 +129,13 @@
             stroke-dasharray="3 3"
           />
           <circle
-            :cx="pointX(highlightedIndex)"
-            v-if="activePoint.reach !== null"
+            v-if="showLine && activePoint.reach !== null"
+            :cx="pointX(pointIndex)"
             :cy="valY(activePoint.reach)"
-            r="5.5"
+            :r="liquidStyle ? 5 : 5.5"
             fill="var(--bm-elevated)"
             stroke="var(--bm-chart-line)"
-            stroke-width="2.75"
+            stroke-width="2.5"
           />
         </g>
 
@@ -142,26 +168,46 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { DailyMetricPoint } from '@/types/api';
 import { barGeometry, chartAxisMax, type BarGeometry } from '@/utils/metricChartGeometry';
 
-const props = defineProps<{
-  series: DailyMetricPoint[];
-}>();
+const props = withDefaults(
+  defineProps<{
+    series: DailyMetricPoint[];
+    showBars?: boolean;
+    showLine?: boolean;
+    liquidStyle?: boolean;
+  }>(),
+  {
+    showBars: true,
+    showLine: true,
+    liquidStyle: false
+  }
+);
 
 const plotBox = ref<HTMLDivElement | null>(null);
 const width = ref(760);
-const height = computed(() => width.value < 520 ? 162 : 210);
+const height = computed(() => {
+  if (props.liquidStyle) return width.value < 520 ? 186 : 228;
+  return width.value < 520 ? 162 : 210;
+});
 const plotLeft = 46;
-const plotRight = computed(() => width.value - 20);
+const plotRight = computed(() => width.value - 18);
 const plotTop = 18;
-const plotBottom = computed(() => height.value - 25);
-const gridLevels = [1, 0.5, 0];
+const plotBottom = computed(() => height.value - 26);
+const gridLevels = computed(() => (props.liquidStyle ? [1, 0.6667, 0.3333, 0] : [1, 0.5, 0]));
 const axisNumber = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
+const shortMonthFormat = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short' });
 const gradId = `bm-reach-grad-${Math.random().toString(36).slice(2, 8)}`;
 
-const activeIdx = ref<number | null>(null);
+function shortDayLabel(isoDate: string): string {
+  const m = isoDate.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return isoDate;
+  const parsed = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  return Number.isFinite(parsed.getTime()) ? shortMonthFormat.format(parsed) : isoDate.slice(5);
+}
 
+const activeIdx = ref<number | null>(null);
 const selectedIdx = ref<number | null>(null);
 const highlightedIndex = computed(() => activeIdx.value ?? selectedIdx.value);
-const pointIndex = computed(() => highlightedIndex.value ?? props.series.length - 1);
+const pointIndex = computed(() => highlightedIndex.value ?? Math.max(0, props.series.length - 1));
 const activePoint = computed(() => props.series[pointIndex.value] ?? null);
 
 watch(() => props.series, (series, previous) => {
@@ -189,10 +235,15 @@ function selectDay(event: Event): void {
   activeIdx.value = null;
 }
 
-// One axis for bars and line, scaled from the values shown (fallback only for an all-zero range).
-const maxVal = computed(() => chartAxisMax(props.series.flatMap((p) => [p.impressions, p.reach])));
+const maxVal = computed(() =>
+  chartAxisMax(
+    props.series.flatMap((p) => [
+      props.showBars ? p.impressions : null,
+      props.showLine ? p.reach : null
+    ])
+  )
+);
 
-/** Impressions bar: its scaled height only. Zero is height 0 on the baseline, never a 2px stub. */
 function bar(value: number): BarGeometry {
   return barGeometry(value, maxVal.value, plotTop, plotBottom.value);
 }
@@ -202,8 +253,8 @@ const slotStep = computed(() => {
   return (plotRight.value - plotLeft) / n;
 });
 
-const barWidth = computed(() => Math.max(2, Math.min(18, Math.floor(slotStep.value * 0.52))));
-const labelStride = computed(() => Math.max(1, Math.ceil(props.series.length / (width.value < 520 ? 3 : 6))));
+const barWidth = computed(() => Math.max(2, Math.min(18, Math.floor(slotStep.value * 0.56))));
+const labelStride = computed(() => Math.max(1, Math.ceil(props.series.length / (width.value < 520 ? 4 : 8))));
 function slotLeft(idx: number): number {
   return plotLeft + idx * slotStep.value;
 }
@@ -221,7 +272,6 @@ function valY(val: number): number {
   return plotBottom.value - Math.round((val / maxVal.value) * usable);
 }
 
-/** Smooth curve through one run of consecutive measured days. */
 function segmentPath(pts: Array<{ x: number; y: number }>): string {
   if (pts.length === 0) return '';
   if (pts.length === 1) return `M ${pts[0].x} ${pts[0].y}`;
@@ -242,7 +292,6 @@ function segmentPath(pts: Array<{ x: number; y: number }>): string {
   return d;
 }
 
-// The reach line is broken at days without data: it never dips to zero for an unmeasured day.
 const reachSegments = computed(() => {
   const segments: Array<Array<{ x: number; y: number }>> = [];
   let run: Array<{ x: number; y: number }> = [];
@@ -293,9 +342,18 @@ const areaPath = computed(() =>
   color: var(--bm-text-muted);
 }
 
+.bm-ic-wrap--liquid .bm-ic-readout {
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: var(--bs-bg, var(--bm-subtle));
+  border: 1px solid var(--bs-line, var(--bm-divider));
+  font-family: inherit;
+  font-size: 13px;
+}
+
 .bm-ic-readout strong {
   color: var(--bm-text);
-  font-weight: 600;
+  font-weight: 650;
 }
 
 .bm-ic-readout__date {
@@ -308,10 +366,32 @@ const areaPath = computed(() =>
   font-weight: 600;
 }
 
+.bm-ic-wrap--liquid .bm-ic-readout__date {
+  min-height: 30px;
+  padding: 2px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--bs-accent-strong, var(--bm-accent));
+  font-weight: 700;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.bm-ic-wrap--liquid .bm-ic-readout__date:hover {
+  background: var(--bs-accent-soft, var(--bm-accent-soft));
+}
+
 .bm-ic-readout__metrics {
   display: flex;
   flex-wrap: wrap;
-  gap: 2px 12px;
+  gap: 4px 14px;
+}
+
+.bm-ic-band {
+  fill: var(--bs-accent-soft, var(--bm-accent-soft));
+  opacity: 0.9;
+  transition: x 140ms ease;
 }
 
 .bm-ic-svg-box {
@@ -322,7 +402,7 @@ const areaPath = computed(() =>
   display: block;
   width: 100%;
   height: auto;
-  font-family: var(--font-data);
+  font-family: inherit;
 }
 
 @media (prefers-reduced-motion: no-preference) {

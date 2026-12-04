@@ -1,13 +1,22 @@
 <template>
-  <AppShell class="bm-shell--analytics">
-    <div class="bm-evo-layout">
+  <AppShell class="bm-shell--analytics" :class="{ 'bm-shell--brand-summary': isBrandSummary }">
+    <div class="bm-evo-layout" :class="{ 'bm-evo-layout--brand-summary': isBrandSummary }">
       <header class="bm-page-head">
         <div>
-          <div class="bm-page-context">
+          <div v-if="isBrandSummary" class="bm-bs-crumb">
+            <span>Analytics</span>
+            <span class="bm-bs-crumb__sep" aria-hidden="true">›</span>
+            <span class="bm-bs-crumb__cur">Overview</span>
+            <span v-if="store.activeBrand?.isSample" class="bm-demo-label">Sample data</span>
+          </div>
+          <div v-else class="bm-page-context">
             <span>{{ brandName }}</span>
             <span v-if="store.activeBrand?.isSample" class="bm-demo-label">Sample data</span>
           </div>
           <h1 ref="pageTitle" tabindex="-1">{{ pageHeading }}</h1>
+          <p v-if="isBrandSummary && brandSummarySubtitle" class="bm-bs-subtitle">
+            {{ brandSummarySubtitle }}
+          </p>
         </div>
 
         <div class="bm-page-controls">
@@ -25,7 +34,22 @@
             class="bm-date-controls"
           >
             <label for="evo-range" class="sr-only">Date range</label>
-            <select id="evo-range" v-model.number="days" class="bm-select" @change="loadSummary">
+            <span v-if="isBrandSummary" class="bm-bs-select-pill">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="18" rx="2" ry="2" />
+                <line x1="16" y1="2" x2="16" y2="6" />
+                <line x1="8" y1="2" x2="8" y2="6" />
+                <line x1="3" y1="10" x2="21" y2="10" />
+              </svg>
+              <select id="evo-range" v-model.number="days" class="bm-bs-select" @change="loadSummary">
+                <option :value="7">Last 7 days</option>
+                <option :value="14">Last 14 days</option>
+                <option :value="30">Last 30 days</option>
+                <option :value="60">Last 60 days</option>
+                <option :value="90">Last 90 days</option>
+              </select>
+            </span>
+            <select v-else id="evo-range" v-model.number="days" class="bm-select" @change="loadSummary">
               <option :value="7">Last 7 days</option>
               <option :value="14">Last 14 days</option>
               <option :value="30">Last 30 days</option>
@@ -39,8 +63,21 @@
                 <option value="none">No comparison</option>
               </select>
             </div>
+            <button
+              v-if="isBrandSummary && (summary?.connected || deepDive?.connected)"
+              type="button"
+              class="bm-bs-btn"
+              :disabled="syncingLive"
+              @click="syncLiveNow"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" :class="{ 'bm-spin': syncingLive }" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <polyline points="21 3 21 9 15 9" />
+              </svg>
+              <span>{{ syncingLive ? 'Syncing…' : 'Sync live data' }}</span>
+            </button>
             <BmButton
-              v-if="summary?.connected || deepDive?.connected"
+              v-else-if="summary?.connected || deepDive?.connected"
               variant="secondary"
               size="sm"
               :loading="syncingLive"
@@ -48,8 +85,21 @@
             >
               Sync live data
             </BmButton>
+            <button
+              v-if="isBrandSummary && summary?.connected"
+              type="button"
+              class="bm-bs-btn bm-bs-btn--primary"
+              @click="exportCsv"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
+              <span>Export CSV</span>
+            </button>
             <BmButton
-              v-if="summary?.connected"
+              v-else-if="summary?.connected"
               variant="secondary"
               size="sm"
               @click="exportCsv"
@@ -546,6 +596,17 @@
             @action="handleEmptyAction"
           />
 
+          <BrandSummaryPanel
+            v-else-if="summary && isBrandSummary"
+            :summary="summary"
+            :connected-channels="connectedChannels"
+            :unverified-channels="unverifiedChannels"
+            :blog-id="store.activeBlogId"
+            :error-msg="errorMsg"
+            @retry="loadSummary"
+            @open-planning="router.push(`/planner?blogId=${store.activeBlogId}`)"
+          />
+
           <template v-else-if="summary">
             <div v-if="unverifiedChannels.length > 0 && activeSection === 'brandSummary'" class="bm-auth-notice" role="status">
               <div>
@@ -726,6 +787,7 @@ import NetworkBadge from '@/components/common/designSystem/atoms/NetworkBadge.vu
 import SocialOAuthModal from '@/components/common/SocialOAuthModal.vue';
 import AnimatedNumber from '@/components/common/motion/AnimatedNumber.vue';
 import InteractiveMetricChart from '@/components/common/motion/InteractiveMetricChart.vue';
+import BrandSummaryPanel from '@/components/analytics/BrandSummaryPanel.vue';
 import EvolutionDeepDive from '@/components/analytics/EvolutionDeepDive.vue';
 import TiltSurface from '@/components/common/motion/TiltSurface.vue';
 import { useAppStore } from '@/stores/appStore';
@@ -810,6 +872,31 @@ const activeSection = computed(() => {
 const supportsDeepDive = computed(() =>
   socialChannels.some((network) => network !== 'pinterest' && network === activeSection.value)
 );
+const isBrandSummary = computed(() => activeSection.value === 'brandSummary');
+
+const rangeDateFmt = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short' });
+const rangeFullDateFmt = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+const brandSummarySubtitle = computed(() => {
+  const parts: string[] = [];
+  const series = summary.value?.series ?? [];
+  const first = series[0]?.date;
+  const last = series[series.length - 1]?.date;
+  if (first && last) {
+    const startMs = Date.parse(`${first}T00:00:00Z`);
+    const endMs = Date.parse(`${last}T00:00:00Z`);
+    if (Number.isFinite(startMs) && Number.isFinite(endMs)) {
+      const sameYear = first.slice(0, 4) === last.slice(0, 4);
+      const startLabel = sameYear ? rangeDateFmt.format(new Date(startMs)) : rangeFullDateFmt.format(new Date(startMs));
+      const endLabel = rangeFullDateFmt.format(new Date(endMs));
+      parts.push(`${startLabel} - ${endLabel}`);
+    }
+  } else if (summary.value?.periodLabel) {
+    parts.push(summary.value.periodLabel);
+  }
+  const tz = summary.value?.dayConvention?.timeZone || store.activeBrand?.timezone;
+  if (tz) parts.push(tz);
+  return parts.join(' · ');
+});
 
 const brandName = computed(() => {
   const brand = store.activeBrand;
@@ -1924,5 +2011,243 @@ onUnmounted(() => {
   margin: 0;
   font-size: 0.875rem;
   color: var(--bm-text-muted);
+}
+
+/* ==========================================================================
+   Liquid Glass Redesign Scope for /evolution/brandSummary
+   ========================================================================== */
+.bm-shell.bm-shell--brand-summary {
+  --bs-bg: #f5f7fb;
+  --bs-surface: #ffffff;
+  --bs-ink: #171c2e;
+  --bs-body: #46516a;
+  --bs-muted: #606d86;
+  --bs-line: #e6eaf2;
+  --bs-accent: #3455d8;
+  --bs-accent-strong: #2947c9;
+  --bs-accent-soft: #eef2ff;
+  --bs-glass: rgba(255, 255, 255, 0.8);
+  --bs-plot-bar: #bfccff;
+  --bs-plot-line: #3759e8;
+  --bs-green: #137251;
+  --bs-green-bg: #ebf8f0;
+  --bs-warn: #815415;
+  --bs-warn-bg: #fbf4e6;
+  --bs-warn-line: #f0e2c5;
+  --bs-shadow: 0 2px 4px rgba(37, 49, 81, 0.03), 0 12px 24px rgba(39, 49, 91, 0.04);
+
+  background: radial-gradient(ellipse at 78% -12%, #e9eeff 0%, transparent 46%) no-repeat, var(--bs-bg);
+  color: var(--bs-ink);
+}
+
+:global([data-theme='dark']) .bm-shell.bm-shell--brand-summary {
+  --bs-bg: #111523;
+  --bs-surface: #1a2031;
+  --bs-ink: #f1f4ff;
+  --bs-body: #c1c9df;
+  --bs-muted: #a0abc5;
+  --bs-line: #303950;
+  --bs-accent: #a4b5ff;
+  --bs-accent-strong: #d0d9ff;
+  --bs-accent-soft: #272f50;
+  --bs-glass: rgba(25, 31, 49, 0.85);
+  --bs-plot-bar: #5366ad;
+  --bs-plot-line: #a5b5ff;
+  --bs-green: #91e7bc;
+  --bs-green-bg: #203d34;
+  --bs-warn: #f5cb8a;
+  --bs-warn-bg: #382e25;
+  --bs-warn-line: #504032;
+  --bs-shadow: 0 8px 22px rgba(9, 11, 24, 0.24);
+
+  background: radial-gradient(ellipse at 78% -12%, #272d50 0%, transparent 45%) no-repeat, var(--bs-bg);
+  color: var(--bs-ink);
+}
+
+.bm-shell.bm-shell--brand-summary :deep(.bm-topbar) {
+  background: var(--bs-glass);
+  backdrop-filter: blur(20px) saturate(150%);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  border-bottom: 1px solid var(--bs-line);
+}
+
+.bm-shell.bm-shell--brand-summary :deep(.bm-nav-item--active) {
+  background: var(--bs-accent-soft);
+  color: var(--bs-accent-strong);
+  font-weight: 700;
+}
+
+.bm-shell.bm-shell--brand-summary :deep(.bm-topbar-btn:not(.bm-topbar-btn--filled)) {
+  background: var(--bs-glass);
+  border-color: var(--bs-line);
+  color: var(--bs-ink);
+}
+
+.bm-evo-layout--brand-summary .bm-evo-sidebar {
+  background: var(--bs-glass);
+  backdrop-filter: blur(22px) saturate(145%);
+  -webkit-backdrop-filter: blur(22px) saturate(145%);
+  border-right: 1px solid var(--bs-line);
+}
+
+.bm-evo-layout--brand-summary .bm-sidebar-group + .bm-sidebar-group {
+  border-top-color: var(--bs-line);
+}
+
+.bm-evo-layout--brand-summary .bm-sidebar-heading {
+  color: var(--bs-muted);
+  font-weight: 650;
+  letter-spacing: 0.07em;
+}
+
+.bm-evo-layout--brand-summary .bm-side-item {
+  min-height: 38px;
+  color: var(--bs-body);
+  border-radius: 10px;
+}
+
+.bm-evo-layout--brand-summary .bm-side-item:hover {
+  background: color-mix(in srgb, var(--bs-accent-soft) 65%, transparent);
+  color: var(--bs-ink);
+}
+
+.bm-evo-layout--brand-summary .bm-side-item--active,
+.bm-evo-layout--brand-summary .bm-side-item--active:hover {
+  background: var(--bs-accent-soft);
+  color: var(--bs-accent-strong);
+  font-weight: 680;
+}
+
+.bm-evo-layout--brand-summary .bm-conn-tag {
+  width: 7px;
+  height: 7px;
+  padding: 0;
+  border-radius: 50%;
+  background: #2aab76;
+  color: transparent;
+  overflow: hidden;
+  font-size: 0;
+}
+
+.bm-evo-layout--brand-summary .bm-page-head {
+  padding: 24px clamp(19px, 2.5vw, 38px) 18px;
+}
+
+.bm-evo-layout--brand-summary .bm-page-head h1 {
+  margin-top: 4px;
+  font-family: Inter, 'Segoe UI', system-ui, sans-serif;
+  font-size: clamp(30px, 3vw, 44px);
+  line-height: 1.08;
+  font-weight: 740;
+  letter-spacing: -0.05em;
+  color: var(--bs-ink);
+}
+
+.bm-evo-layout--brand-summary .bm-evo-content {
+  padding: 0 clamp(19px, 2.5vw, 38px) 42px;
+  gap: 16px;
+}
+
+.bm-bs-crumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--bs-muted);
+}
+
+.bm-bs-crumb__sep {
+  opacity: 0.65;
+}
+
+.bm-bs-crumb__cur {
+  color: var(--bs-accent);
+  font-weight: 620;
+}
+
+.bm-bs-subtitle {
+  margin: 5px 0 0;
+  font-size: 13px;
+  color: var(--bs-muted);
+}
+
+.bm-bs-select-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 38px;
+  padding: 0 11px;
+  border: 1px solid var(--bs-line);
+  border-radius: 9px;
+  background: var(--bs-glass);
+  color: var(--bs-ink);
+  box-shadow: 0 2px 3px rgba(36, 48, 79, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  backdrop-filter: blur(12px) saturate(140%);
+}
+
+.bm-bs-select {
+  border: 0;
+  background: transparent;
+  color: var(--bs-ink);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  outline: none;
+  padding-right: 4px;
+}
+
+.bm-bs-select option {
+  background: var(--bs-surface);
+  color: var(--bs-ink);
+}
+
+.bm-bs-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 38px;
+  padding: 0 13px;
+  border: 1px solid var(--bs-line);
+  border-radius: 9px;
+  background: var(--bs-glass);
+  color: var(--bs-ink);
+  font-size: 13px;
+  font-weight: 620;
+  cursor: pointer;
+  box-shadow: 0 2px 3px rgba(36, 48, 79, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  backdrop-filter: blur(12px) saturate(140%);
+  transition: border-color 130ms ease, background-color 130ms ease, transform 120ms ease;
+}
+
+.bm-bs-btn:hover:not(:disabled) {
+  background: var(--bs-surface);
+  border-color: color-mix(in srgb, var(--bs-line), var(--bs-accent) 28%);
+}
+
+.bm-bs-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.bm-bs-btn--primary {
+  border-color: #3956d1;
+  background: linear-gradient(180deg, #546ff0, #3d58d6);
+  color: #ffffff;
+  box-shadow: 0 3px 8px rgba(57, 79, 205, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+
+.bm-bs-btn--primary:hover:not(:disabled) {
+  background: linear-gradient(180deg, #5e78f4, #425de0);
+  border-color: #314ec9;
+}
+
+.bm-spin {
+  animation: bm-spin 900ms linear infinite;
+}
+
+@keyframes bm-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 </style>
