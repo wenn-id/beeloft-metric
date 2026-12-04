@@ -3,30 +3,114 @@
     <a href="#legal-main" class="bm-skip-link">Skip to content</a>
     <BrandHeaderPublic />
     <main id="legal-main" class="bm-legal-main" tabindex="-1">
-      <h1>Terms of Service and <em>Privacy Policy</em></h1>
+      <h1 v-if="isPrivacyOnly"><em>Privacy Policy</em></h1>
+      <h1 v-else-if="isTermsOnly"><em>Terms of Service</em></h1>
+      <h1 v-else>Terms of Service and <em>Privacy Policy</em></h1>
 
       <div class="bm-legal-layout">
         <nav class="bm-legal-nav" aria-label="On this page">
           <p>On this page</p>
-          <a href="#workspace-data">Workspace data</a>
+          <a href="#privacy-policy">Privacy policy &amp; workspace data</a>
+          <a href="#google-api-data">Google API Services &amp; Limited Use</a>
+          <a href="#connected-channels">Other OAuth channels &amp; revocation</a>
           <a href="#attribution-cookies">Web attribution &amp; cookies</a>
-          <a href="#connected-channels">Connected OAuth channels</a>
+          <a href="#retention-deletion">Data retention, deletion &amp; contact</a>
+          <a href="#terms-of-service">Terms of Service</a>
         </nav>
         <article class="bm-legal-document">
-          <section id="workspace-data" class="bm-legal-section">
-            <h2>1. Workspace Data & Multi-Tenant Isolation</h2>
+          <section id="privacy-policy" class="bm-legal-section">
+            <h2>1. Privacy Policy &amp; Workspace Data Isolation</h2>
             <p>
-              BeeloftMetric (<code>beeloftmetric.biz.id</code>) isolates brand profiles, scheduled posts,
-              SmartLinks, inbox threads, and analytics records per authenticated account on Cloudflare D1
-              storage. Account passwords are salted and hashed with PBKDF2-SHA256 (100,000 iterations),
-              and sessions use HttpOnly cookies.
+              Effective date: December 2026. BeeloftMetric (<code>https://beeloftmetric.biz.id</code>)
+              is a social media, web, and advertising analytics workspace. Account profiles, brand
+              configurations, scheduled posts, SmartLinks, inbox threads, and analytics snapshots are
+              isolated per authenticated workspace on Cloudflare D1 storage. Account passwords are
+              salted and hashed with PBKDF2-SHA256 (100,000 iterations), sessions use HttpOnly cookies,
+              and third-party OAuth tokens are encrypted at rest with AES-GCM.
+            </p>
+          </section>
+
+          <section id="google-api-data" class="bm-legal-section">
+            <h2>2. Google API Services &amp; Limited Use Policy</h2>
+            <p>
+              When you choose to connect Google channels in BeeloftMetric, we request only the OAuth2
+              permissions required for the channel you connect:
+            </p>
+            <ul class="bm-legal-list">
+              <li>
+                <strong>YouTube</strong> (<code>youtube.readonly</code>, <code>yt-analytics.readonly</code>,
+                <code>youtube.upload</code>): reads channel profile statistics, uploaded video metadata,
+                and daily YouTube Analytics metrics (views, likes, comments, shares), and publishes videos
+                only when explicitly scheduled or triggered by an authorized workspace member.
+              </li>
+              <li>
+                <strong>Google Ads</strong> (<code>adwords</code>): reads accessible Google Ads customer IDs,
+                daily account performance (impressions, clicks, interactions), campaign metadata, daily budgets,
+                spend, conversions, and conversion values for reporting inside your workspace.
+              </li>
+              <li>
+                <strong>Google Business Profile</strong> (<code>business.manage</code>): verifies your
+                authorized business account and retrieves location performance metrics when enabled.
+              </li>
+              <li>
+                <strong>Google Account Email</strong> (<code>userinfo.email</code>): identifies the connected
+                Google account label in your Brand Connections settings.
+              </li>
+            </ul>
+            <p>
+              BeeloftMetric's use and transfer to any other app of information received from Google APIs
+              will adhere to the
+              <a
+                href="https://developers.google.com/terms/api-services-user-data-policy"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="bm-legal-ext-link"
+              >Google API Services User Data Policy</a>, including the Limited Use requirements.
+              We do not sell Google user data, do not share it with third-party data brokers or advertisers,
+              and do not use data obtained through Google Workspace or Google APIs to develop, improve,
+              or train generalized AI or machine-learning models.
+            </p>
+            <p>
+              By connecting YouTube in BeeloftMetric, you also agree to be bound by the
+              <a
+                href="https://www.youtube.com/t/terms"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="bm-legal-ext-link"
+              >YouTube Terms of Service</a>
+              and acknowledge the
+              <a
+                href="https://policies.google.com/privacy"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="bm-legal-ext-link"
+              >Google Privacy Policy</a>.
+              You may revoke BeeloftMetric's access to your Google data at any time by disconnecting the
+              channel in BeeloftMetric Brand Connections or via
+              <a
+                href="https://myaccount.google.com/permissions"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="bm-legal-ext-link"
+              >Google Security Settings</a>.
+            </p>
+          </section>
+
+          <section id="connected-channels" class="bm-legal-section">
+            <h2>3. Other Connected OAuth Channels &amp; Revocation</h2>
+            <p>
+              When you connect social or advertising accounts via OAuth2 (Meta / Instagram / Facebook /
+              Meta Ads, TikTok, X, LinkedIn, Pinterest, Threads, Bluesky, Twitch), stored access and refresh
+              tokens are used exclusively to synchronize metrics, receive authorized inbox webhooks, and
+              publish content explicitly scheduled by your workspace members. Disconnecting a channel
+              immediately deletes its stored OAuth credential from the database.
             </p>
           </section>
 
           <section id="attribution-cookies" class="bm-legal-section">
-            <h2>2. First-Party Web Attribution & Cookies</h2>
+            <h2>4. First-Party Web Attribution &amp; Cookies</h2>
             <p>
-              First-party attribution uses the <code>_bm</code> cookie and optional
+              First-party web analytics uses the <code>_bm</code> cookie and optional
               <code>tracker.js</code> embed script solely to associate page views, outbound link clicks,
               and UTM campaign parameters with the brand workspace configured by the site owner. Country
               level aggregation uses standard Cloudflare edge request metadata without storing raw visitor
@@ -34,16 +118,41 @@
             </p>
           </section>
 
-          <section id="connected-channels" class="bm-legal-section">
-            <h2>3. Connected OAuth Channels & Revocation</h2>
+          <section id="retention-deletion" class="bm-legal-section">
+            <h2>5. Data Retention, Deletion &amp; Contact</h2>
             <p>
-              When you connect social accounts via OAuth2 (Meta, TikTok, Google/YouTube, X, LinkedIn),
-              tokens are used exclusively to synchronize metrics, receive inbox webhooks, and publish
-              posts scheduled by your workspace members. Disconnecting a channel immediately deletes its
-              stored credential from the database.
+              Raw web events are retained on a rolling 90-day window and summarized into aggregate daily
+              facts thereafter. Disconnecting any OAuth channel immediately purges its stored tokens.
+              You may delete brands or request complete account and data deletion at any time by emailing
+              <a href="mailto:support@beeloftmetric.biz.id" class="bm-legal-ext-link">support@beeloftmetric.biz.id</a>
+              (requests are completed within 7 business days).
             </p>
           </section>
-          <router-link to="/" class="bm-public-button">Return to BeeloftMetric home</router-link>
+
+          <section id="terms-of-service" class="bm-legal-section">
+            <h2>6. Terms of Service</h2>
+            <p>
+              By accessing or using BeeloftMetric (<code>https://beeloftmetric.biz.id</code>), you confirm
+              that you are authorized to connect and manage the social media, website, and advertising
+              accounts linked to your workspace. You are solely responsible for all content scheduled or
+              published through your workspace and for complying with the terms of each connected third-party
+              platform, including the YouTube Terms of Service, Google Ads Terms, and Meta Platform Terms.
+            </p>
+            <p>
+              BeeloftMetric displays provider-reported analytics as accurately as upstream APIs return them
+              and marks unavailable metrics explicitly rather than estimating missing values. Service
+              availability depends in part on third-party platform APIs and quotas. Paid plans, renewals,
+              and cancellations are governed by the plan terms shown at checkout. For support or legal
+              inquiries, contact
+              <a href="mailto:support@beeloftmetric.biz.id" class="bm-legal-ext-link">support@beeloftmetric.biz.id</a>.
+            </p>
+          </section>
+
+          <div class="bm-legal-actions">
+            <router-link to="/" class="bm-public-button">Return to BeeloftMetric home</router-link>
+            <router-link v-if="isPrivacyOnly" to="/terms" class="bm-legal-ext-link">Read Terms of Service</router-link>
+            <router-link v-else-if="isTermsOnly" to="/privacy" class="bm-legal-ext-link">Read Privacy Policy</router-link>
+          </div>
         </article>
       </div>
     </main>
@@ -51,7 +160,24 @@
 </template>
 
 <script setup lang="ts">
+import { computed, nextTick, onMounted, watch } from 'vue';
+import { useRoute } from 'vue-router';
 import BrandHeaderPublic from '@/components/common/BrandHeaderPublic.vue';
+
+const route = useRoute();
+const isPrivacyOnly = computed(() => route.path === '/privacy');
+const isTermsOnly = computed(() => route.path === '/terms');
+
+function scrollToRouteSection() {
+  if (route.path === '/terms') {
+    nextTick(() => {
+      document.getElementById('terms-of-service')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  }
+}
+
+onMounted(scrollToRouteSection);
+watch(() => route.path, scrollToRouteSection);
 </script>
 
 <style scoped>
@@ -140,6 +266,34 @@ import BrandHeaderPublic from '@/components/common/BrandHeaderPublic.vue';
   color: var(--bm-text-muted);
   line-height: 1.7;
   overflow-wrap: anywhere;
+}
+
+.bm-legal-section p + p,
+.bm-legal-list + p {
+  margin-top: 12px;
+}
+
+.bm-legal-list {
+  max-width: 72ch;
+  margin: 12px 0;
+  padding-left: 20px;
+  color: var(--bm-text-muted);
+  line-height: 1.7;
+  display: grid;
+  gap: 8px;
+}
+
+.bm-legal-ext-link {
+  color: var(--bm-text);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.bm-legal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 18px;
 }
 
 @media (max-width: 740px) {

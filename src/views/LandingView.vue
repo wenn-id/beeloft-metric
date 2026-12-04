@@ -470,7 +470,8 @@
           <a href="#use-cases" class="bm-footer-link">Use Cases</a>
           <router-link to="/pricing" class="bm-footer-link">Pricing</router-link>
           <router-link to="/login" class="bm-footer-link">Sign in</router-link>
-          <router-link to="/legal" class="bm-footer-link">Security &amp; Legal</router-link>
+          <router-link to="/privacy" class="bm-footer-link">Privacy Policy</router-link>
+          <router-link to="/terms" class="bm-footer-link">Terms of Service</router-link>
         </nav>
       </div>
     </footer>

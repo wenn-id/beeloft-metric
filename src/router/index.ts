@@ -72,6 +72,8 @@ const router = createRouter({
     { path: '/logout', redirect: '/login' },
     { path: '/oauth/:action', component: LoginView, meta: { ...editorialPublic, title: 'Connect Account | BeeloftMetric' } },
     { path: '/legal', component: LegalView, meta: { ...editorialPublic, title: 'Privacy & Terms | BeeloftMetric' } },
+    { path: '/privacy', component: LegalView, meta: { ...editorialPublic, title: 'Privacy Policy | BeeloftMetric' } },
+    { path: '/terms', component: LegalView, meta: { ...editorialPublic, title: 'Terms of Service | BeeloftMetric' } },
     { path: '/bio/:slug', component: PublicBioView, meta: { public: true, title: 'SmartLink Bio | BeeloftMetric' } },
     {
       path: '/public/smartlink/:slug',
