@@ -66,7 +66,23 @@
 
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import * as THREE from 'three';
+import {
+  AmbientLight,
+  BufferGeometry,
+  DirectionalLight,
+  Group,
+  Line,
+  LineBasicMaterial,
+  LineSegments,
+  Mesh,
+  MeshStandardMaterial,
+  PerspectiveCamera,
+  QuadraticBezierCurve3,
+  Scene,
+  SphereGeometry,
+  Vector3,
+  WebGLRenderer
+} from 'three';
 
 interface CountryStat {
   code: string;
@@ -134,13 +150,13 @@ function resolveLatLon(code: string): [number, number] {
   return [lat, lon];
 }
 
-function latLonToVec3(lat: number, lon: number, radius: number): THREE.Vector3 {
+function latLonToVec3(lat: number, lon: number, radius: number): Vector3 {
   const phi = (90 - lat) * (Math.PI / 180);
   const theta = (lon + 180) * (Math.PI / 180);
   const x = -(radius * Math.sin(phi) * Math.cos(theta));
   const z = radius * Math.sin(phi) * Math.sin(theta);
   const y = radius * Math.cos(phi);
-  return new THREE.Vector3(x, y, z);
+  return new Vector3(x, y, z);
 }
 
 const viewportEl = ref<HTMLDivElement | null>(null);
@@ -149,13 +165,13 @@ const webglSupported = ref(true);
 const paused = ref(false);
 const dragging = ref(false);
 
-let renderer: THREE.WebGLRenderer | null = null;
-let scene: THREE.Scene | null = null;
-let camera: THREE.PerspectiveCamera | null = null;
-let globeGroup: THREE.Group | null = null;
-let markersGroup: THREE.Group | null = null;
-let sphereMat: THREE.MeshStandardMaterial | null = null;
-let gridMat: THREE.LineBasicMaterial | null = null;
+let renderer: WebGLRenderer | null = null;
+let scene: Scene | null = null;
+let camera: PerspectiveCamera | null = null;
+let globeGroup: Group | null = null;
+let markersGroup: Group | null = null;
+let sphereMat: MeshStandardMaterial | null = null;
+let gridMat: LineBasicMaterial | null = null;
 let rafId: number | null = null;
 let resizeObserver: ResizeObserver | null = null;
 
@@ -192,13 +208,13 @@ function rebuildMarkers(): void {
 
   const list = props.countries.length > 0 ? props.countries : [{ code: 'ID', country: 'Indonesia', visitors: 0 }];
 
-  const pinMat = new THREE.MeshStandardMaterial({
+  const pinMat = new MeshStandardMaterial({
     color: props.countries.length > 0 ? 0x10b981 : 0x9c3618,
     emissive: props.countries.length > 0 ? 0x059669 : 0x541d0c,
     emissiveIntensity: 0.45,
     roughness: 0.25
   });
-  const stemMat = new THREE.LineBasicMaterial({
+  const stemMat = new LineBasicMaterial({
     color: 0xd97706,
     transparent: true,
     opacity: 0.8
@@ -213,13 +229,13 @@ function rebuildMarkers(): void {
     const heightBoost = Math.min(0.42, 0.1 + item.visitors * 0.04);
     const tipPos = latLonToVec3(lat, lon, GLOBE_RADIUS + heightBoost);
 
-    const stemGeo = new THREE.BufferGeometry().setFromPoints([surfacePos, tipPos]);
-    const stem = new THREE.Line(stemGeo, stemMat);
+    const stemGeo = new BufferGeometry().setFromPoints([surfacePos, tipPos]);
+    const stem = new Line(stemGeo, stemMat);
     markersGroup.add(stem);
     markerDisposables.push(stemGeo);
 
-    const headGeo = new THREE.SphereGeometry(item.visitors > 0 ? 0.055 : 0.04, 14, 14);
-    const head = new THREE.Mesh(headGeo, pinMat);
+    const headGeo = new SphereGeometry(item.visitors > 0 ? 0.055 : 0.04, 14, 14);
+    const head = new Mesh(headGeo, pinMat);
     head.position.copy(tipPos);
     markersGroup.add(head);
     markerDisposables.push(headGeo);
@@ -227,17 +243,17 @@ function rebuildMarkers(): void {
     // Draw great-circle elevated arc to Jakarta edge hub when another country is active
     if (item.code.toUpperCase() !== 'ID' && item.visitors > 0) {
       const mid = surfacePos.clone().add(hubVec).multiplyScalar(0.5).normalize().multiplyScalar(GLOBE_RADIUS + 0.42);
-      const curve = new THREE.QuadraticBezierCurve3(surfacePos, mid, hubVec);
-      const arcGeo = new THREE.BufferGeometry().setFromPoints(curve.getPoints(28));
-      const arcLine = new THREE.Line(arcGeo, stemMat);
+      const curve = new QuadraticBezierCurve3(surfacePos, mid, hubVec);
+      const arcGeo = new BufferGeometry().setFromPoints(curve.getPoints(28));
+      const arcLine = new Line(arcGeo, stemMat);
       markersGroup.add(arcLine);
       markerDisposables.push(arcGeo);
     }
   }
 }
 
-function buildLatLonGrid(radius: number): THREE.BufferGeometry {
-  const pts: THREE.Vector3[] = [];
+function buildLatLonGrid(radius: number): BufferGeometry {
+  const pts: Vector3[] = [];
   for (let lat = -60; lat <= 60; lat += 20) {
     for (let lon = -180; lon < 180; lon += 6) {
       pts.push(latLonToVec3(lat, lon, radius));
@@ -250,7 +266,7 @@ function buildLatLonGrid(radius: number): THREE.BufferGeometry {
       pts.push(latLonToVec3(lat + 6, lon, radius));
     }
   }
-  return new THREE.BufferGeometry().setFromPoints(pts);
+  return new BufferGeometry().setFromPoints(pts);
 }
 
 function initGlobe(): void {
@@ -261,7 +277,7 @@ function initGlobe(): void {
   }
 
   try {
-    renderer = new THREE.WebGLRenderer({
+    renderer = new WebGLRenderer({
       canvas: canvasEl.value,
       antialias: true,
       alpha: true
@@ -272,44 +288,44 @@ function initGlobe(): void {
   }
 
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-  scene = new THREE.Scene();
+  scene = new Scene();
 
   const rect = viewportEl.value.getBoundingClientRect();
   const w = Math.max(240, rect.width);
   const h = Math.max(240, rect.height);
-  camera = new THREE.PerspectiveCamera(38, w / h, 0.1, 30);
+  camera = new PerspectiveCamera(38, w / h, 0.1, 30);
   camera.position.set(0, 0.2, 4.55);
   renderer.setSize(w, h, false);
 
-  const amb = new THREE.AmbientLight(0xffffff, 1.4);
-  const dir = new THREE.DirectionalLight(0xffe8d6, 1.8);
+  const amb = new AmbientLight(0xffffff, 1.4);
+  const dir = new DirectionalLight(0xffe8d6, 1.8);
   dir.position.set(4, 3, 5);
   scene.add(amb, dir);
 
-  globeGroup = new THREE.Group();
+  globeGroup = new Group();
   scene.add(globeGroup);
 
-  const sphereGeo = new THREE.SphereGeometry(GLOBE_RADIUS, 44, 32);
-  sphereMat = new THREE.MeshStandardMaterial({
+  const sphereGeo = new SphereGeometry(GLOBE_RADIUS, 44, 32);
+  sphereMat = new MeshStandardMaterial({
     color: 0xf2ece3,
     roughness: 0.78,
     metalness: 0.08
   });
-  const sphere = new THREE.Mesh(sphereGeo, sphereMat);
+  const sphere = new Mesh(sphereGeo, sphereMat);
   globeGroup.add(sphere);
   baseDisposables.push(sphereGeo, sphereMat);
 
   const gridGeo = buildLatLonGrid(GLOBE_RADIUS + 0.005);
-  gridMat = new THREE.LineBasicMaterial({
+  gridMat = new LineBasicMaterial({
     color: 0x8f8578,
     transparent: true,
     opacity: 0.32
   });
-  const grid = new THREE.LineSegments(gridGeo, gridMat);
+  const grid = new LineSegments(gridGeo, gridMat);
   globeGroup.add(grid);
   baseDisposables.push(gridGeo, gridMat);
 
-  markersGroup = new THREE.Group();
+  markersGroup = new Group();
   globeGroup.add(markersGroup);
 
   syncTheme(props.theme);
