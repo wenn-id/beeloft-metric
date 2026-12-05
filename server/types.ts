@@ -291,6 +291,8 @@ export interface AudienceDemographicBucket {
 }
 
 export interface NetworkAudienceSnapshot {
+  /** Provider account key this audience snapshot belongs to, preventing stale cross-account leaks. */
+  accountId?: string | null;
   followingCount?: number | null;
   followingObservedAt?: string | null;
   /** Daily acquired/lost follower observations keyed by YYYY-MM-DD. */
@@ -1701,6 +1703,11 @@ export interface PlatformRepository {
     network: NetworkKey,
     accountId: string
   ): Promise<OAuthCredentialRow | null>;
+  listStaleOAuthCredentials(
+    cutoffIso: string,
+    options?: { onlyUserId?: number; limit?: number }
+  ): Promise<Array<{ userId: number; blogId: number; network: NetworkKey; updatedAt: string }>>;
+  touchOAuthCredentialSync(blogId: number, network: NetworkKey, syncedAtIso: string): Promise<void>;
   deleteOAuthCredential(blogId: number, network: NetworkKey): Promise<void>;
 
   listDueScheduledPosts(

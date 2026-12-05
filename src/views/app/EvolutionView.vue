@@ -1010,7 +1010,7 @@ async function loadSummary(): Promise<void> {
   deepQuery.set('compare', selectedCompare);
   loading.value = true;
   errorMsg.value = '';
-  deepDive.value = null;
+  if (!supportsDeepDive.value) deepDive.value = null;
   deepLoading.value = supportsDeepDive.value;
   const deepRequest = supportsDeepDive.value
     ? apiRequest<{ data: EvolutionDeepDiveData }>(`/api/v2/evolution/deep-dive?${deepQuery}`)
@@ -1136,9 +1136,13 @@ async function syncLiveNow(): Promise<void> {
   syncingLive.value = true;
   clearSyncFeedback();
   try {
+    const syncQuery =
+      activeSection.value !== 'brandSummary' && isConnected(activeSection.value as NetworkKey)
+        ? `?network=${encodeURIComponent(activeSection.value)}`
+        : '';
     const res = await apiRequest<{
       data: { syncedNetworks: string[]; skippedNetworks: string[]; details?: Record<string, string> };
-    }>(`/api/v2/brands/${store.activeBlogId}/sync`, { method: 'POST' });
+    }>(`/api/v2/brands/${store.activeBlogId}/sync${syncQuery}`, { method: 'POST' });
     await store.refreshConnections();
     await loadSummary();
     const synced = res.data.syncedNetworks;

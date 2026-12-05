@@ -870,6 +870,28 @@ export class MemoryPlatformRepository implements PlatformRepository {
       .map((c) => ({ ...c }));
   }
 
+  async listStaleOAuthCredentials(
+    cutoffIso: string,
+    options?: { onlyUserId?: number; limit?: number }
+  ): Promise<Array<{ userId: number; blogId: number; network: NetworkKey; updatedAt: string }>> {
+    await this.ensureReady();
+    const limit = Math.max(1, Math.min(20, Math.floor(options?.limit ?? 1)));
+    return this.data.oauthCredentials
+      .filter((c) => c.updatedAt <= cutoffIso && (options?.onlyUserId === undefined || c.userId === options.onlyUserId))
+      .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))
+      .slice(0, limit)
+      .map((c) => ({ userId: c.userId, blogId: c.blogId, network: c.network, updatedAt: c.updatedAt }));
+  }
+
+  async touchOAuthCredentialSync(blogId: number, network: NetworkKey, syncedAtIso: string): Promise<void> {
+    await this.ensureReady();
+    const hit = this.data.oauthCredentials.find((c) => c.blogId === blogId && c.network === network);
+    if (hit) {
+      hit.updatedAt = syncedAtIso;
+      await this.flush();
+    }
+  }
+
   async deleteOAuthCredential(blogId: number, network: NetworkKey): Promise<void> {
     await this.ensureReady();
     this.data.oauthCredentials = this.data.oauthCredentials.filter(

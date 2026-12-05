@@ -100,6 +100,8 @@ export function beginMetricAccount(
       snap.totals = {};
       delete snap.coverage;
       delete snap.lastSync;
+      delete snap.audience;
+      delete snap.postInventory;
     }
   }
   const record = list.find((a) => a.accountId === next);

@@ -9,6 +9,7 @@ import {
   processPendingFlowDeliveries,
   publishPostToConnectedNetworks
 } from '../services/socialPublish.js';
+import { mergeSyncedBrandState, syncBrandChannelMetrics } from '../services/socialSync.js';
 import { zonedLocalToUtcIso } from '../services/timezone.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { evaluateUserTrialStatus } from '../workspaceTemplate.js';
@@ -22,6 +23,7 @@ export interface SchedulerRunSummary {
   expiredTrialsCount: number;
   deliveredFlowReplies?: number;
   failedFlowReplies?: number;
+  syncedChannelsCount?: number;
   maintenance?: MaintenanceStepSummary;
   prunedRecords?: PruneSummary;
   executedAt: string;
@@ -30,9 +32,12 @@ export interface SchedulerRunSummary {
 export interface SchedulerRunOptions {
   onlyUserId?: number;
   pruneExpired?: boolean;
+  /** Override background channel sync (defaults to enabled on global cron when env is bound). */
+  autoSyncStaleChannels?: boolean;
 }
 
 const DEFAULT_INVOCATION_STMT_BUDGET = 44;
+const AUTO_SYNC_INTERVAL_MS = 6 * 60 * 60 * 1000; // Refresh each connected channel every 6h (captures 24h Stories + daily followers)
 const RETENTION_PRUNE_MAX_INTERVAL_MS = 60 * 60 * 1000; // 1 hour max deadline between cleanups
 const RETENTION_PRUNE_MAX_DEFERRED_TICKS = 1; // At most 1 consecutive busy tick may defer retention cleanup
 
@@ -465,6 +470,59 @@ export async function runScheduledJobs(
       : { attempted: 0, delivered: 0, failed: 0, cancelled: 0, ambiguous: 0 };
   estStmts += 3 + flowSummary.attempted * 10;
 
+  // 3.5. Background channel metrics + 24h Stories auto-sync (at most 1 stale channel per cron tick)
+  let syncedChannelsCount = 0;
+  const shouldAutoSync = options.autoSyncStaleChannels ?? (isGlobalCron && Boolean(env));
+  if (shouldAutoSync && estStmts + 16 <= stmtBudget) {
+    const staleCutoffIso = new Date(nowMs - AUTO_SYNC_INTERVAL_MS).toISOString();
+    const staleCreds = await repo.listStaleOAuthCredentials(staleCutoffIso, {
+      onlyUserId: options.onlyUserId,
+      limit: 1
+    });
+    estStmts += 1;
+    const candidate = staleCreds[0];
+    if (candidate) {
+      // Advance updated_at first so a broken/revoked credential rotates to the back of the queue
+      // instead of starving every other channel on subsequent cron ticks.
+      await repo.touchOAuthCredentialSync(candidate.blogId, candidate.network, nowIso);
+      estStmts += 1;
+      const owner = await repo.getUserById(candidate.userId, { chunks: 'none' });
+      estStmts += 1;
+      if (owner && owner.status === 'ACTIVE') {
+        const brand = owner.workspace.brands.find((b) => b.blogId === candidate.blogId && !b.deleted);
+        if (brand && brand.connections[candidate.network]?.connected) {
+          touchedUserIds.add(owner.userId);
+          const scratch = structuredClone(owner.workspace);
+          const scratchBrand = scratch.brands.find((b) => b.blogId === candidate.blogId && !b.deleted);
+          if (scratchBrand) {
+            const syncResult = await syncBrandChannelMetrics({
+              repo,
+              env,
+              workspace: scratch,
+              brand: scratchBrand,
+              onlyNetwork: candidate.network
+            }).catch(() => null);
+            if (syncResult && (syncResult.syncedNetworks.length > 0 || syncResult.skippedNetworks.length > 0)) {
+              await runAtomicUserMutation(
+                repo,
+                owner.userId,
+                (fresh) => {
+                  mergeSyncedBrandState(fresh.workspace, scratch, candidate.blogId, [candidate.network]);
+                  return { save: true, value: true };
+                },
+                { initialUser: owner, hydration: { chunks: 'none' } }
+              );
+              estStmts += 12;
+              if (syncResult.syncedNetworks.includes(candidate.network)) {
+                syncedChannelsCount += 1;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   if (options.pruneExpired && !prunedRecords) {
     if (estStmts + 11 <= stmtBudget) {
       prunedRecords = await repo.pruneExpiredRecords(WEB_EVENT_RETENTION_DAYS);
@@ -483,6 +541,7 @@ export async function runScheduledJobs(
     expiredTrialsCount,
     deliveredFlowReplies: flowSummary.delivered,
     failedFlowReplies: flowSummary.failed,
+    syncedChannelsCount,
     maintenance,
     prunedRecords,
     executedAt: nowIso

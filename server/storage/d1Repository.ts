@@ -3917,6 +3917,45 @@ export class D1PlatformRepository implements PlatformRepository {
     );
   }
 
+  async listStaleOAuthCredentials(
+    cutoffIso: string,
+    options?: { onlyUserId?: number; limit?: number }
+  ): Promise<Array<{ userId: number; blogId: number; network: NetworkKey; updatedAt: string }>> {
+    await this.ensureReady();
+    const limit = Math.max(1, Math.min(20, Math.floor(options?.limit ?? 1)));
+    const hasUser = typeof options?.onlyUserId === 'number';
+    const sql = hasUser
+      ? `SELECT user_id, blog_id, network, updated_at
+         FROM oauth_credentials
+         WHERE updated_at <= ? AND user_id = ?
+         ORDER BY updated_at ASC
+         LIMIT ?`
+      : `SELECT user_id, blog_id, network, updated_at
+         FROM oauth_credentials
+         WHERE updated_at <= ?
+         ORDER BY updated_at ASC
+         LIMIT ?`;
+    const binds = hasUser ? [cutoffIso, options!.onlyUserId, limit] : [cutoffIso, limit];
+    const res = await this.db
+      .prepare(sql)
+      .bind(...binds)
+      .all<Record<string, unknown>>();
+    return res.results.map((row) => ({
+      userId: Number(row.user_id),
+      blogId: Number(row.blog_id),
+      network: String(row.network) as NetworkKey,
+      updatedAt: String(row.updated_at)
+    }));
+  }
+
+  async touchOAuthCredentialSync(blogId: number, network: NetworkKey, syncedAtIso: string): Promise<void> {
+    await this.ensureReady();
+    await this.db
+      .prepare('UPDATE oauth_credentials SET updated_at = ? WHERE blog_id = ? AND network = ?')
+      .bind(syncedAtIso, blogId, network)
+      .run();
+  }
+
   async deleteOAuthCredential(blogId: number, network: NetworkKey): Promise<void> {
     await this.ensureReady();
     await this.db

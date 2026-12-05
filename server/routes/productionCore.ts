@@ -47,6 +47,7 @@ import {
 import {
   getProviderManageUrl,
   isImportedAdCampaign,
+  mergeSyncedBrandState,
   reconcileRemoteAdCampaignState,
   syncBrandChannelMetrics,
   updateRemoteAdCampaign,
@@ -1292,13 +1293,58 @@ export function registerProductionCoreRoutes(
       reply.code(access.status);
       return { error: access.error };
     }
+    const rl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `brand_sync:u:${user.userId}:b:${access.brand.blogId}`,
+      maxHits: 6,
+      windowSeconds: 60,
+      message: 'Sync rate limit exceeded. Please wait before syncing again.'
+    });
+    if (rl) return rl;
+
+    const q = (req.query ?? {}) as { network?: string };
+    const body = (req.body ?? {}) as { network?: string };
+    const rawNet = (q.network || body.network || '').trim();
+    const onlyNetwork = rawNet && rawNet in access.brand.connections ? (rawNet as NetworkKey) : undefined;
+
+    // Run all provider HTTP calls against an isolated workspace copy, then commit ONLY synced
+    // channel fields atomically so concurrent Planner/Inbox/Settings edits are never overwritten.
+    const scratch = structuredClone(access.owner.workspace);
+    const scratchBrand = scratch.brands.find((b) => b.blogId === access.brand.blogId && !b.deleted);
+    if (!scratchBrand) {
+      reply.code(404);
+      return { error: 'Brand not found.' };
+    }
+
     const result = await syncBrandChannelMetrics({
       repo,
       env: req.env,
-      workspace: access.owner.workspace,
-      brand: access.brand
+      workspace: scratch,
+      brand: scratchBrand,
+      onlyNetwork
     });
-    await repo.saveUser(access.owner);
+    const touchedNetworks = Array.from(
+      new Set([...result.syncedNetworks, ...result.skippedNetworks])
+    ).filter((n): n is NetworkKey => n in scratchBrand.connections);
+
+    if (touchedNetworks.length > 0) {
+      const syncedAt = new Date().toISOString();
+      await runAtomicUserMutation(
+        repo,
+        access.owner.userId,
+        (fresh) => {
+          mergeSyncedBrandState(fresh.workspace, scratch, access.brand.blogId, touchedNetworks);
+          return { save: true, value: true };
+        },
+        { initialUser: access.owner, hydration: { chunks: 'none' } }
+      );
+      await Promise.all(
+        result.syncedNetworks
+          .filter((n): n is NetworkKey => n !== 'web' && n in scratchBrand.connections)
+          .map((net) => repo.touchOAuthCredentialSync(access.brand.blogId, net, syncedAt).catch(() => undefined))
+      );
+    }
     return { data: result };
   });
 

@@ -64,7 +64,7 @@ export function normalizeObservedPostRows(
     const providerPostId = providerPostIdOf(row);
     return {
       ...row,
-      ...(accountId ? { accountId } : {}),
+      ...(!row.accountId && accountId ? { accountId } : {}),
       ...(providerPostId ? { providerPostId } : {})
     };
   });
@@ -618,13 +618,17 @@ export function selectPostsPublishedInWindow(
   network: NetworkKey | null,
   dateFrom: string,
   dateTo: string,
-  extraPosts?: EvolutionPostRow[]
+  extraPosts?: EvolutionPostRow[],
+  accountId?: string
 ): EvolutionPostRow[] {
   const out: EvolutionPostRow[] = [];
   const rows = mergePostInventoryRows(workspace.topPosts, extraPosts);
+  const singleAccountId = network ? (accountId ?? connectedAccountKey(brand, network)) : undefined;
   for (const row of rows) {
     if (row.blogId !== brand.blogId) continue;
     if (network && row.network !== network) continue;
+    const expectedAccount = network ? singleAccountId : connectedAccountKey(brand, row.network);
+    if (!sameAccount(row.accountId, expectedAccount)) continue;
     const day = postLocalDate(row, brand.timezone);
     if (day < dateFrom || day > dateTo) continue;
     out.push({ ...row, publishedAt: day });

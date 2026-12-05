@@ -20,7 +20,8 @@ import type {
   PlatformRepository
 } from '../types.js';
 import { computeCanonicalBrandMetrics } from './analyticsMetrics.js';
-import { selectPostsPublishedInWindow } from './postInventory.js';
+import { connectedAccountKey } from './metricAccounts.js';
+import { describePostInventoryCoverage, selectPostsPublishedInWindow } from './postInventory.js';
 import { presentPostRows } from './postMetrics.js';
 import { resolveSafeTimeZone } from './timezone.js';
 
@@ -496,6 +497,40 @@ function compareMetric(current: number | null, previous: number | null): Evoluti
   };
 }
 
+function compareSeriesLikeForLike(
+  currentTotal: number | null,
+  previousTotal: number | null,
+  curDates: string[],
+  prevDates: string[],
+  curByDate: Map<string, { measured?: boolean; impressions: number | null; reach: number | null; interactions?: number | null }>,
+  prevByDate: Map<string, { measured?: boolean; impressions: number | null; reach: number | null; interactions?: number | null }>,
+  field: 'impressions' | 'reach' | 'interactions'
+): EvolutionCompareMetric {
+  const len = Math.min(curDates.length, prevDates.length);
+  let curSum = 0;
+  let prevSum = 0;
+  let compared = 0;
+  for (let i = 0; i < len; i += 1) {
+    const cPt = curByDate.get(curDates[i]);
+    const pPt = prevByDate.get(prevDates[i]);
+    if (!cPt || !pPt || cPt.measured === false || pPt.measured === false) continue;
+    const cv = cPt[field];
+    const pv = pPt[field];
+    if (typeof cv !== 'number' || !Number.isFinite(cv) || typeof pv !== 'number' || !Number.isFinite(pv)) continue;
+    curSum += cv;
+    prevSum += pv;
+    compared += 1;
+  }
+  if (compared === 0 || prevSum <= 0) {
+    return { current: currentTotal, previous: previousTotal, deltaPct: null };
+  }
+  return {
+    current: currentTotal,
+    previous: previousTotal,
+    deltaPct: Number((((curSum - prevSum) / prevSum) * 100).toFixed(1))
+  };
+}
+
 function sectionsForNetwork(
   network: NetworkKey,
   groups: EvolutionDeepDiveData['contentGroups'],
@@ -545,8 +580,9 @@ export async function buildEvolutionDeepDive(params: {
     postInventory
   });
 
+  const activeAccountId = params.accountId ?? connectedAccountKey(brand, network);
   const allWindowRows = presentPostRows(
-    selectPostsPublishedInWindow(workspace, brand, network, dateFrom, dateTo, postInventory),
+    selectPostsPublishedInWindow(workspace, brand, network, dateFrom, dateTo, postInventory, activeAccountId),
     brand.engagementRatioMode
   );
 
@@ -573,7 +609,11 @@ export async function buildEvolutionDeepDive(params: {
   };
 
   const snap = workspace.metricSnapshots?.[String(brand.blogId)]?.[network];
-  const audience = snap?.audience;
+  const rawAudience = snap?.audience;
+  const audience =
+    rawAudience && (!rawAudience.accountId || !activeAccountId || rawAudience.accountId === activeAccountId)
+      ? rawAudience
+      : undefined;
 
   // Community section (daily followers + acquired/lost + stacked content bar counts)
   const countsByDate = new Map<string, { posts: number; reels: number; stories: number }>();
@@ -689,6 +729,7 @@ export async function buildEvolutionDeepDive(params: {
 
   let compare: EvolutionCompareSummary | null = null;
   if (compareRange) {
+    const prevDates = enumerateDates(compareRange.dateFrom, compareRange.dateTo);
     const prev = await computeCanonicalBrandMetrics({
       repo,
       workspace,
@@ -696,8 +737,8 @@ export async function buildEvolutionDeepDive(params: {
       network,
       dateFrom: compareRange.dateFrom,
       dateTo: compareRange.dateTo,
-      fillMissingDates: false,
-      accountId: params.accountId,
+      fillMissingDates: true,
+      accountId: activeAccountId,
       postInventory
     });
     const prevRows = selectPostsPublishedInWindow(
@@ -706,20 +747,52 @@ export async function buildEvolutionDeepDive(params: {
       network,
       compareRange.dateFrom,
       compareRange.dateTo,
-      postInventory
+      postInventory,
+      activeAccountId
     );
+    const prevByDate = new Map(prev.series.map((pt) => [pt.date, pt]));
+    const prevPostCoverage = describePostInventoryCoverage(workspace, brand, [network], compareRange.dateFrom, postInventory)[0];
+    const contentCompare =
+      prevPostCoverage && prevPostCoverage.status === 'partial'
+        ? { current: allWindowRows.length, previous: prevRows.length, deltaPct: null }
+        : compareMetric(allWindowRows.length, prevRows.length);
+
     compare = {
       dateFrom: compareRange.dateFrom,
       dateTo: compareRange.dateTo,
       metrics: {
-        impressions: compareMetric(current.impressions, prev.impressions),
-        reach: compareMetric(current.reach, prev.reach),
-        interactions: compareMetric(current.interactions, prev.interactions),
+        impressions: compareSeriesLikeForLike(
+          current.impressions,
+          prev.impressions,
+          dates,
+          prevDates,
+          seriesByDate,
+          prevByDate,
+          'impressions'
+        ),
+        reach: compareSeriesLikeForLike(
+          current.reach,
+          prev.reach,
+          dates,
+          prevDates,
+          seriesByDate,
+          prevByDate,
+          'reach'
+        ),
+        interactions: compareSeriesLikeForLike(
+          current.interactions,
+          prev.interactions,
+          dates,
+          prevDates,
+          seriesByDate,
+          prevByDate,
+          'interactions'
+        ),
         followers: compareMetric(
           current.followersObserved ? current.latestFollowers : null,
           prev.followersObserved ? prev.latestFollowers : null
         ),
-        contentCount: compareMetric(allWindowRows.length, prevRows.length)
+        contentCount: contentCompare
       }
     };
   }

@@ -6,7 +6,7 @@ import {
   storedPostsAwaitingInsights
 } from './postInventory.js';
 import { META_REPORTING_TIME_ZONE, localDateOf, providerDayClosedBy, shiftIsoDate } from './reportingDay.js';
-import { beginMetricAccount } from './metricAccounts.js';
+import { beginMetricAccount, connectedAccountKey } from './metricAccounts.js';
 import { fetchWithTimeout, sanitizePublicHttpsUrl } from '../security/authGuard.js';
 import { randomToken } from '../security/crypto.js';
 import {
@@ -88,6 +88,19 @@ function toDemographicBuckets(entries: Array<[string, number]>, limit = 12): Aud
   return out;
 }
 
+function ensureAccountAudience(
+  snap: ReturnType<typeof getNetworkSnapshot>,
+  accountId: string | undefined
+): NonNullable<ReturnType<typeof getNetworkSnapshot>['audience']> {
+  if (snap.audience?.accountId && accountId && snap.audience.accountId !== accountId) {
+    snap.audience = { accountId };
+  } else {
+    snap.audience ??= {};
+    if (accountId) snap.audience.accountId = accountId;
+  }
+  return snap.audience;
+}
+
 export async function syncSingleChannel(params: {
   repo: PlatformRepository;
   env?: EdgeEnv;
@@ -95,8 +108,10 @@ export async function syncSingleChannel(params: {
   brand: Brand;
   network: NetworkKey;
   cred: OAuthCredentialRow;
+  skipHistoricalBackfill?: boolean;
 }): Promise<string | null> {
   const { workspace, brand, network } = params;
+  const currentAccountId = connectedAccountKey(brand, network);
   const cred = await ensureFreshOAuthCredential({
     repo: params.repo,
     env: params.env,
@@ -246,10 +261,15 @@ export async function syncSingleChannel(params: {
       }
 
       // One-time historical reach backfill for days 29..84 (2 extra 28-day Meta windows, cached 7 days).
+      // Deferred during multi-channel sync invocations to stay strictly inside Cloudflare Workers' 50-subrequest limit.
       const reachBackfillAgeMs = igSnap.totals['reach_backfill_84d']
         ? Date.now() - Date.parse(igSnap.totals['reach_backfill_84d'].observedAt)
         : Infinity;
-      if (reachRes?.ok && (!Number.isFinite(reachBackfillAgeMs) || reachBackfillAgeMs > 7 * 86400 * 1000)) {
+      if (
+        !params.skipHistoricalBackfill &&
+        reachRes?.ok &&
+        (!Number.isFinite(reachBackfillAgeMs) || reachBackfillAgeMs > 7 * 86400 * 1000)
+      ) {
         const olderWindows: Array<[number, number]> = [
           [sinceSec - 28 * 86400, sinceSec],
           [sinceSec - 56 * 86400, sinceSec - 28 * 86400]
@@ -354,12 +374,10 @@ export async function syncSingleChannel(params: {
       );
 
       // Real recent media posts (with media_product_type, thumbnails, permalinks, Reels watch time & Stories)
+      const igAudience = ensureAccountAudience(igSnap, currentAccountId);
       if (igFollowing !== undefined) {
-        igSnap.audience = {
-          ...(igSnap.audience ?? {}),
-          followingCount: igFollowing,
-          followingObservedAt: nowIso
-        };
+        igAudience.followingCount = igFollowing;
+        igAudience.followingObservedAt = nowIso;
       }
       let postCount = 0;
       const IG_RECENT_MEDIA_LIMIT = 15;
@@ -688,7 +706,7 @@ export async function syncSingleChannel(params: {
               `${graphBase}/${targetNode}/insights?metric=follower_demographics&period=lifetime&metric_type=total_value&timeframe=last_30_days&breakdown=city&access_token=${encodeURIComponent(rawToken)}`
             ).catch(() => null)
           ]);
-        const audience = (igSnap.audience ??= {});
+        const audience = ensureAccountAudience(igSnap, currentAccountId);
         if (dailyFollowerCountRes?.ok) {
           const fcj = (await dailyFollowerCountRes.json().catch(() => ({}))) as {
             data?: Array<{ name?: string; values?: Array<{ value?: number; end_time?: string }> }>;
@@ -763,7 +781,10 @@ export async function syncSingleChannel(params: {
           const profBackfillAgeMs = igSnap.totals['profile_backfill_84d']
             ? Date.now() - Date.parse(igSnap.totals['profile_backfill_84d'].observedAt)
             : Infinity;
-          if (!Number.isFinite(profBackfillAgeMs) || profBackfillAgeMs > 7 * 86400 * 1000) {
+          if (
+            !params.skipHistoricalBackfill &&
+            (!Number.isFinite(profBackfillAgeMs) || profBackfillAgeMs > 7 * 86400 * 1000)
+          ) {
             const olderProfResponses = await Promise.all([
               fetchWithTimeout(
                 `${graphBase}/${targetNode}/insights?metric=profile_views,website_clicks&period=day&since=${sinceSec - 28 * 86400}&until=${sinceSec}&access_token=${encodeURIComponent(rawToken)}`
@@ -1227,7 +1248,7 @@ export async function syncSingleChannel(params: {
           );
           if (reelRows.length > 0) await persistObservedPosts(reelRows);
         }
-        const fbAudience = (fbSnap.audience ??= {});
+        const fbAudience = ensureAccountAudience(fbSnap, currentAccountId);
         const ingestFbBalance = (
           adds: { values: Map<string, number> } | null,
           rems: { values: Map<string, number> } | null
@@ -1261,10 +1282,14 @@ export async function syncSingleChannel(params: {
         ingestFbVisits(fbVisitsMetric);
 
         // One-time historical 84-day backfill (2 older 28-day windows, cached 7 days) for FB Page Insights.
+        // Deferred during multi-channel sync invocations to stay strictly inside Cloudflare Workers' 50-subrequest limit.
         const fbBackfillAgeMs = fbSnap.totals['fb_backfill_84d']
           ? Date.now() - Date.parse(fbSnap.totals['fb_backfill_84d'].observedAt)
           : Infinity;
-        if (!Number.isFinite(fbBackfillAgeMs) || fbBackfillAgeMs > 7 * 86400 * 1000) {
+        if (
+          !params.skipHistoricalBackfill &&
+          (!Number.isFinite(fbBackfillAgeMs) || fbBackfillAgeMs > 7 * 86400 * 1000)
+        ) {
           const olderWindows: Array<[number, number]> = [
             [fbSinceSec - 28 * 86400, fbSinceSec],
             [fbSinceSec - 56 * 86400, fbSinceSec - 28 * 86400]
@@ -2564,12 +2589,10 @@ export async function syncSingleChannel(params: {
       // expose only the change observed between two consecutive daily syncs (never reach).
       invalidateLegacyDailyFields(workspace, brand.blogId, 'tiktok', ['impressions', 'reach', 'interactions'], nowIso);
       const ttSnap = getNetworkSnapshot(workspace, brand.blogId, 'tiktok');
+      const ttAudience = ensureAccountAudience(ttSnap, currentAccountId);
       if (following !== undefined) {
-        ttSnap.audience = {
-          ...(ttSnap.audience ?? {}),
-          followingCount: following,
-          followingObservedAt: nowIso
-        };
+        ttAudience.followingCount = following;
+        ttAudience.followingObservedAt = nowIso;
       }
       const ttDaily: { followers?: number; impressions?: number; interactions?: number } = {};
       if (followers !== undefined) ttDaily.followers = followers;
@@ -3485,11 +3508,83 @@ export async function syncSingleChannel(params: {
   return null;
 }
 
+export function mergeSyncedBrandState(
+  targetWorkspace: BeeloftDatabase,
+  syncedWorkspace: BeeloftDatabase,
+  blogId: number,
+  touchedNetworks: NetworkKey[]
+): void {
+  const touched = new Set<NetworkKey>(touchedNetworks);
+  if (touched.size === 0) return;
+
+  const targetBrand = targetWorkspace.brands.find((b) => b.blogId === blogId && !b.deleted);
+  const sourceBrand = syncedWorkspace.brands.find((b) => b.blogId === blogId);
+  if (targetBrand && sourceBrand) {
+    for (const net of touched) {
+      const srcConn = sourceBrand.connections[net];
+      const dstConn = targetBrand.connections[net];
+      if (!srcConn || !dstConn) continue;
+      dstConn.verified = srcConn.verified;
+      dstConn.authMode = srcConn.authMode;
+      dstConn.lastSync = srcConn.lastSync;
+      if (srcConn.accountHandle) dstConn.accountHandle = srcConn.accountHandle;
+      if (srcConn.accountId) dstConn.accountId = srcConn.accountId;
+    }
+  }
+
+  // Replace metricsSeries rows belonging to (blogId, touchedNetworks) while leaving all other brands/channels untouched.
+  const blogKey = String(blogId);
+  const srcSeries = syncedWorkspace.metricsSeries?.[blogKey];
+  if (srcSeries) {
+    targetWorkspace.metricsSeries ??= {};
+    targetWorkspace.metricsSeries[blogKey] ??= {};
+    for (const net of touched) {
+      if (srcSeries[net]) {
+        targetWorkspace.metricsSeries[blogKey][net] = srcSeries[net];
+      }
+    }
+  }
+
+  // Merge synced topPosts via upsertTopPosts so concurrent planner receipts stay intact.
+  const syncedPosts = syncedWorkspace.topPosts.filter(
+    (row) => row.blogId === blogId && touched.has(row.network)
+  );
+  if (syncedPosts.length > 0) upsertTopPosts(targetWorkspace, syncedPosts);
+
+  // Copy updated metricSnapshots for (blogId, touchedNetworks).
+  const srcBrandSnaps = syncedWorkspace.metricSnapshots?.[blogKey];
+  if (srcBrandSnaps) {
+    targetWorkspace.metricSnapshots ??= {};
+    targetWorkspace.metricSnapshots[blogKey] ??= {};
+    for (const net of touched) {
+      if (srcBrandSnaps[net]) {
+        targetWorkspace.metricSnapshots[blogKey][net] = srcBrandSnaps[net];
+      }
+    }
+  }
+
+  // Merge ad campaigns for any touched ad networks.
+  const adPlatforms = new Set<'metaAds' | 'googleAds' | 'tiktokAds'>();
+  if (touched.has('metaAds')) adPlatforms.add('metaAds');
+  if (touched.has('googleAds')) adPlatforms.add('googleAds');
+  if (touched.has('tiktokAds')) adPlatforms.add('tiktokAds');
+  if (adPlatforms.size > 0) {
+    targetWorkspace.adCampaigns = targetWorkspace.adCampaigns.filter(
+      (c) => !(c.blogId === blogId && adPlatforms.has(c.platform))
+    );
+    const syncedAds = syncedWorkspace.adCampaigns.filter(
+      (c) => c.blogId === blogId && adPlatforms.has(c.platform)
+    );
+    targetWorkspace.adCampaigns.push(...syncedAds);
+  }
+}
+
 export async function syncBrandChannelMetrics(params: {
   repo: PlatformRepository;
   env?: EdgeEnv;
   workspace: BeeloftDatabase;
   brand: Brand;
+  onlyNetwork?: NetworkKey;
 }): Promise<ChannelSyncSummary> {
   const syncedNetworks: string[] = [];
   const skippedNetworks: string[] = [];
@@ -3497,8 +3592,17 @@ export async function syncBrandChannelMetrics(params: {
   const details: Record<string, string> = {};
   const nowIso = new Date().toISOString();
 
-  for (const conn of Object.values(params.brand.connections)) {
-    if (!conn.connected) continue;
+  const targetConnections = Object.values(params.brand.connections).filter((conn) => {
+    if (!conn.connected) return false;
+    if (params.onlyNetwork && conn.network !== params.onlyNetwork) return false;
+    return true;
+  });
+  const remoteChannelCount = targetConnections.filter(
+    (conn) => conn.network !== 'web' && (!hasNoAnalyticsImport(conn.network) || conn.network === 'linkedin')
+  ).length;
+  const skipHistoricalBackfill = !params.onlyNetwork && remoteChannelCount > 1;
+
+  for (const conn of targetConnections) {
     if (conn.network === 'web') {
       // One filtered count over the brand and range; a capped row sample filtered afterwards
       // under-reports busy sites and can report zero behind newer internal events (#143).
@@ -3534,7 +3638,8 @@ export async function syncBrandChannelMetrics(params: {
       workspace: params.workspace,
       brand: params.brand,
       network: conn.network,
-      cred: stored
+      cred: stored,
+      skipHistoricalBackfill
     });
 
     if (resultDetail) {
