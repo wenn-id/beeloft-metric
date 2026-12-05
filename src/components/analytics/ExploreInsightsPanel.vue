@@ -194,7 +194,7 @@
 import { computed } from 'vue';
 import type { EvolutionExploreInsights } from '@/types/api';
 import ContentThumbnail from './ContentThumbnail.vue';
-import { compactCaption, hasNumber, httpUrl, metric, publicationLabel, publicationParts, signedPercent } from './analytics';
+import { compactCaption, hasNumber, httpUrl, metric, postAgeLabel as computePostAgeLabel, publicationLabel, publicationParts, signedPercent } from './analytics';
 
 const props = defineProps<{ data?: EvolutionExploreInsights; timeZone?: string; referenceDate?: string }>();
 const hours = [0, 4, 8, 12, 16, 20];
@@ -205,14 +205,7 @@ const compact = new Intl.NumberFormat(undefined, { notation: 'compact', maximumF
 const compactMetric = (value: number | null | undefined) => hasNumber(value) ? compact.format(value) : '-';
 const sign = (value: number | null) => hasNumber(value) && value !== 0 ? value > 0 ? 'up' : 'down' : undefined;
 
-function postAgeLabel(publishedAt: string): string {
-  const pubMs = Date.parse(publishedAt.includes('T') ? publishedAt : `${publishedAt.slice(0, 10)}T12:00:00Z`);
-  if (!Number.isFinite(pubMs)) return '';
-  const refMs = props.referenceDate ? Date.parse(`${props.referenceDate.slice(0, 10)}T23:59:59Z`) : Date.now();
-  const diffDays = Math.max(0, Math.floor((refMs - pubMs) / 86400000));
-  if (diffDays === 0) return '<1d old';
-  return `${diffDays}d old`;
-}
+const postAgeLabel = (publishedAt: string) => computePostAgeLabel(publishedAt, props.referenceDate);
 
 const grid = computed(() => {
   const cells = props.data?.bestTimeHeatmap ?? [];

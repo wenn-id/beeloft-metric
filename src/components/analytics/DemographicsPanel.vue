@@ -104,30 +104,11 @@ import { computed, ref } from 'vue';
 import BmButton from '@/components/common/designSystem/atoms/BmButton.vue';
 import type { AudienceDemographicBucket, EvolutionDemographicsSection } from '@/types/api';
 import BreakdownDonut from './BreakdownDonut.vue';
-import { hasNumber, metric } from './analytics';
+import { formatCountry, hasNumber, metric } from './analytics';
 
 const props = defineProps<{ data?: EvolutionDemographicsSection }>();
 type Bucket = { label: string; displayLabel: string; value: number | null; pct: number | null };
 type CardKey = 'gender' | 'age' | 'countries' | 'cities';
-
-let regionNames: Intl.DisplayNames | null = null;
-try {
-  regionNames = new Intl.DisplayNames(['en'], { type: 'region' });
-} catch {
-  regionNames = null;
-}
-
-function formatCountry(codeOrName: string): string {
-  const trimmed = (codeOrName || '').trim();
-  if (/^[A-Za-z]{2}$/.test(trimmed) && regionNames) {
-    try {
-      return regionNames.of(trimmed.toUpperCase()) || trimmed.toUpperCase();
-    } catch {
-      return trimmed.toUpperCase();
-    }
-  }
-  return trimmed || 'Unknown';
-}
 
 function ranked(rows: AudienceDemographicBucket[] = [], isCountry = false): Bucket[] {
   return [...rows]

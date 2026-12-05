@@ -64,7 +64,7 @@
               </select>
             </span>
             <button
-              v-if="useLiquidChrome && (summary?.connected || deepDive?.connected)"
+              v-if="useLiquidChrome && hasConnectedData"
               type="button"
               class="bm-bs-btn"
               :disabled="syncingLive"
@@ -77,7 +77,7 @@
               <span>{{ syncingLive ? 'Syncing…' : 'Sync live data' }}</span>
             </button>
             <BmButton
-              v-else-if="summary?.connected || deepDive?.connected"
+              v-else-if="hasConnectedData"
               variant="secondary"
               size="sm"
               :loading="syncingLive"
@@ -86,7 +86,7 @@
               Sync live data
             </BmButton>
             <button
-              v-if="useLiquidChrome && summary?.connected"
+              v-if="useLiquidChrome && hasConnectedData"
               type="button"
               class="bm-bs-btn bm-bs-btn--primary"
               @click="exportCsv"
@@ -99,15 +99,15 @@
               <span>Export CSV</span>
             </button>
             <BmButton
-              v-else-if="summary?.connected"
+              v-else-if="hasConnectedData"
               variant="secondary"
               size="sm"
               @click="exportCsv"
             >
               Export CSV
             </BmButton>
-            <span role="status" :class="(loading || deepLoading) && summary?.connected ? 'bm-date-status' : 'sr-only'">
-              {{ (loading || deepLoading) && summary?.connected ? 'Updating metrics…' : '' }}
+            <span role="status" :class="(loading || deepLoading) && hasConnectedData ? 'bm-date-status' : 'sr-only'">
+              {{ (loading || deepLoading) && hasConnectedData ? 'Updating metrics…' : '' }}
             </span>
           </div>
         </div>
@@ -424,6 +424,11 @@
             </form>
           </div>
 
+          <div v-if="errorMsg && (activeSection === 'competitors' || activeSection === 'hashtag-tracker')" class="bm-inline-alert" role="alert">
+            <span>{{ errorMsg }}</span>
+            <button type="button" class="bm-sync-banner__close" aria-label="Dismiss error" @click="errorMsg = ''">✕</button>
+          </div>
+
           <BmStateView
             v-if="competitors.length === 0"
             kind="empty"
@@ -468,6 +473,10 @@
 
         <!-- Hashtag Tracker Mode -->
         <template v-else-if="activeSection === 'hashtag-tracker'">
+          <div v-if="errorMsg" class="bm-inline-alert" role="alert">
+            <span>{{ errorMsg }}</span>
+            <button type="button" class="bm-sync-banner__close" aria-label="Dismiss error" @click="errorMsg = ''">✕</button>
+          </div>
           <div class="bm-card bm-hashtag-form-wrap">
             <h2>Track a hashtag</h2>
             <form class="bm-hashtag-form" @submit.prevent="addHashtag">
@@ -525,9 +534,14 @@
 
         <!-- Evolution Analytics Mode -->
         <template v-else>
-          <div v-if="syncFeedback && (summary?.connected || deepDive?.connected)" class="bm-sync-banner" role="status">
+          <div v-if="syncFeedback && hasConnectedData" class="bm-sync-banner" role="status">
             <span>{{ syncFeedback }}</span>
             <button type="button" class="bm-sync-banner__close" aria-label="Dismiss notification" @click="clearSyncFeedback">✕</button>
+          </div>
+
+          <div v-if="errorMsg && deepDive" class="bm-inline-alert" role="alert">
+            <span>{{ errorMsg }}</span>
+            <button type="button" class="bm-sync-banner__close" aria-label="Dismiss error" @click="errorMsg = ''">✕</button>
           </div>
 
           <EvolutionDeepDive
@@ -539,14 +553,14 @@
           />
 
           <BmStateView
-            v-else-if="(loading || deepLoading) && !summary?.connected"
+            v-else-if="(loading || deepLoading) && !hasConnectedData"
             kind="loading"
             title="Loading channel analytics"
             description="Fetching metric series and top posts for the selected period."
           />
 
           <BmStateView
-            v-else-if="errorMsg && !summary?.connected"
+            v-else-if="errorMsg && !hasConnectedData"
             kind="error"
             title="Unable to load analytics"
             :description="errorMsg"
@@ -872,6 +886,7 @@ const activeSection = computed(() => {
 const supportsDeepDive = computed(() =>
   socialChannels.some((network) => network !== 'pinterest' && network === activeSection.value)
 );
+const hasConnectedData = computed(() => Boolean(summary.value?.connected || deepDive.value?.connected));
 const isBrandSummary = computed(() => activeSection.value === 'brandSummary');
 const useLiquidChrome = computed(() => isBrandSummary.value || supportsDeepDive.value);
 
@@ -1012,17 +1027,30 @@ async function loadSummary(): Promise<void> {
   errorMsg.value = '';
   if (!supportsDeepDive.value) deepDive.value = null;
   deepLoading.value = supportsDeepDive.value;
-  const deepRequest = supportsDeepDive.value
-    ? apiRequest<{ data: EvolutionDeepDiveData }>(`/api/v2/evolution/deep-dive?${deepQuery}`)
-      .then((res) => {
-        const data = res?.data;
-        if (isCurrent() && data?.connected && data.network === section && Array.isArray(data.sections) && data.sections.length) {
-          deepDive.value = selectedCompare === 'none' ? { ...data, compare: null } : data;
-        }
-      })
-      .catch(() => undefined)
-      .finally(() => { if (isCurrent()) deepLoading.value = false; })
-    : undefined;
+
+  if (supportsDeepDive.value) {
+    let deepLoaded = false;
+    try {
+      const res = await apiRequest<{ data: EvolutionDeepDiveData }>(`/api/v2/evolution/deep-dive?${deepQuery}`);
+      const data = res?.data;
+      if (isCurrent() && data?.connected && data.network === section && Array.isArray(data.sections) && data.sections.length) {
+        deepDive.value = selectedCompare === 'none' ? { ...data, compare: null } : data;
+        summary.value = null;
+        deepLoaded = true;
+      } else if (isCurrent()) {
+        deepDive.value = null;
+      }
+    } catch {
+      if (isCurrent()) deepDive.value = null;
+    } finally {
+      if (isCurrent()) deepLoading.value = false;
+    }
+    if (deepLoaded) {
+      if (isCurrent()) loading.value = false;
+      return;
+    }
+  }
+
   try {
     const res = await apiRequest<{ data: EvolutionSummaryResponse }>(
       `/api/v2/evolution/summary?${query}`
@@ -1035,7 +1063,6 @@ async function loadSummary(): Promise<void> {
   } finally {
     if (isCurrent()) loading.value = false;
   }
-  await deepRequest;
 }
 
 async function connectWebNow(): Promise<void> {
@@ -1053,35 +1080,50 @@ function competitorBasis(c: CompetitorProfile): string {
 
 async function addCompetitor(): Promise<void> {
   if (!compHandle.value.trim()) return;
-  await apiRequest('/api/v2/evolution/competitors', {
-    method: 'POST',
-    body: JSON.stringify({
-      blogId: store.activeBlogId,
-      network: compNet.value,
-      handle: compHandle.value
-    })
-  });
-  compHandle.value = '';
-  await loadSummary();
+  errorMsg.value = '';
+  try {
+    await apiRequest('/api/v2/evolution/competitors', {
+      method: 'POST',
+      body: JSON.stringify({
+        blogId: store.activeBlogId,
+        network: compNet.value,
+        handle: compHandle.value
+      })
+    });
+    compHandle.value = '';
+    await loadSummary();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : 'Unable to track competitor.';
+  }
 }
 
 async function removeCompetitor(id: string): Promise<void> {
-  await apiRequest(`/api/v2/evolution/competitors/${id}`, { method: 'DELETE' });
-  await loadSummary();
+  errorMsg.value = '';
+  try {
+    await apiRequest(`/api/v2/evolution/competitors/${id}`, { method: 'DELETE' });
+    await loadSummary();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : 'Unable to remove competitor.';
+  }
 }
 
 async function addHashtag(): Promise<void> {
   if (!newHashtag.value.trim()) return;
-  await apiRequest('/api/v2/hashtags/historical', {
-    method: 'POST',
-    body: JSON.stringify({
-      blogId: store.activeBlogId,
-      hashtag: newHashtag.value,
-      network: newHashtagNet.value
-    })
-  });
-  newHashtag.value = '';
-  await loadSummary();
+  errorMsg.value = '';
+  try {
+    await apiRequest('/api/v2/hashtags/historical', {
+      method: 'POST',
+      body: JSON.stringify({
+        blogId: store.activeBlogId,
+        hashtag: newHashtag.value,
+        network: newHashtagNet.value
+      })
+    });
+    newHashtag.value = '';
+    await loadSummary();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : 'Unable to track hashtag.';
+  }
 }
 
 function openQuickConnect(net: NetworkKey): void {
@@ -1162,18 +1204,33 @@ async function syncLiveNow(): Promise<void> {
 }
 
 async function exportCsv(): Promise<void> {
+  errorMsg.value = '';
   const url = `/api/v2/evolution/export.csv?blogId=${encodeURIComponent(String(store.activeBlogId))}&network=${encodeURIComponent(activeSection.value)}&days=${days.value}`;
-  const res = await fetch(url, { credentials: 'include' });
-  if (!res.ok) return;
-  const blob = await res.blob();
-  const objUrl = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = objUrl;
-  a.download = `beeloftmetric-${activeSection.value}-${days.value}d.csv`;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(objUrl);
+  try {
+    const res = await fetch(url, { credentials: 'include' });
+    if (!res.ok) {
+      let msg = `CSV export failed (HTTP ${res.status}).`;
+      try {
+        const body = (await res.json()) as { error?: string };
+        if (body?.error) msg = body.error;
+      } catch {
+        // Response body may be plain text or empty.
+      }
+      errorMsg.value = msg;
+      return;
+    }
+    const blob = await res.blob();
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objUrl;
+    a.download = `beeloftmetric-${activeSection.value}-${days.value}d.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(objUrl);
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : 'Unable to export CSV.';
+  }
 }
 
 let rtTimer: ReturnType<typeof setInterval> | null = null;
@@ -1816,6 +1873,26 @@ onUnmounted(() => {
   border: 1px solid var(--bm-success-border);
   font-size: 0.875rem;
   font-weight: 500;
+}
+
+.bm-inline-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.75rem 1rem;
+  border-radius: var(--bm-radius-md);
+  background: rgba(239, 68, 68, 0.1);
+  color: #b91c1c;
+  border: 1px solid rgba(239, 68, 68, 0.28);
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+
+:global([data-theme='dark']) .bm-inline-alert {
+  background: rgba(239, 68, 68, 0.16);
+  color: #fca5a5;
+  border-color: rgba(248, 113, 113, 0.35);
 }
 
 .bm-sync-banner__close {

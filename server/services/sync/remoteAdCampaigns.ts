@@ -1,0 +1,301 @@
+import { fetchWithTimeout } from '../../security/authGuard.js';
+import type { EdgeEnv, PlatformRepository } from '../../types.js';
+import {
+  ensureFreshOAuthCredential,
+  getMetaCurrencyOffset,
+  metaGraphUrl
+} from '../socialTransport.js';
+
+export function isImportedAdCampaign(campaign: {
+  id: string;
+  source?: 'imported' | 'local';
+  externalId?: string;
+}): boolean {
+  if (campaign.source === 'imported') return true;
+  if (campaign.source === 'local') return false;
+  if (campaign.externalId) return true;
+  return /^(meta|google|tiktok)-/i.test(campaign.id);
+}
+
+export function getProviderManageUrl(platform: 'metaAds' | 'googleAds' | 'tiktokAds'): string {
+  if (platform === 'metaAds') return 'https://adsmanager.facebook.com/adsmanager/manage/campaigns';
+  if (platform === 'googleAds') return 'https://ads.google.com/';
+  return 'https://ads.tiktok.com/';
+}
+
+export async function reconcileRemoteAdCampaignState(params: {
+  repo: PlatformRepository;
+  env?: EdgeEnv;
+  blogId: number;
+  campaign: {
+    id: string;
+    platform: 'metaAds' | 'googleAds' | 'tiktokAds';
+    externalId?: string;
+    currency?: string;
+  };
+}): Promise<{ status?: 'ACTIVE' | 'PAUSED'; dailyBudget?: number; currency?: string; currencyOffset?: number } | null> {
+  if (params.campaign.platform !== 'metaAds') return null;
+  const remoteId =
+    params.campaign.externalId ||
+    params.campaign.id.replace(/^meta-\d+-/i, '').replace(/^meta-/i, '');
+  if (!remoteId) return null;
+  const storedCred = await params.repo.getOAuthCredential(params.blogId, 'metaAds');
+  if (!storedCred?.accessToken || storedCred.accessToken.startsWith('public:') || storedCred.accessToken.startsWith('apikey:')) {
+    return null;
+  }
+  const cred = await ensureFreshOAuthCredential({ repo: params.repo, env: params.env, cred: storedCred });
+  let resolvedCurrency = params.campaign.currency?.trim().toUpperCase() || '';
+  if (!resolvedCurrency && cred.accountId) {
+    const accRes = await fetchWithTimeout(
+      metaGraphUrl(`${encodeURIComponent(cred.accountId)}?fields=currency&access_token=${encodeURIComponent(cred.accessToken)}`, params.env)
+    ).catch(() => null);
+    if (accRes?.ok) {
+      const acc = (await accRes.json().catch(() => ({}))) as { currency?: string };
+      if (acc.currency?.trim()) resolvedCurrency = acc.currency.trim().toUpperCase();
+    }
+  }
+  const offset = resolvedCurrency ? getMetaCurrencyOffset(resolvedCurrency) : undefined;
+  const campaignUrl = metaGraphUrl(encodeURIComponent(remoteId), params.env);
+  const res = await fetchWithTimeout(
+    `${campaignUrl}?fields=id,status,effective_status,daily_budget&access_token=${encodeURIComponent(cred.accessToken)}`
+  ).catch(() => null);
+  if (!res?.ok) return null;
+  const live = (await res.json().catch(() => ({}))) as {
+    status?: string;
+    effective_status?: string;
+    daily_budget?: string | number;
+  };
+  const liveStatusRaw = (live.status || live.effective_status || '').toUpperCase();
+  const status = liveStatusRaw === 'ACTIVE' || liveStatusRaw === 'PAUSED' ? liveStatusRaw : undefined;
+  const liveBudgetRaw = Number(live.daily_budget);
+  const dailyBudget =
+    offset !== undefined && Number.isFinite(liveBudgetRaw) && liveBudgetRaw > 0
+      ? offset === 1
+        ? Math.round(liveBudgetRaw)
+        : Number((liveBudgetRaw / offset).toFixed(2))
+      : undefined;
+  return {
+    status,
+    dailyBudget,
+    currency: resolvedCurrency || undefined,
+    currencyOffset: offset
+  };
+}
+
+export async function updateRemoteAdCampaign(params: {
+  repo: PlatformRepository;
+  env?: EdgeEnv;
+  blogId: number;
+  campaign: {
+    id: string;
+    platform: 'metaAds' | 'googleAds' | 'tiktokAds';
+    externalId?: string;
+    status: 'ACTIVE' | 'PAUSED';
+    dailyBudget: number;
+    currency?: string;
+    currencyOffset?: number;
+  };
+  nextStatus?: 'ACTIVE' | 'PAUSED';
+  nextDailyBudget?: number;
+}): Promise<
+  | {
+      ok: true;
+      confirmedStatus?: 'ACTIVE' | 'PAUSED';
+      confirmedDailyBudget?: number;
+      confirmedCurrency?: string;
+      confirmedCurrencyOffset?: number;
+      providerDetail: string;
+    }
+  | { ok: false; status: 400 | 409 | 502 | 503; code: string; error: string; providerManageUrl: string }
+> {
+  const manageUrl = getProviderManageUrl(params.campaign.platform);
+
+  if (params.campaign.platform !== 'metaAds') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'REMOTE_CAMPAIGN_READ_ONLY',
+      error: `Imported ${params.campaign.platform} campaigns are read-only in BeeloftMetric. Manage live status directly in the ad platform so local status never diverges from live spend.`,
+      providerManageUrl: manageUrl
+    };
+  }
+
+  const remoteId =
+    params.campaign.externalId ||
+    params.campaign.id.replace(/^meta-\d+-/i, '').replace(/^meta-/i, '');
+  if (!remoteId) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'MISSING_REMOTE_CAMPAIGN_ID',
+      error: 'Imported Meta campaign is missing its remote Meta campaign ID.',
+      providerManageUrl: manageUrl
+    };
+  }
+
+  const storedCred = await params.repo.getOAuthCredential(params.blogId, 'metaAds');
+  if (
+    !storedCred?.accessToken ||
+    storedCred.accessToken.startsWith('public:') ||
+    storedCred.accessToken.startsWith('apikey:')
+  ) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'PROVIDER_AUTH_REQUIRED',
+      error: 'Connect Meta Ads with write permissions before pausing or resuming an imported campaign.',
+      providerManageUrl: manageUrl
+    };
+  }
+
+  const cred = await ensureFreshOAuthCredential({
+    repo: params.repo,
+    env: params.env,
+    cred: storedCred
+  });
+
+  const payload: Record<string, unknown> = {
+    access_token: cred.accessToken
+  };
+  const hasStatusUpdate = params.nextStatus === 'ACTIVE' || params.nextStatus === 'PAUSED';
+  const hasBudgetUpdate = typeof params.nextDailyBudget === 'number' && params.nextDailyBudget > 0;
+
+  let resolvedCurrency = params.campaign.currency?.trim().toUpperCase() || '';
+  if (hasBudgetUpdate && !resolvedCurrency) {
+    if (cred.accountId) {
+      const accRes = await fetchWithTimeout(
+        metaGraphUrl(
+          `${encodeURIComponent(cred.accountId)}?fields=currency&access_token=${encodeURIComponent(cred.accessToken)}`,
+          params.env
+        )
+      ).catch(() => null);
+      if (accRes?.ok) {
+        const acc = (await accRes.json().catch(() => ({}))) as { currency?: string };
+        if (typeof acc.currency === 'string' && acc.currency.trim()) {
+          resolvedCurrency = acc.currency.trim().toUpperCase();
+        }
+      }
+    }
+    if (!resolvedCurrency) {
+      return {
+        ok: false,
+        status: 503,
+        code: 'AD_ACCOUNT_CURRENCY_UNVERIFIED',
+        error:
+          'Could not verify the Meta ad account currency before submitting the budget change. Daily budget was NOT changed; please retry once Meta responds.',
+        providerManageUrl: manageUrl
+      };
+    }
+  }
+  const offset = resolvedCurrency ? getMetaCurrencyOffset(resolvedCurrency) : undefined;
+
+  if (hasStatusUpdate) payload.status = params.nextStatus;
+  if (hasBudgetUpdate) {
+    payload.daily_budget = Math.round(params.nextDailyBudget! * offset!);
+  }
+
+  const campaignUrl = metaGraphUrl(encodeURIComponent(remoteId), params.env);
+
+  try {
+    const res = await fetchWithTimeout(campaignUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const body = (await res.json().catch(() => ({}))) as {
+      success?: boolean;
+      error?: { message?: string };
+    };
+    if (!res.ok || body.success === false) {
+      return {
+        ok: false,
+        status: 502,
+        code: 'PROVIDER_UPDATE_REJECTED',
+        error:
+          body.error?.message ||
+          `Meta Ads rejected campaign update (HTTP ${res.status}). Campaign status was NOT changed locally.`,
+        providerManageUrl: manageUrl
+      };
+    }
+
+    if (body.success === true) {
+      return {
+        ok: true,
+        ...(hasStatusUpdate ? { confirmedStatus: params.nextStatus } : {}),
+        ...(hasBudgetUpdate ? { confirmedDailyBudget: params.nextDailyBudget } : {}),
+        ...(resolvedCurrency ? { confirmedCurrency: resolvedCurrency } : {}),
+        ...(offset !== undefined ? { confirmedCurrencyOffset: offset } : {}),
+        providerDetail: `Confirmed by Meta Graph API for campaign ${remoteId}`
+      };
+    }
+
+    const reconcileRes = await fetchWithTimeout(
+      `${campaignUrl}?fields=id,status,effective_status,daily_budget&access_token=${encodeURIComponent(cred.accessToken)}`
+    ).catch(() => null);
+    if (reconcileRes?.ok) {
+      const live = (await reconcileRes.json().catch(() => ({}))) as {
+        id?: string;
+        status?: string;
+        effective_status?: string;
+        daily_budget?: string | number;
+      };
+      const liveStatusRaw = (live.status || live.effective_status || '').toUpperCase();
+      const statusConfirmed =
+        !hasStatusUpdate || liveStatusRaw === 'ACTIVE' || liveStatusRaw === 'PAUSED';
+      const liveBudgetRaw = Number(live.daily_budget);
+      const reconciledBudget =
+        offset !== undefined && Number.isFinite(liveBudgetRaw) && liveBudgetRaw > 0
+          ? offset === 1
+            ? Math.round(liveBudgetRaw)
+            : Number((liveBudgetRaw / offset).toFixed(2))
+          : undefined;
+      const budgetConfirmed = !hasBudgetUpdate || reconciledBudget !== undefined;
+
+      if (!budgetConfirmed) {
+        return {
+          ok: false,
+          status: 502,
+          code: 'PROVIDER_BUDGET_UNCONFIRMED',
+          error:
+            'Meta Ads returned an ambiguous response and read-back did not include daily_budget. Local budget was NOT reported as synchronized; please sync or retry.',
+          providerManageUrl: manageUrl
+        };
+      }
+
+      if (statusConfirmed && (hasStatusUpdate || hasBudgetUpdate)) {
+        return {
+          ok: true,
+          ...(hasStatusUpdate && (liveStatusRaw === 'ACTIVE' || liveStatusRaw === 'PAUSED')
+            ? { confirmedStatus: liveStatusRaw }
+            : {}),
+          ...(hasBudgetUpdate && reconciledBudget !== undefined
+            ? { confirmedDailyBudget: reconciledBudget }
+            : {}),
+          ...(resolvedCurrency ? { confirmedCurrency: resolvedCurrency } : {}),
+          ...(offset !== undefined ? { confirmedCurrencyOffset: offset } : {}),
+          providerDetail: 'Reconciled live Meta Ads state after ambiguous write response'
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      status: 502,
+      code: 'PROVIDER_AMBIGUOUS_RESPONSE',
+      error:
+        'Meta Ads returned an ambiguous response without explicit confirmation and live state reconciliation failed. Local status was NOT changed.',
+      providerManageUrl: manageUrl
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 502,
+      code: 'PROVIDER_UNREACHABLE',
+      error:
+        err instanceof Error
+          ? `Could not reach Meta Ads to confirm update (${err.message}). Campaign status was NOT changed locally.`
+          : 'Could not reach Meta Ads to confirm update. Campaign status was NOT changed locally.',
+      providerManageUrl: manageUrl
+    };
+  }
+}

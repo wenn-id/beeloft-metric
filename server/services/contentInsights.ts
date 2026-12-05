@@ -725,7 +725,9 @@ export async function buildEvolutionDeepDive(params: {
   };
 
   const autoHashtags = buildAutoHashtags(allWindowRows);
-  const exploreInsights = buildExploreInsights(allWindowRows, timeZone);
+  // Exclude ephemeral 24-hour Stories from lifetime Explore Insights so short-lived reach does not skew medians/outliers.
+  const lifetimeInsightRows = allWindowRows.filter((row) => inferContentKind(row) !== 'story');
+  const exploreInsights = buildExploreInsights(lifetimeInsightRows, timeZone);
 
   let compare: EvolutionCompareSummary | null = null;
   if (compareRange) {
