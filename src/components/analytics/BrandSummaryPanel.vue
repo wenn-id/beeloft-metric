@@ -189,6 +189,16 @@
       </section>
     </div>
 
+    <!-- Content Pillar Intelligence + Cross-Channel Mirror Comparison -->
+    <ContentIntelligencePanel
+      v-if="summary.contentIntelligence"
+      :data="summary.contentIntelligence"
+      :blog-id="blogId"
+      :suggested-network="summary.commandCenter?.nextBestSlot?.network"
+      :suggested-local-time="summary.commandCenter?.nextBestSlot?.localDateTime"
+      @pillars-updated="$emit('pillarsUpdated')"
+    />
+
     <!-- Bottom Full-Width Card: Top Performing Posts -->
     <section class="bs-card bs-posts" aria-labelledby="top-posts-heading">
       <div class="bs-panel-head bs-posts__head">
@@ -240,6 +250,7 @@
                   </button>
                 </th>
                 <th scope="col">Format</th>
+                <th v-if="summary.contentIntelligence" scope="col">Pillar</th>
                 <th scope="col" class="bs-num" :aria-sort="ariaSortFor('reach')">
                   <button
                     type="button"
@@ -293,6 +304,24 @@
                 </td>
                 <td class="tabular-nums bs-nowrap">{{ shortDate(post.publishedAt) }}</td>
                 <td class="bs-nowrap">{{ formatLabel(post.format) }}</td>
+                <td v-if="summary.contentIntelligence" class="bs-nowrap">
+                  <select
+                    class="bs-pillar-select"
+                    :aria-label="`Content pillar for ${postCopy(post.title).headline}`"
+                    :value="pillarForPost(post.id)"
+                    :disabled="savingPillarPostId === post.id"
+                    @change="onPillarChange(post.id, ($event.target as HTMLSelectElement).value)"
+                  >
+                    <option
+                      v-for="rule in summary.contentIntelligence.pillarsConfigured"
+                      :key="rule.id"
+                      :value="rule.id"
+                    >
+                      {{ rule.label }}
+                    </option>
+                    <option value="uncategorized">Uncategorized</option>
+                  </select>
+                </td>
                 <td class="tabular-nums bs-num bs-nowrap" :title="post.reach === null ? 'Not measured by the provider for this post' : undefined">
                   {{ formatPostMetric(post.reach) }}
                 </td>
@@ -313,8 +342,8 @@
         </div>
 
         <div class="bs-table-foot">
-          <span class="bs-table-foot__notice" role="status">
-            {{ summary.topPostsNotice || 'Sorted by ' + sortKeyLabel + ' · Click headers to sort' }}
+          <span class="bs-table-foot__notice" :role="pillarError ? 'alert' : 'status'">
+            {{ pillarError || summary.topPostsNotice || 'Sorted by ' + sortKeyLabel + ' · Click headers to sort' }}
           </span>
           <span class="bs-table-foot__count tabular-nums">
             {{ summary.topPosts.length }} {{ summary.topPosts.length === 1 ? 'post' : 'posts' }} reported for {{ summary.periodLabel.toLowerCase() }}
@@ -333,8 +362,10 @@ import BmStateView from '@/components/common/designSystem/atoms/BmStateView.vue'
 import NetworkBadge from '@/components/common/designSystem/atoms/NetworkBadge.vue';
 import AnimatedNumber from '@/components/common/motion/AnimatedNumber.vue';
 import InteractiveMetricChart from '@/components/common/motion/InteractiveMetricChart.vue';
+import { apiRequest } from '@/services/api';
 import type { EvolutionPostRow, EvolutionSummaryResponse, NetworkKey } from '@/types/api';
 import CommandCenterPanel from './CommandCenterPanel.vue';
+import ContentIntelligencePanel from './ContentIntelligencePanel.vue';
 import { buildPlannerRemixQuery, compactKpiNote, httpUrl as validUrl, kpiIconType, postCopy, shortDate, shortKpiLabel } from './analytics';
 
 type ChannelSummaryItem = {
@@ -352,13 +383,36 @@ const props = defineProps<{
   errorMsg?: string;
 }>();
 
-defineEmits<{
+const emit = defineEmits<{
   retry: [];
   openPlanning: [];
   goalsUpdated: [];
+  pillarsUpdated: [];
 }>();
 
 const router = useRouter();
+const savingPillarPostId = ref<string | null>(null);
+const pillarError = ref('');
+
+function pillarForPost(postId: string): string {
+  return props.summary.contentIntelligence?.postPillars?.[postId]?.pillarId ?? 'uncategorized';
+}
+
+async function onPillarChange(postId: string, pillarId: string): Promise<void> {
+  savingPillarPostId.value = postId;
+  pillarError.value = '';
+  try {
+    await apiRequest(`/api/v2/brands/${props.blogId}/pillars/override`, {
+      method: 'PUT',
+      body: JSON.stringify({ postId, pillarId })
+    });
+    emit('pillarsUpdated');
+  } catch (err) {
+    pillarError.value = err instanceof Error ? err.message : 'Unable to update post pillar.';
+  } finally {
+    savingPillarPostId.value = null;
+  }
+}
 
 async function remixPostInPlanner(post: EvolutionPostRow): Promise<void> {
   const headline = postCopy(post.title).headline;
@@ -1115,6 +1169,24 @@ a.bs-post-link:hover .bs-post-title {
   background: rgba(96, 165, 250, 0.16);
   border-color: rgba(96, 165, 250, 0.3);
   color: #93c5fd;
+}
+
+.bs-pillar-select {
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--bs-line);
+  background: var(--bs-surface);
+  color: var(--bs-body);
+  max-width: 155px;
+  cursor: pointer;
+}
+
+.bs-pillar-select:disabled {
+  opacity: 0.6;
+  cursor: wait;
 }
 
 .bs-table-foot {

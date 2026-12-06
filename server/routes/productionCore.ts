@@ -67,6 +67,13 @@ import {
 import { resolveReportingInterval } from '../services/reportingInterval.js';
 import { buildEvolutionDeepDive } from '../services/contentInsights.js';
 import { buildBrandCommandCenter, validateMonthlyGoalsInput } from '../services/commandCenter.js';
+import {
+  applyPillarOverride,
+  buildBrandContentIntelligence,
+  resolveBrandPillars,
+  validateContentPillarsInput,
+  validatePillarOverrideInput
+} from '../services/contentIntelligence.js';
 import { describeTemplate, resolveReportSections } from '../services/reportSections.js';
 import { indexTaggedPublications, normalizeTag, presentHashtagTracker } from '../services/tagTrackers.js';
 import { localDateOf } from '../services/reportingDay.js';
@@ -1317,6 +1324,74 @@ export function registerProductionCoreRoutes(
     return { data: updated.value };
   });
 
+  app.put('/api/v2/brands/:blogId/pillars', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const { blogId } = req.params as { blogId: string };
+    const access = await resolveBrandAccess(repo, user, blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const parsed = validateContentPillarsInput((req.body ?? {}) as Record<string, unknown>);
+    if (!parsed.ok) {
+      reply.code(400);
+      return { error: parsed.error };
+    }
+    const updated = await runAtomicUserMutation(
+      repo,
+      access.owner.userId,
+      (fresh) => {
+        const target = fresh.workspace.brands.find((b) => b.blogId === access.brand.blogId && !b.deleted);
+        if (!target) return { save: false, value: null };
+        if (parsed.rules === null) {
+          delete target.contentPillars;
+        } else {
+          target.contentPillars = parsed.rules;
+        }
+        return { save: true, value: resolveBrandPillars(target) };
+      },
+      { initialUser: access.owner, hydration: { chunks: 'none' } }
+    );
+    if (!updated?.value) {
+      reply.code(404);
+      return { error: 'Brand not found.' };
+    }
+    return { data: updated.value };
+  });
+
+  app.put('/api/v2/brands/:blogId/pillars/override', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const { blogId } = req.params as { blogId: string };
+    const access = await resolveBrandAccess(repo, user, blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const parsed = validatePillarOverrideInput((req.body ?? {}) as Record<string, unknown>, access.brand);
+    if (!parsed.ok) {
+      reply.code(400);
+      return { error: parsed.error };
+    }
+    const updated = await runAtomicUserMutation(
+      repo,
+      access.owner.userId,
+      (fresh) => {
+        const target = fresh.workspace.brands.find((b) => b.blogId === access.brand.blogId && !b.deleted);
+        if (!target) return { save: false, value: null };
+        target.postPillarOverrides = applyPillarOverride(target.postPillarOverrides, parsed.postId, parsed.pillarId);
+        return { save: true, value: { postId: parsed.postId, pillarId: parsed.pillarId } };
+      },
+      { initialUser: access.owner, hydration: { chunks: 'none' } }
+    );
+    if (!updated?.value) {
+      reply.code(404);
+      return { error: 'Brand not found.' };
+    }
+    return { data: updated.value };
+  });
+
   app.post('/api/v2/brands/:blogId/sync', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
@@ -1903,11 +1978,19 @@ export function registerProductionCoreRoutes(
         }
       }
       const engagementKpi = buildEngagementKpi(current.engagement, 'brand');
+      const presentedTopPosts = presentPostRows(
+        selectPostsPublishedInWindow(workspace, brand, null, dateFrom, dateTo, postInventory),
+        brand.engagementRatioMode
+      );
       const commandCenter = await buildBrandCommandCenter({
         repo,
         workspace,
         brand,
         postInventory
+      });
+      const contentIntelligence = buildBrandContentIntelligence({
+        brand,
+        rows: presentedTopPosts
       });
 
       return {
@@ -1987,11 +2070,9 @@ export function registerProductionCoreRoutes(
           topPostsBasis: 'published_in_window' as const,
           topPostsCoverage: brandPostCoverage,
           topPostsNotice: postInventoryNotice(brand, brandPostCoverage),
-          topPosts: presentPostRows(
-            selectPostsPublishedInWindow(workspace, brand, null, dateFrom, dateTo, postInventory),
-            brand.engagementRatioMode
-          ),
-          commandCenter
+          topPosts: presentedTopPosts,
+          commandCenter,
+          contentIntelligence
         }
       };
     }

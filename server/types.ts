@@ -135,6 +135,76 @@ export interface BrandCommandCenter {
   } | null;
 }
 
+export interface ContentPillarRule {
+  id: string;
+  label: string;
+  keywords: string[];
+  color?: string;
+}
+
+export interface ContentPillarSummary {
+  id: string;
+  label: string;
+  color: string;
+  postsCount: number;
+  sharePct: number;
+  measuredCount: number;
+  avgReach: number | null;
+  avgViews: number | null;
+  avgEngagementRate: number | null;
+  liftVsMedianPct: number | null;
+  smallSample: boolean;
+}
+
+export interface MirrorChannelEntry {
+  postId: string;
+  network: NetworkKey;
+  networkLabel: string;
+  format: string;
+  publishedAt: string;
+  permalink: string | null;
+  reach: number | null;
+  views: number | null;
+  interactions: number | null;
+  engagementRate: number | null;
+}
+
+export interface CrossChannelMirrorGroup {
+  groupId: string;
+  headline: string;
+  pillarId: string;
+  pillarLabel: string;
+  matchBasis: 'planner' | 'caption_similarity';
+  similarityPct: number;
+  publishedDate: string;
+  winnerNetwork: NetworkKey | null;
+  winnerMetric: 'reach' | 'views' | 'interactions' | null;
+  winnerRatio: number | null;
+  channels: MirrorChannelEntry[];
+}
+
+export interface MirrorPlatformScore {
+  network: NetworkKey;
+  networkLabel: string;
+  appearances: number;
+  wins: number;
+  avgReach: number | null;
+  avgViews: number | null;
+}
+
+export interface BrandContentIntelligence {
+  pillarsConfigured: ContentPillarRule[];
+  isDefaultPillars: boolean;
+  totalClassifiedPosts: number;
+  medianScore: number | null;
+  scoreUnit: 'reach' | 'views' | 'interactions';
+  pillars: ContentPillarSummary[];
+  topPillar: { id: string; label: string; postsCount: number; liftVsMedianPct: number | null } | null;
+  postPillars: Record<string, { pillarId: string; pillarLabel: string; source: 'manual' | 'auto' | 'uncategorized' }>;
+  mirrors: CrossChannelMirrorGroup[];
+  mirrorScoreboard: MirrorPlatformScore[];
+}
+
 export interface Brand {
   blogId: number;
   userId: number;
@@ -152,6 +222,8 @@ export interface Brand {
   integrations: BrandIntegrations;
   connections: Record<NetworkKey, BrandConnection>;
   monthlyGoals?: BrandMonthlyGoals;
+  contentPillars?: ContentPillarRule[];
+  postPillarOverrides?: Record<string, string>;
   metaAdsSyncCursor?: {
     nextUrl?: string;
     after?: string;

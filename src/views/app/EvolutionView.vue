@@ -619,6 +619,7 @@
             :error-msg="errorMsg"
             @retry="loadSummary"
             @goals-updated="loadSummary"
+            @pillars-updated="loadSummary"
             @open-planning="router.push(`/planner?blogId=${store.activeBlogId}`)"
           />
 
