@@ -66,6 +66,7 @@ import {
 } from '../services/analyticsMetrics.js';
 import { resolveReportingInterval } from '../services/reportingInterval.js';
 import { buildEvolutionDeepDive } from '../services/contentInsights.js';
+import { buildBrandCommandCenter, validateMonthlyGoalsInput } from '../services/commandCenter.js';
 import { describeTemplate, resolveReportSections } from '../services/reportSections.js';
 import { indexTaggedPublications, normalizeTag, presentHashtagTracker } from '../services/tagTrackers.js';
 import { localDateOf } from '../services/reportingDay.js';
@@ -1284,6 +1285,38 @@ export function registerProductionCoreRoutes(
     return { data: updated.value };
   });
 
+  app.put('/api/v2/brands/:blogId/goals', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const { blogId } = req.params as { blogId: string };
+    const access = await resolveBrandAccess(repo, user, blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const parsed = validateMonthlyGoalsInput(((req.body ?? {}) as Record<string, unknown>));
+    if (!parsed.ok) {
+      reply.code(400);
+      return { error: parsed.error };
+    }
+    const updated = await runAtomicUserMutation(
+      repo,
+      access.owner.userId,
+      (fresh) => {
+        const target = fresh.workspace.brands.find((b) => b.blogId === access.brand.blogId && !b.deleted);
+        if (!target) return { save: false, value: null };
+        target.monthlyGoals = parsed.goals;
+        return { save: true, value: target.monthlyGoals };
+      },
+      { initialUser: access.owner, hydration: { chunks: 'none' } }
+    );
+    if (!updated?.value) {
+      reply.code(404);
+      return { error: 'Brand not found.' };
+    }
+    return { data: updated.value };
+  });
+
   app.post('/api/v2/brands/:blogId/sync', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
@@ -1870,6 +1903,12 @@ export function registerProductionCoreRoutes(
         }
       }
       const engagementKpi = buildEngagementKpi(current.engagement, 'brand');
+      const commandCenter = await buildBrandCommandCenter({
+        repo,
+        workspace,
+        brand,
+        postInventory
+      });
 
       return {
         data: {
@@ -1951,7 +1990,8 @@ export function registerProductionCoreRoutes(
           topPosts: presentPostRows(
             selectPostsPublishedInWindow(workspace, brand, null, dateFrom, dateTo, postInventory),
             brand.engagementRatioMode
-          )
+          ),
+          commandCenter
         }
       };
     }

@@ -95,6 +95,14 @@
       </div>
     </dl>
 
+    <!-- UMKM Command Center: Monthly Goal Pace + Weekly Action Brief -->
+    <CommandCenterPanel
+      v-if="summary.commandCenter"
+      :data="summary.commandCenter"
+      :blog-id="blogId"
+      @goals-updated="$emit('goalsUpdated')"
+    />
+
     <!-- 2-Column Insights Split: Trend Chart + Connected Channels -->
     <div class="bs-insights" :class="{ 'bs-insights--single': connectedChannels.length === 0 }">
       <section class="bs-card bs-trend" aria-labelledby="impressions-trend">
@@ -255,6 +263,7 @@
                   </button>
                 </th>
                 <th scope="col" class="bs-num">Clicks</th>
+                <th scope="col" class="bs-num">Action</th>
               </tr>
             </thead>
             <tbody>
@@ -293,6 +302,11 @@
                 <td class="tabular-nums bs-num bs-nowrap" :title="post.clicks === null ? 'Not measured by the provider for this post' : undefined">
                   {{ formatPostMetric(post.clicks) }}
                 </td>
+                <td class="bs-num bs-nowrap">
+                  <button type="button" class="bs-remix-btn" @click="remixPostInPlanner(post)">
+                    Remix
+                  </button>
+                </td>
               </tr>
             </tbody>
           </table>
@@ -313,13 +327,15 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
+import { useRouter } from 'vue-router';
 import BmButton from '@/components/common/designSystem/atoms/BmButton.vue';
 import BmStateView from '@/components/common/designSystem/atoms/BmStateView.vue';
 import NetworkBadge from '@/components/common/designSystem/atoms/NetworkBadge.vue';
 import AnimatedNumber from '@/components/common/motion/AnimatedNumber.vue';
 import InteractiveMetricChart from '@/components/common/motion/InteractiveMetricChart.vue';
 import type { EvolutionPostRow, EvolutionSummaryResponse, NetworkKey } from '@/types/api';
-import { compactKpiNote, httpUrl as validUrl, kpiIconType, postCopy, shortDate, shortKpiLabel } from './analytics';
+import CommandCenterPanel from './CommandCenterPanel.vue';
+import { buildPlannerRemixQuery, compactKpiNote, httpUrl as validUrl, kpiIconType, postCopy, shortDate, shortKpiLabel } from './analytics';
 
 type ChannelSummaryItem = {
   network: NetworkKey;
@@ -339,7 +355,22 @@ const props = defineProps<{
 defineEmits<{
   retry: [];
   openPlanning: [];
+  goalsUpdated: [];
 }>();
+
+const router = useRouter();
+
+async function remixPostInPlanner(post: EvolutionPostRow): Promise<void> {
+  const headline = postCopy(post.title).headline;
+  const query = buildPlannerRemixQuery({
+    blogId: props.blogId,
+    network: post.network,
+    scheduledAt: props.summary.commandCenter?.nextBestSlot?.localDateTime,
+    aiPrompt: `Create a fresh ${formatLabel(post.format)} follow-up for ${post.network} inspired by our top post: "${headline}". Keep an engaging hook and clear CTA.`,
+    sourceNote: `Remix of top post: ${headline}`
+  });
+  await router.push({ path: '/planner', query });
+}
 
 const showBars = ref(true);
 const showLine = ref(true);
@@ -1061,6 +1092,29 @@ a.bs-post-link:hover .bs-post-title {
 .bs-eng {
   color: var(--bs-ink);
   font-weight: 620;
+}
+
+.bs-remix-btn {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(59, 130, 246, 0.25);
+  background: rgba(59, 130, 246, 0.08);
+  color: #1d4ed8;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.bs-remix-btn:hover {
+  background: rgba(59, 130, 246, 0.16);
+}
+
+:global([data-theme='dark']) .bs-remix-btn {
+  background: rgba(96, 165, 250, 0.16);
+  border-color: rgba(96, 165, 250, 0.3);
+  color: #93c5fd;
 }
 
 .bs-table-foot {

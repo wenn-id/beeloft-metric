@@ -59,9 +59,19 @@
               </span>
             </div>
             <strong>{{ data.bestSlot.dayLabel }} {{ data.bestSlot.hourRange }}</strong>
-            <span class="dd-muted">
-              Avg. {{ data.scoreUnit }} {{ metric(data.bestSlot.avgScore) }} based on {{ metric(data.bestSlot.count) }} {{ data.bestSlot.count === 1 ? 'post' : 'posts' }}
-            </span>
+            <div class="dd-insights__best-foot">
+              <span class="dd-muted">
+                Avg. {{ data.scoreUnit }} {{ metric(data.bestSlot.avgScore) }} based on {{ metric(data.bestSlot.count) }} {{ data.bestSlot.count === 1 ? 'post' : 'posts' }}
+              </span>
+              <button
+                v-if="blogId"
+                type="button"
+                class="dd-insights__action-btn"
+                @click="scheduleBestSlot"
+              >
+                Schedule on best slot
+              </button>
+            </div>
           </div>
           <ul v-if="data.takeaways?.length" class="dd-insights__takeaways" aria-label="Key takeaways">
             <li v-for="(takeaway, index) in data.takeaways" :key="index">{{ takeaway }}</li>
@@ -180,6 +190,14 @@
                       · {{ item.format }} · {{ item.metricLabel }} {{ metric(item.value) }} ({{ metric(item.multiplier, '×') }})
                     </p>
                   </div>
+                  <button
+                    v-if="blogId && group.isTop"
+                    type="button"
+                    class="dd-insights__action-btn dd-insights__action-btn--sm"
+                    @click="remixOutlier(item)"
+                  >
+                    Remix
+                  </button>
                 </li>
               </ul>
             </div>
@@ -192,11 +210,19 @@
 
 <script setup lang="ts">
 import { computed } from 'vue';
-import type { EvolutionExploreInsights } from '@/types/api';
+import { useRouter } from 'vue-router';
+import type { EvolutionExploreInsights, EvolutionInsightOutlier, NetworkKey } from '@/types/api';
 import ContentThumbnail from './ContentThumbnail.vue';
-import { compactCaption, hasNumber, httpUrl, metric, postAgeLabel as computePostAgeLabel, publicationLabel, publicationParts, signedPercent } from './analytics';
+import { buildPlannerRemixQuery, compactCaption, hasNumber, httpUrl, metric, nextLocalDateTimeForSlot, postAgeLabel as computePostAgeLabel, publicationLabel, publicationParts, signedPercent } from './analytics';
 
-const props = defineProps<{ data?: EvolutionExploreInsights; timeZone?: string; referenceDate?: string }>();
+const props = defineProps<{
+  data?: EvolutionExploreInsights;
+  blogId?: number;
+  network?: NetworkKey;
+  timeZone?: string;
+  referenceDate?: string;
+}>();
+const router = useRouter();
 const hours = [0, 4, 8, 12, 16, 20];
 const weekdays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const pad = (hour: number) => String(hour).padStart(2, '0');
@@ -242,9 +268,40 @@ const hasDurationData = computed(() =>
 const durationPeak = computed(() => Math.max(1, ...duration.value.map((item) => item.avgScore).filter(hasNumber)));
 const durationScoreWidth = (score: number) => Math.max(0, score) / durationPeak.value * 100 + '%';
 const outliers = computed(() => [
-  { title: 'Top Winners', items: props.data?.outliers?.top ?? [] },
-  { title: 'Underperforming', items: props.data?.outliers?.underperforming ?? [] }
+  { title: 'Top Winners', isTop: true, items: props.data?.outliers?.top ?? [] },
+  { title: 'Underperforming', isTop: false, items: props.data?.outliers?.underperforming ?? [] }
 ]);
+
+async function scheduleBestSlot(): Promise<void> {
+  if (!props.blogId || !props.data?.bestSlot) return;
+  const slot = props.data.bestSlot;
+  const scheduledAt = nextLocalDateTimeForSlot(slot.dayLabel, slot.hourRange);
+  const net = props.network || 'instagram';
+  const query = buildPlannerRemixQuery({
+    blogId: props.blogId,
+    network: net,
+    scheduledAt,
+    aiPrompt: `Draft an engaging ${net} post scheduled for our best performing ${slot.dayLabel} ${slot.hourRange} slot.`,
+    sourceNote: `Best slot: ${slot.dayLabel} ${slot.hourRange} (n=${slot.count})`
+  });
+  await router.push({ path: '/planner', query });
+}
+
+async function remixOutlier(item: EvolutionInsightOutlier): Promise<void> {
+  if (!props.blogId) return;
+  const slot = props.data?.bestSlot;
+  const scheduledAt = slot ? nextLocalDateTimeForSlot(slot.dayLabel, slot.hourRange) : undefined;
+  const net = props.network || 'instagram';
+  const title = compactCaption(item.title);
+  const query = buildPlannerRemixQuery({
+    blogId: props.blogId,
+    network: net,
+    scheduledAt,
+    aiPrompt: `Create a fresh ${item.format} sequel for ${net} inspired by our ${item.multiplier}x breakout post: "${title}". Keep a punchy hook and clear CTA.`,
+    sourceNote: `Breakout ${item.multiplier}x median: ${title}`
+  });
+  await router.push({ path: '/planner', query });
+}
 </script>
 
 <style scoped>
@@ -278,6 +335,34 @@ const outliers = computed(() => [
   justify-content: space-between;
   align-items: center;
   gap: 6px;
+}
+.dd-insights__best-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.dd-insights__action-btn {
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--dd-series-1, #3759e8) 32%, var(--bs-line, var(--bm-divider)));
+  background: color-mix(in srgb, var(--dd-series-1, #3759e8) 10%, var(--bs-surface, var(--bm-elevated)));
+  color: var(--bs-accent-strong, var(--dd-series-1, #3759e8));
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.dd-insights__action-btn:hover {
+  background: color-mix(in srgb, var(--dd-series-1, #3759e8) 18%, var(--bs-surface, var(--bm-elevated)));
+}
+.dd-insights__action-btn--sm {
+  padding: 4px 10px;
+  font-size: 0.72rem;
+  align-self: center;
+  margin-left: auto;
 }
 .dd-insights__best-tag {
   font-size: 0.6875rem;

@@ -69,6 +69,72 @@ export interface BrandIntegrations {
   lookerStudio: boolean;
 }
 
+export interface BrandMonthlyGoals {
+  postsTarget: number | null;
+  reachTarget: number | null;
+  followersDeltaTarget: number | null;
+  clicksTarget: number | null;
+  updatedAt?: string;
+}
+
+export type GoalPaceStatus = 'achieved' | 'on_track' | 'behind' | 'unset' | 'unavailable';
+
+export interface GoalPaceItem {
+  key: 'posts' | 'reach' | 'followersDelta' | 'clicks';
+  label: string;
+  target: number | null;
+  actual: number | null;
+  expectedByToday: number | null;
+  progressPct: number | null;
+  status: GoalPaceStatus;
+  note: string;
+}
+
+export type ActionBriefCta =
+  | {
+      kind: 'planner';
+      label: string;
+      network: NetworkKey;
+      suggestedLocalTime?: string;
+      aiPrompt: string;
+      sourcePostId?: string;
+    }
+  | {
+      kind: 'connections';
+      label: string;
+    };
+
+export interface ActionBriefItem {
+  id: string;
+  priority: 'high' | 'medium' | 'positive';
+  category: 'pace' | 'winner' | 'timing' | 'sync_health' | 'consistency';
+  title: string;
+  detail: string;
+  evidence: string;
+  cta: ActionBriefCta | null;
+}
+
+export interface BrandCommandCenter {
+  monthLabel: string;
+  monthKey: string;
+  dayOfMonth: number;
+  daysInMonth: number;
+  daysRemaining: number;
+  goals: BrandMonthlyGoals;
+  hasClickTracking: boolean;
+  pace: GoalPaceItem[];
+  actionBrief: ActionBriefItem[];
+  nextBestSlot: {
+    network: NetworkKey;
+    dayLabel: string;
+    hourRange: string;
+    localDateTime: string;
+    sampleCount: number;
+    avgScore: number;
+    scoreUnit: 'reach' | 'views' | 'interactions';
+  } | null;
+}
+
 export interface Brand {
   blogId: number;
   userId: number;
@@ -85,6 +151,7 @@ export interface Brand {
   aiConfig: BrandAiConfig;
   integrations: BrandIntegrations;
   connections: Record<NetworkKey, BrandConnection>;
+  monthlyGoals?: BrandMonthlyGoals;
   metaAdsSyncCursor?: {
     nextUrl?: string;
     after?: string;

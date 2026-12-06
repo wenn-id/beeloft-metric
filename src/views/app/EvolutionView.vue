@@ -618,6 +618,7 @@
             :blog-id="store.activeBlogId"
             :error-msg="errorMsg"
             @retry="loadSummary"
+            @goals-updated="loadSummary"
             @open-planning="router.push(`/planner?blogId=${store.activeBlogId}`)"
           />
 

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildPlannerRemixQuery,
   compactCaption,
   compactKpiNote,
   formatCountry,
@@ -7,6 +8,7 @@ import {
   httpUrl,
   kpiIconType,
   metric,
+  nextLocalDateTimeForSlot,
   postAgeLabel,
   postCopy,
   publicationParts,
@@ -129,5 +131,36 @@ describe('Frontend Analytics UI helpers (Audit #8 Should-Fix #10)', () => {
     expect(httpUrl('https://instagram.com/p/123')).toBe('https://instagram.com/p/123');
     expect(httpUrl('javascript:alert(1)')).toBeUndefined();
     expect(publicationParts('2026-12-05 14:30')).toEqual({ date: 'Dec 5, 2026', time: '14:30' });
+  });
+
+  it('buildPlannerRemixQuery validates networks, schedule format, and caps prompt length', () => {
+    const longPrompt = 'A'.repeat(320);
+    const q = buildPlannerRemixQuery({
+      blogId: 900001,
+      network: 'instagram',
+      scheduledAt: '2026-12-12T12:00',
+      aiPrompt: longPrompt,
+      sourceNote: 'Remix top post'
+    });
+    expect(q.blogId).toBe('900001');
+    expect(q.compose).toBe('1');
+    expect(q.network).toBe('instagram');
+    expect(q.scheduledAt).toBe('2026-12-12T12:00');
+    expect(q.aiPrompt.length).toBe(280);
+    expect(q.aiPrompt.endsWith('...')).toBe(true);
+    expect(q.sourceNote).toBe('Remix top post');
+
+    // Non-composer network & invalid schedule are safely dropped.
+    const invalid = buildPlannerRemixQuery({
+      blogId: 900001,
+      network: 'web',
+      scheduledAt: 'invalid-date'
+    });
+    expect(invalid.network).toBeUndefined();
+    expect(invalid.scheduledAt).toBeUndefined();
+
+    // Next local slot formatter produces valid datetime-local output.
+    const slot = nextLocalDateTimeForSlot('Sat', '12:00-16:00', Date.parse('2026-12-06T06:00:00Z'));
+    expect(slot).toMatch(/^\d{4}-\d{2}-\d{2}T12:00$/);
   });
 });

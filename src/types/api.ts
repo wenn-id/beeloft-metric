@@ -447,6 +447,74 @@ export interface EvolutionSummaryResponse {
   webCollection?: { rejectedRequests: number; days: number } | null;
   /** Ad-network delivery, reported next to (never inside) the platform totals of the brand summary. */
   paidTotals?: { networks: string[]; impressions: number; reach: number; interactions: number; clicks: number } | null;
+  /** UMKM Command Center: calendar-month goal pace, data-backed weekly action brief, and next best slot. */
+  commandCenter?: BrandCommandCenter | null;
+}
+
+export interface BrandMonthlyGoals {
+  postsTarget: number | null;
+  reachTarget: number | null;
+  followersDeltaTarget: number | null;
+  clicksTarget: number | null;
+  updatedAt?: string;
+}
+
+export type GoalPaceStatus = 'achieved' | 'on_track' | 'behind' | 'unset' | 'unavailable';
+
+export interface GoalPaceItem {
+  key: 'posts' | 'reach' | 'followersDelta' | 'clicks';
+  label: string;
+  target: number | null;
+  actual: number | null;
+  expectedByToday: number | null;
+  progressPct: number | null;
+  status: GoalPaceStatus;
+  note: string;
+}
+
+export type ActionBriefCta =
+  | {
+      kind: 'planner';
+      label: string;
+      network: NetworkKey;
+      suggestedLocalTime?: string;
+      aiPrompt: string;
+      sourcePostId?: string;
+    }
+  | {
+      kind: 'connections';
+      label: string;
+    };
+
+export interface ActionBriefItem {
+  id: string;
+  priority: 'high' | 'medium' | 'positive';
+  category: 'pace' | 'winner' | 'timing' | 'sync_health' | 'consistency';
+  title: string;
+  detail: string;
+  evidence: string;
+  cta: ActionBriefCta | null;
+}
+
+export interface BrandCommandCenter {
+  monthLabel: string;
+  monthKey: string;
+  dayOfMonth: number;
+  daysInMonth: number;
+  daysRemaining: number;
+  goals: BrandMonthlyGoals;
+  hasClickTracking: boolean;
+  pace: GoalPaceItem[];
+  actionBrief: ActionBriefItem[];
+  nextBestSlot: {
+    network: NetworkKey;
+    dayLabel: string;
+    hourRange: string;
+    localDateTime: string;
+    sampleCount: number;
+    avgScore: number;
+    scoreUnit: 'reach' | 'views' | 'interactions';
+  } | null;
 }
 
 export interface HashtagTrack {

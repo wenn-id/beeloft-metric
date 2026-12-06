@@ -242,3 +242,51 @@ export function postAgeLabel(publishedAt: string, referenceDate?: string): strin
   if (diffDays === 0) return '<1d old';
   return `${diffDays}d old`;
 }
+
+const PLANNER_COMPOSER_NETWORKS = new Set(['instagram', 'tiktok', 'youtube', 'linkedin', 'twitter', 'facebook']);
+
+export function buildPlannerRemixQuery(params: {
+  blogId: number;
+  network?: string | null;
+  scheduledAt?: string | null;
+  aiPrompt?: string | null;
+  sourceNote?: string | null;
+}): Record<string, string> {
+  const query: Record<string, string> = {
+    blogId: String(params.blogId),
+    compose: '1'
+  };
+  const net = (params.network || '').trim().toLowerCase();
+  if (PLANNER_COMPOSER_NETWORKS.has(net)) {
+    query.network = net;
+  }
+  const sched = (params.scheduledAt || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(sched)) {
+    query.scheduledAt = sched;
+  }
+  const prompt = (params.aiPrompt || '').replace(/\s+/g, ' ').trim();
+  if (prompt) {
+    query.aiPrompt = prompt.length > 280 ? `${prompt.slice(0, 277)}...` : prompt;
+  }
+  const note = (params.sourceNote || '').replace(/\s+/g, ' ').trim();
+  if (note) {
+    query.sourceNote = note.length > 140 ? `${note.slice(0, 137)}...` : note;
+  }
+  return query;
+}
+
+const WEEKDAY_SHORT = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'] as const;
+
+export function nextLocalDateTimeForSlot(dayLabel: string, hourRange: string, nowMs = Date.now()): string | undefined {
+  const dayPrefix = (dayLabel || '').trim().slice(0, 3).toLowerCase();
+  const targetDow = WEEKDAY_SHORT.indexOf(dayPrefix as (typeof WEEKDAY_SHORT)[number]);
+  const hourMatch = (hourRange || '').match(/^\s*(\d{1,2})/);
+  if (targetDow < 0 || !hourMatch) return undefined;
+  const targetHour = Math.max(0, Math.min(23, Number(hourMatch[1])));
+  const now = new Date(nowMs);
+  let daysAhead = (targetDow - now.getDay() + 7) % 7;
+  if (daysAhead === 0 && now.getHours() >= targetHour) daysAhead = 7;
+  const target = new Date(now.getFullYear(), now.getMonth(), now.getDate() + daysAhead, targetHour, 0, 0, 0);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${target.getFullYear()}-${pad(target.getMonth() + 1)}-${pad(target.getDate())}T${pad(target.getHours())}:00`;
+}

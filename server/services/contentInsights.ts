@@ -70,7 +70,7 @@ function medianOf(values: number[]): number | null {
   return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
 }
 
-function inferContentKind(row: EvolutionPostRow): 'post' | 'reel' | 'story' | 'collab' {
+export function inferContentKind(row: EvolutionPostRow): 'post' | 'reel' | 'story' | 'collab' {
   if (row.contentKind) return row.contentKind;
   if (row.collaboratorHandle) return 'collab';
   const fmt = (row.format || '').toLowerCase();
@@ -103,7 +103,7 @@ function extractRawHashtags(text: string): string[] {
   return Array.from(seen.values());
 }
 
-function resolveLocalDayAndHour(iso: string | undefined, timeZone: string): { dayOfWeek: number; hour: number } | null {
+export function resolveLocalDayAndHour(iso: string | undefined, timeZone: string): { dayOfWeek: number; hour: number } | null {
   if (!iso) return null;
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return null;

@@ -438,6 +438,10 @@
 
       <!-- Composer Modal with AI Assistant + 3D Live Preview + Approval Workflow -->
       <BmModal :open="composerOpen" :wide="true" title="Schedule New Post" @close="composerOpen = false">
+        <div v-if="remixHint" class="bm-remix-banner" role="status">
+          <span>{{ remixHint }}</span>
+          <button type="button" class="bm-remix-banner__close" aria-label="Dismiss hint" @click="remixHint = ''">✕</button>
+        </div>
         <div class="bm-composer-split">
           <form class="bm-form-stack" @submit.prevent="submitPost">
           <fieldset class="bm-net-fieldset">
@@ -700,6 +704,7 @@ const activeTab = ref(resolveTabFromPath(route.path));
 const loading = ref(true);
 const saving = ref(false);
 const composerOpen = ref(false);
+const remixHint = ref('');
 const flowModalOpen = ref(false);
 const formError = ref('');
 const dstSuggestion = ref<{ localTime: string; utcIso: string } | null>(null);
@@ -916,6 +921,7 @@ async function loadBestTimes(): Promise<void> {
 
 function openComposer(): void {
   formError.value = '';
+  remixHint.value = '';
   dstSuggestion.value = null;
   pendingReviewDraft.value = null;
   postForm.value.scheduledAt = computeDefaultLocalSchedule();
@@ -1252,10 +1258,77 @@ watch(
     loadPlanner();
   }
 );
-onMounted(loadPlanner);
+function applyRouteComposePrefill(): void {
+  if (String(route.query.compose || '') !== '1') return;
+  openComposer();
+
+  const rawNet = String(route.query.network || '').trim() as NetworkKey;
+  if (composerNetworks.includes(rawNet)) {
+    postForm.value.networks = [rawNet];
+  }
+  const rawSched = String(route.query.scheduledAt || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(rawSched)) {
+    postForm.value.scheduledAt = rawSched;
+  }
+  const rawPrompt = String(route.query.aiPrompt || '').trim();
+  if (rawPrompt) {
+    aiPrompt.value = rawPrompt.slice(0, 280);
+  }
+  const rawNote = String(route.query.sourceNote || '').trim();
+  remixHint.value = rawNote
+    ? `${rawNote} · Click "Generate draft" to draft a fresh hook or write your own.`
+    : 'Pre-filled from your Command Center insight. Click "Generate draft" or write your own.';
+
+  const cleanedQuery = { ...route.query };
+  delete cleanedQuery.compose;
+  delete cleanedQuery.network;
+  delete cleanedQuery.scheduledAt;
+  delete cleanedQuery.aiPrompt;
+  delete cleanedQuery.sourceNote;
+  router.replace({ path: route.path, query: cleanedQuery });
+}
+
+watch(
+  () => route.query.compose,
+  (val) => {
+    if (String(val || '') === '1') applyRouteComposePrefill();
+  }
+);
+
+onMounted(async () => {
+  await loadPlanner();
+  applyRouteComposePrefill();
+});
 </script>
 
 <style scoped>
+.bm-remix-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.85rem;
+  padding: 0.65rem 0.85rem;
+  border-radius: var(--radius-inputs);
+  background: rgba(59, 130, 246, 0.1);
+  border: 1px solid rgba(59, 130, 246, 0.25);
+  color: var(--bm-text-primary);
+  font-size: 0.82rem;
+  font-weight: 500;
+}
+
+.bm-remix-banner__close {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  opacity: 0.7;
+  padding: 0.15rem 0.35rem;
+}
+
+.bm-remix-banner__close:hover {
+  opacity: 1;
+}
 .bm-page-sub {
   color: var(--bm-text-muted);
 }

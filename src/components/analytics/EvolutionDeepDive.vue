@@ -269,6 +269,8 @@
     >
       <ExploreInsightsPanel
         :data="data.exploreInsights"
+        :blog-id="blogId"
+        :network="data.network"
         :time-zone="timeZone"
         :reference-date="data.interval?.dateTo"
       />
