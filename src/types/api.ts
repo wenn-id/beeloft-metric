@@ -589,6 +589,18 @@ export interface BrandCommandCenter {
   } | null;
 }
 
+export interface BrandAlertConfig {
+  enabled: boolean;
+  viralBreakout: boolean;
+  viralMultiplier: number;
+  reachDrop: boolean;
+  syncHealth: boolean;
+  postingGapDays: number | null;
+  emailEnabled: boolean;
+  webhookUrl: string | null;
+  updatedAt?: string;
+}
+
 export interface HashtagTrack {
   id: string;
   blogId: number;

@@ -10,6 +10,13 @@ import {
   publishPostToConnectedNetworks
 } from '../services/socialPublish.js';
 import { mergeSyncedBrandState, syncBrandChannelMetrics } from '../services/socialSync.js';
+import {
+  dispatchExternalAlerts,
+  evaluateBrandAlerts,
+  recordAlertsInWorkspace,
+  resolveBrandAlertConfig,
+  type GeneratedAlert
+} from '../services/proactiveAlerts.js';
 import { zonedLocalToUtcIso } from '../services/timezone.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { evaluateUserTrialStatus } from '../workspaceTemplate.js';
@@ -503,18 +510,37 @@ export async function runScheduledJobs(
               onlyNetwork: candidate.network
             }).catch(() => null);
             if (syncResult && (syncResult.syncedNetworks.length > 0 || syncResult.skippedNetworks.length > 0)) {
-              await runAtomicUserMutation(
+              const commitRes = await runAtomicUserMutation(
                 repo,
                 owner.userId,
                 (fresh) => {
                   mergeSyncedBrandState(fresh.workspace, scratch, candidate.blogId, [candidate.network]);
-                  return { save: true, value: true };
+                  const freshBrand = fresh.workspace.brands.find((b) => b.blogId === candidate.blogId && !b.deleted);
+                  let emitted: GeneratedAlert[] = [];
+                  if (freshBrand) {
+                    emitted = evaluateBrandAlerts({
+                      workspace: fresh.workspace,
+                      brand: freshBrand,
+                      nowMs
+                    });
+                    recordAlertsInWorkspace(fresh.workspace, freshBrand, emitted, nowIso);
+                  }
+                  return { save: true, value: { emitted, config: resolveBrandAlertConfig(freshBrand) } };
                 },
                 { initialUser: owner, hydration: { chunks: 'none' } }
               );
               estStmts += 12;
               if (syncResult.syncedNetworks.includes(candidate.network)) {
                 syncedChannelsCount += 1;
+              }
+              if (commitRes?.value?.emitted.length) {
+                await dispatchExternalAlerts({
+                  env,
+                  ownerEmail: owner.email,
+                  brand: scratchBrand,
+                  config: commitRes.value.config,
+                  alerts: commitRes.value.emitted
+                }).catch(() => undefined);
               }
             }
           }

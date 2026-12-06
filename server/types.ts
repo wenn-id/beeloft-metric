@@ -205,6 +205,18 @@ export interface BrandContentIntelligence {
   mirrorScoreboard: MirrorPlatformScore[];
 }
 
+export interface BrandAlertConfig {
+  enabled: boolean;
+  viralBreakout: boolean;
+  viralMultiplier: number;
+  reachDrop: boolean;
+  syncHealth: boolean;
+  postingGapDays: number | null;
+  emailEnabled: boolean;
+  webhookUrl: string | null;
+  updatedAt?: string;
+}
+
 export interface Brand {
   blogId: number;
   userId: number;
@@ -224,6 +236,8 @@ export interface Brand {
   monthlyGoals?: BrandMonthlyGoals;
   contentPillars?: ContentPillarRule[];
   postPillarOverrides?: Record<string, string>;
+  alertConfig?: BrandAlertConfig;
+  alertLedger?: Record<string, string>;
   metaAdsSyncCursor?: {
     nextUrl?: string;
     after?: string;

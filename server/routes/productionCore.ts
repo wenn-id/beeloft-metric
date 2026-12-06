@@ -74,6 +74,14 @@ import {
   validateContentPillarsInput,
   validatePillarOverrideInput
 } from '../services/contentIntelligence.js';
+import {
+  dispatchExternalAlerts,
+  evaluateBrandAlerts,
+  recordAlertsInWorkspace,
+  resolveBrandAlertConfig,
+  validateBrandAlertConfigInput,
+  type GeneratedAlert
+} from '../services/proactiveAlerts.js';
 import { describeTemplate, resolveReportSections } from '../services/reportSections.js';
 import { indexTaggedPublications, normalizeTag, presentHashtagTracker } from '../services/tagTrackers.js';
 import { localDateOf } from '../services/reportingDay.js';
@@ -1392,6 +1400,98 @@ export function registerProductionCoreRoutes(
     return { data: updated.value };
   });
 
+  app.get('/api/v2/brands/:blogId/alerts/config', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const { blogId } = req.params as { blogId: string };
+    const access = await resolveBrandAccess(repo, user, blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    return { data: resolveBrandAlertConfig(access.brand) };
+  });
+
+  app.put('/api/v2/brands/:blogId/alerts/config', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const { blogId } = req.params as { blogId: string };
+    const access = await resolveBrandAccess(repo, user, blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const parsed = validateBrandAlertConfigInput((req.body ?? {}) as Record<string, unknown>);
+    if (!parsed.ok) {
+      reply.code(400);
+      return { error: parsed.error };
+    }
+    const updated = await runAtomicUserMutation(
+      repo,
+      access.owner.userId,
+      (fresh) => {
+        const target = fresh.workspace.brands.find((b) => b.blogId === access.brand.blogId && !b.deleted);
+        if (!target) return { save: false, value: null };
+        target.alertConfig = parsed.config;
+        return { save: true, value: target.alertConfig };
+      },
+      { initialUser: access.owner, hydration: { chunks: 'none' } }
+    );
+    if (!updated?.value) {
+      reply.code(404);
+      return { error: 'Brand not found.' };
+    }
+    return { data: updated.value };
+  });
+
+  app.post('/api/v2/brands/:blogId/alerts/test', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const { blogId } = req.params as { blogId: string };
+    const access = await resolveBrandAccess(repo, user, blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const rl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `brand_alerts_test:u:${user.userId}:b:${access.brand.blogId}`,
+      maxHits: 5,
+      windowSeconds: 60,
+      message: 'Too many test alert requests. Please wait a minute and try again.'
+    });
+    if (rl) return rl;
+
+    const config = resolveBrandAlertConfig(access.brand);
+    const nowIso = new Date().toISOString();
+    const testAlert: GeneratedAlert = {
+      dedupeKey: `test:${Date.now()}`,
+      category: 'test',
+      title: `Test alert for ${access.brand.name}`,
+      body: 'Proactive alerts are active. Viral breakouts, reach drops, sync issues, and posting gaps will appear here.'
+    };
+    await runAtomicUserMutation(
+      repo,
+      access.owner.userId,
+      (fresh) => {
+        const target = fresh.workspace.brands.find((b) => b.blogId === access.brand.blogId && !b.deleted);
+        if (!target) return { save: false, value: 0 };
+        recordAlertsInWorkspace(fresh.workspace, target, [testAlert], nowIso);
+        return { save: true, value: 1 };
+      },
+      { initialUser: access.owner, hydration: { chunks: 'none' } }
+    );
+    const delivery = await dispatchExternalAlerts({
+      env: req.env,
+      ownerEmail: access.owner.email,
+      brand: access.brand,
+      config,
+      alerts: [testAlert]
+    });
+    return { data: { inApp: true, ...delivery } };
+  });
+
   app.post('/api/v2/brands/:blogId/sync', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
@@ -1438,12 +1538,27 @@ export function registerProductionCoreRoutes(
 
     if (touchedNetworks.length > 0) {
       const syncedAt = new Date().toISOString();
-      await runAtomicUserMutation(
+      const [postInventory, oauthCredentials] = await Promise.all([
+        repo.listPostInventory(access.brand.blogId, { limit: 300 }).catch(() => []),
+        repo.listOAuthCredentialsByBlog(access.brand.blogId).catch(() => [])
+      ]);
+      const commitRes = await runAtomicUserMutation(
         repo,
         access.owner.userId,
         (fresh) => {
           mergeSyncedBrandState(fresh.workspace, scratch, access.brand.blogId, touchedNetworks);
-          return { save: true, value: true };
+          const freshBrand = fresh.workspace.brands.find((b) => b.blogId === access.brand.blogId && !b.deleted);
+          let emitted: GeneratedAlert[] = [];
+          if (freshBrand) {
+            emitted = evaluateBrandAlerts({
+              workspace: fresh.workspace,
+              brand: freshBrand,
+              postInventory,
+              oauthCredentials
+            });
+            recordAlertsInWorkspace(fresh.workspace, freshBrand, emitted, syncedAt);
+          }
+          return { save: true, value: { emitted, config: resolveBrandAlertConfig(freshBrand) } };
         },
         { initialUser: access.owner, hydration: { chunks: 'none' } }
       );
@@ -1452,6 +1567,15 @@ export function registerProductionCoreRoutes(
           .filter((n): n is NetworkKey => n !== 'web' && n in scratchBrand.connections)
           .map((net) => repo.touchOAuthCredentialSync(access.brand.blogId, net, syncedAt).catch(() => undefined))
       );
+      if (commitRes?.value?.emitted.length) {
+        await dispatchExternalAlerts({
+          env: req.env,
+          ownerEmail: access.owner.email,
+          brand: scratchBrand,
+          config: commitRes.value.config,
+          alerts: commitRes.value.emitted
+        }).catch(() => undefined);
+      }
     }
     return { data: result };
   });

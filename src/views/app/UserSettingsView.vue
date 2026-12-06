@@ -246,22 +246,109 @@
       </section>
 
       <!-- Tab 4: Notifications -->
-      <section v-else class="bm-card bm-settings-card">
-        <h2>Alert Preferences</h2>
-        <label for="n-digest" class="bm-check-inline">
-          <input id="n-digest" v-model="notifPrefs.weeklyDigest" type="checkbox" />
-          <span>Receive weekly channel summary email</span>
-        </label>
-        <label for="n-fail" class="bm-check-inline">
-          <input id="n-fail" v-model="notifPrefs.publishFailure" type="checkbox" />
-          <span>Notify immediately when a scheduled post fails</span>
-        </label>
-        <div>
-          <BmButton variant="primary" size="sm" :loading="saving" @click="saveNotificationPrefs">
-            Save preferences
-          </BmButton>
-        </div>
-      </section>
+      <div v-else class="bm-notif-stack">
+        <section class="bm-card bm-settings-card">
+          <h2>Account Alert Preferences</h2>
+          <label for="n-digest" class="bm-check-inline">
+            <input id="n-digest" v-model="notifPrefs.weeklyDigest" type="checkbox" />
+            <span>Receive weekly channel summary email</span>
+          </label>
+          <label for="n-fail" class="bm-check-inline">
+            <input id="n-fail" v-model="notifPrefs.publishFailure" type="checkbox" />
+            <span>Notify immediately when a scheduled post fails</span>
+          </label>
+          <div>
+            <BmButton variant="primary" size="sm" :loading="saving" @click="saveNotificationPrefs">
+              Save account preferences
+            </BmButton>
+          </div>
+        </section>
+
+        <section v-if="store.activeBlogId" class="bm-card bm-settings-card" aria-labelledby="brand-alerts-heading">
+          <div class="bm-brand-alerts-head">
+            <div>
+              <h2 id="brand-alerts-heading">Proactive Brand Alerts</h2>
+              <p class="bm-page-sub">
+                Automatic alerts for <strong>{{ store.activeBrand?.name || 'active brand' }}</strong> after background or manual sync.
+              </p>
+            </div>
+            <label for="ba-enabled" class="bm-check-inline">
+              <input id="ba-enabled" v-model="brandAlertCfg.enabled" type="checkbox" />
+              <span>Enabled</span>
+            </label>
+          </div>
+
+          <div class="bm-brand-alerts-grid" :class="{ 'bm-brand-alerts-grid--muted': !brandAlertCfg.enabled }">
+            <div class="bm-alert-rule">
+              <label for="ba-viral" class="bm-check-inline">
+                <input id="ba-viral" v-model="brandAlertCfg.viralBreakout" type="checkbox" :disabled="!brandAlertCfg.enabled" />
+                <span><strong>Viral / breakout post alert</strong> (last 72h post beats channel median)</span>
+              </label>
+              <label class="bm-inline-select">
+                <span>Threshold</span>
+                <select v-model.number="brandAlertCfg.viralMultiplier" class="bm-select" :disabled="!brandAlertCfg.enabled || !brandAlertCfg.viralBreakout">
+                  <option :value="2">2.0x median</option>
+                  <option :value="2.5">2.5x median</option>
+                  <option :value="3">3.0x median</option>
+                  <option :value="4">4.0x median</option>
+                </select>
+              </label>
+            </div>
+
+            <label for="ba-drop" class="bm-check-inline">
+              <input id="ba-drop" v-model="brandAlertCfg.reachDrop" type="checkbox" :disabled="!brandAlertCfg.enabled" />
+              <span><strong>Sharp reach drop</strong> (3-day average drops 50%+ vs prior week)</span>
+            </label>
+
+            <label for="ba-health" class="bm-check-inline">
+              <input id="ba-health" v-model="brandAlertCfg.syncHealth" type="checkbox" :disabled="!brandAlertCfg.enabled" />
+              <span><strong>OAuth &amp; sync health</strong> (token expiring within 72h or unverified channel)</span>
+            </label>
+
+            <div class="bm-alert-rule">
+              <span class="bm-label">Posting streak gap reminder</span>
+              <select v-model="postingGapSelection" class="bm-select" :disabled="!brandAlertCfg.enabled">
+                <option value="off">Off</option>
+                <option value="3">After 3 days without a post</option>
+                <option value="5">After 5 days without a post</option>
+                <option value="7">After 7 days without a post</option>
+                <option value="14">After 14 days without a post</option>
+              </select>
+            </div>
+
+            <hr class="bm-alert-divider" />
+
+            <label for="ba-email" class="bm-check-inline">
+              <input id="ba-email" v-model="brandAlertCfg.emailEnabled" type="checkbox" :disabled="!brandAlertCfg.enabled" />
+              <span>Also send proactive alerts by email ({{ store.user?.email }})</span>
+            </label>
+
+            <div>
+              <label for="ba-webhook" class="bm-label">Webhook URL (optional, public HTTPS only)</label>
+              <input
+                id="ba-webhook"
+                v-model="brandAlertWebhook"
+                type="url"
+                class="bm-input"
+                placeholder="https://hooks.slack.com/services/... or Discord/Telegram/WA bridge"
+                :disabled="!brandAlertCfg.enabled"
+              />
+              <p class="bm-field-hint">
+                Receives JSON with <code>text</code>, <code>content</code>, and structured <code>alerts</code> array.
+              </p>
+            </div>
+          </div>
+
+          <div class="bm-alert-actions">
+            <BmButton variant="primary" size="sm" :loading="savingBrandAlerts" @click="saveBrandAlerts">
+              Save brand alerts
+            </BmButton>
+            <BmButton variant="secondary" size="sm" :loading="testingBrandAlerts" @click="sendTestBrandAlert">
+              Send test alert
+            </BmButton>
+          </div>
+        </section>
+      </div>
 
       <BmModal :open="disableTotpOpen" title="Confirm disable 2FA" @close="disableTotpOpen = false">
         <form class="bm-form-stack" @submit.prevent="confirmDisableTotp">
@@ -384,6 +471,20 @@ const disableTotpOpen = ref(false);
 const disableTotpCode = ref('');
 const disableTotpPassword = ref('');
 const notifPrefs = ref({ weeklyDigest: true, publishFailure: true });
+const savingBrandAlerts = ref(false);
+const testingBrandAlerts = ref(false);
+const brandAlertCfg = ref({
+  enabled: true,
+  viralBreakout: true,
+  viralMultiplier: 2.5,
+  reachDrop: true,
+  syncHealth: true,
+  postingGapDays: 7 as number | null,
+  emailEnabled: false,
+  webhookUrl: null as string | null
+});
+const brandAlertWebhook = ref('');
+const postingGapSelection = ref('7');
 
 const plans = [
   { id: 'FREE', label: 'Free', price: 'Rp 0 / mo', desc: 'Includes 1 brand and 20 monthly posts.' },
@@ -609,11 +710,152 @@ watch(activeTab, (tab) => {
   }
 });
 
+async function loadBrandAlerts(): Promise<void> {
+  if (!store.activeBlogId) return;
+  try {
+    const res = await apiRequest<{
+      data: {
+        enabled: boolean;
+        viralBreakout: boolean;
+        viralMultiplier: number;
+        reachDrop: boolean;
+        syncHealth: boolean;
+        postingGapDays: number | null;
+        emailEnabled: boolean;
+        webhookUrl: string | null;
+      };
+    }>(`/api/v2/brands/${store.activeBlogId}/alerts/config`);
+    brandAlertCfg.value = { ...res.data };
+    brandAlertWebhook.value = res.data.webhookUrl || '';
+    postingGapSelection.value = res.data.postingGapDays ? String(res.data.postingGapDays) : 'off';
+  } catch {
+    // Keep defaults if brand config is not readable.
+  }
+}
+
+async function saveBrandAlerts(): Promise<void> {
+  if (!store.activeBlogId || savingBrandAlerts.value) return;
+  savingBrandAlerts.value = true;
+  errMsg.value = '';
+  savedMsg.value = '';
+  try {
+    const gapVal = postingGapSelection.value === 'off' ? null : Number(postingGapSelection.value);
+    const res = await apiRequest<{ data: typeof brandAlertCfg.value }>(
+      `/api/v2/brands/${store.activeBlogId}/alerts/config`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          ...brandAlertCfg.value,
+          postingGapDays: gapVal,
+          webhookUrl: brandAlertWebhook.value.trim() || null
+        })
+      }
+    );
+    brandAlertCfg.value = { ...res.data };
+    brandAlertWebhook.value = res.data.webhookUrl || '';
+    savedMsg.value = 'Proactive brand alert settings saved.';
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : 'Unable to save brand alert settings.';
+  } finally {
+    savingBrandAlerts.value = false;
+  }
+}
+
+async function sendTestBrandAlert(): Promise<void> {
+  if (!store.activeBlogId || testingBrandAlerts.value) return;
+  testingBrandAlerts.value = true;
+  errMsg.value = '';
+  savedMsg.value = '';
+  try {
+    const res = await apiRequest<{
+      data: { inApp: boolean; emailSent: boolean; emailError?: string; webhookStatus: number | null; webhookError?: string };
+    }>(`/api/v2/brands/${store.activeBlogId}/alerts/test`, { method: 'POST', body: JSON.stringify({}) });
+    await store.bootstrap();
+    const parts = ['In-app alert delivered (check topbar Alerts)'];
+    if (brandAlertCfg.value.emailEnabled) {
+      parts.push(res.data.emailSent ? 'email sent' : `email skipped (${res.data.emailError || 'not configured'})`);
+    }
+    if (brandAlertWebhook.value.trim()) {
+      parts.push(
+        res.data.webhookStatus && res.data.webhookStatus < 300
+          ? `webhook HTTP ${res.data.webhookStatus}`
+          : `webhook failed (${res.data.webhookError || 'error'})`
+      );
+    }
+    savedMsg.value = `Test alert finished: ${parts.join(' · ')}.`;
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : 'Unable to send test alert.';
+  } finally {
+    testingBrandAlerts.value = false;
+  }
+}
+
+watch(() => store.activeBlogId, loadBrandAlerts);
 watch(() => store.user, syncInputs);
-onMounted(syncInputs);
+onMounted(async () => {
+  await Promise.all([syncInputs(), loadBrandAlerts()]);
+});
 </script>
 
 <style scoped>
+.bm-notif-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.bm-brand-alerts-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.bm-brand-alerts-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.bm-brand-alerts-grid--muted {
+  opacity: 0.55;
+}
+
+.bm-alert-rule {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.bm-inline-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.82rem;
+  color: var(--bm-text-muted);
+}
+
+.bm-alert-divider {
+  border: 0;
+  border-top: 1px solid var(--bm-divider);
+  margin: 0.15rem 0;
+}
+
+.bm-field-hint {
+  margin: 0.3rem 0 0;
+  font-size: 0.78rem;
+  color: var(--bm-text-muted);
+}
+
+.bm-alert-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+}
 .bm-page-sub {
   color: var(--bm-text-muted);
 }
