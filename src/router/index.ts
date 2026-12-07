@@ -240,6 +240,11 @@ router.afterEach((to, _from, failure) => {
     if (typeof document !== 'undefined') {
       const nextTitle = typeof to.meta.title === 'string' ? to.meta.title : 'BeeloftMetric';
       document.title = nextTitle;
+      const canonicalEl = document.querySelector('link[rel="canonical"]');
+      if (canonicalEl && to.meta.public) {
+        const cleanPath = to.path === '/' ? '/' : to.path.replace(/\/+$/, '');
+        canonicalEl.setAttribute('href', `https://beeloftmetric.biz.id${cleanPath}`);
+      }
     }
   }
   if (!SENSITIVE_TELEMETRY_PREFIXES.some((prefix) => to.path.startsWith(prefix))) {

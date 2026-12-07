@@ -3,6 +3,7 @@ import {
   handleEdgeApiRequest,
   handleEdgeScheduled
 } from '../server/cloudflare/edgeRouter.js';
+import { getCanonicalHostRedirect, rewriteSpaHtmlForRoute } from '../server/cloudflare/seoHtml.js';
 import type { EdgeEnv } from '../server/types.js';
 
 interface WorkerEnv extends EdgeEnv {
@@ -31,10 +32,40 @@ export default {
       return handleEdgeApiRequest(request, env);
     }
 
+    // 301 redirect www.beeloftmetric.biz.id -> https://beeloftmetric.biz.id for page requests.
+    if (request.method === 'GET' || request.method === 'HEAD') {
+      const hostRedirect = getCanonicalHostRedirect(request.url);
+      if (hostRedirect) {
+        const redirectHeaders = new Headers({ Location: hostRedirect });
+        applySecurityHeaders(redirectHeaders, true);
+        return new Response(null, { status: 301, headers: redirectHeaders });
+      }
+    }
+
     if (env.ASSETS) {
       const assetRes = await env.ASSETS.fetch(request);
       const headers = new Headers(assetRes.headers);
       applySecurityHeaders(headers, url.protocol === 'https:');
+
+      const contentType = headers.get('content-type') || '';
+      if (
+        (request.method === 'GET' || request.method === 'HEAD') &&
+        assetRes.status === 200 &&
+        contentType.includes('text/html')
+      ) {
+        const rawHtml = await assetRes.text();
+        const { html, meta } = rewriteSpaHtmlForRoute(rawHtml, url.pathname);
+        if (!meta.indexable) {
+          headers.set('X-Robots-Tag', 'noindex, nofollow');
+        }
+        headers.delete('content-length');
+        return new Response(request.method === 'HEAD' ? null : html, {
+          status: assetRes.status,
+          statusText: assetRes.statusText,
+          headers
+        });
+      }
+
       return new Response(assetRes.body, {
         status: assetRes.status,
         statusText: assetRes.statusText,
