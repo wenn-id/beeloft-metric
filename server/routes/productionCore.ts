@@ -15,10 +15,20 @@ import {
   getRequestOrigin,
   isHttpsRequest,
   issueUserSession,
+  requireAuthContext,
   requireUser,
   resolveAuthenticatedUser,
   sanitizeExternalUrl
 } from '../security/authGuard.js';
+import { computeActionPayloadHash } from '../services/mcpScopes.js';
+import {
+  handleMcpJsonRpc,
+  MCP_PROMPTS,
+  MCP_SERVER_INFO,
+  MCP_TOOL_DEFINITIONS,
+  SUPPORTED_MCP_PROTOCOL_VERSIONS
+} from '../services/mcpServer.js';
+import { buildOpenApiSpec } from '../services/openApiSpec.js';
 import {
   buildTotpUri,
   generateTotpSecret,
@@ -1216,11 +1226,17 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
-    const n = user.workspace.notifications.find((item) => item.id === id);
-    if (n) {
-      n.read = true;
-      await repo.saveUser(user);
-    }
+    await runAtomicUserMutation(
+      repo,
+      user.userId,
+      (fresh) => {
+        const n = fresh.workspace.notifications.find((item) => item.id === id);
+        if (!n || n.read) return { save: false, value: false };
+        n.read = true;
+        return { save: true, value: true };
+      },
+      { initialUser: user }
+    );
     return { ok: true };
   });
 
@@ -2751,8 +2767,9 @@ export function registerProductionCoreRoutes(
   });
 
   app.post('/api/v2/inbox/threads/:id/messages', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    const user = auth.user;
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as { text?: string };
     if (!body.text?.trim()) {
@@ -2775,6 +2792,33 @@ export function registerProductionCoreRoutes(
     }
 
     const replyText = body.text.trim();
+    let approvedInboxTaskId: string | null = null;
+    if (auth.authMethod === 'api_token') {
+      const expectedHash = await computeActionPayloadHash('inbox_reply', {
+        threadId: id,
+        replyText
+      });
+      const matched = found.owner.workspace.reviewTasks.find(
+        (t) =>
+          t.blogId === found.blogId &&
+          t.actionKind === 'inbox_reply' &&
+          t.status === 'APPROVED' &&
+          t.approvedVia === 'human_session' &&
+          !t.stale &&
+          !t.consumedAt &&
+          t.actionPayloadHash === expectedHash
+      );
+      if (!matched) {
+        reply.code(403);
+        return {
+          code: 'APPROVAL_REQUIRED',
+          error:
+            'Sending inbox replies via API token requires an unconsumed human-approved ReviewTask matching the exact SHA-256 reply hash.'
+        };
+      }
+      approvedInboxTaskId = matched.id;
+    }
+
     const isDmThread = found.item.channelType === 'DM';
     const delivery = await dispatchOutboundSocialReply({
       repo,
@@ -2810,6 +2854,13 @@ export function registerProductionCoreRoutes(
           thread.status = 'PENDING';
         }
         thread.updatedAt = msg.sentAt;
+        if (approvedInboxTaskId) {
+          const task = fresh.workspace.reviewTasks.find((t) => t.id === approvedInboxTaskId);
+          if (task && !task.consumedAt) {
+            task.consumedAt = msg.sentAt;
+            task.executionDetail = `Inbox reply ${delivery.status}: ${delivery.detail || 'dispatched'}`;
+          }
+        }
         return { save: true, value: thread };
       },
       { initialUser: found.owner }
@@ -2986,8 +3037,9 @@ export function registerProductionCoreRoutes(
   });
 
   app.patch('/api/v2/planner/posts/:id', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    const user = auth.user;
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as Partial<PlannerPost> & { dstGapPolicy?: DstGapPolicy };
     const found = await findWorkspaceOwnerForItem(
@@ -3051,6 +3103,7 @@ export function registerProductionCoreRoutes(
     let dispatchedContentRevision: string | null = null;
     let archivedPriorRevisionPost: PlannerPost | null = null;
     let claimToken: string | null = null;
+    let approvedPublishTaskId: string | null = null;
 
     const effectiveNetworks =
       Array.isArray(body.networks) && body.networks.length ? body.networks : existingPost.networks;
@@ -3070,6 +3123,36 @@ export function registerProductionCoreRoutes(
       if (!targetBrand) {
         reply.code(400);
         return { error: 'Cannot publish a post belonging to a deleted brand.' };
+      }
+      if (auth.authMethod === 'api_token') {
+        const candidatePost: PlannerPost = {
+          ...existingPost,
+          text: typeof body.text === 'string' ? body.text.trim() : existingPost.text,
+          scheduledAt: normalizedScheduledAt ?? existingPost.scheduledAt,
+          firstComment: typeof body.firstComment === 'string' ? body.firstComment : existingPost.firstComment,
+          networks: [...effectiveNetworks],
+          media: effectiveMedia.map((m) => ({ ...m }))
+        };
+        const candidateRevision = await computePlannerPostRevision(postToRevisionInput(candidatePost));
+        const matchedTask = found.owner.workspace.reviewTasks.find(
+          (t) =>
+            t.postId === existingPost.id &&
+            t.blogId === existingPost.blogId &&
+            t.status === 'APPROVED' &&
+            t.approvedVia === 'human_session' &&
+            !t.stale &&
+            !t.consumedAt &&
+            t.contentRevision === candidateRevision
+        );
+        if (!matchedTask) {
+          reply.code(403);
+          return {
+            code: 'APPROVAL_REQUIRED',
+            error:
+              'Publishing via API token requires an unconsumed human-approved ReviewTask matching the exact SHA-256 post revision.'
+          };
+        }
+        approvedPublishTaskId = matchedTask.id;
       }
       const preQuota = checkMonthlyPostQuota({
         owner: found.owner,
@@ -3244,6 +3327,17 @@ export function registerProductionCoreRoutes(
                 deliveries: publishDeliveryResults ?? [],
                 fallbackIso: new Date().toISOString()
               });
+              if (
+                approvedPublishTaskId &&
+                (publishStatus === 'PUBLISHED' ||
+                  (publishDeliveryResults ?? []).some((d) => d.status === 'PUBLISHED'))
+              ) {
+                const approvedTask = fresh.workspace.reviewTasks.find((t) => t.id === approvedPublishTaskId);
+                if (approvedTask && !approvedTask.consumedAt) {
+                  approvedTask.consumedAt = new Date().toISOString();
+                  approvedTask.executionDetail = publishNotes || 'Published via approved API token request.';
+                }
+              }
               return {
                 save: true,
                 value: {
@@ -3309,6 +3403,17 @@ export function registerProductionCoreRoutes(
               deliveries: publishDeliveryResults ?? [],
               fallbackIso: new Date().toISOString()
             });
+            if (
+              approvedPublishTaskId &&
+              (publishStatus === 'PUBLISHED' ||
+                (publishDeliveryResults ?? []).some((d) => d.status === 'PUBLISHED'))
+            ) {
+              const approvedTask = fresh.workspace.reviewTasks.find((t) => t.id === approvedPublishTaskId);
+              if (approvedTask && !approvedTask.consumedAt) {
+                approvedTask.consumedAt = new Date().toISOString();
+                approvedTask.executionDetail = publishNotes || 'Published via approved API token request.';
+              }
+            }
             return {
               save: true,
               value: { status: 200 as const, post, publishedRevisionPost: revPost, rescheduleAtIso }
@@ -3411,6 +3516,17 @@ export function registerProductionCoreRoutes(
               deliveries: publishDeliveryResults ?? [],
               fallbackIso: new Date().toISOString()
             });
+            if (
+              approvedPublishTaskId &&
+              (publishStatus === 'PUBLISHED' ||
+                (publishDeliveryResults ?? []).some((d) => d.status === 'PUBLISHED'))
+            ) {
+              const approvedTask = fresh.workspace.reviewTasks.find((t) => t.id === approvedPublishTaskId);
+              if (approvedTask && !approvedTask.consumedAt) {
+                approvedTask.consumedAt = new Date().toISOString();
+                approvedTask.executionDetail = publishNotes || 'Published via approved API token request.';
+              }
+            }
           } else {
             if (typeof body.status === 'string' && body.status !== 'PUBLISHED') {
               post.status = body.status;
@@ -4275,8 +4391,9 @@ export function registerProductionCoreRoutes(
   });
 
   app.patch('/api/v2/advertising/campaigns/:id', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    const user = auth.user;
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as Partial<AdCampaign>;
     const found = await findWorkspaceOwnerForItem(
@@ -4299,6 +4416,34 @@ export function registerProductionCoreRoutes(
       body.status === 'ACTIVE' || body.status === 'PAUSED' ? body.status : undefined;
     const nextDailyBudget =
       typeof body.dailyBudget === 'number' && body.dailyBudget > 0 ? body.dailyBudget : undefined;
+
+    let approvedAdTaskId: string | null = null;
+    if (auth.authMethod === 'api_token') {
+      const expectedHash = await computeActionPayloadHash('ad_campaign_update', {
+        campaignId: id,
+        ...(nextStatus !== undefined ? { nextStatus } : {}),
+        ...(nextDailyBudget !== undefined ? { nextDailyBudget } : {})
+      });
+      const matched = found.owner.workspace.reviewTasks.find(
+        (t) =>
+          t.blogId === cmp.blogId &&
+          t.actionKind === 'ad_campaign_update' &&
+          t.status === 'APPROVED' &&
+          t.approvedVia === 'human_session' &&
+          !t.stale &&
+          !t.consumedAt &&
+          t.actionPayloadHash === expectedHash
+      );
+      if (!matched) {
+        reply.code(403);
+        return {
+          code: 'APPROVAL_REQUIRED',
+          error:
+            'Modifying ad campaigns via API token requires an unconsumed human-approved ReviewTask matching the exact SHA-256 payload hash.'
+        };
+      }
+      approvedAdTaskId = matched.id;
+    }
 
     if (isImportedAdCampaign(cmp)) {
       const opToken = randomToken('adop', 8);
@@ -4455,6 +4600,13 @@ export function registerProductionCoreRoutes(
         }
         target.source = 'imported';
         target.providerManageUrl = target.providerManageUrl || getProviderManageUrl(target.platform);
+        if (approvedAdTaskId) {
+          const task = fresh.workspace.reviewTasks.find((t) => t.id === approvedAdTaskId);
+          if (task && !task.consumedAt) {
+            task.consumedAt = new Date().toISOString();
+            task.executionDetail = reconciledDetail || 'Updated imported ad campaign via approved API token.';
+          }
+        }
         return { save: true, value: target };
       });
       if (!saved?.value) {
@@ -4473,6 +4625,13 @@ export function registerProductionCoreRoutes(
         if (nextStatus) target.status = nextStatus;
         if (nextDailyBudget !== undefined) target.dailyBudget = nextDailyBudget;
         target.source = 'local';
+        if (approvedAdTaskId) {
+          const task = fresh.workspace.reviewTasks.find((t) => t.id === approvedAdTaskId);
+          if (task && !task.consumedAt) {
+            task.consumedAt = new Date().toISOString();
+            task.executionDetail = 'Updated local ad campaign via approved API token.';
+          }
+        }
         return { save: true, value: target };
       },
       { initialUser: found.owner }
@@ -4482,5 +4641,80 @@ export function registerProductionCoreRoutes(
       return { error: 'Campaign not found.' };
     }
     return { data: savedLocal.value, providerSynced: false };
+  });
+
+  // ==========================================
+  // Universal AI Agent Connector (OpenAPI 3.1 + Remote MCP Streamable HTTP)
+  // ==========================================
+  app.get('/api/v2/openapi.json', async (req, reply) => {
+    reply.header('Cache-Control', 'public, max-age=300');
+    reply.header('Access-Control-Allow-Origin', '*');
+    const origin = getRequestOrigin(req) || 'https://beeloftmetric.biz.id';
+    return buildOpenApiSpec(origin);
+  });
+
+  app.get('/mcp', async (req, reply) => {
+    const accept = String(req.headers?.accept || '').toLowerCase();
+    if (accept.includes('text/event-stream')) {
+      reply.code(405);
+      reply.header('Allow', 'POST, DELETE, OPTIONS');
+      return {
+        error: 'Stateless Streamable HTTP MCP server does not open standalone SSE streams. Send JSON-RPC 2.0 requests via POST /mcp.'
+      };
+    }
+    reply.header('Cache-Control', 'public, max-age=60');
+    reply.header('MCP-Protocol-Version', SUPPORTED_MCP_PROTOCOL_VERSIONS[0]);
+    return {
+      server: MCP_SERVER_INFO,
+      transport: 'streamable-http',
+      stateless: true,
+      protocolVersions: [...SUPPORTED_MCP_PROTOCOL_VERSIONS],
+      endpoint: `${getRequestOrigin(req) || 'https://beeloftmetric.biz.id'}/mcp`,
+      openApiUrl: `${getRequestOrigin(req) || 'https://beeloftmetric.biz.id'}/api/v2/openapi.json`,
+      auth: {
+        schemes: ['Authorization: Bearer <BEELOFT_API_TOKEN>', 'X-Mc-Auth: <BEELOFT_API_TOKEN>'],
+        settingsPath: '/user-settings/api'
+      },
+      toolsCount: MCP_TOOL_DEFINITIONS.length,
+      promptsCount: MCP_PROMPTS.length,
+      approvalModel: 'Strict 6-gate human-in-the-loop approval via My Tasks (browser session cookie required; zero self-approval).'
+    };
+  });
+
+  app.post('/mcp', async (req, reply) => {
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) {
+      reply.header('WWW-Authenticate', 'Bearer realm="beeloft-metric-mcp"');
+      return {
+        jsonrpc: '2.0',
+        id: null,
+        error: {
+          code: -32001,
+          message: 'Authentication required. Provide Authorization: Bearer <BEELOFT_API_TOKEN> or X-Mc-Auth header.'
+        }
+      };
+    }
+    const requestedProto =
+      (req.headers?.['mcp-protocol-version'] as string | undefined) || undefined;
+    const res = await handleMcpJsonRpc({
+      repo,
+      env: req.env,
+      auth,
+      body: req.body,
+      reply,
+      requestedProtocolVersion: requestedProto
+    });
+    reply.code(res.statusCode);
+    reply.header('MCP-Protocol-Version', res.protocolVersion);
+    reply.header('Cache-Control', 'no-store');
+    if (res.body === null) {
+      return '';
+    }
+    return res.body;
+  });
+
+  app.delete('/mcp', async (_req, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    return { ok: true, stateless: true };
   });
 }

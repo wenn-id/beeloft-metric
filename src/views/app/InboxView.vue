@@ -11,6 +11,11 @@
         </div>
       </header>
 
+      <div v-if="errorMsg" class="bm-inline-alert" role="alert">
+        <span>{{ errorMsg }}</span>
+        <button type="button" class="bm-inline-alert__close" aria-label="Dismiss error" @click="errorMsg = ''">✕</button>
+      </div>
+
       <div class="bm-inbox-grid" :class="{ 'bm-inbox-grid--reading': reading && selectedThread }">
         <aside class="bm-card bm-inbox-filters" aria-label="Inbox filters">
           <h2>Status</h2>
@@ -181,10 +186,13 @@ import BmStateView from '@/components/common/designSystem/atoms/BmStateView.vue'
 import NetworkBadge from '@/components/common/designSystem/atoms/NetworkBadge.vue';
 import { useAppStore } from '@/stores/appStore';
 import { apiRequest } from '@/services/api';
+import { createLatestRequestGuard } from '@/utils/latestRequest';
 import type { InboxThread } from '@/types/api';
 
 const router = useRouter();
 const store = useAppStore();
+const inboxRequests = createLatestRequestGuard();
+const errorMsg = ref('');
 
 const statuses = [
   { id: 'ALL', label: 'All messages' },
@@ -230,24 +238,38 @@ function statusTone(st: InboxThread['status']): 'warning' | 'accent' | 'success'
 }
 
 async function loadThreads(): Promise<void> {
+  const blogId = store.activeBlogId;
+  const ticket = inboxRequests.begin(`${blogId}|${statusFilter.value}|${networkFilter.value}`);
+  if (ticket.scopeChanged) {
+    threads.value = [];
+    selectedId.value = null;
+    reading.value = false;
+  }
   loading.value = true;
+  errorMsg.value = '';
   try {
     const res = await apiRequest<{ data: InboxThread[] }>(
-      `/api/v2/inbox/threads?blogId=${store.activeBlogId}&status=${statusFilter.value}&network=${networkFilter.value}`
+      `/api/v2/inbox/threads?blogId=${blogId}&status=${statusFilter.value}&network=${networkFilter.value}`
     );
+    if (!ticket.accept()) return;
     threads.value = res.data;
     if (!threads.value.some((t) => t.id === selectedId.value)) {
       selectedId.value = threads.value[0]?.id ?? null;
       reading.value = false;
     }
+  } catch (err) {
+    if (ticket.isCurrent()) {
+      errorMsg.value = err instanceof Error ? err.message : 'Unable to load inbox conversations.';
+    }
   } finally {
-    loading.value = false;
+    if (ticket.isCurrent()) loading.value = false;
   }
 }
 
 async function sendReply(): Promise<void> {
   if (!selectedThread.value || !replyText.value.trim()) return;
   sending.value = true;
+  errorMsg.value = '';
   try {
     await apiRequest(`/api/v2/inbox/threads/${selectedThread.value.id}/messages`, {
       method: 'POST',
@@ -255,18 +277,25 @@ async function sendReply(): Promise<void> {
     });
     replyText.value = '';
     await loadThreads();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : 'Unable to send reply.';
   } finally {
     sending.value = false;
   }
 }
 
 async function toggleResolved(thr: InboxThread): Promise<void> {
-  const nextStatus = thr.status === 'RESOLVED' ? 'PENDING' : 'RESOLVED';
-  await apiRequest(`/api/v2/inbox/threads/${thr.id}/status`, {
-    method: 'PATCH',
-    body: JSON.stringify({ status: nextStatus })
-  });
-  await loadThreads();
+  errorMsg.value = '';
+  try {
+    const nextStatus = thr.status === 'RESOLVED' ? 'PENDING' : 'RESOLVED';
+    await apiRequest(`/api/v2/inbox/threads/${thr.id}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status: nextStatus })
+    });
+    await loadThreads();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : 'Unable to update conversation status.';
+  }
 }
 
 watch(() => [store.activeBlogId, statusFilter.value, networkFilter.value], loadThreads);
@@ -276,6 +305,28 @@ onMounted(loadThreads);
 <style scoped>
 .bm-page-sub {
   color: var(--bm-text-muted);
+}
+
+.bm-inline-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.72rem 0.95rem;
+  border-radius: var(--bm-radius-md);
+  background: var(--bm-danger-bg);
+  color: var(--bm-danger-text);
+  border: 1px solid var(--bm-danger-border);
+  font-size: 0.85rem;
+  font-weight: 500;
+}
+
+.bm-inline-alert__close {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0.15rem 0.35rem;
 }
 
 .bm-inbox-grid {

@@ -180,13 +180,17 @@ export async function handleEdgeApiRequest(
   const url = new URL(request.url);
   const isHttps = url.protocol === 'https:';
   const reqOrigin = request.headers.get('origin');
-  const isPublicBeacon = url.pathname === '/s/collect' || url.pathname === '/tracker.js';
+  const isPublicBeacon =
+    url.pathname === '/s/collect' ||
+    url.pathname === '/tracker.js' ||
+    url.pathname === '/api/v2/openapi.json';
 
   if (request.method === 'OPTIONS') {
     const preflightHeaders = new Headers({
       'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
       'Access-Control-Allow-Headers':
-        'Content-Type, X-Mc-Auth, Authorization, Stripe-Signature, X-Hub-Signature-256'
+        'Content-Type, X-Mc-Auth, Authorization, Stripe-Signature, X-Hub-Signature-256, Mcp-Session-Id, MCP-Protocol-Version',
+      'Access-Control-Expose-Headers': 'Mcp-Session-Id, MCP-Protocol-Version'
     });
     if (isPublicBeacon) {
       preflightHeaders.set('Access-Control-Allow-Origin', '*');
@@ -387,6 +391,10 @@ export async function handleEdgeApiRequest(
         responseHeaders.set('Cache-Control', result.cacheControl);
       }
       return new Response(result.bytes as BodyInit, { status: statusCode, headers: responseHeaders });
+    }
+
+    if ((statusCode === 202 || statusCode === 204) && (result === '' || result === null || result === undefined)) {
+      return new Response(null, { status: statusCode, headers: responseHeaders });
     }
 
     if (typeof result === 'string') {

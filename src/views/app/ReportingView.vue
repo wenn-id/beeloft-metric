@@ -22,6 +22,11 @@
 
       <BmTabs v-model="activeTab" :tabs="tabs" label="Reporting suite sections" />
 
+      <div v-if="errorMsg" class="bm-inline-alert" role="alert">
+        <span>{{ errorMsg }}</span>
+        <button type="button" class="bm-inline-alert__close" aria-label="Dismiss error" @click="errorMsg = ''">✕</button>
+      </div>
+
       <BmStateView
         v-if="loading"
         kind="loading"
@@ -378,10 +383,13 @@ import type {
   StudioBlock,
   StudioReport
 } from '@/types/api';
+import { createLatestRequestGuard } from '@/utils/latestRequest';
 
 const route = useRoute();
 const router = useRouter();
 const store = useAppStore();
+const reportRequests = createLatestRequestGuard();
+const errorMsg = ref('');
 
 const tabs = [
   { id: 'templates', label: 'Report Templates' },
@@ -451,21 +459,31 @@ const customForm = ref({ name: '', description: '' });
 const campForm = ref({ name: '', tag: '' });
 
 async function loadReports(): Promise<void> {
+  const blogId = store.activeBlogId;
+  const ticket = reportRequests.begin(String(blogId));
+  if (ticket.scopeChanged) {
+    history.value = [];
+    studioReports.value = [];
+    campaignsDashboard.value = [];
+    selectedStudioId.value = '';
+  }
   loading.value = true;
+  errorMsg.value = '';
   try {
     const [sysRes, cusRes, histRes, stuRes, cdRes] = await Promise.all([
       apiRequest<{ data: ReportTemplate[] }>('/api/v2/reports/templates/system'),
       apiRequest<{ data: ReportTemplate[] }>('/api/v2/reports/templates/custom'),
-      apiRequest<{ data: ReportArchiveItem[] }>(`/api/v2/reports/history?blogId=${store.activeBlogId}`),
+      apiRequest<{ data: ReportArchiveItem[] }>(`/api/v2/reports/history?blogId=${blogId}`),
       studioEnabled.value
         ? apiRequest<{ data: StudioReport[] }>(
-            `/api/v2/reporting/studio/reports?blogId=${store.activeBlogId}`
+            `/api/v2/reporting/studio/reports?blogId=${blogId}`
           ).catch(() => ({ data: [] }))
         : Promise.resolve({ data: [] as StudioReport[] }),
       apiRequest<{ data: CampaignDashboardItem[] }>(
-        `/api/v2/reporting/campaigns-dashboard?blogId=${store.activeBlogId}`
+        `/api/v2/reporting/campaigns-dashboard?blogId=${blogId}`
       )
     ]);
+    if (!ticket.accept()) return;
     systemTemplates.value = sysRes.data;
     customTemplates.value = cusRes.data;
     history.value = histRes.data;
@@ -474,8 +492,12 @@ async function loadReports(): Promise<void> {
     if (!studioReports.value.some((s) => s.id === selectedStudioId.value)) {
       selectedStudioId.value = studioReports.value[0]?.id || '';
     }
+  } catch (err) {
+    if (ticket.isCurrent()) {
+      errorMsg.value = err instanceof Error ? err.message : 'Unable to load reporting workspace.';
+    }
   } finally {
-    loading.value = false;
+    if (ticket.isCurrent()) loading.value = false;
   }
 }
 
@@ -498,6 +520,7 @@ function prefillGenerate(tpl: ReportTemplate): void {
 
 async function submitGenerate(): Promise<void> {
   saving.value = true;
+  errorMsg.value = '';
   try {
     await apiRequest('/api/v2/reports/generate', {
       method: 'POST',
@@ -506,19 +529,26 @@ async function submitGenerate(): Promise<void> {
     generateOpen.value = false;
     activeTab.value = 'history';
     await loadReports();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : 'Unable to generate report.';
   } finally {
     saving.value = false;
   }
 }
 
 async function submitCustomTemplate(): Promise<void> {
-  await apiRequest('/api/v2/reports/templates/custom', {
-    method: 'POST',
-    body: JSON.stringify(customForm.value)
-  });
-  customModalOpen.value = false;
-  customForm.value = { name: '', description: '' };
-  await loadReports();
+  errorMsg.value = '';
+  try {
+    await apiRequest('/api/v2/reports/templates/custom', {
+      method: 'POST',
+      body: JSON.stringify(customForm.value)
+    });
+    customModalOpen.value = false;
+    customForm.value = { name: '', description: '' };
+    await loadReports();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : 'Unable to save custom template.';
+  }
 }
 
 async function createStudioReport(): Promise<void> {
@@ -554,45 +584,74 @@ function addBlock(type: StudioBlock['type']): void {
 
 async function saveStudioBlocks(): Promise<void> {
   if (!activeStudio.value) return;
-  await apiRequest(`/api/v2/reporting/studio/versions/${activeStudio.value.id}/blocks`, {
-    method: 'PUT',
-    body: JSON.stringify({ title: activeStudio.value.title, blocks: activeStudio.value.blocks })
-  });
-  studioSaved.value = 'Studio deck blocks saved.';
+  studioError.value = '';
+  studioSaved.value = '';
+  try {
+    await apiRequest(`/api/v2/reporting/studio/versions/${activeStudio.value.id}/blocks`, {
+      method: 'PUT',
+      body: JSON.stringify({ title: activeStudio.value.title, blocks: activeStudio.value.blocks })
+    });
+    studioSaved.value = 'Studio deck blocks saved.';
+  } catch (err) {
+    studioError.value = err instanceof Error ? err.message : 'Unable to save Studio blocks.';
+  }
 }
 
 async function submitCampaignTracker(): Promise<void> {
-  await apiRequest('/api/v2/reporting/campaigns-dashboard', {
-    method: 'POST',
-    body: JSON.stringify({ blogId: store.activeBlogId, ...campForm.value })
-  });
-  campForm.value = { name: '', tag: '' };
-  campModalOpen.value = false;
-  await loadReports();
+  errorMsg.value = '';
+  try {
+    await apiRequest('/api/v2/reporting/campaigns-dashboard', {
+      method: 'POST',
+      body: JSON.stringify({ blogId: store.activeBlogId, ...campForm.value })
+    });
+    campForm.value = { name: '', tag: '' };
+    campModalOpen.value = false;
+    await loadReports();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : 'Unable to create campaign tracker.';
+  }
 }
 
 async function toggleArchiveCamp(id: string): Promise<void> {
-  await apiRequest(`/api/v2/reporting/campaigns-dashboard/${id}/archive`, { method: 'PATCH' });
-  await loadReports();
+  errorMsg.value = '';
+  try {
+    await apiRequest(`/api/v2/reporting/campaigns-dashboard/${id}/archive`, { method: 'PATCH' });
+    await loadReports();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : 'Unable to update campaign archive state.';
+  }
 }
 
 async function downloadReport(rep: ReportArchiveItem): Promise<void> {
-  const endpoint = `/api/v2/reports/${encodeURIComponent(rep.id)}/download`;
-  const res = await fetch(endpoint, { credentials: 'include' });
-  if (!res.ok) {
-    throw new Error(`Report download failed (HTTP ${res.status}).`);
-  }
-  const blob = await res.blob();
-  const ext = blob.type.includes('pdf') ? 'pdf' : 'txt';
+  errorMsg.value = '';
+  try {
+    const endpoint = `/api/v2/reports/${encodeURIComponent(rep.id)}/download`;
+    const res = await fetch(endpoint, { credentials: 'include' });
+    if (!res.ok) {
+      let detail = `Report download failed (HTTP ${res.status}).`;
+      try {
+        const body = (await res.json()) as { error?: string };
+        if (body?.error) detail = body.error;
+      } catch {
+        // Ignore non-JSON error responses.
+      }
+      errorMsg.value = detail;
+      return;
+    }
+    const blob = await res.blob();
+    const ext = blob.type.includes('pdf') ? 'pdf' : 'txt';
 
-  const blobUrl = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = blobUrl;
-  link.download = `${rep.id}.${ext}`;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(blobUrl);
+    const blobUrl = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = blobUrl;
+    link.download = `${rep.id}.${ext}`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(blobUrl);
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : 'Unable to download report.';
+  }
 }
 
 watch(() => route.path, (p) => {
@@ -618,6 +677,27 @@ onMounted(loadReports);
 </script>
 
 <style scoped>
+.bm-inline-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.72rem 0.95rem;
+  border-radius: var(--bm-radius-md);
+  background: var(--bm-danger-bg);
+  color: var(--bm-danger-text);
+  border: 1px solid var(--bm-danger-border);
+  font-size: 0.85rem;
+  font-weight: 500;
+}
+
+.bm-inline-alert__close {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0.15rem 0.35rem;
+}
 .bm-page-sub {
   color: var(--bm-text-muted);
 }

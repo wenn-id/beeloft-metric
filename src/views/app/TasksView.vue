@@ -3,9 +3,9 @@
     <div class="bm-tasks-page">
       <div class="bm-page-head">
         <div>
-          <h1>My Tasks & Approval Portal</h1>
+          <h1>My Tasks &amp; Approval Portal</h1>
           <p class="bm-page-sub">
-            Review scheduled post approvals submitted by editors or external clients for
+            Review scheduled post approvals and AI Agent high-impact action requests for
             <strong>{{ store.activeBrand?.name }}</strong>.
           </p>
         </div>
@@ -48,10 +48,42 @@
               </span>
               <time class="tabular-nums">{{ t.scheduledAt.replace('T', ' ') }}</time>
             </span>
-            <BmBadge :tone="statusTone(t.status)">{{ t.status }}</BmBadge>
+            <span class="bm-task-badges">
+              <BmBadge v-if="t.requestedByAgent" tone="accent">AI Agent</BmBadge>
+              <BmBadge v-if="t.actionKind" tone="neutral">{{ actionKindLabel(t.actionKind) }}</BmBadge>
+              <BmBadge v-if="t.consumedAt" tone="success">Executed</BmBadge>
+              <BmBadge v-else-if="t.status === 'APPROVED' && t.requestedByAgent" tone="success">
+                Approved · Ready for Agent
+              </BmBadge>
+              <BmBadge v-else :tone="statusTone(t.status)">{{ t.status }}</BmBadge>
+            </span>
           </div>
 
-          <p class="bm-task-copy">{{ t.postText }}</p>
+          <div v-if="t.actionKind === 'inbox_reply' && t.actionPayload" class="bm-task-payload">
+            <div class="bm-task-payload__title">Locked Inbox Reply Preview</div>
+            <div><strong>Recipient:</strong> {{ t.actionPayload.threadAuthor || t.actionPayload.threadId }}</div>
+            <div class="bm-task-payload__quote">{{ t.actionPayload.replyText }}</div>
+            <small v-if="t.actionPayloadHash" class="bm-task-hash">
+              SHA-256: <code>{{ t.actionPayloadHash.slice(0, 16) }}</code>
+            </small>
+          </div>
+          <div v-else-if="t.actionKind === 'ad_campaign_update' && t.actionPayload" class="bm-task-payload">
+            <div class="bm-task-payload__title">Locked Ad Campaign Update Preview</div>
+            <div><strong>Campaign:</strong> {{ t.actionPayload.campaignName || t.actionPayload.campaignId }} ({{ t.actionPayload.platform }})</div>
+            <div v-if="t.actionPayload.nextStatus"><strong>New status:</strong> {{ t.actionPayload.nextStatus }}</div>
+            <div v-if="t.actionPayload.nextDailyBudget !== undefined">
+              <strong>New daily budget:</strong> {{ t.actionPayload.nextDailyBudget }}
+            </div>
+            <small v-if="t.actionPayloadHash" class="bm-task-hash">
+              SHA-256: <code>{{ t.actionPayloadHash.slice(0, 16) }}</code>
+            </small>
+          </div>
+          <template v-else>
+            <p class="bm-task-copy">{{ t.postText }}</p>
+            <small v-if="t.requestedByAgent && t.contentRevision" class="bm-task-hash">
+              Revision lock (SHA-256): <code>{{ t.contentRevision.slice(0, 16) }}</code>
+            </small>
+          </template>
           <p v-if="t.firstComment" class="bm-task-comment">
             <strong>First comment:</strong> {{ t.firstComment }}
           </p>
@@ -98,6 +130,10 @@
               </BmButton>
             </div>
           </div>
+          <p v-if="t.consumedAt" class="bm-task-note">
+            <strong>Executed at {{ t.consumedAt.replace('T', ' ').slice(0, 19) }} UTC</strong>
+            <span v-if="t.executionDetail"> · {{ t.executionDetail }}</span>
+          </p>
           <div v-else-if="t.status === 'APPROVED'" class="bm-task-actions">
             <input
               v-model="notesMap[t.id]"
@@ -108,7 +144,7 @@
             />
             <div class="bm-task-btns">
               <BmButton variant="danger" size="sm" @click="updateTask(t.id, 'REJECTED')">
-                Revoke approval (return to draft)
+                Revoke approval
               </BmButton>
             </div>
           </div>
@@ -132,6 +168,7 @@ import BmTabs from '@/components/common/designSystem/atoms/BmTabs.vue';
 import NetworkBadge from '@/components/common/designSystem/atoms/NetworkBadge.vue';
 import { useAppStore } from '@/stores/appStore';
 import { apiRequest } from '@/services/api';
+import { createLatestRequestGuard } from '@/utils/latestRequest';
 import type { ReviewTask } from '@/types/api';
 
 const route = useRoute();
@@ -151,6 +188,13 @@ const loading = ref(true);
 const tasks = ref<ReviewTask[]>([]);
 const notesMap = ref<Record<string, string>>({});
 const actionError = ref('');
+const tasksGuard = createLatestRequestGuard();
+
+function actionKindLabel(kind: NonNullable<ReviewTask['actionKind']>): string {
+  if (kind === 'publish_post') return 'Publish Live Post';
+  if (kind === 'inbox_reply') return 'Send Inbox Reply';
+  return 'Update Ad Campaign';
+}
 
 function statusTone(st: ReviewTask['status']): 'warning' | 'success' | 'danger' {
   if (st === 'APPROVED') return 'success';
@@ -159,14 +203,22 @@ function statusTone(st: ReviewTask['status']): 'warning' | 'success' | 'danger' 
 }
 
 async function loadTasks(): Promise<void> {
+  const scopeKey = `${store.activeBlogId}:${activeTab.value}`;
+  const ticket = tasksGuard.begin(scopeKey);
+  if (ticket.scopeChanged) tasks.value = [];
   loading.value = true;
+  actionError.value = '';
   try {
     const res = await apiRequest<{ data: ReviewTask[] }>(
       `/api/v2/tasks?blogId=${store.activeBlogId}&filter=${activeTab.value}`
     );
+    if (!ticket.accept()) return;
     tasks.value = res.data;
+  } catch (err) {
+    if (!ticket.isCurrent()) return;
+    actionError.value = err instanceof Error ? err.message : 'Unable to load approval tasks.';
   } finally {
-    loading.value = false;
+    if (ticket.isCurrent()) loading.value = false;
   }
 }
 
@@ -308,6 +360,45 @@ onMounted(loadTasks);
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
+}
+
+.bm-task-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.35rem;
+}
+
+.bm-task-payload {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.65rem 0.75rem;
+  border-radius: var(--bm-radius-sm);
+  border: 1px solid var(--bm-divider);
+  background: var(--bm-subtle);
+  font-size: 0.8125rem;
+}
+
+.bm-task-payload__title {
+  font-weight: 700;
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--bm-text-muted);
+}
+
+.bm-task-payload__quote {
+  white-space: pre-wrap;
+  padding: 0.45rem 0.55rem;
+  border-radius: var(--bm-radius-sm);
+  background: var(--bm-surface);
+  border: 1px solid var(--bm-divider);
+}
+
+.bm-task-hash {
+  font-size: 0.72rem;
+  color: var(--bm-text-muted);
 }
 
 .bm-task-btns {

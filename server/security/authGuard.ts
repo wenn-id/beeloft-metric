@@ -281,11 +281,18 @@ async function enforceUserEntitlements(
   }
 }
 
-export async function resolveAuthenticatedUser(
+export type AuthMethod = 'session' | 'api_token';
+
+export interface AuthContext {
+  user: UserAccountRow;
+  authMethod: AuthMethod;
+}
+
+export async function resolveAuthContext(
   req: RouteRequest,
   repo: PlatformRepository,
   options?: UserHydrationOptions
-): Promise<UserAccountRow | null> {
+): Promise<AuthContext | null> {
   // 1. Check session cookie
   const rawCookie = getCookieValue(req, SESSION_COOKIE_NAME);
   if (rawCookie) {
@@ -294,7 +301,7 @@ export async function resolveAuthenticatedUser(
     if (session) {
       const user = await repo.getUserById(session.userId, options);
       if (user && user.status === 'ACTIVE') {
-        return enforceUserEntitlements(repo, user);
+        return { user: await enforceUserEntitlements(repo, user), authMethod: 'session' };
       }
     }
   }
@@ -307,11 +314,34 @@ export async function resolveAuthenticatedUser(
   if (apiToken) {
     const user = await repo.getUserByApiToken(apiToken, options);
     if (user && user.status === 'ACTIVE') {
-      return enforceUserEntitlements(repo, user);
+      return { user: await enforceUserEntitlements(repo, user), authMethod: 'api_token' };
     }
   }
 
   return null;
+}
+
+export async function resolveAuthenticatedUser(
+  req: RouteRequest,
+  repo: PlatformRepository,
+  options?: UserHydrationOptions
+): Promise<UserAccountRow | null> {
+  const ctx = await resolveAuthContext(req, repo, options);
+  return ctx ? ctx.user : null;
+}
+
+export async function requireAuthContext(
+  req: RouteRequest,
+  reply: RouteReply,
+  repo: PlatformRepository,
+  options?: UserHydrationOptions
+): Promise<AuthContext | null> {
+  const ctx = await resolveAuthContext(req, repo, options);
+  if (!ctx) {
+    reply.code(401);
+    return null;
+  }
+  return ctx;
 }
 
 export async function requireUser(
@@ -320,10 +350,6 @@ export async function requireUser(
   repo: PlatformRepository,
   options?: UserHydrationOptions
 ): Promise<UserAccountRow | null> {
-  const user = await resolveAuthenticatedUser(req, repo, options);
-  if (!user) {
-    reply.code(401);
-    return null;
-  }
-  return user;
+  const ctx = await requireAuthContext(req, reply, repo, options);
+  return ctx ? ctx.user : null;
 }

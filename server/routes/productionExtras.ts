@@ -8,11 +8,13 @@ import {
   escapeHtml,
   getClientIp,
   getRequestOrigin,
+  requireAuthContext,
   requireUser,
   resolveAuthenticatedUser,
   sanitizeExternalUrl,
   sanitizePublicHttpsUrl
 } from '../security/authGuard.js';
+import { MCP_SCOPE_CATALOG, validateMcpScopesInput } from '../services/mcpScopes.js';
 import {
   buildTotpUri,
   generateTotpSecret,
@@ -1865,13 +1867,22 @@ export function registerProductionExtraRoutes(
   });
 
   app.patch('/api/v2/tasks/:id', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    const user = auth.user;
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as { status?: 'PENDING' | 'APPROVED' | 'REJECTED'; reviewerNote?: string };
     if (!body.status || !['PENDING', 'APPROVED', 'REJECTED'].includes(body.status)) {
       reply.code(400);
       return { error: 'Valid task status is required.' };
+    }
+    if (body.status === 'APPROVED' && auth.authMethod === 'api_token') {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error:
+          'Approvals require a signed-in human browser session. API tokens and AI agents cannot self-approve review tasks.'
+      };
     }
     const found = await findWorkspaceOwnerForItem(
       repo,
@@ -1904,6 +1915,17 @@ export function registerProductionExtraRoutes(
       async (fresh) => {
         const task = fresh.workspace.reviewTasks.find((t) => t.id === id);
         if (!task) return { save: false, value: null };
+
+        if (task.consumedAt) {
+          return {
+            save: false,
+            value: {
+              status: 409 as const,
+              code: 'TASK_ALREADY_EXECUTED',
+              error: 'This approved review task has already been executed and cannot be modified.'
+            }
+          };
+        }
 
         if (task.status === 'REJECTED') {
           return {
@@ -1977,7 +1999,7 @@ export function registerProductionExtraRoutes(
                 }
               };
             }
-            if (post.status === 'DRAFT') {
+            if (post.status === 'DRAFT' && !(task.requestedByAgent && task.actionKind === 'publish_post')) {
               const quotaCheck = checkMonthlyPostQuota({
                 owner: fresh,
                 blogId: post.blogId,
@@ -2002,6 +2024,7 @@ export function registerProductionExtraRoutes(
             };
           }
           task.status = 'APPROVED';
+          task.approvedVia = 'human_session';
           task.decidedAt = nowIso;
           task.decidedBy = user.email;
         } else if (body.status === 'REJECTED') {
@@ -2057,6 +2080,7 @@ export function registerProductionExtraRoutes(
             }
             delete task.decidedAt;
             delete task.decidedBy;
+            delete task.approvedVia;
           }
           task.status = 'PENDING';
         }
@@ -2625,22 +2649,92 @@ export function registerProductionExtraRoutes(
       data: {
         token: user.apiToken,
         totpEnabled: user.totpEnabled,
-        approvedMcpScopes: user.workspace.user.approvedMcpScopes
+        approvedMcpScopes: user.workspace.user.approvedMcpScopes,
+        scopeCatalog: MCP_SCOPE_CATALOG
       }
     };
   });
 
   app.post('/api/v2/settings/users/tokens/regenerate', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    if (auth.authMethod === 'api_token') {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Rotating the API token requires a signed-in human browser session.'
+      };
+    }
+    const user = auth.user;
+    const limited = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `token_regen:u:${user.userId}`,
+      maxHits: 5,
+      windowSeconds: 600,
+      message: 'Too many API token rotations. Please wait a few minutes and try again.'
+    });
+    if (limited) return limited;
+
     const body = (req.body ?? {}) as { confirmWord?: string };
     if (body.confirmWord !== 'REGENERATE') {
       reply.code(400);
       return { error: 'Type REGENERATE in uppercase to confirm token rotation.' };
     }
-    user.apiToken = `bm_live_${user.userId}_${randomToken('', 12)}`;
-    await repo.saveUser(user);
-    return { data: { token: user.apiToken } };
+    const nextToken = `bm_live_${user.userId}_${randomToken('', 12)}`;
+    const updated = await runAtomicUserMutation(
+      repo,
+      user.userId,
+      (fresh) => {
+        fresh.apiToken = nextToken;
+        return { save: true, value: fresh.apiToken };
+      },
+      { initialUser: user }
+    );
+    if (!updated) {
+      reply.code(404);
+      return { error: 'User account not found.' };
+    }
+    return { data: { token: updated.value } };
+  });
+
+  app.put('/api/v2/settings/users/mcp-scopes', async (req, reply) => {
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    if (auth.authMethod === 'api_token') {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Changing AI Agent MCP scopes requires a signed-in human browser session. Agents cannot self-escalate scopes.'
+      };
+    }
+    const user = auth.user;
+    const body = (req.body ?? {}) as { scopes?: unknown };
+    const validated = validateMcpScopesInput(body.scopes);
+    if (!validated.ok) {
+      reply.code(400);
+      return { error: validated.error };
+    }
+    const updated = await runAtomicUserMutation(
+      repo,
+      user.userId,
+      (fresh) => {
+        fresh.workspace.user.approvedMcpScopes = [...validated.scopes];
+        return { save: true, value: fresh.workspace.user.approvedMcpScopes };
+      },
+      { initialUser: user }
+    );
+    if (!updated) {
+      reply.code(404);
+      return { error: 'User account not found.' };
+    }
+    return { data: { approvedMcpScopes: updated.value, scopeCatalog: MCP_SCOPE_CATALOG } };
+  });
+
+  app.get('/api/v2/settings/users/mcp-audit', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    return { data: user.workspace.mcpAuditLog ?? [] };
   });
 
   app.post('/api/v2/settings/users/totp/setup', async (req, reply) => {

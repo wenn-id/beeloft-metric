@@ -15,6 +15,7 @@ interface WorkerEnv extends EdgeEnv {
 function isBackendPath(pathname: string): boolean {
   return (
     pathname.startsWith('/api/') ||
+    pathname === '/mcp' ||
     pathname === '/s' ||
     pathname.startsWith('/s/') ||
     pathname === '/p' ||

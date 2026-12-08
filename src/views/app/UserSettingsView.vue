@@ -179,21 +179,153 @@
 
       <!-- Tab 3: REST API Token, MCP OAuth & RFC 6238 TOTP 2FA -->
       <section v-else-if="activeTab === 'api'" class="bm-api-stack">
-        <article class="bm-card bm-settings-card">
+        <article class="bm-card bm-settings-card bm-wide-card">
           <h2>REST API Access Token</h2>
           <p class="bm-page-sub">
-            Pass this token in the <code>X-Mc-Auth</code> header for automated scripts and Looker Studio.
+            Pass this token in <code>Authorization: Bearer &lt;token&gt;</code> or <code>X-Mc-Auth</code> for AI Agents (MCP), automated scripts, and Looker Studio.
           </p>
           <div class="bm-token-box">
-            <code>{{ apiToken }}</code>
+            <code>{{ showLiveToken ? apiToken : maskedApiToken }}</code>
           </div>
           <div class="bm-token-actions">
+            <BmButton variant="secondary" size="sm" @click="showLiveToken = !showLiveToken">
+              {{ showLiveToken ? 'Mask token' : 'Reveal token' }}
+            </BmButton>
+            <BmButton variant="secondary" size="sm" @click="copyText(apiToken, 'token')">
+              {{ copiedKey === 'token' ? 'Copied token' : 'Copy token' }}
+            </BmButton>
             <BmButton variant="danger" size="sm" @click="openRegenModal">Regenerate token</BmButton>
           </div>
         </article>
 
-        <article class="bm-card bm-settings-card">
-          <h2>Two-Factor Authentication (RFC 6238 TOTP) & MCP Scopes</h2>
+        <article class="bm-card bm-settings-card bm-wide-card">
+          <div class="bm-card-head-row">
+            <div>
+              <h2>Connect AI Agent (MCP &amp; OpenAPI 3.1)</h2>
+              <p class="bm-page-sub">
+                Connect Antigravity, Claude, Cursor, Windsurf, ChatGPT Custom GPT Actions, or n8n to your live workspace. High-impact external writes always require signed-in human approval in My Tasks.
+              </p>
+            </div>
+            <label for="mcp-include-token" class="bm-check-inline bm-check-compact">
+              <input id="mcp-include-token" v-model="includeLiveTokenInSnippet" type="checkbox" />
+              <span>Insert live token in snippet</span>
+            </label>
+          </div>
+
+          <div class="bm-endpoint-grid">
+            <div class="bm-token-box">
+              <div class="bm-endpoint-label">Remote MCP Endpoint (Streamable HTTP)</div>
+              <div class="bm-endpoint-row">
+                <code>{{ mcpEndpointUrl }}</code>
+                <BmButton variant="secondary" size="sm" @click="copyText(mcpEndpointUrl, 'mcp-url')">
+                  {{ copiedKey === 'mcp-url' ? 'Copied' : 'Copy' }}
+                </BmButton>
+              </div>
+            </div>
+            <div class="bm-token-box">
+              <div class="bm-endpoint-label">OpenAPI 3.1 Schema (ChatGPT Actions / n8n)</div>
+              <div class="bm-endpoint-row">
+                <code>{{ openApiUrl }}</code>
+                <BmButton variant="secondary" size="sm" @click="copyText(openApiUrl, 'openapi-url')">
+                  {{ copiedKey === 'openapi-url' ? 'Copied' : 'Copy' }}
+                </BmButton>
+              </div>
+            </div>
+          </div>
+
+          <BmTabs v-model="snippetTab" :tabs="snippetTabs" label="AI Agent config snippets" />
+          <pre class="bm-code-block"><code>{{ activeConfigSnippet }}</code></pre>
+          <div class="bm-token-actions">
+            <BmButton variant="primary" size="sm" @click="copyText(activeConfigSnippet, 'snippet')">
+              {{ copiedKey === 'snippet' ? 'Copied config' : 'Copy config snippet' }}
+            </BmButton>
+          </div>
+        </article>
+
+        <article class="bm-card bm-settings-card bm-wide-card">
+          <div class="bm-card-head-row">
+            <div>
+              <h2>AI Agent MCP Scopes</h2>
+              <p class="bm-page-sub">
+                Control exactly what connected AI Agents can read, draft, or queue for human review. Scopes can only be edited from a signed-in browser session.
+              </p>
+            </div>
+            <BmButton variant="primary" size="sm" :disabled="savingScopes" @click="saveMcpScopes">
+              {{ savingScopes ? 'Saving...' : 'Save MCP scopes' }}
+            </BmButton>
+          </div>
+
+          <div v-for="grp in groupedScopeCatalog" :key="grp.key" class="bm-scope-group">
+            <div class="bm-scope-group__head">
+              <h3>{{ grp.title }}</h3>
+              <BmBadge :tone="grp.badgeTone">{{ grp.badge }}</BmBadge>
+            </div>
+            <p class="bm-page-sub">{{ grp.hint }}</p>
+            <div class="bm-scope-list">
+              <label v-for="sc in grp.items" :key="sc.id" :for="`scope-${sc.id}`" class="bm-scope-item">
+                <input
+                  :id="`scope-${sc.id}`"
+                  type="checkbox"
+                  :checked="approvedScopes.includes(sc.id)"
+                  @change="toggleScope(sc.id, ($event.target as HTMLInputElement).checked)"
+                />
+                <span class="bm-scope-item__body">
+                  <span class="bm-scope-item__title">
+                    <strong>{{ sc.label }}</strong>
+                    <code>{{ sc.id }}</code>
+                  </span>
+                  <small>{{ sc.description }}</small>
+                </span>
+              </label>
+            </div>
+          </div>
+        </article>
+
+        <article class="bm-card bm-settings-card bm-wide-card">
+          <div class="bm-card-head-row">
+            <div>
+              <h2>Recent AI Agent Activity</h2>
+              <p class="bm-page-sub">
+                Last 50 MCP tool calls recorded on this account, including denied scope or revision checks.
+              </p>
+            </div>
+            <BmButton variant="secondary" size="sm" :disabled="loadingAudit" @click="loadMcpAudit">
+              {{ loadingAudit ? 'Refreshing...' : 'Refresh log' }}
+            </BmButton>
+          </div>
+          <p v-if="mcpAuditLog.length === 0" class="bm-page-sub">
+            No AI Agent tool invocations recorded yet.
+          </p>
+          <div v-else class="bm-table-scroll">
+            <table class="bm-table">
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Tool</th>
+                  <th>Status</th>
+                  <th>Brand</th>
+                  <th>Detail</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="row in mcpAuditLog" :key="row.id">
+                  <td class="tabular-nums">{{ formatAuditTime(row.at) }}</td>
+                  <td><code>{{ row.tool }}</code></td>
+                  <td>
+                    <BmBadge :tone="row.status === 'ok' ? 'success' : row.status === 'denied' ? 'warning' : 'danger'">
+                      {{ row.status }}
+                    </BmBadge>
+                  </td>
+                  <td class="tabular-nums">{{ row.blogId ?? '-' }}</td>
+                  <td>{{ row.detail }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+
+        <article class="bm-card bm-settings-card bm-wide-card">
+          <h2>Two-Factor Authentication (RFC 6238 TOTP)</h2>
           <div class="bm-meta-row">
             <BmBadge :tone="totpEnabled ? 'success' : 'warning'">
               2FA {{ totpEnabled ? 'Enabled' : 'Disabled' }}
@@ -232,16 +364,9 @@
               />
             </div>
             <div>
-              <BmButton type="submit" variant="primary" size="sm">Verify & enable 2FA</BmButton>
+              <BmButton type="submit" variant="primary" size="sm">Verify &amp; enable 2FA</BmButton>
             </div>
           </form>
-
-          <div>
-            <strong>Approved MCP OAuth Scopes</strong>
-            <div class="bm-scopes">
-              <BmBadge v-for="sc in approvedScopes" :key="sc" tone="neutral">{{ sc }}</BmBadge>
-            </div>
-          </div>
         </article>
       </section>
 
@@ -415,6 +540,7 @@ import BmModal from '@/components/common/designSystem/atoms/BmModal.vue';
 import BmTabs from '@/components/common/designSystem/atoms/BmTabs.vue';
 import { useAppStore } from '@/stores/appStore';
 import { apiRequest } from '@/services/api';
+import type { McpAuditEntry, McpScopeDefinition } from '@/types/api';
 
 const route = useRoute();
 const router = useRouter();
@@ -460,11 +586,107 @@ interface OrderRow {
 const paymentOrders = ref<OrderRow[]>([]);
 
 const apiToken = ref('');
+const showLiveToken = ref(false);
+const includeLiveTokenInSnippet = ref(false);
+const copiedKey = ref('');
+const snippetTab = ref('antigravity');
+const snippetTabs = [
+  { id: 'antigravity', label: 'Antigravity / Cursor' },
+  { id: 'claude', label: 'Claude Code / Desktop' },
+  { id: 'chatgpt', label: 'ChatGPT Actions / cURL' }
+];
 const totpEnabled = ref(false);
 const totpSetupSecret = ref('');
 const totpSetupUri = ref('');
 const totpVerifyCode = ref('');
 const approvedScopes = ref<string[]>([]);
+const scopeCatalog = ref<McpScopeDefinition[]>([]);
+const savingScopes = ref(false);
+const mcpAuditLog = ref<McpAuditEntry[]>([]);
+const loadingAudit = ref(false);
+
+const publicOrigin = computed(() => {
+  if (typeof window !== 'undefined' && window.location.origin.startsWith('https://')) {
+    return window.location.origin;
+  }
+  return 'https://beeloftmetric.biz.id';
+});
+const mcpEndpointUrl = computed(() => `${publicOrigin.value}/mcp`);
+const openApiUrl = computed(() => `${publicOrigin.value}/api/v2/openapi.json`);
+const maskedApiToken = computed(() => {
+  const t = apiToken.value || '';
+  if (t.length <= 12) return '••••••••••••';
+  return `${t.slice(0, 10)}••••••••${t.slice(-4)}`;
+});
+const snippetTokenValue = computed(() =>
+  includeLiveTokenInSnippet.value && apiToken.value ? apiToken.value : 'YOUR_BEELOFT_API_TOKEN'
+);
+const activeConfigSnippet = computed(() => {
+  const tok = snippetTokenValue.value;
+  if (snippetTab.value === 'antigravity') {
+    return JSON.stringify(
+      {
+        mcpServers: {
+          'beeloft-metric': {
+            serverUrl: mcpEndpointUrl.value,
+            headers: {
+              Authorization: `Bearer ${tok}`
+            }
+          }
+        }
+      },
+      null,
+      2
+    );
+  }
+  if (snippetTab.value === 'claude') {
+    return JSON.stringify(
+      {
+        mcpServers: {
+          'beeloft-metric': {
+            type: 'http',
+            url: mcpEndpointUrl.value,
+            headers: {
+              Authorization: `Bearer ${tok}`
+            }
+          }
+        }
+      },
+      null,
+      2
+    );
+  }
+  return `# ChatGPT Custom GPT Action: Import OpenAPI schema URL:\n# ${openApiUrl.value}\n# Authentication: API Key -> Bearer -> ${tok}\n\ncurl -sS -X POST "${mcpEndpointUrl.value}" \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer ${tok}" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`;
+});
+const groupedScopeCatalog = computed(() => {
+  const all = scopeCatalog.value;
+  return [
+    {
+      key: 'read',
+      title: 'Read Scopes',
+      badge: 'Read-only',
+      badgeTone: 'neutral' as const,
+      hint: 'Allow AI Agents to inspect verified analytics, Command Center pace, pillars, inbox, ads, and reports.',
+      items: all.filter((s) => s.group === 'read')
+    },
+    {
+      key: 'safe_write',
+      title: 'Safe Write Scopes',
+      badge: 'No live publish',
+      badgeTone: 'accent' as const,
+      hint: 'Allow drafting/scheduling posts (respecting monthly quota), setting goals/pillars, syncing metrics, and configuring alerts.',
+      items: all.filter((s) => s.group === 'safe_write')
+    },
+    {
+      key: 'approval_write',
+      title: 'Approval-Gated Full Write Scopes',
+      badge: 'Human review required',
+      badgeTone: 'warning' as const,
+      hint: 'Opt-in only. Agents can queue live PUBLISHED posts, Inbox replies, or Meta Ad edits, and execute them ONLY after you approve the exact SHA-256 snapshot in My Tasks via browser login.',
+      items: all.filter((s) => s.group === 'approval_write')
+    }
+  ].filter((g) => g.items.length > 0);
+});
 const regenOpen = ref(false);
 const regenWord = ref('');
 const disableTotpOpen = ref(false);
@@ -513,16 +735,91 @@ async function syncInputs(): Promise<void> {
       publishFailure: store.user.notificationPrefs.publishFailure
     };
   }
-  const [tokRes, ordRes] = await Promise.all([
+  const [tokRes, ordRes, auditRes] = await Promise.all([
     apiRequest<{
-      data: { token: string; totpEnabled: boolean; approvedMcpScopes: string[] };
+      data: {
+        token: string;
+        totpEnabled: boolean;
+        approvedMcpScopes: string[];
+        scopeCatalog?: McpScopeDefinition[];
+      };
     }>('/api/v2/settings/users/tokens/current'),
-    apiRequest<{ data: OrderRow[] }>('/api/v2/billing/orders').catch(() => ({ data: [] }))
+    apiRequest<{ data: OrderRow[] }>('/api/v2/billing/orders').catch(() => ({ data: [] })),
+    apiRequest<{ data: McpAuditEntry[] }>('/api/v2/settings/users/mcp-audit').catch(() => ({ data: [] }))
   ]);
   apiToken.value = tokRes.data.token;
   totpEnabled.value = tokRes.data.totpEnabled;
-  approvedScopes.value = tokRes.data.approvedMcpScopes;
+  approvedScopes.value = [...tokRes.data.approvedMcpScopes];
+  if (Array.isArray(tokRes.data.scopeCatalog)) {
+    scopeCatalog.value = tokRes.data.scopeCatalog;
+  }
+  mcpAuditLog.value = auditRes.data;
   paymentOrders.value = ordRes.data;
+}
+
+function toggleScope(scopeId: string, enabled: boolean): void {
+  const next = new Set(approvedScopes.value);
+  if (enabled) next.add(scopeId);
+  else next.delete(scopeId);
+  approvedScopes.value = Array.from(next);
+}
+
+async function saveMcpScopes(): Promise<void> {
+  savingScopes.value = true;
+  errMsg.value = '';
+  savedMsg.value = '';
+  try {
+    const res = await apiRequest<{
+      data: { approvedMcpScopes: string[]; scopeCatalog?: McpScopeDefinition[] };
+    }>('/api/v2/settings/users/mcp-scopes', {
+      method: 'PUT',
+      body: JSON.stringify({ scopes: approvedScopes.value })
+    });
+    approvedScopes.value = [...res.data.approvedMcpScopes];
+    if (Array.isArray(res.data.scopeCatalog)) {
+      scopeCatalog.value = res.data.scopeCatalog;
+    }
+    savedMsg.value = 'AI Agent MCP scopes saved.';
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : 'Unable to save MCP scopes.';
+  } finally {
+    savingScopes.value = false;
+  }
+}
+
+async function loadMcpAudit(): Promise<void> {
+  loadingAudit.value = true;
+  try {
+    const res = await apiRequest<{ data: McpAuditEntry[] }>('/api/v2/settings/users/mcp-audit');
+    mcpAuditLog.value = res.data;
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : 'Unable to refresh AI Agent activity log.';
+  } finally {
+    loadingAudit.value = false;
+  }
+}
+
+async function copyText(value: string, key: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(value);
+    copiedKey.value = key;
+    window.setTimeout(() => {
+      if (copiedKey.value === key) copiedKey.value = '';
+    }, 1800);
+  } catch {
+    errMsg.value = 'Clipboard access denied by browser. Select and copy manually.';
+  }
+}
+
+function formatAuditTime(iso: string): string {
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso;
+  return dt.toLocaleString(undefined, {
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit'
+  });
 }
 
 async function saveProfile(): Promise<void> {
@@ -1049,6 +1346,124 @@ onMounted(async () => {
   display: flex;
   justify-content: flex-end;
   gap: 0.625rem;
+}
+
+.bm-token-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.bm-card-head-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.75rem;
+}
+
+.bm-check-compact {
+  min-height: 36px;
+  font-size: 0.8125rem;
+}
+
+.bm-endpoint-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  gap: 0.75rem;
+}
+
+.bm-endpoint-label {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--bm-text-muted);
+  margin-bottom: 0.35rem;
+}
+
+.bm-endpoint-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.bm-code-block {
+  margin: 0;
+  padding: 0.875rem 1rem;
+  background: var(--bm-subtle);
+  border: 1px solid var(--bm-divider);
+  border-radius: var(--bm-radius-md);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  overflow-x: auto;
+}
+
+.bm-scope-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--bm-divider);
+}
+
+.bm-scope-group__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.bm-scope-group__head h3 {
+  font-size: 1rem;
+  font-weight: 600;
+  margin: 0;
+}
+
+.bm-scope-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: 0.625rem;
+}
+
+.bm-scope-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.625rem;
+  padding: 0.75rem;
+  border: 1px solid var(--bm-divider);
+  border-radius: var(--bm-radius-md);
+  background: var(--bm-surface);
+  cursor: pointer;
+}
+
+.bm-scope-item input {
+  margin-top: 0.2rem;
+}
+
+.bm-scope-item__body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.bm-scope-item__title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.875rem;
+}
+
+.bm-scope-item__title code {
+  font-size: 0.75rem;
+  color: var(--bm-text-muted);
+}
+
+.bm-scope-item__body small {
+  font-size: 0.78rem;
+  color: var(--bm-text-muted);
+  line-height: 1.35;
 }
 
 @media (max-width: 640px) {

@@ -983,6 +983,41 @@ export interface ReviewTask {
   staleReason?: string;
   decidedAt?: string;
   decidedBy?: string;
+  requestedByAgent?: boolean;
+  actionKind?: 'publish_post' | 'inbox_reply' | 'ad_campaign_update';
+  actionPayload?: {
+    threadId?: string;
+    threadAuthor?: string;
+    replyText?: string;
+    campaignId?: string;
+    campaignName?: string;
+    platform?: 'metaAds' | 'googleAds' | 'tiktokAds';
+    nextStatus?: 'ACTIVE' | 'PAUSED';
+    nextDailyBudget?: number;
+  };
+  actionPayloadHash?: string;
+  approvedVia?: 'human_session';
+  consumedAt?: string;
+  executionDetail?: string;
+}
+
+export interface McpAuditEntry {
+  id: string;
+  at: string;
+  tool: string;
+  scope: string;
+  blogId: number | null;
+  status: 'ok' | 'denied' | 'error';
+  authMethod: 'session' | 'api_token';
+  detail: string;
+}
+
+export interface McpScopeDefinition {
+  id: string;
+  label: string;
+  group: 'read' | 'safe_write' | 'approval_write';
+  description: string;
+  defaultEnabled: boolean;
 }
 
 export interface AdGroup {

@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "beeloft-metric": {
+      "serverUrl": "https://beeloftmetric.biz.id/mcp",
+      "headers": {
+        "Authorization": "Bearer ${BEELOFT_API_TOKEN}"
+      }
+    }
+  }
+}

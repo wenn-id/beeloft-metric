@@ -1076,6 +1076,40 @@ export interface ReviewTask {
   staleReason?: string;
   decidedAt?: string;
   decidedBy?: string;
+  /** True when submitted by an AI Agent via MCP approval queue. */
+  requestedByAgent?: boolean;
+  /** High-risk external write action gated behind human review. */
+  actionKind?: 'publish_post' | 'inbox_reply' | 'ad_campaign_update';
+  /** Immutable snapshot of non-post external write arguments reviewed by the human. */
+  actionPayload?: {
+    threadId?: string;
+    threadAuthor?: string;
+    replyText?: string;
+    campaignId?: string;
+    campaignName?: string;
+    platform?: 'metaAds' | 'googleAds' | 'tiktokAds';
+    nextStatus?: 'ACTIVE' | 'PAUSED';
+    nextDailyBudget?: number;
+  };
+  /** SHA-256 hash of canonical actionPayload verified before execution. */
+  actionPayloadHash?: string;
+  /** Only a real browser session cookie can stamp 'human_session'; API tokens can never self-approve. */
+  approvedVia?: 'human_session';
+  /** Single-use execution timestamp set when the approved write action is dispatched. */
+  consumedAt?: string;
+  /** Human-readable result summary recorded upon execution. */
+  executionDetail?: string;
+}
+
+export interface McpAuditEntry {
+  id: string;
+  at: string;
+  tool: string;
+  scope: string;
+  blogId: number | null;
+  status: 'ok' | 'denied' | 'error';
+  authMethod: 'session' | 'api_token';
+  detail: string;
 }
 
 export interface AutoListEntry {
@@ -1363,6 +1397,8 @@ export interface BeeloftDatabase {
   invoices: InvoiceItem[];
   attributionEvents: AttributionEvent[];
   notifications: AppNotification[];
+  /** Bounded audit trail (latest 50) of AI Agent / MCP tool invocations. */
+  mcpAuditLog?: McpAuditEntry[];
 }
 
 export interface DataStore {

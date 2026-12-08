@@ -14,6 +14,11 @@
 
       <BmTabs v-model="activeTab" :tabs="tabs" label="Planner views" />
 
+      <div v-if="pageError" class="bm-inline-alert" role="alert">
+        <span>{{ pageError }}</span>
+        <button type="button" class="bm-inline-alert__close" aria-label="Dismiss error" @click="pageError = ''">✕</button>
+      </div>
+
       <BmStateView
         v-if="loading"
         kind="loading"
@@ -676,10 +681,13 @@ import type {
   NetworkKey,
   PlannerPost
 } from '@/types/api';
+import { createLatestRequestGuard } from '@/utils/latestRequest';
 
 const route = useRoute();
 const router = useRouter();
 const store = useAppStore();
+const plannerRequests = createLatestRequestGuard();
+const pageError = ref('');
 
 const tabs = [
   { id: 'calendar', label: 'Calendar' },
@@ -880,21 +888,32 @@ function resetBrandScopedReviewer(
 }
 
 async function loadPlanner(): Promise<void> {
+  const blogId = store.activeBlogId;
+  const ticket = plannerRequests.begin(String(blogId));
+  if (ticket.scopeChanged) {
+    posts.value = [];
+    deletedPosts.value = [];
+    libraryPosts.value = [];
+    autolists.value = [];
+    flows.value = [];
+  }
   loading.value = true;
+  pageError.value = '';
   try {
     const [postsRes, delRes, libRes, alRes, flRes, ftRes, revRes] = await Promise.all([
-      apiRequest<{ data: PlannerPost[] }>(`/api/v2/planner/posts?blogId=${store.activeBlogId}`),
+      apiRequest<{ data: PlannerPost[] }>(`/api/v2/planner/posts?blogId=${blogId}`),
       apiRequest<{ data: DeletedPlannerPost[]; total?: number; hasMore?: boolean }>(
-        `/api/v2/planner/deleted?blogId=${store.activeBlogId}&limit=${deletedLimit}&offset=0`
+        `/api/v2/planner/deleted?blogId=${blogId}&limit=${deletedLimit}&offset=0`
       ),
-      apiRequest<{ data: LibraryPostTemplate[] }>(`/api/v2/planner/library?blogId=${store.activeBlogId}`),
-      apiRequest<{ data: AutoList[] }>(`/api/v2/planner/autolists?blogId=${store.activeBlogId}`),
-      apiRequest<{ data: AutomationFlow[] }>(`/api/v2/flows?blogId=${store.activeBlogId}`),
+      apiRequest<{ data: LibraryPostTemplate[] }>(`/api/v2/planner/library?blogId=${blogId}`),
+      apiRequest<{ data: AutoList[] }>(`/api/v2/planner/autolists?blogId=${blogId}`),
+      apiRequest<{ data: AutomationFlow[] }>(`/api/v2/flows?blogId=${blogId}`),
       apiRequest<{ data: FlowTemplate[] }>('/api/v2/flows/templates'),
       apiRequest<{ data: Array<{ email: string; name: string; role: string; isDefault: boolean }> }>(
-        `/api/v2/tasks/reviewers?blogId=${store.activeBlogId}`
+        `/api/v2/tasks/reviewers?blogId=${blogId}`
       ).catch(() => ({ data: [] }))
     ]);
+    if (!ticket.accept()) return;
     posts.value = postsRes.data;
     deletedPosts.value = delRes.data;
     deletedOffset.value = 0;
@@ -905,9 +924,13 @@ async function loadPlanner(): Promise<void> {
     flows.value = flRes.data;
     flowTemplates.value = ftRes.data;
     resetBrandScopedReviewer(revRes.data);
-    await loadBestTimes();
+    await loadBestTimes().catch(() => undefined);
+  } catch (err) {
+    if (ticket.isCurrent()) {
+      pageError.value = err instanceof Error ? err.message : 'Unable to load planner workspace.';
+    }
   } finally {
-    loading.value = false;
+    if (ticket.isCurrent()) loading.value = false;
   }
 }
 
@@ -1086,16 +1109,26 @@ async function submitPost(dstGapPolicy?: 'reject' | 'shift-forward' | Event): Pr
 }
 
 async function markPublished(post: PlannerPost): Promise<void> {
-  await apiRequest(`/api/v2/planner/posts/${post.id}`, {
-    method: 'PATCH',
-    body: JSON.stringify({ status: 'PUBLISHED' })
-  });
-  await loadPlanner();
+  pageError.value = '';
+  try {
+    await apiRequest(`/api/v2/planner/posts/${post.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status: 'PUBLISHED' })
+    });
+    await loadPlanner();
+  } catch (err) {
+    pageError.value = err instanceof Error ? err.message : 'Unable to publish post.';
+  }
 }
 
 async function runDueQueueNow(): Promise<void> {
-  await apiRequest('/api/v2/planner/run-scheduler', { method: 'POST' });
-  await loadPlanner();
+  pageError.value = '';
+  try {
+    await apiRequest('/api/v2/planner/run-scheduler', { method: 'POST' });
+    await loadPlanner();
+  } catch (err) {
+    pageError.value = err instanceof Error ? err.message : 'Unable to run scheduled queue.';
+  }
 }
 
 async function handleMediaFileChange(ev: Event): Promise<void> {
@@ -1134,23 +1167,38 @@ async function handleMediaFileChange(ev: Event): Promise<void> {
 }
 
 async function deletePost(id: string): Promise<void> {
-  await apiRequest(`/api/v2/planner/posts/${id}`, { method: 'DELETE' });
-  await loadPlanner();
+  pageError.value = '';
+  try {
+    await apiRequest(`/api/v2/planner/posts/${id}`, { method: 'DELETE' });
+    await loadPlanner();
+  } catch (err) {
+    pageError.value = err instanceof Error ? err.message : 'Unable to delete post.';
+  }
 }
 
 async function restorePost(id: string): Promise<void> {
-  await apiRequest(`/api/v2/planner/deleted/${id}/restore`, { method: 'POST' });
-  await loadPlanner();
+  pageError.value = '';
+  try {
+    await apiRequest(`/api/v2/planner/deleted/${id}/restore`, { method: 'POST' });
+    await loadPlanner();
+  } catch (err) {
+    pageError.value = err instanceof Error ? err.message : 'Unable to restore post.';
+  }
 }
 
 async function createLibraryTemplate(): Promise<void> {
-  await apiRequest('/api/v2/planner/library', {
-    method: 'POST',
-    body: JSON.stringify({ blogId: store.activeBlogId, title: libTitle.value, text: libText.value })
-  });
-  libTitle.value = '';
-  libText.value = '';
-  await loadPlanner();
+  pageError.value = '';
+  try {
+    await apiRequest('/api/v2/planner/library', {
+      method: 'POST',
+      body: JSON.stringify({ blogId: store.activeBlogId, title: libTitle.value, text: libText.value })
+    });
+    libTitle.value = '';
+    libText.value = '';
+    await loadPlanner();
+  } catch (err) {
+    pageError.value = err instanceof Error ? err.message : 'Unable to save template.';
+  }
 }
 
 function useLibraryItem(item: LibraryPostTemplate): void {
@@ -1160,48 +1208,73 @@ function useLibraryItem(item: LibraryPostTemplate): void {
 }
 
 async function deleteLibraryItem(id: string): Promise<void> {
-  await apiRequest(`/api/v2/planner/library/${id}`, { method: 'DELETE' });
-  await loadPlanner();
+  pageError.value = '';
+  try {
+    await apiRequest(`/api/v2/planner/library/${id}`, { method: 'DELETE' });
+    await loadPlanner();
+  } catch (err) {
+    pageError.value = err instanceof Error ? err.message : 'Unable to delete template.';
+  }
 }
 
 async function createAutoList(): Promise<void> {
   if (!autoName.value.trim()) return;
-  await apiRequest('/api/v2/planner/autolists', {
-    method: 'POST',
-    body: JSON.stringify({
-      blogId: store.activeBlogId,
-      name: autoName.value,
-      scheduleRule: autoRule.value
-    })
-  });
-  autoName.value = '';
-  await loadPlanner();
+  pageError.value = '';
+  try {
+    await apiRequest('/api/v2/planner/autolists', {
+      method: 'POST',
+      body: JSON.stringify({
+        blogId: store.activeBlogId,
+        name: autoName.value,
+        scheduleRule: autoRule.value
+      })
+    });
+    autoName.value = '';
+    await loadPlanner();
+  } catch (err) {
+    pageError.value = err instanceof Error ? err.message : 'Unable to create AutoList.';
+  }
 }
 
 async function toggleAutoList(al: AutoList): Promise<void> {
-  await apiRequest(`/api/v2/planner/autolists/${al.id}`, {
-    method: 'PATCH',
-    body: JSON.stringify({ active: !al.active })
-  });
-  await loadPlanner();
+  pageError.value = '';
+  try {
+    await apiRequest(`/api/v2/planner/autolists/${al.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ active: !al.active })
+    });
+    await loadPlanner();
+  } catch (err) {
+    pageError.value = err instanceof Error ? err.message : 'Unable to update AutoList status.';
+  }
 }
 
 async function addAutoListEntry(al: AutoList): Promise<void> {
   const caption = (autoEntryDrafts.value[al.id] || '').trim();
   if (!caption) return;
-  await apiRequest(`/api/v2/planner/autolists/${al.id}/entries`, {
-    method: 'POST',
-    body: JSON.stringify({ text: caption })
-  });
-  autoEntryDrafts.value[al.id] = '';
-  await loadPlanner();
+  pageError.value = '';
+  try {
+    await apiRequest(`/api/v2/planner/autolists/${al.id}/entries`, {
+      method: 'POST',
+      body: JSON.stringify({ text: caption })
+    });
+    autoEntryDrafts.value[al.id] = '';
+    await loadPlanner();
+  } catch (err) {
+    pageError.value = err instanceof Error ? err.message : 'Unable to add AutoList entry.';
+  }
 }
 
 async function removeAutoListEntry(al: AutoList, entryId: string): Promise<void> {
-  await apiRequest(`/api/v2/planner/autolists/${al.id}/entries/${entryId}`, {
-    method: 'DELETE'
-  });
-  await loadPlanner();
+  pageError.value = '';
+  try {
+    await apiRequest(`/api/v2/planner/autolists/${al.id}/entries/${entryId}`, {
+      method: 'DELETE'
+    });
+    await loadPlanner();
+  } catch (err) {
+    pageError.value = err instanceof Error ? err.message : 'Unable to remove AutoList entry.';
+  }
 }
 
 function applyFlowTemplate(ftpl: FlowTemplate): void {
@@ -1215,25 +1288,35 @@ function applyFlowTemplate(ftpl: FlowTemplate): void {
 }
 
 async function submitFlow(): Promise<void> {
-  await apiRequest('/api/v2/flows', {
-    method: 'POST',
-    body: JSON.stringify({
-      blogId: store.activeBlogId,
-      name: flowForm.value.name,
-      network: flowForm.value.network,
-      keywords: flowForm.value.keywordsText.split(',').map((k) => k.trim()).filter(Boolean),
-      dmText: flowForm.value.dmText
-    })
-  });
-  flowForm.value.name = '';
-  flowForm.value.dmText = '';
-  flowModalOpen.value = false;
-  await loadPlanner();
+  pageError.value = '';
+  try {
+    await apiRequest('/api/v2/flows', {
+      method: 'POST',
+      body: JSON.stringify({
+        blogId: store.activeBlogId,
+        name: flowForm.value.name,
+        network: flowForm.value.network,
+        keywords: flowForm.value.keywordsText.split(',').map((k) => k.trim()).filter(Boolean),
+        dmText: flowForm.value.dmText
+      })
+    });
+    flowForm.value.name = '';
+    flowForm.value.dmText = '';
+    flowModalOpen.value = false;
+    await loadPlanner();
+  } catch (err) {
+    pageError.value = err instanceof Error ? err.message : 'Unable to save automation flow.';
+  }
 }
 
 async function toggleFlowStatus(fl: AutomationFlow): Promise<void> {
-  await apiRequest(`/api/v2/flows/${fl.id}/status`, { method: 'PATCH', body: JSON.stringify({}) });
-  await loadPlanner();
+  pageError.value = '';
+  try {
+    await apiRequest(`/api/v2/flows/${fl.id}/status`, { method: 'PATCH', body: JSON.stringify({}) });
+    await loadPlanner();
+  } catch (err) {
+    pageError.value = err instanceof Error ? err.message : 'Unable to update flow status.';
+  }
 }
 
 watch(() => route.path, (p) => {
@@ -1328,6 +1411,28 @@ onMounted(async () => {
 
 .bm-remix-banner__close:hover {
   opacity: 1;
+}
+
+.bm-inline-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.72rem 0.95rem;
+  border-radius: var(--bm-radius-md);
+  background: var(--bm-danger-bg);
+  color: var(--bm-danger-text);
+  border: 1px solid var(--bm-danger-border);
+  font-size: 0.85rem;
+  font-weight: 500;
+}
+
+.bm-inline-alert__close {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0.15rem 0.35rem;
 }
 .bm-page-sub {
   color: var(--bm-text-muted);
