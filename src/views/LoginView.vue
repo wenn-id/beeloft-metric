@@ -282,11 +282,16 @@ async function submitForgotPassword(): Promise<void> {
   errorMsg.value = '';
   statusBanner.value = '';
   try {
-    const res = await apiRequest<{ message: string }>('/api/v2/auth/forgot-password', {
+    const res = await apiRequest<{ message: string; emailDelivered?: boolean }>('/api/v2/auth/forgot-password', {
       method: 'POST',
       body: JSON.stringify({ email: email.value })
     });
-    statusBanner.value = res.message;
+    if (res.emailDelivered === false) {
+      errorMsg.value =
+        'Unable to deliver the reset email right now. Please try again in a few minutes or verify mail provider settings.';
+    } else {
+      statusBanner.value = res.message;
+    }
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : 'Unable to process reset request.';
   } finally {

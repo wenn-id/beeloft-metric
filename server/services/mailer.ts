@@ -64,17 +64,45 @@ async function sendViaWebhookRelay(
   }
 }
 
+const DEFAULT_FROM_EMAIL = 'no-reply@beeloftmetric.biz.id';
+const SIMPLE_EMAIL_RE = /^[^\s@<>",;]+@[^\s@<>",;]+\.[^\s@<>",;]{2,}$/;
+
+export function parseSenderAddress(raw: string | undefined): { formatted: string; email: string } | null {
+  const trimmed = (raw || '').trim();
+  if (!trimmed || /[\r\n]/.test(trimmed)) return null;
+  const angleMatch = trimmed.match(/^([^<>]*?)<([^<>]+)>$/);
+  if (angleMatch) {
+    const email = angleMatch[2].trim();
+    if (!SIMPLE_EMAIL_RE.test(email)) return null;
+    const displayName = angleMatch[1].trim().replace(/^["']|["']$/g, '').trim();
+    return {
+      formatted: displayName ? `${displayName} <${email}>` : `BeeloftMetric <${email}>`,
+      email
+    };
+  }
+  if (!SIMPLE_EMAIL_RE.test(trimmed)) return null;
+  return {
+    formatted: `BeeloftMetric <${trimmed}>`,
+    email: trimmed
+  };
+}
+
 export async function sendTransactionalEmail(
   env: EdgeEnv | undefined,
   params: EmailSendParams
 ): Promise<EmailSendResult> {
-  const rawFrom =
-    params.senderEmail?.trim() ||
-    env?.EMAIL_FROM?.trim() ||
-    'no-reply@beeloftmetric.biz.id';
-  const resendFrom = rawFrom.includes('<') ? rawFrom : `BeeloftMetric <${rawFrom}>`;
-  const bareFromMatch = rawFrom.match(/<([^>]+)>/);
-  const fromEmail = (bareFromMatch ? bareFromMatch[1] : rawFrom).trim();
+  const parsedParam = parseSenderAddress(params.senderEmail);
+  const parsedEnv = parsedParam ? null : parseSenderAddress(env?.EMAIL_FROM);
+  if (!parsedParam && env?.EMAIL_FROM?.trim() && !parsedEnv) {
+    // Never log the raw value in case a token or secret was mistakenly stored in EMAIL_FROM.
+    console.warn('[mailer] Ignored malformed EMAIL_FROM value; falling back to default sender.');
+  }
+  const resolved = parsedParam ?? parsedEnv ?? {
+    formatted: `BeeloftMetric <${DEFAULT_FROM_EMAIL}>`,
+    email: DEFAULT_FROM_EMAIL
+  };
+  const resendFrom = resolved.formatted;
+  const fromEmail = resolved.email;
 
   // Prioritize tenant-configured HTTPS mail relay over global platform providers so org settings and tests actually hit the tenant relay
   const tenantRelay = params.customRelayUrl?.trim();
@@ -114,10 +142,12 @@ export async function sendTransactionalEmail(
         };
       }
       const errTxt = await res.text();
+      const detail = `Resend rejected message (${res.status}): ${errTxt.slice(0, 140)}`;
+      console.error(`[mailer] ${detail}`);
       return {
         delivered: false,
         provider: 'resend',
-        detail: `Resend rejected message (${res.status}): ${errTxt.slice(0, 140)}`
+        detail
       };
     } catch (err) {
       return {
@@ -154,10 +184,12 @@ export async function sendTransactionalEmail(
         };
       }
       const errTxt = await res.text();
+      const detail = `MailChannels error (${res.status}): ${errTxt.slice(0, 140)}`;
+      console.error(`[mailer] ${detail}`);
       return {
         delivered: false,
         provider: 'mailchannels',
-        detail: `MailChannels error (${res.status}): ${errTxt.slice(0, 140)}`
+        detail
       };
     } catch (err) {
       return {
