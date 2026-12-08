@@ -1,0 +1,207 @@
+<template>
+  <div class="bm-public-page bm-changelog-page">
+    <a href="#changelog-main" class="bm-skip-link">Skip to content</a>
+    <BrandHeaderPublic />
+
+    <main id="changelog-main" class="bm-cl-container" tabindex="-1">
+      <header class="bm-cl-hero">
+        <span class="bm-cl-eyebrow">Product Updates</span>
+        <h1>Voutio Changelog</h1>
+        <p class="bm-cl-sub">
+          Honest, reverse-chronological record of shipped features, data-accuracy fixes, and infrastructure upgrades.
+        </p>
+      </header>
+
+      <div class="bm-cl-list">
+        <article v-for="entry in releases" :key="entry.version" class="bm-cl-entry">
+          <div class="bm-cl-meta">
+            <time class="tabular-nums">{{ entry.date }}</time>
+            <span class="bm-cl-tag">{{ entry.tag }}</span>
+          </div>
+          <h2>{{ entry.title }}</h2>
+          <p class="bm-cl-summary">{{ entry.summary }}</p>
+          <ul>
+            <li v-for="bullet in entry.items" :key="bullet">{{ bullet }}</li>
+          </ul>
+        </article>
+      </div>
+    </main>
+  </div>
+</template>
+
+<script setup lang="ts">
+import BrandHeaderPublic from '@/components/common/BrandHeaderPublic.vue';
+
+const releases = [
+  {
+    version: '2026.12.08-voutio',
+    date: 'Dec 8, 2026',
+    tag: 'Rebrand & Pricing',
+    title: 'BeeloftMetric is now Voutio',
+    summary:
+      'Introduced the Voutio global brand identity, aggressive Creator pricing ($5 / Rp49k per month), 14-day Growth free trial, and public Docs & Changelog pages.',
+    items: [
+      'Centralized brand configuration (src/config/brand.ts & server/config/brand.ts) for zero-downtime domain cutover to voutio.app.',
+      'New pricing ladder: Free ($0), Creator ($5 / Rp49k), Growth ($19 / Rp199k), and Agency ($59 / Rp649k) with USD/IDR toggle.',
+      'Added public /docs (MCP + OpenAPI 3.1 quickstart and 18-tool catalog) and /changelog with canonical SEO and sitemap entries.',
+      'Replaced legacy plugin bundle with plugins/voutio/ (zero hardcoded tokens).'
+    ]
+  },
+  {
+    version: '2026.12.08-sync-mail',
+    date: 'Dec 8, 2026',
+    tag: 'Reliability',
+    title: '90-day rebackfill, Stories archive protection, and mailer validation',
+    summary:
+      'Closed mid-history Instagram inventory gaps, isolated ephemeral Stories from feed post backfill quotas, and hardened transactional email sender validation.',
+    items: [
+      'Manual single-channel Sync live data now passes rebackfill=1 (up to 6 pages x 50 items) while preserving previously measured D1 reach and views.',
+      'Excluded 24h Stories from the 300-row feed backfill cap and removed the 15-story per-sync truncation (now limit=50 with prioritized insight fetch).',
+      'Added earliest-archive date banner in the Stories tab explaining Meta API active-only (<24h) retention.',
+      'Validated EMAIL_FROM sender addresses before calling Resend so malformed values fall back safely without leaking secrets into provider logs.'
+    ]
+  },
+  {
+    version: '2026.12.08-mcp',
+    date: 'Dec 8, 2026',
+    tag: 'AI Agents',
+    title: 'Remote MCP Server, OpenAPI 3.1 & 6-Gate Human Approval',
+    summary:
+      'Shipped stateless Streamable HTTP MCP at /mcp with 18 tools, 3 prompts, toggleable scopes, audit log, and strict human-in-the-loop publishing controls.',
+    items: [
+      'Distinguished browser session cookies from API tokens; API tokens cannot self-approve tasks, rotate tokens, or escalate scopes (403 HUMAN_SESSION_REQUIRED).',
+      'Closed direct REST bypasses for publishing posts, sending Inbox replies, and editing Ad campaigns via API token unless backed by an unconsumed SHA-256 approved task.',
+      'Added interactive 1-click Copy Config snippets, masked token reveal, scope toggles, and 50-row agent activity log in Settings -> API, MCP & 2FA.',
+      'Added AI Agent badges, immutable SHA-256 payload previews, and Executed status tracking in My Tasks.'
+    ]
+  },
+  {
+    version: '2026.12.07-seo',
+    date: 'Dec 7, 2026',
+    tag: 'SEO & Edge',
+    title: 'Per-route edge canonicals and www -> apex 301 redirects',
+    summary:
+      'Eliminated duplicate homepage canonical tags across public and private SPA routes at the Cloudflare Worker edge.',
+    items: [
+      'Rewrote <link rel="canonical">, <title>, and og:url per public route while sending X-Robots-Tag: noindex, nofollow on authenticated workspace pages.',
+      'Excluded static /assets/* bundles from Worker routing overhead via wrangler.toml negation rules.'
+    ]
+  },
+  {
+    version: '2026.12.06-intel',
+    date: 'Dec 6, 2026',
+    tag: 'Analytics',
+    title: 'Command Center, Content Pillars, Mirror Comparison & Proactive Alerts',
+    summary:
+      'Added goal-paced monthly tracking, deterministic Weekly Action Briefs, cross-channel mirrored post audits, and automated viral/drop/health alerts.',
+    items: [
+      'Monthly goal targets (posts, reach, net followers, clicks) with expected-by-today pace status and 1-click Remix CTAs into Planner.',
+      'Customizable Content Pillar keyword rules, per-post manual overrides, and Instagram/Facebook/TikTok mirrored post comparison.',
+      'Automated viral breakout, reach drop, token expiry, and posting-gap alerts delivered in-app, via email, or SSRF-validated HTTPS webhook.'
+    ]
+  }
+];
+</script>
+
+<style scoped>
+.bm-cl-container {
+  width: 100%;
+  max-width: 820px;
+  margin-inline: auto;
+  padding: clamp(56px, 8vw, 96px) clamp(18px, 3vw, 36px) 84px;
+  display: flex;
+  flex-direction: column;
+  gap: 2.5rem;
+}
+
+.bm-cl-hero {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.bm-cl-eyebrow {
+  display: inline-flex;
+  align-self: flex-start;
+  padding: 0.3rem 0.7rem;
+  border-radius: 999px;
+  border: 1px solid var(--bm-divider);
+  background: var(--bm-subtle);
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--bm-text-muted);
+}
+
+.bm-cl-hero h1 {
+  font-family: var(--font-display);
+  font-size: clamp(2.2rem, 5vw, 3.5rem);
+  font-weight: 400;
+  letter-spacing: -0.04em;
+  line-height: 1.06;
+  margin: 0;
+}
+
+.bm-cl-sub {
+  margin: 0;
+  color: var(--bm-text-muted);
+  line-height: 1.6;
+}
+
+.bm-cl-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1.5rem;
+}
+
+.bm-cl-entry {
+  padding: 1.5rem;
+  border-radius: var(--bm-radius-lg, 14px);
+  border: 1px solid var(--bm-divider);
+  background: var(--bm-elevated, var(--bm-surface));
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.bm-cl-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 0.8rem;
+  color: var(--bm-text-muted);
+}
+
+.bm-cl-tag {
+  padding: 0.18rem 0.6rem;
+  border-radius: 999px;
+  border: 1px solid var(--bm-divider);
+  background: var(--bm-subtle);
+  font-weight: 600;
+  color: var(--bm-text);
+}
+
+.bm-cl-entry h2 {
+  font-family: var(--font-display);
+  font-size: 1.45rem;
+  font-weight: 400;
+  letter-spacing: -0.025em;
+  margin: 0;
+}
+
+.bm-cl-summary {
+  margin: 0;
+  color: var(--bm-text-muted);
+  line-height: 1.55;
+}
+
+.bm-cl-entry ul {
+  margin: 0.25rem 0 0;
+  padding-left: 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  font-size: 0.92rem;
+  line-height: 1.5;
+}
+</style>

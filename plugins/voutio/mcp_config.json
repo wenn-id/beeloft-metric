@@ -1,9 +1,9 @@
 {
   "mcpServers": {
-    "beeloft-metric": {
+    "voutio": {
       "serverUrl": "https://beeloftmetric.biz.id/mcp",
       "headers": {
-        "Authorization": "Bearer ${BEELOFT_API_TOKEN}"
+        "Authorization": "Bearer ${VOUTIO_API_TOKEN}"
       }
     }
   }

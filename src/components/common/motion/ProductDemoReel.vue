@@ -40,7 +40,7 @@
           />
         </svg>
         <div class="bm-cinema__wordmark">
-          <span class="bm-cinema__brand-name">BeeloftMetric</span>
+          <span class="bm-cinema__brand-name">Voutio</span>
           <span class="bm-cinema__brand-sub" :style="{ opacity: subtitleOpacity }">
             Cloudflare Edge analytics, AI publishing &amp; attribution
           </span>
@@ -218,7 +218,7 @@
                       <template v-if="aiGenerated">
                         <strong>Ready for IG, LinkedIn &amp; TikTok:</strong>
                         <p>
-                          Q4 launch metrics are live. Track every reel, link click, and conversion in one Cloudflare Edge workspace. #BeeloftMetric
+                          Q4 launch metrics are live. Track every reel, link click, and conversion in one Cloudflare Edge workspace. #Voutio
                         </p>
                       </template>
                       <template v-else>
@@ -483,7 +483,7 @@
         class="bm-theater-backdrop"
         role="dialog"
         aria-modal="true"
-        aria-label="BeeloftMetric intro product walkthrough"
+        aria-label="Voutio intro product walkthrough"
         @click.self="closeTheaterModal"
       >
         <div ref="theaterDialogRef" class="bm-theater-shell" tabindex="-1">

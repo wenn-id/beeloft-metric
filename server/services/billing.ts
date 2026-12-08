@@ -172,7 +172,7 @@ export async function createSubscriptionCheckout(params: {
               id: params.targetPlan,
               price: amountIdr,
               quantity: 1,
-              name: `BeeloftMetric ${spec.label} Monthly`
+              name: `Voutio ${spec.label} Monthly`
             }
           ],
           customer_details: {
@@ -237,7 +237,7 @@ export async function createSubscriptionCheckout(params: {
   form.set('cancel_url', `${baseOrigin}/user-settings/plan?payment=cancelled`);
   form.set('line_items[0][price_data][currency]', 'usd');
   form.set('line_items[0][price_data][unit_amount]', String(Math.round(amountUsd * 100)));
-  form.set('line_items[0][price_data][product_data][name]', `BeeloftMetric ${spec.label} Plan`);
+  form.set('line_items[0][price_data][product_data][name]', `Voutio ${spec.label} Plan`);
   form.set('line_items[0][quantity]', '1');
   form.set('metadata[order_id]', orderId);
 

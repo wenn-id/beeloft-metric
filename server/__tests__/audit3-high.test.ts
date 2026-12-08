@@ -768,7 +768,7 @@ describe('Audit 3 High Findings (#48-#57 / Audit #1-#10)', () => {
     expect(String(wrongPlan.json().error)).toContain('STARTER');
     expect(await repo.countCouponRedemptions('STARTER50')).toBe(0);
 
-    // Matching plan (STARTER) succeeds and applies 50% discount
+    // Matching plan (STARTER / Creator = $5/mo) succeeds and applies 50% discount ($2.5)
     const rightPlan = await app.inject({
       method: 'POST',
       url: '/api/v2/billing/checkout',
@@ -776,7 +776,7 @@ describe('Audit 3 High Findings (#48-#57 / Audit #1-#10)', () => {
       payload: { plan: 'STARTER', provider: 'stripe', couponCode: 'STARTER50' }
     });
     expect(rightPlan.statusCode).toBe(200);
-    expect(rightPlan.json().data.order.amountUsd).toBe(9);
+    expect(rightPlan.json().data.order.amountUsd).toBe(2.5);
     expect(await repo.countCouponRedemptions('STARTER50')).toBe(1);
 
     await app.close();

@@ -1,11 +1,11 @@
 ---
-name: beeloft-metric
-description: Operate BeeloftMetric social analytics, UMKM Command Center, content pillars, mirror audits, Planner drafts, and human-approved live publishing via the Remote MCP connector.
+name: voutio
+description: Operate Voutio social analytics, Command Center, content pillars, mirror audits, Planner drafts, and human-approved live publishing via the Remote MCP connector.
 ---
 
-# BeeloftMetric AI Agent Playbook
+# Voutio AI Agent Playbook
 
-Use the `beeloft-metric` MCP server (`https://beeloftmetric.biz.id/mcp`) when the user asks about their social media analytics, monthly goal pace, weekly briefs, content pillars, cross-channel mirrored posts, proactive alerts, inbox threads, ad campaigns, reports, or Planner drafts and live publishing.
+Use the `voutio` MCP server (`https://beeloftmetric.biz.id/mcp`, shifting to `https://voutio.app/mcp` after domain cutover) when the user asks about their social media analytics, monthly goal pace, weekly briefs, content pillars, cross-channel mirrored posts, proactive alerts, inbox threads, ad campaigns, reports, or Planner drafts and live publishing.
 
 ## 1. Strict Data Honesty Rules
 - **Never turn `null` or unavailable into `0`.** If a channel or metric is `null`, listed in `unavailableChannels`, or marked `unavailable`, explicitly tell the user that the provider did not supply that observation.
@@ -28,7 +28,7 @@ Use the `beeloft-metric` MCP server (`https://beeloftmetric.biz.id/mcp`) when th
 ## 3. Safe Write Tools (No Live External Dispatch)
 - **`create_planner_post`**: Always default to `status: "DRAFT"` unless the user explicitly asks for `"SCHEDULED"`. Direct `"PUBLISHED"` is blocked by design.
 - **`update_brand_goals_or_pillars`**: Confirm targets/rules clearly before changing a brand's goals or custom pillar definitions.
-- **`sync_brand_channel`**: Pass a single `network` (e.g. `"instagram"`, `"tiktok"`) whenever possible. Respect the 6 syncs/min/brand limit.
+- **`sync_brand_channel`**: Pass a single `network` (e.g. `"instagram"`, `"tiktok"`) whenever possible. Pass `rebackfill: true` only when recovering an older history gap (such as an Instagram 90-day rebackfill). Respect the 6 syncs/min/brand limit.
 - **`update_alert_config`**: Only pass public `https://` webhook URLs (private/loopback URLs are rejected).
 
 ## 4. Full Write & Live Publishing (Strict 6-Gate Human Approval)

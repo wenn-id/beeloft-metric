@@ -17,23 +17,25 @@
               class="bm-brand-prism"
               width="24"
               height="24"
-              viewBox="0 0 24 24"
+              viewBox="0 0 64 64"
               fill="none"
               aria-hidden="true"
             >
               <defs>
-                <linearGradient id="bm-prism-grad" x1="3" y1="20" x2="21" y2="4" gradientUnits="userSpaceOnUse">
-                  <stop offset="0%" stop-color="#4285f4" />
-                  <stop offset="52%" stop-color="#34a853" />
-                  <stop offset="100%" stop-color="#fbbc04" />
+                <linearGradient id="bm-prism-grad" x1="12" y1="12" x2="54" y2="52" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#10b981" />
+                  <stop offset="55%" stop-color="#0ea5e9" />
+                  <stop offset="100%" stop-color="#2563eb" />
                 </linearGradient>
               </defs>
+              <rect width="64" height="64" rx="16" fill="#111318" />
               <path
-                d="M4.2 19.2L10.9 4.5C11.35 3.55 12.65 3.55 13.1 4.5L19.8 19.2C20.22 20.12 19.22 21.02 18.36 20.48L13.15 17.22C12.44 16.78 11.56 16.78 10.85 17.22L5.64 20.48C4.78 21.02 3.78 20.12 4.2 19.2Z"
+                d="M15.5 18.5L29.6 47.8C30.6 49.9 33.4 49.9 34.4 47.8L48.8 18.2C49.6 16.5 48.3 14.5 46.4 14.5H41.6C40.5 14.5 39.5 15.1 39 16.1L32 31.4L25.2 16.1C24.7 15.1 23.7 14.5 22.6 14.5H17.9C16 14.5 14.7 16.6 15.5 18.5Z"
                 fill="url(#bm-prism-grad)"
               />
+              <circle cx="46.5" cy="45.5" r="4.5" fill="#10b981" />
             </svg>
-            <strong class="bm-pub-wordmark">BeeloftMetric</strong>
+            <strong class="bm-pub-wordmark">Voutio</strong>
           </router-link>
 
           <nav class="bm-pub-nav" aria-label="Primary navigation">
@@ -96,6 +98,8 @@
             </div>
 
             <router-link to="/pricing" class="bm-pub-link" @click="closeAll">Pricing</router-link>
+            <router-link to="/docs" class="bm-pub-link" @click="closeAll">Docs &amp; MCP</router-link>
+            <router-link to="/changelog" class="bm-pub-link" @click="closeAll">Changelog</router-link>
             <router-link to="/legal" class="bm-pub-link" @click="closeAll">Security &amp; Legal</router-link>
           </nav>
         </div>
@@ -147,6 +151,8 @@
           <router-link to="/#capabilities" class="bm-mobile-link" @click="closeAll">Capabilities</router-link>
           <router-link to="/#use-cases" class="bm-mobile-link" @click="closeAll">Use Cases</router-link>
           <router-link to="/pricing" class="bm-mobile-link" @click="closeAll">Pricing</router-link>
+          <router-link to="/docs" class="bm-mobile-link" @click="closeAll">Docs &amp; MCP</router-link>
+          <router-link to="/changelog" class="bm-mobile-link" @click="closeAll">Changelog</router-link>
           <router-link to="/legal" class="bm-mobile-link" @click="closeAll">Security &amp; Legal</router-link>
         </nav>
         <div class="bm-mobile-actions">
@@ -158,7 +164,7 @@
           </router-link>
           <template v-else>
             <router-link to="/login" class="bm-pill-soft" @click="closeAll">Open web app ↗</router-link>
-            <router-link to="/register" class="bm-pill-dark" @click="closeAll">Start 7-day free trial</router-link>
+            <router-link to="/register" class="bm-pill-dark" @click="closeAll">Start 14-day free trial</router-link>
           </template>
         </div>
       </div>
@@ -171,13 +177,13 @@
       aria-label="Release update"
     >
       <div class="bm-announce-bar__inner">
-        <span class="bm-announce-pill">LIVE</span>
+        <span class="bm-announce-pill">NEW</span>
         <p class="bm-announce-text">
-          7-day Starter free trial active on beeloftmetric.biz.id: real-time 3D web tracking, PDF &amp; CSV exports
+          BeeloftMetric is now Voutio: Remote MCP + 6-gate human approval live, Creator plans from $5/mo (Rp49k)
         </p>
         <span class="bm-announce-sep" aria-hidden="true">|</span>
-        <router-link to="/pricing" class="bm-announce-link">
-          View plans <span aria-hidden="true">-></span>
+        <router-link to="/docs" class="bm-announce-link">
+          Connect AI Agent <span aria-hidden="true">-&gt;</span>
         </router-link>
       </div>
       <button

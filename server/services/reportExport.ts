@@ -139,7 +139,7 @@ export function buildReportPdfBytes(params: {
   const headerBrand =
     brand?.whiteLabel.enabled && brand.whiteLabel.logoText
       ? brand.whiteLabel.logoText
-      : 'BeeloftMetric Analytics';
+      : 'Voutio Analytics';
   const footerNote =
     brand?.whiteLabel.enabled && brand.whiteLabel.footerNote
       ? brand.whiteLabel.footerNote
@@ -473,7 +473,7 @@ export function buildReportPdfBytes(params: {
   const contentId = addObj(`<< /Length ${streamByteLen} >>\nstream\n${streamContent}endstream`);
   const infoTitle = encodeUtf16BeHex(sanitizeControlChars(report.title), true);
   const infoAuthor = encodeUtf16BeHex(sanitizeControlChars(headerBrand), true);
-  const infoId = addObj(`<< /Title ${infoTitle} /Author ${infoAuthor} /Creator (BeeloftMetric) >>`);
+  const infoId = addObj(`<< /Title ${infoTitle} /Author ${infoAuthor} /Creator (Voutio) >>`);
 
   objects[0] = '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n';
   objects[1] = '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n';

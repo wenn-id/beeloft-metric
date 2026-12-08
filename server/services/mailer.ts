@@ -1,3 +1,4 @@
+import { BRAND_NAME, DEFAULT_FROM_EMAIL } from '../config/brand.js';
 import { fetchWithTimeout, sanitizePublicHttpsUrl } from '../security/authGuard.js';
 import type { EdgeEnv } from '../types.js';
 
@@ -64,7 +65,6 @@ async function sendViaWebhookRelay(
   }
 }
 
-const DEFAULT_FROM_EMAIL = 'no-reply@beeloftmetric.biz.id';
 const SIMPLE_EMAIL_RE = /^[^\s@<>",;]+@[^\s@<>",;]+\.[^\s@<>",;]{2,}$/;
 
 export function parseSenderAddress(raw: string | undefined): { formatted: string; email: string } | null {
@@ -76,13 +76,13 @@ export function parseSenderAddress(raw: string | undefined): { formatted: string
     if (!SIMPLE_EMAIL_RE.test(email)) return null;
     const displayName = angleMatch[1].trim().replace(/^["']|["']$/g, '').trim();
     return {
-      formatted: displayName ? `${displayName} <${email}>` : `BeeloftMetric <${email}>`,
+      formatted: displayName ? `${displayName} <${email}>` : `${BRAND_NAME} <${email}>`,
       email
     };
   }
   if (!SIMPLE_EMAIL_RE.test(trimmed)) return null;
   return {
-    formatted: `BeeloftMetric <${trimmed}>`,
+    formatted: `${BRAND_NAME} <${trimmed}>`,
     email: trimmed
   };
 }
@@ -98,7 +98,7 @@ export async function sendTransactionalEmail(
     console.warn('[mailer] Ignored malformed EMAIL_FROM value; falling back to default sender.');
   }
   const resolved = parsedParam ?? parsedEnv ?? {
-    formatted: `BeeloftMetric <${DEFAULT_FROM_EMAIL}>`,
+    formatted: `${BRAND_NAME} <${DEFAULT_FROM_EMAIL}>`,
     email: DEFAULT_FROM_EMAIL
   };
   const resendFrom = resolved.formatted;
@@ -168,7 +168,7 @@ export async function sendTransactionalEmail(
         },
         body: JSON.stringify({
           personalizations: [{ to: [{ email: params.to }] }],
-          from: { email: fromEmail, name: 'BeeloftMetric' },
+          from: { email: fromEmail, name: BRAND_NAME },
           subject: params.subject,
           content: [
             { type: 'text/plain', value: params.text },

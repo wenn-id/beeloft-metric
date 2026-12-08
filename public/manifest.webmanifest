@@ -1,11 +1,11 @@
 {
-  "name": "BeeloftMetric",
-  "short_name": "BeeloftMetric",
-  "description": "Multi-channel social analytics, scheduling calendar, 3D real-time web telemetry, SmartLinks, and attribution platform on Cloudflare Edge.",
+  "name": "Voutio",
+  "short_name": "Voutio",
+  "description": "Verified multi-channel social analytics, scheduling calendar, Ads ROAS, 3D real-time web telemetry, SmartLinks, and human-approved AI Agent MCP on Cloudflare Edge.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#fcfaf7",
-  "theme_color": "#181615",
+  "theme_color": "#111318",
   "icons": [
     {
       "src": "/favicon.svg",

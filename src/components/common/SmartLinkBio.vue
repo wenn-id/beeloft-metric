@@ -26,7 +26,7 @@
     </div>
 
     <footer v-if="!preview" class="bm-smart-bio__footer">
-      <router-link to="/">Powered by BeeloftMetric</router-link>
+      <router-link to="/">Powered by Voutio</router-link>
     </footer>
   </div>
 </template>

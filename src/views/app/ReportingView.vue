@@ -273,7 +273,7 @@
         <div class="bm-card bm-looker-card">
           <h2>Looker Studio Connector</h2>
           <p class="bm-tpl-card__desc">
-            Authorize Looker Studio to query BeeloftMetric REST endpoints using your workspace token.
+            Authorize Looker Studio to query Voutio REST endpoints using your workspace token.
           </p>
           <div class="bm-looker-box">
             <strong>Connector Endpoint:</strong>

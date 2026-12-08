@@ -108,7 +108,7 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
     expect(preBootStatus.statusCode).toBe(200);
     expect(preBootStatus.json().role).toBe('USER');
     expect(preBootStatus.json().emailVerified).toBe(false);
-    expect(preBootStatus.json().plan).toBe('STARTER');
+    expect(preBootStatus.json().plan).toBe('ADVANCED');
     expect(preBootStatus.json().trialActive).toBe(true);
 
     const preBootBo = await app.inject({
@@ -190,11 +190,11 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
       headers: { cookie: userCookie }
     });
     expect(userStatus.statusCode).toBe(200);
-    expect(userStatus.json().plan).toBe('STARTER');
+    expect(userStatus.json().plan).toBe('ADVANCED');
     expect(userStatus.json().trialActive).toBe(true);
-    expect(userStatus.json().trialDays).toBe(7);
-    expect(userStatus.json().trialDaysRemaining).toBe(7);
-    expect(userStatus.json().brandLimit).toBe(5);
+    expect(userStatus.json().trialDays).toBe(14);
+    expect(userStatus.json().trialDaysRemaining).toBe(14);
+    expect(userStatus.json().brandLimit).toBe(8);
     expect(userStatus.json().role).toBe('USER');
     expect(userStatus.json().brands).toHaveLength(1);
     expect(userStatus.json().brands[0].isSample).toBe(false);
@@ -536,7 +536,7 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
 
     await appExpired.close();
 
-    // Simulate signed Midtrans settlement webhook upgrading user to paid STARTER
+    // Simulate signed Midtrans settlement webhook upgrading user to paid ADVANCED (Growth: 8 brands)
     const repo = new NodeFilePlatformRepository(dbFile);
     const userRow = await repo.getUserByEmail('merchant@toko.id');
     expect(userRow).not.toBeNull();
@@ -544,9 +544,9 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
     await repo.savePaymentOrder({
       orderId,
       userId: userRow!.userId,
-      plan: 'STARTER',
-      amountIdr: 285000,
-      amountUsd: 18,
+      plan: 'ADVANCED',
+      amountIdr: 199000,
+      amountUsd: 19,
       provider: 'midtrans',
       providerRef: 'snap-tok',
       checkoutUrl: 'https://app.sandbox.midtrans.com/snap/v2/vtweb/test',
@@ -560,14 +560,14 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
     const app2 = await buildApp(new NodeFilePlatformRepository(dbFile), {
       MIDTRANS_SERVER_KEY: midtransKey
     });
-    const sig = await sha512Hex(`${orderId}200285000.00${midtransKey}`);
+    const sig = await sha512Hex(`${orderId}200199000.00${midtransKey}`);
     const payWh = await app2.inject({
       method: 'POST',
       url: '/api/v2/webhooks/billing/midtrans',
       payload: {
         order_id: orderId,
         status_code: '200',
-        gross_amount: '285000.00',
+        gross_amount: '199000.00',
         transaction_status: 'settlement',
         fraud_status: 'accept',
         signature_key: sig
@@ -575,7 +575,7 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
     });
     expect(payWh.statusCode).toBe(200);
 
-    // Merchant is now paid STARTER (trialActive: false) and can create a 3rd brand!
+    // Merchant is now paid ADVANCED (trialActive: false, limit 8) and can create a 3rd brand!
     const allowedBrand = await app2.inject({
       method: 'POST',
       url: '/api/v2/brands',

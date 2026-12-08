@@ -12,8 +12,8 @@
         v-else-if="errorMsg || !smartLink"
         kind="error"
         title="SmartLink not found"
-        :description="errorMsg || 'This bio URL does not map to a published BeeloftMetric SmartLink.'"
-        action-label="Back to BeeloftMetric"
+        :description="errorMsg || 'This bio URL does not map to a published Voutio SmartLink.'"
+        action-label="Back to Voutio"
         @action="router.push('/')"
       />
 

@@ -194,7 +194,7 @@ export async function generateSocialPostDraft(
 
   return {
     generatedCopy,
-    suggestedHashtags: [`#${params.network}`, '#contentops', '#beeloftmetric'],
+    suggestedHashtags: [`#${params.network}`, '#contentops', '#voutio'],
     suggestedTime,
     appliedBrandVoice: params.brandVoice,
     provider: 'structured-fallback'

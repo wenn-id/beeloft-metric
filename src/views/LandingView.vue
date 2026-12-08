@@ -10,43 +10,75 @@
 
         <div class="bm-ag-hero__content" :style="heroLiftStyle">
           <div class="bm-ag-hero__lockup" :class="{ 'bm-is-visible': heroTyped }">
-            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <svg width="26" height="26" viewBox="0 0 64 64" fill="none" aria-hidden="true">
               <defs>
-                <linearGradient id="bm-hero-prism" x1="3" y1="20" x2="21" y2="4" gradientUnits="userSpaceOnUse">
-                  <stop offset="0%" stop-color="#4285f4" />
-                  <stop offset="52%" stop-color="#34a853" />
-                  <stop offset="100%" stop-color="#fbbc04" />
+                <linearGradient id="bm-hero-prism" x1="12" y1="12" x2="54" y2="52" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#10b981" />
+                  <stop offset="55%" stop-color="#0ea5e9" />
+                  <stop offset="100%" stop-color="#2563eb" />
                 </linearGradient>
               </defs>
+              <rect width="64" height="64" rx="16" fill="#111318" />
               <path
-                d="M4.2 19.2L10.9 4.5C11.35 3.55 12.65 3.55 13.1 4.5L19.8 19.2C20.22 20.12 19.22 21.02 18.36 20.48L13.15 17.22C12.44 16.78 11.56 16.78 10.85 17.22L5.64 20.48C4.78 21.02 3.78 20.12 4.2 19.2Z"
+                d="M15.5 18.5L29.6 47.8C30.6 49.9 33.4 49.9 34.4 47.8L48.8 18.2C49.6 16.5 48.3 14.5 46.4 14.5H41.6C40.5 14.5 39.5 15.1 39 16.1L32 31.4L25.2 16.1C24.7 15.1 23.7 14.5 22.6 14.5H17.9C16 14.5 14.7 16.6 15.5 18.5Z"
                 fill="url(#bm-hero-prism)"
               />
+              <circle cx="46.5" cy="45.5" r="4.5" fill="#10b981" />
             </svg>
-            <span>BeeloftMetric</span>
+            <span>Voutio</span>
+            <div class="bm-lang-toggle" role="group" aria-label="Hero language">
+              <button type="button" :class="['bm-lang-btn', { 'bm-lang-btn--active': heroLang === 'en' }]" @click="heroLang = 'en'">EN</button>
+              <button type="button" :class="['bm-lang-btn', { 'bm-lang-btn--active': heroLang === 'id' }]" @click="heroLang = 'id'">ID</button>
+            </div>
           </div>
 
           <h1 id="landing-title" class="bm-ag-hero__title">
             <TypewriterText
-              :lines="['Experience clarity across', 'every brand you publish']"
+              :key="heroLang"
+              :lines="heroLang === 'en' ? ['Run social media with AI.', 'Publish only what you approve.'] : ['Kelola sosmed pakai AI.', 'Tayang hanya yang kamu setujui.']"
               trigger="mount"
-              :char-delay-ms="26"
-              :start-delay-ms="60"
+              :char-delay-ms="22"
+              :start-delay-ms="40"
               @complete="heroTyped = true"
             />
           </h1>
 
+          <p class="bm-ag-hero__sub" :class="{ 'bm-is-visible': heroTyped }">
+            {{
+              heroLang === 'en'
+                ? 'Verified multi-channel analytics, Paid Ads ROAS, PDF studio reports, scheduling, and Remote MCP locked behind SHA-256 human approval. Plans from $5/mo (Rp49k).'
+                : 'Analitik multi-channel terverifikasi, Paid Ads ROAS, laporan PDF Studio, penjadwalan, dan Remote MCP terkunci approval SHA-256 manusia. Mulai Rp49rb/bln ($5).'
+            }}
+          </p>
+
           <div class="bm-ag-hero__actions" :class="{ 'bm-is-visible': heroTyped }">
-            <a href="#showcase" class="bm-public-button">
-              Try live demo
-            </a>
+            <router-link to="/docs" class="bm-public-button">
+              {{ heroLang === 'en' ? 'Connect AI Agent (MCP)' : 'Hubungkan AI Agent (MCP)' }}
+            </router-link>
             <router-link
               :to="store.isAuthenticated ? '/evolution/brandSummary' : '/register'"
               class="bm-public-button bm-public-button--primary"
             >
-              <span>{{ store.isAuthenticated ? 'Open workspace' : 'Start 7-day free trial' }}</span>
+              <span>
+                {{
+                  store.isAuthenticated
+                    ? 'Open workspace'
+                    : heroLang === 'en'
+                      ? 'Start 14-day free trial'
+                      : 'Coba gratis 14 hari'
+                }}
+              </span>
               <span aria-hidden="true">↗</span>
             </router-link>
+          </div>
+
+          <div class="bm-agent-strip" :class="{ 'bm-is-visible': heroTyped }" aria-label="Compatible AI clients">
+            <span class="bm-agent-strip__label">{{ heroLang === 'en' ? 'Works with' : 'Terhubung ke' }}</span>
+            <span class="bm-agent-pill">Claude</span>
+            <span class="bm-agent-pill">ChatGPT Actions</span>
+            <span class="bm-agent-pill">Antigravity</span>
+            <span class="bm-agent-pill">Cursor</span>
+            <span class="bm-agent-pill">n8n</span>
           </div>
         </div>
 
@@ -71,7 +103,7 @@
           <div class="bm-ag-stage__bar">
             <div class="bm-ag-stage__brand">
               <span class="bm-stage-dot" aria-hidden="true"></span>
-              <span>BeeloftMetric Live Workspace Sandbox</span>
+              <span>Voutio Live Workspace Sandbox</span>
             </div>
             <div class="bm-stage-tabs" role="tablist" aria-label="Interactive preview modes">
               <button
@@ -242,7 +274,7 @@
           <h2 id="platform-statement" class="bm-statement-text">
             <TypewriterText
               :lines="[
-                'BeeloftMetric is our real-time analytics and',
+                'Voutio is our real-time analytics and',
                 'publishing platform, letting teams manage',
                 'every brand from one Cloudflare Edge workspace.'
               ]"
@@ -261,7 +293,7 @@
         <!-- Row 1: Analytics & 3D Telemetry (Light Atmospheric Frame) -->
         <article class="bm-surface-row" data-scroll-reveal>
           <div class="bm-surface-copy">
-            <h3>BeeloftMetric Analytics</h3>
+            <h3>Voutio Analytics</h3>
             <p>
               Compare impressions, reach, followers, and paid ROAS across 15 channels. Inspect active website visitors on a live 3D globe backed by Cloudflare country headers.
             </p>
@@ -296,7 +328,7 @@
         <!-- Row 2: Planner, Cron & Comment-to-DM (Dark Obsidian Surface) -->
         <article class="bm-surface-row" data-scroll-reveal>
           <div class="bm-surface-copy">
-            <h3>BeeloftMetric Planner</h3>
+            <h3>Voutio Planner</h3>
             <p>
               Schedule campaigns across networks from one calendar, automate evergreen queues with AutoLists, and answer comments instantly via signed Comment-to-DM webhooks.
             </p>
@@ -331,7 +363,7 @@
         <!-- Row 3: SmartLinks & Reporting Studio (Crisp White Surface) -->
         <article class="bm-surface-row" data-scroll-reveal>
           <div class="bm-surface-copy">
-            <h3>BeeloftMetric Studio &amp; SmartLinks</h3>
+            <h3>Voutio Studio &amp; SmartLinks</h3>
             <p>
               Publish custom bio pages at <code>/bio/:slug</code> with outbound click tracking, assemble modular Reporting Studio decks, and export binary PDF 1.4 client reports.
             </p>
@@ -369,7 +401,7 @@
         <div class="bm-usecases-head" data-scroll-reveal>
           <h2 id="usecases-heading">Built for teams managing multiple brands</h2>
           <p>
-            BeeloftMetric scales cleanly whether you run a solo creator channel, an agency portfolio, or cross-network paid media campaigns.
+            Voutio scales cleanly whether you run a solo creator channel, an agency portfolio, or cross-network paid media campaigns.
           </p>
         </div>
 
@@ -439,13 +471,45 @@
         </details>
       </section>
 
+      <!-- 6.5 Honest Live vs Roadmap & AI Governance Strip -->
+      <section class="bm-ag-container bm-roadmap-band" aria-labelledby="roadmap-title">
+        <div class="bm-roadmap-head">
+          <h2 id="roadmap-title">Built transparently: Live today vs Next up</h2>
+          <p>
+            No inflated claims or missing-data zeros. Every metric reports measured observations or <code>unavailable</code>, and every AI publish is locked behind a 6-gate SHA-256 approval task.
+          </p>
+        </div>
+        <div class="bm-roadmap-grid">
+          <article class="bm-roadmap-card">
+            <span class="bm-rm-badge bm-rm-badge--live">Live now</span>
+            <h3>Verified Analytics, Ads &amp; Safe MCP</h3>
+            <ul>
+              <li>Live publish to 6 networks (Instagram, Facebook, Threads, LinkedIn, X, Bluesky)</li>
+              <li>90-day Instagram post &amp; 24h Stories archive, Content Pillars, and Mirror comparison</li>
+              <li>Meta, Google &amp; TikTok Ads ROAS + 3D real-time web tracker + PDF/Studio reports</li>
+              <li>Remote MCP (<code>/mcp</code>, 18 tools) + OpenAPI 3.1 + 6-gate human approval</li>
+            </ul>
+          </article>
+          <article class="bm-roadmap-card">
+            <span class="bm-rm-badge">In progress · Roadmap</span>
+            <h3>Expanded Publishing &amp; Automation</h3>
+            <ul>
+              <li>Direct video/Shorts publishing for TikTok, YouTube, Pinterest, Telegram, and Discord</li>
+              <li>Cloudflare R2 multipart video uploads (up to 1 GB) &amp; Threads multi-part delays</li>
+              <li>Mandatory-follow Comment-to-DM gates, spam auto-hide, and Knowledge AI reply agents</li>
+              <li>OAuth 2.1 one-click connector listing for Claude &amp; ChatGPT directories</li>
+            </ul>
+          </article>
+        </div>
+      </section>
+
       <!-- 7. Closing Weightless Liftoff Band -->
       <section class="bm-ag-closing" aria-labelledby="closing-title">
         <HeroSignalField :dark="store.theme === 'dark'" variant="closing" :show-controls="false" />
         <div class="bm-ag-closing__content" data-scroll-reveal>
-          <h2 id="closing-title">Ready for liftoff?</h2>
+          <h2 id="closing-title">Ready to ship with verified data?</h2>
           <p>
-            Start with a 7-day Starter free trial: up to 5 brands, 2,000 monthly scheduled posts, PDF/CSV exports, and real-time analytics.
+            Start with a 14-day Growth free trial: up to 8 brands, unlimited scheduled posts, Paid Ads ROAS, PDF/CSV exports, and Remote MCP. Creator starts at $5/mo (Rp49k).
           </p>
           <div class="bm-ag-hero__actions bm-is-visible">
             <router-link to="/pricing" class="bm-public-button">Compare plans</router-link>
@@ -453,7 +517,7 @@
               :to="store.isAuthenticated ? '/evolution/brandSummary' : '/register'"
               class="bm-public-button bm-public-button--primary"
             >
-              <span>{{ store.isAuthenticated ? 'Open workspace' : 'Start 7-day free trial' }}</span>
+              <span>{{ store.isAuthenticated ? 'Open workspace' : 'Start 14-day free trial' }}</span>
               <span aria-hidden="true">↗</span>
             </router-link>
           </div>
@@ -463,12 +527,13 @@
 
     <footer class="bm-ag-footer">
       <div class="bm-ag-container bm-ag-footer__inner">
-        <router-link to="/" class="bm-footer-brand">BeeloftMetric</router-link>
+        <router-link to="/" class="bm-footer-brand">Voutio</router-link>
         <nav aria-label="Footer navigation">
           <a href="#showcase" class="bm-footer-link">Live Demo</a>
           <a href="#capabilities" class="bm-footer-link">Capabilities</a>
-          <a href="#use-cases" class="bm-footer-link">Use Cases</a>
           <router-link to="/pricing" class="bm-footer-link">Pricing</router-link>
+          <router-link to="/docs" class="bm-footer-link">Docs &amp; MCP</router-link>
+          <router-link to="/changelog" class="bm-footer-link">Changelog</router-link>
           <router-link to="/login" class="bm-footer-link">Sign in</router-link>
           <router-link to="/privacy" class="bm-footer-link">Privacy Policy</router-link>
           <router-link to="/terms" class="bm-footer-link">Terms of Service</router-link>
@@ -499,6 +564,7 @@ const showcaseSection = ref<HTMLElement | null>(null);
 const reducedMotion =
   typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
+const heroLang = ref<'en' | 'id'>('en');
 const heroTyped = ref(reducedMotion);
 const heroScroll = ref(0);
 const stageReveal = ref(0);
@@ -537,7 +603,7 @@ const useCases = [
     description:
       'Switch between client brands with Ctrl+K, collect stakeholder approvals before publishing, and deliver branded PDF 1.4 and CSV reports.',
     highlights: [
-      'Up to 50 isolated client brands with role-based permissions',
+      'Up to 30 isolated client brands with role-based permissions',
       'Public shareable Reporting Studio decks & binary PDF exports',
       'Centralized Unified Inbox per client brand'
     ],
@@ -551,7 +617,7 @@ const useCases = [
     description:
       'Launch a custom SmartLink at /bio/:slug, schedule weeks of posts with Workers AI captions, and reply automatically to comments.',
     highlights: [
-      '7-day Starter free trial active on every new account',
+      '14-day Growth free trial active on every new account',
       'Live outbound click counts on every SmartLink button',
       'Automated Comment-to-DM flows with execution history'
     ],
@@ -1618,6 +1684,158 @@ onBeforeUnmount(() => {
   .bm-case-metrics {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+.bm-lang-toggle {
+  display: inline-flex;
+  margin-left: 0.45rem;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--bm-divider);
+  background: var(--bm-subtle);
+  gap: 2px;
+}
+
+.bm-lang-btn {
+  min-width: 30px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 0;
+  background: transparent;
+  color: var(--bm-text-muted);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.bm-lang-btn--active {
+  background: var(--bm-text);
+  color: var(--bm-bg);
+}
+
+.bm-ag-hero__sub {
+  max-width: 58ch;
+  margin: 0 auto;
+  color: var(--bm-text-muted);
+  font-size: clamp(0.96rem, 1.4vw, 1.12rem);
+  line-height: 1.55;
+  opacity: 0;
+  transition: opacity 0.5s ease;
+}
+
+.bm-ag-hero__sub.bm-is-visible {
+  opacity: 1;
+}
+
+.bm-agent-strip {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 0.45rem;
+  margin-top: 0.5rem;
+  opacity: 0;
+  transition: opacity 0.6s ease;
+}
+
+.bm-agent-strip.bm-is-visible {
+  opacity: 1;
+}
+
+.bm-agent-strip__label {
+  font-size: 0.78rem;
+  color: var(--bm-text-muted);
+  margin-right: 0.25rem;
+}
+
+.bm-agent-pill {
+  padding: 0.26rem 0.68rem;
+  border-radius: 999px;
+  border: 1px solid var(--bm-divider);
+  background: var(--bm-elevated, var(--bm-surface));
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--bm-text);
+}
+
+.bm-roadmap-band {
+  padding-block: clamp(48px, 6vw, 84px);
+  display: flex;
+  flex-direction: column;
+  gap: 1.5rem;
+}
+
+.bm-roadmap-head {
+  max-width: 64ch;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.bm-roadmap-head h2 {
+  font-family: var(--font-display);
+  font-size: clamp(1.7rem, 3.2vw, 2.5rem);
+  font-weight: 400;
+  letter-spacing: -0.035em;
+  margin: 0;
+}
+
+.bm-roadmap-head p {
+  margin: 0;
+  color: var(--bm-text-muted);
+  line-height: 1.55;
+}
+
+.bm-roadmap-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  gap: 1rem;
+}
+
+.bm-roadmap-card {
+  padding: 1.4rem;
+  border-radius: var(--bm-radius-lg, 14px);
+  border: 1px solid var(--bm-divider);
+  background: var(--bm-elevated, var(--bm-surface));
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.bm-roadmap-card h3 {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 600;
+}
+
+.bm-roadmap-card ul {
+  margin: 0;
+  padding-left: 1.2rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  color: var(--bm-text-muted);
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+
+.bm-rm-badge {
+  display: inline-flex;
+  align-self: flex-start;
+  padding: 0.22rem 0.65rem;
+  border-radius: 999px;
+  border: 1px solid var(--bm-divider);
+  background: var(--bm-subtle);
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: var(--bm-text-muted);
+}
+
+.bm-rm-badge--live {
+  background: var(--bm-success-bg);
+  color: var(--bm-success-text);
+  border-color: var(--bm-success-border);
 }
 
 @media (max-width: 680px) {

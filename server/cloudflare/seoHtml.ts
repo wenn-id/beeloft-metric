@@ -1,4 +1,4 @@
-const CANONICAL_ORIGIN = 'https://beeloftmetric.biz.id';
+import { BRAND_NAME, DEFAULT_PUBLIC_URL } from '../config/brand.js';
 
 export interface RouteSeoMeta {
   indexable: boolean;
@@ -9,39 +9,49 @@ export interface RouteSeoMeta {
 
 const PUBLIC_SEO_ROUTES: Record<string, Omit<RouteSeoMeta, 'indexable' | 'canonicalUrl'>> = {
   '/': {
-    title: 'BeeloftMetric | Social Analytics, Scheduling & 3D Telemetry',
+    title: `${BRAND_NAME} | AI-Ready Social Analytics, Publishing & Human-Approved MCP`,
     description:
-      'Multi-channel social analytics, UMKM Command Center, 3D real-time visitor globe, publishing calendar, Comment-to-DM automation, Unified Inbox, and SmartLinks on Cloudflare Edge.'
+      'Run social media with AI and publish only what you approve. Verified multi-channel analytics, Paid Ads ROAS, 3D real-time visitor globe, scheduling calendar, SmartLinks, and 6-gate MCP approval.'
   },
   '/pricing': {
-    title: 'Pricing & 7-Day Free Trial | BeeloftMetric',
+    title: `Pricing & 14-Day Free Trial | ${BRAND_NAME}`,
     description:
-      'Compare Free, Starter, Advanced, and Enterprise plans for multi-channel social analytics, scheduling, SmartLinks, and Ads reporting.'
+      'Compare Free, Creator ($5 / Rp49k), Growth ($19 / Rp199k), and Agency ($59 / Rp649k) plans for verified social analytics, scheduling, Ads ROAS, PDF reporting, and MCP AI Agents.'
+  },
+  '/docs': {
+    title: `API & MCP Docs | ${BRAND_NAME}`,
+    description:
+      'Connect Claude, ChatGPT, Antigravity, Cursor, or n8n to Voutio via Remote MCP Streamable HTTP or OpenAPI 3.1 with strict 6-gate SHA-256 human approval.'
+  },
+  '/changelog': {
+    title: `Changelog | ${BRAND_NAME}`,
+    description:
+      'Chronological product updates shipped on Voutio: rebrand, 6-gate MCP connector, 90-day Instagram rebackfill, proactive alerts, content pillars, and mirror comparisons.'
   },
   '/register': {
-    title: 'Start 7-Day Free Trial | BeeloftMetric',
+    title: `Start 14-Day Free Trial | ${BRAND_NAME}`,
     description:
-      'Create your BeeloftMetric account and start a 7-day free trial with multi-channel social analytics, UMKM Command Center, and Planner.'
+      `Create your ${BRAND_NAME} account and start a 14-day Growth free trial with multi-channel social analytics, Command Center, Ads ROAS, Planner, and Remote MCP.`
   },
   '/login': {
-    title: 'Sign In | BeeloftMetric',
+    title: `Sign In | ${BRAND_NAME}`,
     description:
-      'Sign in to your BeeloftMetric workspace to manage social analytics, publishing calendar, unified inbox, and proactive brand alerts.'
+      `Sign in to your ${BRAND_NAME} workspace to manage social analytics, publishing calendar, unified inbox, approval tasks, and proactive brand alerts.`
   },
   '/legal': {
-    title: 'Privacy & Terms | BeeloftMetric',
+    title: `Privacy & Terms | ${BRAND_NAME}`,
     description:
-      'BeeloftMetric privacy policy, terms of service, data handling, and connected platform compliance details.'
+      `${BRAND_NAME} privacy policy, terms of service, data handling, and connected platform compliance details.`
   },
   '/privacy': {
-    title: 'Privacy Policy | BeeloftMetric',
+    title: `Privacy Policy | ${BRAND_NAME}`,
     description:
-      'How BeeloftMetric collects, encrypts, protects, and deletes account and connected social platform data.'
+      `How ${BRAND_NAME} collects, encrypts, protects, and deletes account and connected social platform data.`
   },
   '/terms': {
-    title: 'Terms of Service | BeeloftMetric',
+    title: `Terms of Service | ${BRAND_NAME}`,
     description:
-      'Terms of service governing the use of BeeloftMetric analytics, scheduling, SmartLinks, and reporting tools.'
+      `Terms of service governing the use of ${BRAND_NAME} analytics, scheduling, SmartLinks, MCP connector, and reporting tools.`
   }
 };
 
@@ -52,22 +62,30 @@ export function normalizeSeoPath(rawPathname: string): string {
   return collapsed || '/';
 }
 
-export function getCanonicalHostRedirect(rawUrl: string): string | null {
+export function getCanonicalHostRedirect(
+  rawUrl: string,
+  canonicalOrigin = DEFAULT_PUBLIC_URL
+): string | null {
   const url = new URL(rawUrl);
-  if (url.hostname.toLowerCase() === 'www.beeloftmetric.biz.id') {
+  const canonical = new URL(canonicalOrigin);
+  if (url.hostname.toLowerCase() === `www.${canonical.hostname.toLowerCase()}`) {
     const targetPath = url.pathname === '/' ? '/' : url.pathname.replace(/\/+$/, '') || '/';
-    return `${CANONICAL_ORIGIN}${targetPath}${url.search}`;
+    return `${canonical.origin}${targetPath}${url.search}`;
   }
   return null;
 }
 
-export function resolveRouteSeoMeta(rawPathname: string): RouteSeoMeta {
+export function resolveRouteSeoMeta(
+  rawPathname: string,
+  canonicalOrigin = DEFAULT_PUBLIC_URL
+): RouteSeoMeta {
+  const origin = canonicalOrigin.replace(/\/+$/, '');
   const pathname = normalizeSeoPath(rawPathname);
   const lower = pathname.toLowerCase();
 
   const exact = PUBLIC_SEO_ROUTES[lower];
   if (exact) {
-    const canonicalUrl = lower === '/' ? `${CANONICAL_ORIGIN}/` : `${CANONICAL_ORIGIN}${lower}`;
+    const canonicalUrl = lower === '/' ? `${origin}/` : `${origin}${lower}`;
     return {
       indexable: true,
       canonicalUrl,
@@ -82,17 +100,17 @@ export function resolveRouteSeoMeta(rawPathname: string): RouteSeoMeta {
     const slug = bioMatch[1];
     return {
       indexable: true,
-      canonicalUrl: `${CANONICAL_ORIGIN}/bio/${encodeURIComponent(slug)}`,
-      title: `SmartLink Bio | BeeloftMetric`,
-      description: 'Public SmartLink bio page powered by BeeloftMetric.'
+      canonicalUrl: `${origin}/bio/${encodeURIComponent(slug)}`,
+      title: `SmartLink Bio | ${BRAND_NAME}`,
+      description: `Public SmartLink bio page powered by ${BRAND_NAME}.`
     };
   }
 
   return {
     indexable: false,
     canonicalUrl: null,
-    title: 'BeeloftMetric',
-    description: 'BeeloftMetric workspace.'
+    title: BRAND_NAME,
+    description: `${BRAND_NAME} workspace.`
   };
 }
 
@@ -104,8 +122,12 @@ function escapeAttr(value: string): string {
     .replaceAll('>', '&gt;');
 }
 
-export function rewriteSpaHtmlForRoute(html: string, rawPathname: string): { html: string; meta: RouteSeoMeta } {
-  const meta = resolveRouteSeoMeta(rawPathname);
+export function rewriteSpaHtmlForRoute(
+  html: string,
+  rawPathname: string,
+  canonicalOrigin = DEFAULT_PUBLIC_URL
+): { html: string; meta: RouteSeoMeta } {
+  const meta = resolveRouteSeoMeta(rawPathname, canonicalOrigin);
   let out = html;
 
   out = out.replace(/<title>[^<]*<\/title>/i, `<title>${escapeAttr(meta.title)}</title>`);

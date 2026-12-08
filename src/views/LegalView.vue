@@ -21,7 +21,7 @@
           <section id="privacy-policy" class="bm-legal-section">
             <h2>1. Privacy Policy &amp; Workspace Data Isolation</h2>
             <p>
-              Effective date: December 2026. BeeloftMetric (<code>https://beeloftmetric.biz.id</code>)
+              Effective date: December 2026. Voutio (<code>https://beeloftmetric.biz.id</code>)
               is a social media, web, and advertising analytics workspace. Account profiles, brand
               configurations, scheduled posts, SmartLinks, inbox threads, and analytics snapshots are
               isolated per authenticated workspace on Cloudflare D1 storage. Account passwords are
@@ -33,7 +33,7 @@
           <section id="google-api-data" class="bm-legal-section">
             <h2>2. Google API Services &amp; Limited Use Policy</h2>
             <p>
-              When you choose to connect Google channels in BeeloftMetric, we request only the OAuth2
+              When you choose to connect Google channels in Voutio, we request only the OAuth2
               permissions required for the channel you connect:
             </p>
             <ul class="bm-legal-list">
@@ -58,7 +58,7 @@
               </li>
             </ul>
             <p>
-              BeeloftMetric's use and transfer to any other app of information received from Google APIs
+              Voutio's use and transfer to any other app of information received from Google APIs
               will adhere to the
               <a
                 href="https://developers.google.com/terms/api-services-user-data-policy"
@@ -71,7 +71,7 @@
               or train generalized AI or machine-learning models.
             </p>
             <p>
-              By connecting YouTube in BeeloftMetric, you also agree to be bound by the
+              By connecting YouTube in Voutio, you also agree to be bound by the
               <a
                 href="https://www.youtube.com/t/terms"
                 target="_blank"
@@ -85,8 +85,8 @@
                 rel="noopener noreferrer"
                 class="bm-legal-ext-link"
               >Google Privacy Policy</a>.
-              You may revoke BeeloftMetric's access to your Google data at any time by disconnecting the
-              channel in BeeloftMetric Brand Connections or via
+              You may revoke Voutio's access to your Google data at any time by disconnecting the
+              channel in Voutio Brand Connections or via
               <a
                 href="https://myaccount.google.com/permissions"
                 target="_blank"
@@ -132,14 +132,14 @@
           <section id="terms-of-service" class="bm-legal-section">
             <h2>6. Terms of Service</h2>
             <p>
-              By accessing or using BeeloftMetric (<code>https://beeloftmetric.biz.id</code>), you confirm
+              By accessing or using Voutio (<code>https://beeloftmetric.biz.id</code>), you confirm
               that you are authorized to connect and manage the social media, website, and advertising
               accounts linked to your workspace. You are solely responsible for all content scheduled or
               published through your workspace and for complying with the terms of each connected third-party
               platform, including the YouTube Terms of Service, Google Ads Terms, and Meta Platform Terms.
             </p>
             <p>
-              BeeloftMetric displays provider-reported analytics as accurately as upstream APIs return them
+              Voutio displays provider-reported analytics as accurately as upstream APIs return them
               and marks unavailable metrics explicitly rather than estimating missing values. Service
               availability depends in part on third-party platform APIs and quotas. Paid plans, renewals,
               and cancellations are governed by the plan terms shown at checkout. For support or legal
@@ -149,7 +149,7 @@
           </section>
 
           <div class="bm-legal-actions">
-            <router-link to="/" class="bm-public-button">Return to BeeloftMetric home</router-link>
+            <router-link to="/" class="bm-public-button">Return to Voutio home</router-link>
             <router-link v-if="isPrivacyOnly" to="/terms" class="bm-legal-ext-link">Read Terms of Service</router-link>
             <router-link v-else-if="isTermsOnly" to="/privacy" class="bm-legal-ext-link">Read Privacy Policy</router-link>
           </div>

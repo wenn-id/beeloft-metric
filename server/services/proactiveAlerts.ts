@@ -407,12 +407,12 @@ export async function dispatchExternalAlerts(params: {
     try {
       const subject =
         alerts.length === 1
-          ? `[BeeloftMetric] ${alerts[0].title}`
-          : `[BeeloftMetric] ${alerts.length} proactive alerts for ${brand.name}`;
+          ? `[Voutio] ${alerts[0].title}`
+          : `[Voutio] ${alerts.length} proactive alerts for ${brand.name}`;
       const mailRes = await sendTransactionalEmail(env, {
         to: ownerEmail,
         subject,
-        text: `Proactive alerts for ${brand.name}:\n\n${summaryLines}\n\nOpen BeeloftMetric to review details.`,
+        text: `Proactive alerts for ${brand.name}:\n\n${summaryLines}\n\nOpen Voutio to review details.`,
         html: `<p><strong>Proactive alerts for ${escapeHtml(brand.name)}</strong></p><ul>${alerts
           .map((a) => `<li><strong>${escapeHtml(a.title)}</strong><br/>${escapeHtml(a.body)}</li>`)
           .join('')}</ul>`
@@ -429,13 +429,13 @@ export async function dispatchExternalAlerts(params: {
     if (!safeUrl) {
       result.webhookError = 'Webhook URL blocked by SSRF policy.';
     } else {
-      const textPayload = `BeeloftMetric alerts for ${brand.name}:\n${summaryLines}`;
+      const textPayload = `Voutio alerts for ${brand.name}:\n${summaryLines}`;
       try {
         const res = await fetchWithTimeout(safeUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            source: 'BeeloftMetric',
+            source: 'Voutio',
             brandId: brand.blogId,
             brandName: brand.name,
             text: textPayload,

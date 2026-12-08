@@ -2,9 +2,12 @@ import { createRouter, createWebHistory } from 'vue-router';
 import { trackAttributionEvent } from '@/services/attribution';
 import { useAppStore } from '@/stores/appStore';
 
+import { BRAND_NAME, resolveLiveOrigin } from '@/config/brand';
 import LandingView from '@/views/LandingView.vue';
 
 const PricingView = () => import('@/views/PricingView.vue');
+const DocsView = () => import('@/views/DocsView.vue');
+const ChangelogView = () => import('@/views/ChangelogView.vue');
 const LoginView = () => import('@/views/LoginView.vue');
 const RegisterView = () => import('@/views/RegisterView.vue');
 const PublicBioView = () => import('@/views/PublicBioView.vue');
@@ -39,51 +42,61 @@ const router = createRouter({
     {
       path: '/',
       component: LandingView,
-      meta: { ...editorialPublic, title: 'BeeloftMetric | Social Analytics, Scheduling & 3D Telemetry' }
+      meta: { ...editorialPublic, title: 'Voutio | AI-Ready Social Analytics, Publishing & Human-Approved MCP' }
     },
     {
       path: '/pricing',
       component: PricingView,
-      meta: { ...editorialPublic, title: 'Pricing & 7-Day Free Trial | BeeloftMetric' }
+      meta: { ...editorialPublic, title: 'Pricing & 14-Day Free Trial | Voutio' }
     },
-    { path: '/login', component: LoginView, meta: { ...editorialPublic, title: 'Sign In | BeeloftMetric' } },
-    { path: '/login/:variant', component: LoginView, meta: { ...editorialPublic, title: 'Sign In | BeeloftMetric' } },
+    {
+      path: '/docs',
+      component: DocsView,
+      meta: { ...editorialPublic, title: 'API & MCP Docs | Voutio' }
+    },
+    {
+      path: '/changelog',
+      component: ChangelogView,
+      meta: { ...editorialPublic, title: 'Changelog | Voutio' }
+    },
+    { path: '/login', component: LoginView, meta: { ...editorialPublic, title: 'Sign In | Voutio' } },
+    { path: '/login/:variant', component: LoginView, meta: { ...editorialPublic, title: 'Sign In | Voutio' } },
     {
       path: '/register',
       component: RegisterView,
-      meta: { ...editorialPublic, title: 'Start 7-Day Free Trial | BeeloftMetric' }
+      meta: { ...editorialPublic, title: 'Start 14-Day Free Trial | Voutio' }
     },
     {
       path: '/activate-user',
       alias: '/verify-email',
       component: LoginView,
-      meta: { ...editorialPublic, title: 'Verify Email | BeeloftMetric' }
+      meta: { ...editorialPublic, title: 'Verify Email | Voutio' }
     },
     {
       path: '/activate-collaborator',
       component: LoginView,
-      meta: { ...editorialPublic, title: 'Accept Invitation | BeeloftMetric' }
+      meta: { ...editorialPublic, title: 'Accept Invitation | Voutio' }
     },
     {
       path: '/new-password',
       component: LoginView,
-      meta: { ...editorialPublic, title: 'Reset Password | BeeloftMetric' }
+      meta: { ...editorialPublic, title: 'Reset Password | Voutio' }
     },
     { path: '/logout', redirect: '/login' },
-    { path: '/oauth/:action', component: LoginView, meta: { ...editorialPublic, title: 'Connect Account | BeeloftMetric' } },
-    { path: '/legal', component: LegalView, meta: { ...editorialPublic, title: 'Privacy & Terms | BeeloftMetric' } },
-    { path: '/privacy', component: LegalView, meta: { ...editorialPublic, title: 'Privacy Policy | BeeloftMetric' } },
-    { path: '/terms', component: LegalView, meta: { ...editorialPublic, title: 'Terms of Service | BeeloftMetric' } },
-    { path: '/bio/:slug', component: PublicBioView, meta: { public: true, title: 'SmartLink Bio | BeeloftMetric' } },
+    { path: '/oauth/:action', component: LoginView, meta: { ...editorialPublic, title: 'Connect Account | Voutio' } },
+    { path: '/legal', component: LegalView, meta: { ...editorialPublic, title: 'Privacy & Terms | Voutio' } },
+    { path: '/privacy', component: LegalView, meta: { ...editorialPublic, title: 'Privacy Policy | Voutio' } },
+    { path: '/terms', component: LegalView, meta: { ...editorialPublic, title: 'Terms of Service | Voutio' } },
+    { path: '/bio/:slug', component: PublicBioView, meta: { public: true, title: 'SmartLink Bio | Voutio' } },
     {
       path: '/public/smartlink/:slug',
       component: PublicBioView,
-      meta: { public: true, title: 'SmartLink Bio | BeeloftMetric' }
+      meta: { public: true, title: 'SmartLink Bio | Voutio' }
     },
     {
       path: '/reporting/studio/public/:id',
       component: StudioPublicView,
-      meta: { ...editorialPublic, title: 'Shared Studio Report | BeeloftMetric' }
+      meta: { ...editorialPublic, title: 'Shared Studio Report | Voutio' }
     },
 
     // Analytics / Evolution
@@ -91,52 +104,52 @@ const router = createRouter({
     {
       path: '/evolution/web/real-time',
       component: EvolutionView,
-      meta: { title: 'Real-Time 3D Web Analytics | BeeloftMetric' }
+      meta: { title: 'Real-Time 3D Web Analytics | Voutio' }
     },
     {
       path: '/evolution/competitors',
       component: EvolutionView,
-      meta: { title: 'Competitor Benchmark | BeeloftMetric' }
+      meta: { title: 'Competitor Benchmark | Voutio' }
     },
     {
       path: '/evolution/hashtag-tracker',
       component: EvolutionView,
-      meta: { title: 'Hashtag Tracker | BeeloftMetric' }
+      meta: { title: 'Hashtag Tracker | Voutio' }
     },
     {
       path: '/evolution/hashtag-tracker/analytics',
       component: EvolutionView,
-      meta: { title: 'Hashtag Analytics | BeeloftMetric' }
+      meta: { title: 'Hashtag Analytics | Voutio' }
     },
     { path: '/evolution/settings/:tab?', redirect: (to) => `/brands/${to.params.tab || 'connections'}` },
     { path: '/evolution/reports', redirect: '/reporting' },
-    { path: '/evolution/:network', component: EvolutionView, meta: { title: 'Channel Analytics | BeeloftMetric' } },
+    { path: '/evolution/:network', component: EvolutionView, meta: { title: 'Channel Analytics | Voutio' } },
 
     // Reporting, Studio & Campaigns Dashboard
-    { path: '/reporting', component: ReportingView, meta: { title: 'Reports & Studio | BeeloftMetric' } },
-    { path: '/reporting/:section', component: ReportingView, meta: { title: 'Reports & Studio | BeeloftMetric' } },
+    { path: '/reporting', component: ReportingView, meta: { title: 'Reports & Studio | Voutio' } },
+    { path: '/reporting/:section', component: ReportingView, meta: { title: 'Reports & Studio | Voutio' } },
     {
       path: '/reporting/:section/:sub',
       component: ReportingView,
-      meta: { title: 'Reports & Studio | BeeloftMetric' }
+      meta: { title: 'Reports & Studio | Voutio' }
     },
     { path: '/metrifacts', redirect: '/reporting/studio' },
     { path: '/metrifacts/:pathMatch(.*)*', redirect: '/reporting/studio' },
 
     // Inbox
-    { path: '/inbox', component: InboxView, meta: { title: 'Unified Inbox | BeeloftMetric' } },
+    { path: '/inbox', component: InboxView, meta: { title: 'Unified Inbox | Voutio' } },
 
     // Planner, AutoLists, Flows, Library, Trash
-    { path: '/planner', component: PlannerView, meta: { title: 'Planning Calendar & Flows | BeeloftMetric' } },
-    { path: '/planner/:section', component: PlannerView, meta: { title: 'Planning Calendar & Flows | BeeloftMetric' } },
+    { path: '/planner', component: PlannerView, meta: { title: 'Planning Calendar & Flows | Voutio' } },
+    { path: '/planner/:section', component: PlannerView, meta: { title: 'Planning Calendar & Flows | Voutio' } },
 
     // SmartLinks
-    { path: '/smartlink', component: SmartLinkView, meta: { title: 'SmartLinks 3D Studio | BeeloftMetric' } },
-    { path: '/smartlink/:section', component: SmartLinkView, meta: { title: 'SmartLinks 3D Studio | BeeloftMetric' } },
+    { path: '/smartlink', component: SmartLinkView, meta: { title: 'SmartLinks 3D Studio | Voutio' } },
+    { path: '/smartlink/:section', component: SmartLinkView, meta: { title: 'SmartLinks 3D Studio | Voutio' } },
 
     // Advertising 5-Tab Suite
     { path: '/advertising', redirect: '/advertising/campaigns' },
-    { path: '/advertising/:section', component: AdvertisingView, meta: { title: 'Paid Ads & ROAS | BeeloftMetric' } },
+    { path: '/advertising/:section', component: AdvertisingView, meta: { title: 'Paid Ads & ROAS | Voutio' } },
 
     // Brand Settings 6-Tab Suite
     { path: '/brands', redirect: '/brands/connections' },
@@ -147,7 +160,7 @@ const router = createRouter({
     {
       path: '/brands/:section',
       component: ConnectionsView,
-      meta: { title: 'Brand Connections & Settings | BeeloftMetric' }
+      meta: { title: 'Brand Connections & Settings | Voutio' }
     },
 
     // User Settings
@@ -155,44 +168,44 @@ const router = createRouter({
     {
       path: '/user-settings/:section',
       component: UserSettingsView,
-      meta: { title: 'Account, Billing & Security | BeeloftMetric' }
+      meta: { title: 'Account, Billing & Security | Voutio' }
     },
 
     // My Tasks & Review Portals
-    { path: '/my-tasks', component: TasksView, meta: { title: 'My Tasks & Approvals | BeeloftMetric' } },
-    { path: '/my-tasks/:filter', component: TasksView, meta: { title: 'My Tasks & Approvals | BeeloftMetric' } },
-    { path: '/review/post', component: TasksView, meta: { title: 'Post Review | BeeloftMetric' } },
-    { path: '/review-portals', component: TasksView, meta: { title: 'Review Portals | BeeloftMetric' } },
+    { path: '/my-tasks', component: TasksView, meta: { title: 'My Tasks & Approvals | Voutio' } },
+    { path: '/my-tasks/:filter', component: TasksView, meta: { title: 'My Tasks & Approvals | Voutio' } },
+    { path: '/review/post', component: TasksView, meta: { title: 'Post Review | Voutio' } },
+    { path: '/review-portals', component: TasksView, meta: { title: 'Review Portals | Voutio' } },
 
     // Team, Users & Organization Settings
-    { path: '/user-management', component: TeamOrgView, meta: { title: 'Team & Users | BeeloftMetric' } },
-    { path: '/user-management/:section', component: TeamOrgView, meta: { title: 'Team & Users | BeeloftMetric' } },
-    { path: '/organization-settings', component: TeamOrgView, meta: { title: 'Organization Settings | BeeloftMetric' } },
+    { path: '/user-management', component: TeamOrgView, meta: { title: 'Team & Users | Voutio' } },
+    { path: '/user-management/:section', component: TeamOrgView, meta: { title: 'Team & Users | Voutio' } },
+    { path: '/organization-settings', component: TeamOrgView, meta: { title: 'Organization Settings | Voutio' } },
     {
       path: '/organization-settings/:section',
       component: TeamOrgView,
-      meta: { title: 'Organization Settings | BeeloftMetric' }
+      meta: { title: 'Organization Settings | Voutio' }
     },
     { path: '/agencies-management/:section?', redirect: '/organization-settings' },
 
     // Affiliation
-    { path: '/affiliation', component: AffiliationView, meta: { title: 'Affiliation Program | BeeloftMetric' } },
+    { path: '/affiliation', component: AffiliationView, meta: { title: 'Affiliation Program | Voutio' } },
     {
       path: '/affiliation/:section',
       component: AffiliationView,
-      meta: { title: 'Affiliation Program | BeeloftMetric' }
+      meta: { title: 'Affiliation Program | Voutio' }
     },
 
     // Operator Backoffice (Admin only)
     {
       path: '/backoffice',
       component: BackofficeView,
-      meta: { requiresAdmin: true, title: 'Operator Backoffice | BeeloftMetric' }
+      meta: { requiresAdmin: true, title: 'Operator Backoffice | Voutio' }
     },
     {
       path: '/backoffice/:section',
       component: BackofficeView,
-      meta: { requiresAdmin: true, title: 'Operator Backoffice | BeeloftMetric' }
+      meta: { requiresAdmin: true, title: 'Operator Backoffice | Voutio' }
     },
     { path: '/notifications', redirect: '/user-settings/notifications' },
 
@@ -238,12 +251,12 @@ router.afterEach((to, _from, failure) => {
   if (!failure) {
     useAppStore().applyPageTheme(to.meta.public ? 'light' : 'dark');
     if (typeof document !== 'undefined') {
-      const nextTitle = typeof to.meta.title === 'string' ? to.meta.title : 'BeeloftMetric';
+      const nextTitle = typeof to.meta.title === 'string' ? to.meta.title : BRAND_NAME;
       document.title = nextTitle;
       const canonicalEl = document.querySelector('link[rel="canonical"]');
       if (canonicalEl && to.meta.public) {
         const cleanPath = to.path === '/' ? '/' : to.path.replace(/\/+$/, '');
-        canonicalEl.setAttribute('href', `https://beeloftmetric.biz.id${cleanPath}`);
+        canonicalEl.setAttribute('href', `${resolveLiveOrigin()}${cleanPath}`);
       }
     }
   }

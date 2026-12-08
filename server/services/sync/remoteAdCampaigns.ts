@@ -115,7 +115,7 @@ export async function updateRemoteAdCampaign(params: {
       ok: false,
       status: 409,
       code: 'REMOTE_CAMPAIGN_READ_ONLY',
-      error: `Imported ${params.campaign.platform} campaigns are read-only in BeeloftMetric. Manage live status directly in the ad platform so local status never diverges from live spend.`,
+      error: `Imported ${params.campaign.platform} campaigns are read-only in Voutio. Manage live status directly in the ad platform so local status never diverges from live spend.`,
       providerManageUrl: manageUrl
     };
   }

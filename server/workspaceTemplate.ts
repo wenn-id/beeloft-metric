@@ -52,8 +52,8 @@ export function buildConnectionMap(
   return map;
 }
 
-export const NEW_USER_TRIAL_DAYS = 7;
-export const NEW_USER_TRIAL_PLAN: UserProfile['plan'] = 'STARTER';
+export const NEW_USER_TRIAL_DAYS = 14;
+export const NEW_USER_TRIAL_PLAN: UserProfile['plan'] = 'ADVANCED';
 export const UNLIMITED_BRAND_LIMIT = 999_999;
 
 export interface PlanQuotaSpec {
@@ -80,31 +80,31 @@ export const PLAN_QUOTAS: Record<UserProfile['plan'], PlanQuotaSpec> = {
   },
   STARTER: {
     id: 'STARTER',
-    label: 'Starter',
-    brandLimit: 5,
-    monthlyScheduledPostLimit: 2000,
-    priceIdr: 285_000,
-    priceUsd: 18,
+    label: 'Creator',
+    brandLimit: 2,
+    monthlyScheduledPostLimit: null,
+    priceIdr: 49_000,
+    priceUsd: 5,
     allowPptxExport: false,
     allowWhiteLabel: false
   },
   ADVANCED: {
     id: 'ADVANCED',
-    label: 'Advanced',
-    brandLimit: 15,
+    label: 'Growth',
+    brandLimit: 8,
     monthlyScheduledPostLimit: null,
-    priceIdr: 715_000,
-    priceUsd: 45,
+    priceIdr: 199_000,
+    priceUsd: 19,
     allowPptxExport: false,
     allowWhiteLabel: false
   },
   ENTERPRISE_CUSTOM: {
     id: 'ENTERPRISE_CUSTOM',
-    label: 'Enterprise Custom',
-    brandLimit: 50,
+    label: 'Agency',
+    brandLimit: 30,
     monthlyScheduledPostLimit: null,
-    priceIdr: 2_350_000,
-    priceUsd: 149,
+    priceIdr: 649_000,
+    priceUsd: 59,
     allowPptxExport: false,
     allowWhiteLabel: true
   }
@@ -336,12 +336,12 @@ export function createCleanUserWorkspace(params: {
         title: params.isAdmin
           ? 'Unlimited Owner Workspace Active'
           : useTrial
-            ? '7-day Starter free trial active'
-            : 'Workspace ready on BeeloftMetric',
+            ? '14-day Growth free trial active'
+            : 'Workspace ready on Voutio',
         body: params.isAdmin
-          ? 'All BeeloftMetric features, brands, scheduled posts, PDF reports, White Label branding, and Operator Backoffice are permanently unlocked without limits.'
+          ? 'All Voutio features, brands, scheduled posts, PDF reports, White Label branding, and Operator Backoffice are permanently unlocked without limits.'
           : useTrial
-            ? `Your 7-day Starter free trial is active until ${trialEndsAt!.slice(0, 10)} (up to 5 brands, 2,000 monthly posts, and report exports).`
+            ? `Your 14-day Growth free trial is active until ${trialEndsAt!.slice(0, 10)} (up to 8 brands, unlimited scheduled posts, Paid Ads ROAS, PDF reports, and Remote MCP).`
             : 'Connect your website tracker or social channels in Brand Connections to start recording live telemetry.',
         category: 'update',
         createdAt: now,

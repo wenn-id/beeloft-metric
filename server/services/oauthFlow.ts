@@ -49,14 +49,14 @@ export function buildOAuthPopupBridgeHtml(params: {
   const fallback = JSON.stringify(params.fallbackRedirectUrl).replace(/</g, '\\u003c');
   const statusText = params.ok
     ? `Connected ${params.network}${params.accountHandle ? ` (${params.accountHandle})` : ''}. Closing window...`
-    : `Authorization did not complete. Returning to BeeloftMetric...`;
+    : `Authorization did not complete. Returning to Voutio...`;
 
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>BeeloftMetric Authorization</title>
+  <title>Voutio Authorization</title>
   <style>
     body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0b0c10; color: #f5f7fa; font-family: system-ui, -apple-system, sans-serif; }
     .box { max-width: 360px; text-align: center; padding: 24px; border-radius: 16px; background: #141720; border: 1px solid #262b3a; }

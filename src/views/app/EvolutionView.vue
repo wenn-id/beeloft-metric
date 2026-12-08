@@ -1225,7 +1225,7 @@ async function exportCsv(): Promise<void> {
     const objUrl = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = objUrl;
-    a.download = `beeloftmetric-${activeSection.value}-${days.value}d.csv`;
+    a.download = `voutio-${activeSection.value}-${days.value}d.csv`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);

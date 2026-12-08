@@ -6,8 +6,30 @@
     <main id="pricing-main" tabindex="-1">
       <header class="bm-pricing-intro">
         <div class="bm-pricing-container">
-          <h1>Plans built for every brand you manage.</h1>
-          <p>Every new account starts with a 7-day Starter trial. Scale from 1 brand to 50 without switching platforms.</p>
+          <h1>Simple pricing from solo creator to agency.</h1>
+          <p>
+            Every new Voutio account starts with a <strong>14-day Growth free trial</strong>, no credit card required. Pay globally in USD (Stripe) or locally in IDR (Midtrans QRIS &amp; Virtual Account).
+          </p>
+          <div class="bm-currency-toggle" role="group" aria-label="Display currency">
+            <button
+              type="button"
+              class="bm-curr-btn"
+              :class="{ 'bm-curr-btn--active': currency === 'USD' }"
+              :aria-pressed="currency === 'USD'"
+              @click="currency = 'USD'"
+            >
+              USD (Stripe)
+            </button>
+            <button
+              type="button"
+              class="bm-curr-btn"
+              :class="{ 'bm-curr-btn--active': currency === 'IDR' }"
+              :aria-pressed="currency === 'IDR'"
+              @click="currency = 'IDR'"
+            >
+              IDR (Midtrans QRIS / VA)
+            </button>
+          </div>
         </div>
       </header>
 
@@ -21,7 +43,7 @@
                 v-model.number="desiredBrands"
                 type="range"
                 min="1"
-                max="25"
+                max="30"
                 class="bm-range"
               />
               <output for="brand-count-range" class="tabular-nums">{{ desiredBrands }}</output>
@@ -30,7 +52,7 @@
           <div class="bm-estimator-match">
             <p aria-live="polite">Matching plan <strong>{{ matchedTier.name }}</strong></p>
             <router-link :to="`/register?plan=${matchedTier.id}`" class="bm-public-button bm-public-button--primary">
-              Start 7-day free trial
+              Start 14-day free trial
             </router-link>
           </div>
         </section>
@@ -43,11 +65,12 @@
             :class="{ 'bm-plan-card--matched': matchedTier.id === tier.id }"
           >
             <h2>{{ tier.name }}</h2>
-            <p class="bm-plan-price tabular-nums">{{ tier.price }} <span>/ month</span></p>
-            <p v-if="tier.usd" class="bm-plan-conversion">{{ tier.usd }} / month in USD</p>
+            <p class="bm-plan-price tabular-nums">{{ displayPrice(tier) }} <span>/ month</span></p>
+            <p class="bm-plan-conversion">{{ secondaryPrice(tier) }}</p>
             <ul>
               <li>{{ tier.brandsLabel }}</li>
               <li>{{ tier.postsLabel }}</li>
+              <li>{{ tier.mcp }}</li>
               <li>{{ tier.reports }}</li>
             </ul>
             <router-link :to="`/register?plan=${tier.id}`" class="bm-public-button">
@@ -71,7 +94,7 @@
                     :class="{ 'bm-col-active': matchedTier.id === tier.id }"
                   >
                     {{ tier.name }}
-                    <small>{{ tier.price }} / month</small>
+                    <small>{{ displayPrice(tier) }} / month</small>
                   </th>
                 </tr>
               </thead>
@@ -85,15 +108,23 @@
                   <td v-for="tier in tiers" :key="tier.id" class="tabular-nums">{{ tier.postsLabel }}</td>
                 </tr>
                 <tr>
+                  <th scope="row">Remote MCP &amp; 6-gate AI approval</th>
+                  <td v-for="tier in tiers" :key="tier.id">{{ tier.mcp }}</td>
+                </tr>
+                <tr>
+                  <th scope="row">Analytics &amp; Stories archive</th>
+                  <td v-for="tier in tiers" :key="tier.id">{{ tier.analytics }}</td>
+                </tr>
+                <tr>
                   <th scope="row">SmartLinks (/bio/:slug) &amp; tracker.js</th>
                   <td v-for="tier in tiers" :key="tier.id">{{ tier.smartLinks }}</td>
                 </tr>
                 <tr>
-                  <th scope="row">Report exports</th>
+                  <th scope="row">Report exports &amp; Studio</th>
                   <td v-for="tier in tiers" :key="tier.id">{{ tier.reports }}</td>
                 </tr>
                 <tr>
-                  <th scope="row">OAuth2 &amp; ad platform sync</th>
+                  <th scope="row">Paid Ads ROAS &amp; team RBAC</th>
                   <td v-for="tier in tiers" :key="tier.id">{{ tier.ads }}</td>
                 </tr>
               </tbody>
@@ -136,57 +167,78 @@
 import { computed, ref } from 'vue';
 import BrandHeaderPublic from '@/components/common/BrandHeaderPublic.vue';
 
-const desiredBrands = ref(5);
+const desiredBrands = ref(2);
+const currency = ref<'USD' | 'IDR'>('USD');
 
 const tiers = [
   {
     id: 'FREE',
     name: 'Free',
-    price: 'Rp 0',
+    usd: '$0',
+    idr: 'Rp 0',
     maxBrands: 1,
-    brandsLabel: '1 brand',
+    brandsLabel: '1 brand (up to 3 channels)',
     postsLabel: '20 posts / mo',
+    mcp: 'Not included (-)',
+    analytics: '30-day core analytics',
     smartLinks: 'Public /bio/ + live clicks',
-    reports: 'Web dashboard',
-    ads: 'Web tracker + social OAuth'
+    reports: 'Web dashboard only',
+    ads: 'Organic social + web OAuth'
   },
   {
     id: 'STARTER',
-    name: 'Starter',
-    price: 'Rp 285k',
-    usd: '$18',
-    maxBrands: 5,
-    brandsLabel: 'Up to 5 brands',
-    postsLabel: '2,000 posts / mo',
+    name: 'Creator',
+    usd: '$5',
+    idr: 'Rp 49k',
+    maxBrands: 2,
+    brandsLabel: 'Up to 2 brands',
+    postsLabel: 'Unlimited posts',
+    mcp: 'Included (18 tools + 6-gate)',
+    analytics: '90-day + 24h Stories archive',
     smartLinks: 'Custom themes + UTM',
-    reports: 'PDF / TXT exports',
-    ads: 'Meta, Google, TikTok'
+    reports: 'CSV exports',
+    ads: '1 seat + DM automation'
   },
   {
     id: 'ADVANCED',
-    name: 'Advanced',
-    price: 'Rp 715k',
-    usd: '$45',
-    maxBrands: 15,
-    brandsLabel: 'Up to 15 brands',
-    postsLabel: 'Unlimited',
-    smartLinks: 'Unlimited links + Studio',
-    reports: 'PDF + Custom templates',
-    ads: 'Full attribution + ROAS'
+    name: 'Growth',
+    usd: '$19',
+    idr: 'Rp 199k',
+    maxBrands: 8,
+    brandsLabel: 'Up to 8 brands',
+    postsLabel: 'Unlimited posts',
+    mcp: 'Included (18 tools + audit log)',
+    analytics: '90-day + Pillars & Mirror',
+    smartLinks: 'Unlimited + 3D web tracker',
+    reports: 'PDF + Reporting Studio',
+    ads: 'Meta/Google/TikTok ROAS + 5 seats'
   },
   {
     id: 'ENTERPRISE_CUSTOM',
-    name: 'Enterprise Custom',
-    price: 'Rp 2.35M',
-    usd: '$149',
-    maxBrands: 50,
-    brandsLabel: 'Up to 50 brands',
-    postsLabel: 'Unlimited',
-    smartLinks: 'Unlimited + REST API',
-    reports: 'White-label branding',
-    ads: 'All platforms + team RBAC'
+    name: 'Agency',
+    usd: '$59',
+    idr: 'Rp 649k',
+    maxBrands: 30,
+    brandsLabel: 'Up to 30 brands',
+    postsLabel: 'Unlimited posts',
+    mcp: 'Included + OpenAPI priority',
+    analytics: 'Full history + proactive alerts',
+    smartLinks: 'Unlimited + custom email relay',
+    reports: 'White-label PDF & Studio',
+    ads: 'All platforms + unlimited seats'
   }
 ];
+
+function displayPrice(tier: (typeof tiers)[number]): string {
+  return currency.value === 'USD' ? tier.usd : tier.idr;
+}
+
+function secondaryPrice(tier: (typeof tiers)[number]): string {
+  if (tier.id === 'FREE') return 'Free forever · no card required';
+  return currency.value === 'USD'
+    ? `${tier.idr} / mo in IDR (Midtrans QRIS & VA)`
+    : `${tier.usd} / mo in USD (Stripe card)`;
+}
 
 const matchedTier = computed(() => {
   return tiers.find((t) => desiredBrands.value <= t.maxBrands) ?? tiers[tiers.length - 1];
@@ -472,6 +524,33 @@ const matchedTier = computed(() => {
     background: var(--bm-elevated);
     font-size: 13px;
   }
+}
+
+.bm-currency-toggle {
+  display: inline-flex;
+  margin-top: 1.25rem;
+  padding: 4px;
+  border-radius: 999px;
+  border: 1px solid var(--bm-divider);
+  background: var(--bm-subtle);
+  gap: 4px;
+}
+
+.bm-curr-btn {
+  min-height: 36px;
+  padding: 0 0.95rem;
+  border-radius: 999px;
+  border: 0;
+  background: transparent;
+  color: var(--bm-text-muted);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.bm-curr-btn--active {
+  background: var(--bm-text);
+  color: var(--bm-bg);
 }
 
 @media (max-width: 580px) {

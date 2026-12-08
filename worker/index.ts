@@ -3,6 +3,7 @@ import {
   handleEdgeApiRequest,
   handleEdgeScheduled
 } from '../server/cloudflare/edgeRouter.js';
+import { resolveBrandOrigin } from '../server/config/brand.js';
 import { getCanonicalHostRedirect, rewriteSpaHtmlForRoute } from '../server/cloudflare/seoHtml.js';
 import type { EdgeEnv } from '../server/types.js';
 
@@ -33,9 +34,10 @@ export default {
       return handleEdgeApiRequest(request, env);
     }
 
-    // 301 redirect www.beeloftmetric.biz.id -> https://beeloftmetric.biz.id for page requests.
+    const canonicalOrigin = resolveBrandOrigin(env);
+    // 301 redirect www.<host> -> https://<host> for page requests.
     if (request.method === 'GET' || request.method === 'HEAD') {
-      const hostRedirect = getCanonicalHostRedirect(request.url);
+      const hostRedirect = getCanonicalHostRedirect(request.url, canonicalOrigin);
       if (hostRedirect) {
         const redirectHeaders = new Headers({ Location: hostRedirect });
         applySecurityHeaders(redirectHeaders, true);
@@ -55,7 +57,7 @@ export default {
         contentType.includes('text/html')
       ) {
         const rawHtml = await assetRes.text();
-        const { html, meta } = rewriteSpaHtmlForRoute(rawHtml, url.pathname);
+        const { html, meta } = rewriteSpaHtmlForRoute(rawHtml, url.pathname, canonicalOrigin);
         if (!meta.indexable) {
           headers.set('X-Robots-Tag', 'noindex, nofollow');
         }
@@ -76,7 +78,7 @@ export default {
 
     const fallbackHeaders = new Headers({ 'Content-Type': 'text/plain; charset=utf-8' });
     applySecurityHeaders(fallbackHeaders, url.protocol === 'https:');
-    return new Response('BeeloftMetric Edge Worker active. Static assets not bound.', {
+    return new Response('Voutio Edge Worker active. Static assets not bound.', {
       status: 200,
       headers: fallbackHeaders
     });

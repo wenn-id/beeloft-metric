@@ -73,7 +73,7 @@
           <div>
             <strong>Unlimited Owner Account Active</strong>
             <p class="bm-trial-sub">
-              All BeeloftMetric features, brands, scheduled posts, PDF report exports, Reporting
+              All Voutio features, brands, scheduled posts, PDF report exports, Reporting
               Studio, White Label branding, and Operator Backoffice are permanently unlocked without limits.
             </p>
           </div>
@@ -82,9 +82,9 @@
 
         <section v-else-if="store.user?.trialActive" class="bm-card bm-trial-banner" role="status">
           <div>
-            <strong>7-Day Starter Free Trial Active ({{ store.user.trialDaysRemaining ?? 7 }} day(s) remaining)</strong>
+            <strong>14-Day Growth Free Trial Active ({{ store.user.trialDaysRemaining ?? 14 }} day(s) remaining)</strong>
             <p class="bm-trial-sub">
-              Full Starter access (up to 5 brands, 2,000 monthly scheduled posts, and report exports)
+              Full Growth access (up to 8 brands, unlimited scheduled posts, Paid Ads ROAS, PDF reports, and Remote MCP)
               runs until <span class="tabular-nums">{{ store.user.trialEndsAt?.slice(0, 16).replace('T', ' ') }}</span> UTC.
               Subscribe below anytime to keep paid access active without interruption.
             </p>
@@ -619,7 +619,7 @@ const maskedApiToken = computed(() => {
   return `${t.slice(0, 10)}••••••••${t.slice(-4)}`;
 });
 const snippetTokenValue = computed(() =>
-  includeLiveTokenInSnippet.value && apiToken.value ? apiToken.value : 'YOUR_BEELOFT_API_TOKEN'
+  includeLiveTokenInSnippet.value && apiToken.value ? apiToken.value : 'YOUR_VOUTIO_API_TOKEN'
 );
 const activeConfigSnippet = computed(() => {
   const tok = snippetTokenValue.value;
@@ -627,7 +627,7 @@ const activeConfigSnippet = computed(() => {
     return JSON.stringify(
       {
         mcpServers: {
-          'beeloft-metric': {
+          voutio: {
             serverUrl: mcpEndpointUrl.value,
             headers: {
               Authorization: `Bearer ${tok}`
@@ -643,7 +643,7 @@ const activeConfigSnippet = computed(() => {
     return JSON.stringify(
       {
         mcpServers: {
-          'beeloft-metric': {
+          voutio: {
             type: 'http',
             url: mcpEndpointUrl.value,
             headers: {
@@ -709,14 +709,14 @@ const brandAlertWebhook = ref('');
 const postingGapSelection = ref('7');
 
 const plans = [
-  { id: 'FREE', label: 'Free', price: 'Rp 0 / mo', desc: 'Includes 1 brand and 20 monthly posts.' },
-  { id: 'STARTER', label: 'Starter', price: 'Rp 285k ($18) / mo', desc: 'Up to 5 brands, report exports, and SmartLinks.' },
-  { id: 'ADVANCED', label: 'Advanced', price: 'Rp 715k ($45) / mo', desc: 'Up to 15 brands, custom PDF templates, and Ads ROAS.' },
+  { id: 'FREE', label: 'Free', price: '$0 (Rp 0) / mo', desc: '1 brand, 20 monthly posts, 30-day core analytics.' },
+  { id: 'STARTER', label: 'Creator', price: '$5 (Rp 49k) / mo', desc: '2 brands, unlimited posts, 90-day analytics + Stories archive, Remote MCP + 6-gate approval, DM Automation.' },
+  { id: 'ADVANCED', label: 'Growth', price: '$19 (Rp 199k) / mo', desc: '8 brands, Paid Ads ROAS, 3D web tracker, PDF & Studio reports, Pillars & Mirror, 5 team seats.' },
   {
     id: 'ENTERPRISE_CUSTOM',
-    label: 'Enterprise Custom',
-    price: 'Rp 2.35M ($149) / mo',
-    desc: 'Up to 50 brands with White Label branding and team RBAC.'
+    label: 'Agency',
+    price: '$59 (Rp 649k) / mo',
+    desc: '30 brands, White Label branding, custom email relay, unlimited seats, and API priority.'
   }
 ] as const;
 

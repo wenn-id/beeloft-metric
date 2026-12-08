@@ -1,13 +1,13 @@
 {
-  "name": "beeloft-metric",
-  "displayName": "BeeloftMetric",
+  "name": "voutio",
+  "displayName": "Voutio",
   "version": "1.0.0",
-  "description": "Connect AI Agents to BeeloftMetric for verified multi-channel social analytics, UMKM Command Center goal pace, Content Pillar & Cross-Channel Mirror Intelligence, Planner drafts, and strict 6-gate human-approved live publishing.",
+  "description": "Connect AI Agents to Voutio for verified multi-channel social analytics, Command Center goal pace, Content Pillar & Cross-Channel Mirror Intelligence, Planner drafts, and strict 6-gate human-approved live publishing.",
   "logo": "assets/logo.svg",
   "homepage": "https://beeloftmetric.biz.id",
   "repository": "https://github.com/wenn-id/beeloft-metric",
   "suggestedPrompts": [
-    "Run a weekly UMKM review for my primary brand with verified KPIs, goal pace, and top 3 actions.",
+    "Run a weekly review for my primary brand with verified KPIs, goal pace, and top 3 actions.",
     "Audit my cross-channel mirrored posts across Instagram, Facebook, and TikTok and show winning content pillars.",
     "Draft 3 posts for next week based on my best slot and top hook, then queue my favorite for live publish approval."
   ]

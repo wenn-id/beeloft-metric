@@ -10,7 +10,7 @@
       label="List of Hashtags"
       search-label="Search hashtags"
       empty-text="No hashtags found in published content for this period."
-      filename="beeloftmetric-hashtags.csv"
+      filename="voutio-hashtags.csv"
       default-sort="postsCount"
     />
   </section>

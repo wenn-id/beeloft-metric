@@ -32,8 +32,21 @@ describe('SEO Edge Canonical, WWW 301 Redirect, and Private Noindex', () => {
       expect(meta.canonicalUrl).toBe(loc);
       expect(html).toContain(`<link rel="canonical" href="${loc}" />`);
       expect(html).toContain(`<meta property="og:url" content="${loc}" />`);
+      expect(html).toContain('Voutio');
       expect(html).not.toContain('noindex');
     }
+    expect(locs).toContain('https://beeloftmetric.biz.id/docs');
+    expect(locs).toContain('https://beeloftmetric.biz.id/changelog');
+  });
+
+  it('supports custom canonical origin for future domain cutover', () => {
+    const docsMeta = resolveRouteSeoMeta('/docs', 'https://voutio.app');
+    expect(docsMeta.indexable).toBe(true);
+    expect(docsMeta.canonicalUrl).toBe('https://voutio.app/docs');
+    expect(docsMeta.title).toContain('Voutio');
+    expect(getCanonicalHostRedirect('https://www.voutio.app/changelog', 'https://voutio.app')).toBe(
+      'https://voutio.app/changelog'
+    );
   });
 
   it('canonicalizes /public/smartlink/:slug to /bio/:slug', () => {

@@ -5,10 +5,11 @@
 
     <main id="auth-main" class="bm-auth-main" tabindex="-1">
       <div class="bm-auth-card">
-        <h1>Start your 7-day free trial</h1>
+        <h1>Start your 14-day free trial</h1>
         <p class="bm-auth-sub">
-          Every new account unlocks 7 days of full Starter access (up to 5 brands, 2,000 scheduled
-          posts, report exports, and real-time web tracking), no credit card required upfront.
+          Every new Voutio account unlocks 14 days of full Growth access (up to 8 brands, unlimited
+          scheduled posts, Paid Ads ROAS, PDF reports, real-time web tracking, and Remote MCP), no
+          credit card required upfront.
         </p>
 
         <form class="bm-auth-form" @submit.prevent="submitRegister">
@@ -52,8 +53,8 @@
           </div>
 
           <p v-if="selectedPlan && selectedPlan !== 'FREE'" class="bm-plan-note">
-            Selected plan <strong>{{ selectedPlan.replaceAll('_', ' ').toLowerCase() }}</strong>.
-            <template v-if="selectedPlan === 'STARTER'">Your trial starts when you create your workspace.</template>
+            Selected plan <strong>{{ selectedPlan === 'STARTER' ? 'Creator' : selectedPlan === 'ADVANCED' ? 'Growth' : selectedPlan === 'ENTERPRISE_CUSTOM' ? 'Agency' : selectedPlan }}</strong>.
+            <template v-if="selectedPlan === 'ADVANCED'">Your 14-day Growth trial starts when you create your workspace.</template>
             <template v-else>Continue to plan settings after creating your workspace.</template>
           </p>
 
