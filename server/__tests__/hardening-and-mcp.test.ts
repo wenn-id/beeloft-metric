@@ -729,6 +729,9 @@ describe('Hardening & Universal AI Agent Connector (MCP + OpenAPI + 6-Gate Appro
     ]) {
       const src = await fs.readFile(path.join(root, viewRel), 'utf8');
       expect(src).toContain('createLatestRequestGuard');
+      // ticket.accept() sets applied = seq, which makes ticket.isCurrent() return false in finally.
+      // Guard against leaving the loading spinner stuck forever after a successful fetch.
+      expect(src).not.toMatch(/finally\s*\{[^}]*ticket\.isCurrent\(\)[^}]*loading\.value\s*=\s*false/s);
     }
   });
 });

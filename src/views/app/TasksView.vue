@@ -214,11 +214,11 @@ async function loadTasks(): Promise<void> {
     );
     if (!ticket.accept()) return;
     tasks.value = res.data;
+    loading.value = false;
   } catch (err) {
     if (!ticket.isCurrent()) return;
     actionError.value = err instanceof Error ? err.message : 'Unable to load approval tasks.';
-  } finally {
-    if (ticket.isCurrent()) loading.value = false;
+    loading.value = false;
   }
 }
 

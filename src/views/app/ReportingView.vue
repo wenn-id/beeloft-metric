@@ -492,12 +492,11 @@ async function loadReports(): Promise<void> {
     if (!studioReports.value.some((s) => s.id === selectedStudioId.value)) {
       selectedStudioId.value = studioReports.value[0]?.id || '';
     }
+    loading.value = false;
   } catch (err) {
-    if (ticket.isCurrent()) {
-      errorMsg.value = err instanceof Error ? err.message : 'Unable to load reporting workspace.';
-    }
-  } finally {
-    if (ticket.isCurrent()) loading.value = false;
+    if (!ticket.isCurrent()) return;
+    errorMsg.value = err instanceof Error ? err.message : 'Unable to load reporting workspace.';
+    loading.value = false;
   }
 }
 

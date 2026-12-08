@@ -257,12 +257,11 @@ async function loadThreads(): Promise<void> {
       selectedId.value = threads.value[0]?.id ?? null;
       reading.value = false;
     }
+    loading.value = false;
   } catch (err) {
-    if (ticket.isCurrent()) {
-      errorMsg.value = err instanceof Error ? err.message : 'Unable to load inbox conversations.';
-    }
-  } finally {
-    if (ticket.isCurrent()) loading.value = false;
+    if (!ticket.isCurrent()) return;
+    errorMsg.value = err instanceof Error ? err.message : 'Unable to load inbox conversations.';
+    loading.value = false;
   }
 }
 

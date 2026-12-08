@@ -924,13 +924,12 @@ async function loadPlanner(): Promise<void> {
     flows.value = flRes.data;
     flowTemplates.value = ftRes.data;
     resetBrandScopedReviewer(revRes.data);
+    loading.value = false;
     await loadBestTimes().catch(() => undefined);
   } catch (err) {
-    if (ticket.isCurrent()) {
-      pageError.value = err instanceof Error ? err.message : 'Unable to load planner workspace.';
-    }
-  } finally {
-    if (ticket.isCurrent()) loading.value = false;
+    if (!ticket.isCurrent()) return;
+    pageError.value = err instanceof Error ? err.message : 'Unable to load planner workspace.';
+    loading.value = false;
   }
 }
 
