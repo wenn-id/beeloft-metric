@@ -113,7 +113,7 @@ export async function getVpsMediaMetadata(
 ): Promise<{ ok: true; data: VpsMediaMetadata } | { ok: false; status: number; error: string }> {
   const vps = resolveVpsMediaConfig(env);
   if (!vps) {
-    return { ok: false, status: 501, error: 'Voutio VPS media server is not configured.' };
+    return { ok: false, status: 501, error: 'Voution VPS media server is not configured.' };
   }
   try {
     const res = await fetchVps(
@@ -144,7 +144,7 @@ export async function getVpsMediaMetadata(
       }
     };
   } catch {
-    return { ok: false, status: 502, error: 'Unable to reach Voutio VPS media server.' };
+    return { ok: false, status: 502, error: 'Unable to reach Voution VPS media server.' };
   }
 }
 
@@ -155,7 +155,7 @@ export async function triggerVpsMediaProcess(
 ): Promise<{ ok: true; status: number; data: VpsMediaMetadata | { ok: boolean; id: string; status: string } } | { ok: false; status: number; error: string }> {
   const vps = resolveVpsMediaConfig(env);
   if (!vps) {
-    return { ok: false, status: 501, error: 'Voutio VPS media server is not configured.' };
+    return { ok: false, status: 501, error: 'Voution VPS media server is not configured.' };
   }
   const wait = Boolean(opts?.wait);
   try {
@@ -206,7 +206,7 @@ export async function triggerVpsMediaProcess(
       data: { ok: true, id: json.id || id, status: json.status || 'queued' }
     };
   } catch {
-    return { ok: false, status: 502, error: 'Unable to reach Voutio VPS media server for processing.' };
+    return { ok: false, status: 502, error: 'Unable to reach Voution VPS media server for processing.' };
   }
 }
 
@@ -237,7 +237,7 @@ export async function uploadVpsVideoToYoutube(
 > {
   const vps = resolveVpsMediaConfig(env);
   if (!vps) {
-    return { ok: false, status: 501, error: 'Voutio VPS media server is not configured.' };
+    return { ok: false, status: 501, error: 'Voution VPS media server is not configured.' };
   }
   try {
     const res = await fetchVps(
@@ -618,7 +618,7 @@ export async function initMultipartMediaUpload(params: {
       status: 501,
       code: 'R2_NOT_CONFIGURED',
       error:
-        'Large multipart media storage is not configured yet. Bind Cloudflare R2 (MEDIA_BUCKET) or configure Voutio VPS media server (MEDIA_SERVER_URL + MEDIA_SERVER_SECRET) for uploads up to 1 GB. Assets <= 1 MB continue using single-shot D1 upload.'
+        'Large multipart media storage is not configured yet. Bind Cloudflare R2 (MEDIA_BUCKET) or configure Voution VPS media server (MEDIA_SERVER_URL + MEDIA_SERVER_SECRET) for uploads up to 1 GB. Assets <= 1 MB continue using single-shot D1 upload.'
     };
   }
 
@@ -676,7 +676,7 @@ export async function initMultipartMediaUpload(params: {
       return {
         status: 502,
         code: 'MEDIA_SERVER_UNREACHABLE',
-        error: `Unable to reach Voutio media server (${vps.baseUrl}). Verify DNS and Caddy HTTPS status.`
+        error: `Unable to reach Voution media server (${vps.baseUrl}). Verify DNS and Caddy HTTPS status.`
       };
     }
     if (!initResp.ok) {
@@ -791,7 +791,7 @@ export async function uploadMultipartMediaPart(params: {
 
   if (params.claims.backend === 'vps') {
     const vps = resolveVpsMediaConfig(params.env);
-    if (!vps) return { status: 501, error: 'Voutio VPS media server is not configured.' };
+    if (!vps) return { status: 501, error: 'Voution VPS media server is not configured.' };
     const token =
       params.uploadToken || (await signMultipartUploadToken(params.claims, params.env)) || '';
     let res: Response;
@@ -808,7 +808,7 @@ export async function uploadMultipartMediaPart(params: {
         }
       );
     } catch {
-      return { status: 502, error: 'Failed to forward multipart chunk to Voutio media server.' };
+      return { status: 502, error: 'Failed to forward multipart chunk to Voution media server.' };
     }
     const json = (await res.json().catch(() => ({}))) as {
       data?: { partNumber: number; etag: string; sizeBytes: number };
@@ -875,7 +875,7 @@ export async function completeMultipartMediaUpload(params: {
 
   if (params.claims.backend === 'vps') {
     const vps = resolveVpsMediaConfig(params.env);
-    if (!vps) return { status: 501, error: 'Voutio VPS media server is not configured.' };
+    if (!vps) return { status: 501, error: 'Voution VPS media server is not configured.' };
     let res: Response;
     try {
       res = await fetchVps(
@@ -898,7 +898,7 @@ export async function completeMultipartMediaUpload(params: {
         120_000
       );
     } catch {
-      return { status: 502, error: 'Failed to finalize multipart upload on Voutio media server.' };
+      return { status: 502, error: 'Failed to finalize multipart upload on Voution media server.' };
     }
     const json = (await res.json().catch(() => ({}))) as {
       data?: {
@@ -983,7 +983,7 @@ export async function abortMultipartMediaUpload(params: {
 }): Promise<{ ok: true } | { status: number; error: string }> {
   if (params.claims.backend === 'vps') {
     const vps = resolveVpsMediaConfig(params.env);
-    if (!vps) return { status: 501, error: 'Voutio VPS media server is not configured.' };
+    if (!vps) return { status: 501, error: 'Voution VPS media server is not configured.' };
     await fetchVps(
       `${vps.baseUrl}/internal/multipart/${encodeURIComponent(params.claims.uploadId)}`,
       {
@@ -1066,7 +1066,7 @@ export async function uploadMediaObject(params: {
   if (!hasR2 && !vps && !fitsD1) {
     return {
       error:
-        'Files larger than 1 MB (1.4 MB base64-encoded) require Cloudflare R2 (MEDIA_BUCKET) or the Voutio VPS media server to stay safely within D1 row size limits. Smaller images and PDFs work immediately.'
+        'Files larger than 1 MB (1.4 MB base64-encoded) require Cloudflare R2 (MEDIA_BUCKET) or the Voution VPS media server to stay safely within D1 row size limits. Smaller images and PDFs work immediately.'
     };
   }
 
@@ -1123,12 +1123,12 @@ export async function uploadMediaObject(params: {
       }
       const errJson = (await putRes.json().catch(() => ({}))) as { error?: string };
       return {
-        error: errJson.error || `Voutio media server rejected upload (HTTP ${putRes.status}).`
+        error: errJson.error || `Voution media server rejected upload (HTTP ${putRes.status}).`
       };
     } catch {
       if (!fitsD1) {
         return {
-          error: `Unable to reach Voutio media server (${vps.baseUrl}) for file > 1 MB. Verify DNS A record and HTTPS.`
+          error: `Unable to reach Voution media server (${vps.baseUrl}) for file > 1 MB. Verify DNS A record and HTTPS.`
         };
       }
       // Graceful fallback to D1 for <= 1 MB assets when media server DNS is not yet active

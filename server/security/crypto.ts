@@ -199,8 +199,8 @@ export async function verifyTotpCode(
 }
 
 export function buildTotpUri(email: string, secretBase32: string): string {
-  const issuer = encodeURIComponent('Voutio');
-  const label = encodeURIComponent(`Voutio:${email}`);
+  const issuer = encodeURIComponent('Voution');
+  const label = encodeURIComponent(`Voution:${email}`);
   return `otpauth://totp/${label}?secret=${secretBase32}&issuer=${issuer}&algorithm=SHA1&digits=6&period=30`;
 }
 

@@ -1,13 +1,13 @@
 /**
  * Live OpenAPI 3.1.0 specification for ChatGPT Custom GPT Actions, n8n, LangChain,
- * and automated HTTP clients integrating with Voutio.
+ * and automated HTTP clients integrating with Voution.
  */
 export function buildOpenApiSpec(baseUrl = 'https://beeloftmetric.biz.id'): Record<string, unknown> {
   const origin = baseUrl.replace(/\/+$/, '');
   return {
     openapi: '3.1.0',
     info: {
-      title: 'Voutio AI Agent & Automation API',
+      title: 'Voution AI Agent & Automation API',
       version: '2.1.0',
       description:
         'Multi-channel social analytics, UMKM Command Center (monthly goal pace + Weekly Action Brief), Content Pillar Intelligence, Cross-Channel Mirror Comparison, Planner scheduling, Proactive Alerts, Reports, and strict Human-in-the-Loop approval queues. Also available as a Remote MCP Server (Streamable HTTP JSON-RPC 2.0) at /mcp.'
@@ -19,13 +19,13 @@ export function buildOpenApiSpec(baseUrl = 'https://beeloftmetric.biz.id'): Reco
         BearerAuth: {
           type: 'http',
           scheme: 'bearer',
-          description: 'Voutio API token from Settings -> API, MCP & 2FA.'
+          description: 'Voution API token from Settings -> API, MCP & 2FA.'
         },
         McAuthHeader: {
           type: 'apiKey',
           in: 'header',
           name: 'X-Mc-Auth',
-          description: 'Alternative header carrying the same Voutio API token.'
+          description: 'Alternative header carrying the same Voution API token.'
         }
       }
     },

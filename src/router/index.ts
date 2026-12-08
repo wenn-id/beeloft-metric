@@ -42,61 +42,61 @@ const router = createRouter({
     {
       path: '/',
       component: LandingView,
-      meta: { ...editorialPublic, title: 'Voutio | AI-Ready Social Analytics, Publishing & Human-Approved MCP' }
+      meta: { ...editorialPublic, title: 'Voution | AI-Ready Social Analytics, Publishing & Human-Approved MCP' }
     },
     {
       path: '/pricing',
       component: PricingView,
-      meta: { ...editorialPublic, title: 'Pricing & 14-Day Free Trial | Voutio' }
+      meta: { ...editorialPublic, title: 'Pricing & 14-Day Free Trial | Voution' }
     },
     {
       path: '/docs',
       component: DocsView,
-      meta: { ...editorialPublic, title: 'API & MCP Docs | Voutio' }
+      meta: { ...editorialPublic, title: 'API & MCP Docs | Voution' }
     },
     {
       path: '/changelog',
       component: ChangelogView,
-      meta: { ...editorialPublic, title: 'Changelog | Voutio' }
+      meta: { ...editorialPublic, title: 'Changelog | Voution' }
     },
-    { path: '/login', component: LoginView, meta: { ...editorialPublic, title: 'Sign In | Voutio' } },
-    { path: '/login/:variant', component: LoginView, meta: { ...editorialPublic, title: 'Sign In | Voutio' } },
+    { path: '/login', component: LoginView, meta: { ...editorialPublic, title: 'Sign In | Voution' } },
+    { path: '/login/:variant', component: LoginView, meta: { ...editorialPublic, title: 'Sign In | Voution' } },
     {
       path: '/register',
       component: RegisterView,
-      meta: { ...editorialPublic, title: 'Start 14-Day Free Trial | Voutio' }
+      meta: { ...editorialPublic, title: 'Start 14-Day Free Trial | Voution' }
     },
     {
       path: '/activate-user',
       alias: '/verify-email',
       component: LoginView,
-      meta: { ...editorialPublic, title: 'Verify Email | Voutio' }
+      meta: { ...editorialPublic, title: 'Verify Email | Voution' }
     },
     {
       path: '/activate-collaborator',
       component: LoginView,
-      meta: { ...editorialPublic, title: 'Accept Invitation | Voutio' }
+      meta: { ...editorialPublic, title: 'Accept Invitation | Voution' }
     },
     {
       path: '/new-password',
       component: LoginView,
-      meta: { ...editorialPublic, title: 'Reset Password | Voutio' }
+      meta: { ...editorialPublic, title: 'Reset Password | Voution' }
     },
     { path: '/logout', redirect: '/login' },
-    { path: '/oauth/:action', component: LoginView, meta: { ...editorialPublic, title: 'Connect Account | Voutio' } },
-    { path: '/legal', component: LegalView, meta: { ...editorialPublic, title: 'Privacy & Terms | Voutio' } },
-    { path: '/privacy', component: LegalView, meta: { ...editorialPublic, title: 'Privacy Policy | Voutio' } },
-    { path: '/terms', component: LegalView, meta: { ...editorialPublic, title: 'Terms of Service | Voutio' } },
-    { path: '/bio/:slug', component: PublicBioView, meta: { public: true, title: 'SmartLink Bio | Voutio' } },
+    { path: '/oauth/:action', component: LoginView, meta: { ...editorialPublic, title: 'Connect Account | Voution' } },
+    { path: '/legal', component: LegalView, meta: { ...editorialPublic, title: 'Privacy & Terms | Voution' } },
+    { path: '/privacy', component: LegalView, meta: { ...editorialPublic, title: 'Privacy Policy | Voution' } },
+    { path: '/terms', component: LegalView, meta: { ...editorialPublic, title: 'Terms of Service | Voution' } },
+    { path: '/bio/:slug', component: PublicBioView, meta: { public: true, title: 'SmartLink Bio | Voution' } },
     {
       path: '/public/smartlink/:slug',
       component: PublicBioView,
-      meta: { public: true, title: 'SmartLink Bio | Voutio' }
+      meta: { public: true, title: 'SmartLink Bio | Voution' }
     },
     {
       path: '/reporting/studio/public/:id',
       component: StudioPublicView,
-      meta: { ...editorialPublic, title: 'Shared Studio Report | Voutio' }
+      meta: { ...editorialPublic, title: 'Shared Studio Report | Voution' }
     },
 
     // Analytics / Evolution
@@ -104,52 +104,52 @@ const router = createRouter({
     {
       path: '/evolution/web/real-time',
       component: EvolutionView,
-      meta: { title: 'Real-Time 3D Web Analytics | Voutio' }
+      meta: { title: 'Real-Time 3D Web Analytics | Voution' }
     },
     {
       path: '/evolution/competitors',
       component: EvolutionView,
-      meta: { title: 'Competitor Benchmark | Voutio' }
+      meta: { title: 'Competitor Benchmark | Voution' }
     },
     {
       path: '/evolution/hashtag-tracker',
       component: EvolutionView,
-      meta: { title: 'Hashtag Tracker | Voutio' }
+      meta: { title: 'Hashtag Tracker | Voution' }
     },
     {
       path: '/evolution/hashtag-tracker/analytics',
       component: EvolutionView,
-      meta: { title: 'Hashtag Analytics | Voutio' }
+      meta: { title: 'Hashtag Analytics | Voution' }
     },
     { path: '/evolution/settings/:tab?', redirect: (to) => `/brands/${to.params.tab || 'connections'}` },
     { path: '/evolution/reports', redirect: '/reporting' },
-    { path: '/evolution/:network', component: EvolutionView, meta: { title: 'Channel Analytics | Voutio' } },
+    { path: '/evolution/:network', component: EvolutionView, meta: { title: 'Channel Analytics | Voution' } },
 
     // Reporting, Studio & Campaigns Dashboard
-    { path: '/reporting', component: ReportingView, meta: { title: 'Reports & Studio | Voutio' } },
-    { path: '/reporting/:section', component: ReportingView, meta: { title: 'Reports & Studio | Voutio' } },
+    { path: '/reporting', component: ReportingView, meta: { title: 'Reports & Studio | Voution' } },
+    { path: '/reporting/:section', component: ReportingView, meta: { title: 'Reports & Studio | Voution' } },
     {
       path: '/reporting/:section/:sub',
       component: ReportingView,
-      meta: { title: 'Reports & Studio | Voutio' }
+      meta: { title: 'Reports & Studio | Voution' }
     },
     { path: '/metrifacts', redirect: '/reporting/studio' },
     { path: '/metrifacts/:pathMatch(.*)*', redirect: '/reporting/studio' },
 
     // Inbox
-    { path: '/inbox', component: InboxView, meta: { title: 'Unified Inbox | Voutio' } },
+    { path: '/inbox', component: InboxView, meta: { title: 'Unified Inbox | Voution' } },
 
     // Planner, AutoLists, Flows, Library, Trash
-    { path: '/planner', component: PlannerView, meta: { title: 'Planning Calendar & Flows | Voutio' } },
-    { path: '/planner/:section', component: PlannerView, meta: { title: 'Planning Calendar & Flows | Voutio' } },
+    { path: '/planner', component: PlannerView, meta: { title: 'Planning Calendar & Flows | Voution' } },
+    { path: '/planner/:section', component: PlannerView, meta: { title: 'Planning Calendar & Flows | Voution' } },
 
     // SmartLinks
-    { path: '/smartlink', component: SmartLinkView, meta: { title: 'SmartLinks 3D Studio | Voutio' } },
-    { path: '/smartlink/:section', component: SmartLinkView, meta: { title: 'SmartLinks 3D Studio | Voutio' } },
+    { path: '/smartlink', component: SmartLinkView, meta: { title: 'SmartLinks 3D Studio | Voution' } },
+    { path: '/smartlink/:section', component: SmartLinkView, meta: { title: 'SmartLinks 3D Studio | Voution' } },
 
     // Advertising 5-Tab Suite
     { path: '/advertising', redirect: '/advertising/campaigns' },
-    { path: '/advertising/:section', component: AdvertisingView, meta: { title: 'Paid Ads & ROAS | Voutio' } },
+    { path: '/advertising/:section', component: AdvertisingView, meta: { title: 'Paid Ads & ROAS | Voution' } },
 
     // Brand Settings 6-Tab Suite
     { path: '/brands', redirect: '/brands/connections' },
@@ -160,7 +160,7 @@ const router = createRouter({
     {
       path: '/brands/:section',
       component: ConnectionsView,
-      meta: { title: 'Brand Connections & Settings | Voutio' }
+      meta: { title: 'Brand Connections & Settings | Voution' }
     },
 
     // User Settings
@@ -168,44 +168,44 @@ const router = createRouter({
     {
       path: '/user-settings/:section',
       component: UserSettingsView,
-      meta: { title: 'Account, Billing & Security | Voutio' }
+      meta: { title: 'Account, Billing & Security | Voution' }
     },
 
     // My Tasks & Review Portals
-    { path: '/my-tasks', component: TasksView, meta: { title: 'My Tasks & Approvals | Voutio' } },
-    { path: '/my-tasks/:filter', component: TasksView, meta: { title: 'My Tasks & Approvals | Voutio' } },
-    { path: '/review/post', component: TasksView, meta: { title: 'Post Review | Voutio' } },
-    { path: '/review-portals', component: TasksView, meta: { title: 'Review Portals | Voutio' } },
+    { path: '/my-tasks', component: TasksView, meta: { title: 'My Tasks & Approvals | Voution' } },
+    { path: '/my-tasks/:filter', component: TasksView, meta: { title: 'My Tasks & Approvals | Voution' } },
+    { path: '/review/post', component: TasksView, meta: { title: 'Post Review | Voution' } },
+    { path: '/review-portals', component: TasksView, meta: { title: 'Review Portals | Voution' } },
 
     // Team, Users & Organization Settings
-    { path: '/user-management', component: TeamOrgView, meta: { title: 'Team & Users | Voutio' } },
-    { path: '/user-management/:section', component: TeamOrgView, meta: { title: 'Team & Users | Voutio' } },
-    { path: '/organization-settings', component: TeamOrgView, meta: { title: 'Organization Settings | Voutio' } },
+    { path: '/user-management', component: TeamOrgView, meta: { title: 'Team & Users | Voution' } },
+    { path: '/user-management/:section', component: TeamOrgView, meta: { title: 'Team & Users | Voution' } },
+    { path: '/organization-settings', component: TeamOrgView, meta: { title: 'Organization Settings | Voution' } },
     {
       path: '/organization-settings/:section',
       component: TeamOrgView,
-      meta: { title: 'Organization Settings | Voutio' }
+      meta: { title: 'Organization Settings | Voution' }
     },
     { path: '/agencies-management/:section?', redirect: '/organization-settings' },
 
     // Affiliation
-    { path: '/affiliation', component: AffiliationView, meta: { title: 'Affiliation Program | Voutio' } },
+    { path: '/affiliation', component: AffiliationView, meta: { title: 'Affiliation Program | Voution' } },
     {
       path: '/affiliation/:section',
       component: AffiliationView,
-      meta: { title: 'Affiliation Program | Voutio' }
+      meta: { title: 'Affiliation Program | Voution' }
     },
 
     // Operator Backoffice (Admin only)
     {
       path: '/backoffice',
       component: BackofficeView,
-      meta: { requiresAdmin: true, title: 'Operator Backoffice | Voutio' }
+      meta: { requiresAdmin: true, title: 'Operator Backoffice | Voution' }
     },
     {
       path: '/backoffice/:section',
       component: BackofficeView,
-      meta: { requiresAdmin: true, title: 'Operator Backoffice | Voutio' }
+      meta: { requiresAdmin: true, title: 'Operator Backoffice | Voution' }
     },
     { path: '/notifications', redirect: '/user-settings/notifications' },
 

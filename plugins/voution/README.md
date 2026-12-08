@@ -1,6 +1,6 @@
-# Voutio AI Agent Plugin & Connector
+# Voution AI Agent Plugin & Connector
 
-Universal connector bundle for connecting AI Agents to your live **Voutio** workspace over **Remote MCP (Streamable HTTP JSON-RPC 2.0)** or **OpenAPI 3.1**.
+Universal connector bundle for connecting AI Agents to your live **Voution** workspace over **Remote MCP (Streamable HTTP JSON-RPC 2.0)** or **OpenAPI 3.1**.
 
 - **Remote MCP Endpoint:** `https://beeloftmetric.biz.id/mcp`
 - **OpenAPI 3.1 Schema:** `https://beeloftmetric.biz.id/api/v2/openapi.json`
@@ -9,11 +9,11 @@ Universal connector bundle for connecting AI Agents to your live **Voutio** work
 - **Tools:** 18 tools (10 Read, 4 Safe Write, 3 Approval Queue, 1 6-Gate Executor)
 - **Prompts:** 3 built-in prompts (`weekly-umkm-review`, `mirror-audit`, `draft-week-content`)
 
-> Zero secrets are committed in this plugin bundle. Always supply your token via the `VOUTIO_API_TOKEN` environment variable. Once `voutio.app` domain cutover is live, replace `beeloftmetric.biz.id` with `voutio.app` (301 redirect preserves existing links).
+> Zero secrets are committed in this plugin bundle. Always supply your token via the `VOUTION_API_TOKEN` environment variable. Once `voution.app` domain cutover is live, replace `beeloftmetric.biz.id` with `voution.app` (301 redirect preserves existing links).
 
 ## Prerequisites
 
-1. Sign in to **Voutio** in your browser and open **Settings -> API, MCP & 2FA** (`https://beeloftmetric.biz.id/user-settings/api`).
+1. Sign in to **Voution** in your browser and open **Settings -> API, MCP & 2FA** (`https://beeloftmetric.biz.id/user-settings/api`).
 2. Copy your REST API Access Token (`bm_live_...`, legacy prefix retained for zero-downtime compatibility).
 3. Toggle the exact **AI Agent MCP Scopes** you want to allow, then click **Save MCP scopes**.
    - High-impact scopes (`mcp:planner:publish`, `mcp:inbox:write`, `mcp:ads:write`) are **OFF by default** and always require signed-in human approval in **My Tasks** before execution.
@@ -21,15 +21,15 @@ Universal connector bundle for connecting AI Agents to your live **Voutio** work
 ## Quick Setup
 
 ### 1. Antigravity / Cursor
-Set `VOUTIO_API_TOKEN` in your environment, or install `plugins/voutio/` as a local plugin. Direct MCP config (`mcp_config.json`):
+Set `VOUTION_API_TOKEN` in your environment, or install `plugins/voution/` as a local plugin. Direct MCP config (`mcp_config.json`):
 
 ```json
 {
   "mcpServers": {
-    "voutio": {
+    "voution": {
       "serverUrl": "https://beeloftmetric.biz.id/mcp",
       "headers": {
-        "Authorization": "Bearer ${VOUTIO_API_TOKEN}"
+        "Authorization": "Bearer ${VOUTION_API_TOKEN}"
       }
     }
   }
@@ -42,11 +42,11 @@ Use `.mcp.json`:
 ```json
 {
   "mcpServers": {
-    "voutio": {
+    "voution": {
       "type": "http",
       "url": "https://beeloftmetric.biz.id/mcp",
       "headers": {
-        "Authorization": "Bearer ${VOUTIO_API_TOKEN}"
+        "Authorization": "Bearer ${VOUTION_API_TOKEN}"
       }
     }
   }
@@ -74,6 +74,6 @@ curl -sS https://beeloftmetric.biz.id/mcp
 
 curl -sS -X POST https://beeloftmetric.biz.id/mcp \
   -H "Content-Type: application/json" \
-  -H "Authorization: Bearer $VOUTIO_API_TOKEN" \
+  -H "Authorization: Bearer $VOUTION_API_TOKEN" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```

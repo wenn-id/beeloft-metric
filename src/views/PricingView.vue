@@ -8,7 +8,7 @@
         <div class="bm-pricing-container">
           <h1>Simple pricing from solo creator to agency.</h1>
           <p>
-            Every new Voutio account starts with a <strong>14-day Growth free trial</strong>, no credit card required. Pay globally in USD (Stripe) or locally in IDR (Midtrans QRIS &amp; Virtual Account).
+            Every new Voution account starts with a <strong>14-day Growth free trial</strong>, no credit card required. Pay globally in USD (Stripe) or locally in IDR (Midtrans QRIS &amp; Virtual Account).
           </p>
           <div class="bm-currency-toggle" role="group" aria-label="Display currency">
             <button

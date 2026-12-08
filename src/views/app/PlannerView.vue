@@ -947,7 +947,7 @@
                     type="text"
                     class="bm-input"
                     :value="getOverride('discord').username || ''"
-                    placeholder="Voutio Updates"
+                    placeholder="Voution Updates"
                     @input="setOverrideField('discord', 'username', ($event.target as HTMLInputElement).value)"
                   />
                 </div>
@@ -1162,7 +1162,7 @@
               id="bulk-csv-text"
               v-model="bulkCsvText"
               class="bm-textarea"
-              placeholder="text,scheduledAt,networks,status,mediaUrls&#10;&quot;Hello Voutio!&quot;,2026-12-15T10:00,&quot;instagram,telegram&quot;,DRAFT,https://example.com/banner.jpg"
+              placeholder="text,scheduledAt,networks,status,mediaUrls&#10;&quot;Hello Voution!&quot;,2026-12-15T10:00,&quot;instagram,telegram&quot;,DRAFT,https://example.com/banner.jpg"
             ></textarea>
           </div>
           <p v-if="bulkError" class="bm-error-text" role="alert">{{ bulkError }}</p>
@@ -1483,9 +1483,9 @@ const composerIdempotencyKey = ref('');
 
 function nextIdempotencyKey(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return `voutio-${crypto.randomUUID()}`;
+    return `voution-${crypto.randomUUID()}`;
   }
-  return `voutio-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+  return `voution-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
 const postForm = ref({
@@ -2381,7 +2381,7 @@ function downloadCsvTemplate(): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = 'voutio-bulk-import-template.csv';
+  a.download = 'voution-bulk-import-template.csv';
   a.click();
   URL.revokeObjectURL(url);
 }

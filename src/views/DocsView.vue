@@ -6,7 +6,7 @@
     <main id="docs-main" class="bm-docs-container" tabindex="-1">
       <header class="bm-docs-hero">
         <span class="bm-docs-eyebrow">Remote MCP &amp; OpenAPI 3.1</span>
-        <h1>Connect AI Agents to Voutio safely.</h1>
+        <h1>Connect AI Agents to Voution safely.</h1>
         <p class="bm-docs-sub">
           Query verified multi-channel analytics, monthly goal pace, content pillars, and mirror comparisons directly from Claude, ChatGPT, Antigravity, Cursor, or n8n. Live publishing stays locked behind cryptographic human approval.
         </p>
@@ -42,7 +42,7 @@
                 {{ copied === 'openapi' ? 'Copied' : 'Copy' }}
               </button>
             </div>
-            <p class="bm-docs-note">Authenticate with <code>Authorization: Bearer &lt;VOUTIO_API_TOKEN&gt;</code> or <code>X-Mc-Auth</code> generated in Settings -&gt; API, MCP &amp; 2FA.</p>
+            <p class="bm-docs-note">Authenticate with <code>Authorization: Bearer &lt;VOUTION_API_TOKEN&gt;</code> or <code>X-Mc-Auth</code> generated in Settings -&gt; API, MCP &amp; 2FA.</p>
           </article>
         </div>
       </section>
@@ -78,7 +78,7 @@
       <section class="bm-docs-section" aria-labelledby="gates-heading">
         <h2 id="gates-heading">6-Gate Human-in-the-Loop Approval</h2>
         <p class="bm-docs-sub">
-          Unlike plain chat confirmations, Voutio enforces hard server-side gates on both <code>/mcp</code> and direct REST endpoints before any post goes <code>PUBLISHED</code>, any Inbox reply is sent, or any Meta Ad campaign is modified.
+          Unlike plain chat confirmations, Voution enforces hard server-side gates on both <code>/mcp</code> and direct REST endpoints before any post goes <code>PUBLISHED</code>, any Inbox reply is sent, or any Meta Ad campaign is modified.
         </p>
         <ol class="bm-docs-gates">
           <li><strong>Opt-in high-privilege scope:</strong> <code>mcp:planner:publish</code>, <code>mcp:inbox:write</code>, and <code>mcp:ads:write</code> are OFF by default and cannot be self-enabled by an API token.</li>
@@ -105,7 +105,7 @@
           </article>
         </div>
         <p class="bm-docs-note">
-          Built-in MCP prompts: <code>weekly-umkm-review</code>, <code>mirror-audit</code>, and <code>draft-week-content</code>. Installable plugin bundle lives at <code>plugins/voutio/</code> in the repository.
+          Built-in MCP prompts: <code>weekly-umkm-review</code>, <code>mirror-audit</code>, and <code>draft-week-content</code>. Installable plugin bundle lives at <code>plugins/voution/</code> in the repository.
         </p>
       </section>
     </main>
@@ -138,10 +138,10 @@ const activeSnippet = computed(() => {
     return JSON.stringify(
       {
         mcpServers: {
-          voutio: {
+          voution: {
             serverUrl: mcpUrl.value,
             headers: {
-              Authorization: 'Bearer ${VOUTIO_API_TOKEN}'
+              Authorization: 'Bearer ${VOUTION_API_TOKEN}'
             }
           }
         }
@@ -154,11 +154,11 @@ const activeSnippet = computed(() => {
     return JSON.stringify(
       {
         mcpServers: {
-          voutio: {
+          voution: {
             type: 'http',
             url: mcpUrl.value,
             headers: {
-              Authorization: 'Bearer ${VOUTIO_API_TOKEN}'
+              Authorization: 'Bearer ${VOUTION_API_TOKEN}'
             }
           }
         }
@@ -168,9 +168,9 @@ const activeSnippet = computed(() => {
     );
   }
   if (activeClient.value === 'chatgpt') {
-    return `# 1. Open ChatGPT Custom GPT -> Create new action -> Import from URL:\n${openApiUrl.value}\n\n# 2. Authentication:\n#    Type: API Key\n#    Auth Type: Bearer (or custom header X-Mc-Auth)\n#    Token: Paste your token from Settings -> API, MCP & 2FA\n\n# For n8n MCP Client node:\n#    Endpoint: ${mcpUrl.value}\n#    Header: Authorization: Bearer <VOUTIO_API_TOKEN>`;
+    return `# 1. Open ChatGPT Custom GPT -> Create new action -> Import from URL:\n${openApiUrl.value}\n\n# 2. Authentication:\n#    Type: API Key\n#    Auth Type: Bearer (or custom header X-Mc-Auth)\n#    Token: Paste your token from Settings -> API, MCP & 2FA\n\n# For n8n MCP Client node:\n#    Endpoint: ${mcpUrl.value}\n#    Header: Authorization: Bearer <VOUTION_API_TOKEN>`;
   }
-  return `# Public MCP discovery (no token required)\ncurl -sS "${mcpUrl.value}"\n\n# List all 18 MCP tools\ncurl -sS -X POST "${mcpUrl.value}" \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer $VOUTIO_API_TOKEN" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`;
+  return `# Public MCP discovery (no token required)\ncurl -sS "${mcpUrl.value}"\n\n# List all 18 MCP tools\ncurl -sS -X POST "${mcpUrl.value}" \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer $VOUTION_API_TOKEN" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`;
 });
 
 const toolGroups = [

@@ -73,7 +73,7 @@
           <div>
             <strong>Unlimited Owner Account Active</strong>
             <p class="bm-trial-sub">
-              All Voutio features, brands, scheduled posts, PDF report exports, Reporting
+              All Voution features, brands, scheduled posts, PDF report exports, Reporting
               Studio, White Label branding, and Operator Backoffice are permanently unlocked without limits.
             </p>
           </div>
@@ -619,7 +619,7 @@ const maskedApiToken = computed(() => {
   return `${t.slice(0, 10)}••••••••${t.slice(-4)}`;
 });
 const snippetTokenValue = computed(() =>
-  includeLiveTokenInSnippet.value && apiToken.value ? apiToken.value : 'YOUR_VOUTIO_API_TOKEN'
+  includeLiveTokenInSnippet.value && apiToken.value ? apiToken.value : 'YOUR_VOUTION_API_TOKEN'
 );
 const activeConfigSnippet = computed(() => {
   const tok = snippetTokenValue.value;
@@ -627,7 +627,7 @@ const activeConfigSnippet = computed(() => {
     return JSON.stringify(
       {
         mcpServers: {
-          voutio: {
+          voution: {
             serverUrl: mcpEndpointUrl.value,
             headers: {
               Authorization: `Bearer ${tok}`
@@ -643,7 +643,7 @@ const activeConfigSnippet = computed(() => {
     return JSON.stringify(
       {
         mcpServers: {
-          voutio: {
+          voution: {
             type: 'http',
             url: mcpEndpointUrl.value,
             headers: {

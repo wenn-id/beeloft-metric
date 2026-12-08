@@ -1,11 +1,11 @@
 {
-  "name": "voutio",
-  "displayName": "Voutio",
+  "name": "voution",
+  "displayName": "Voution",
   "version": "1.0.0",
-  "description": "Connect AI Agents to Voutio for verified multi-channel social analytics, Command Center goal pace, Content Pillar & Cross-Channel Mirror Intelligence, Planner drafts, and strict 6-gate human-approved live publishing.",
+  "description": "Connect AI Agents to Voution for verified multi-channel social analytics, Command Center goal pace, Content Pillar & Cross-Channel Mirror Intelligence, Planner drafts, and strict 6-gate human-approved live publishing.",
   "logo": "assets/logo.svg",
   "homepage": "https://beeloftmetric.biz.id",
-  "repository": "https://github.com/wenn-id/voutio",
+  "repository": "https://github.com/wenn-id/voution",
   "suggestedPrompts": [
     "Run a weekly review for my primary brand with verified KPIs, goal pace, and top 3 actions.",
     "Audit my cross-channel mirrored posts across Instagram, Facebook, and TikTok and show winning content pillars.",

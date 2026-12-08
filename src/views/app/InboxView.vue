@@ -485,7 +485,7 @@
           </div>
           <div>
             <label for="ai-sig" class="bm-label">Optional sign-off signature</label>
-            <input id="ai-sig" v-model="aiConfig.signature" type="text" class="bm-input" placeholder="Voutio Support Team" />
+            <input id="ai-sig" v-model="aiConfig.signature" type="text" class="bm-input" placeholder="Voution Support Team" />
           </div>
           <div class="bm-reply-actions">
             <BmButton type="submit" variant="primary" size="sm" :loading="kbSaving">

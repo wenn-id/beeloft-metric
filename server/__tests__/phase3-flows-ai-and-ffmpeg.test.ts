@@ -114,7 +114,7 @@ describe('Phase 3: VPS ffmpeg/YouTube streamer, Flows v2 & Knowledge AI Reply Ag
     cleanups.push(() => new Promise((resolve) => fakeYt.close(() => resolve())));
     const ytBase = `http://127.0.0.1:${(fakeYt.address() as AddressInfo).port}`;
 
-    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'voutio-p3-yt-'));
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'voution-p3-yt-'));
     const secret = 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789';
     const mediaSrv = createVoutioMediaServer({
       mediaRoot: tmpRoot,
@@ -177,7 +177,7 @@ describe('Phase 3: VPS ffmpeg/YouTube streamer, Flows v2 & Knowledge AI Reply Ag
     const reg = await app.inject({
       method: 'POST',
       url: '/api/v2/auth/register',
-      payload: { name: 'Creator', email: 'yt-p3@voutio.app', password: 'StrongPassword99!' }
+      payload: { name: 'Creator', email: 'yt-p3@voution.app', password: 'StrongPassword99!' }
     });
     const cookie = extractCookie(reg.headers['set-cookie']);
     const status = await app.inject({ method: 'GET', url: '/api/admin/userstatus', headers: { cookie } });
@@ -189,7 +189,7 @@ describe('Phase 3: VPS ffmpeg/YouTube streamer, Flows v2 & Knowledge AI Reply Ag
       blogId,
       network: 'youtube',
       accountId: 'UC_demo_123',
-      accountName: 'Voutio Channel',
+      accountName: 'Voution Channel',
       accessToken: 'ya29.valid_token',
       refreshToken: '1//refresh',
       expiresAt: new Date(Date.now() + 3600_000).toISOString(),
@@ -226,7 +226,7 @@ describe('Phase 3: VPS ffmpeg/YouTube streamer, Flows v2 & Knowledge AI Reply Ag
     const post: PlannerPost = {
       id: 'pst_yt_vps_1',
       blogId,
-      text: 'Launching Voutio Phase 3!',
+      text: 'Launching Voution Phase 3!',
       networks: ['youtube'],
       scheduledAt: new Date().toISOString(),
       status: 'SCHEDULED',
@@ -272,7 +272,7 @@ describe('Phase 3: VPS ffmpeg/YouTube streamer, Flows v2 & Knowledge AI Reply Ag
     const reg = await app.inject({
       method: 'POST',
       url: '/api/v2/auth/register',
-      payload: { name: 'Flow Owner', email: 'flows-p3@voutio.app', password: 'StrongPassword99!' }
+      payload: { name: 'Flow Owner', email: 'flows-p3@voution.app', password: 'StrongPassword99!' }
     });
     const cookie = extractCookie(reg.headers['set-cookie']);
     const st = await app.inject({ method: 'GET', url: '/api/admin/userstatus', headers: { cookie } });
@@ -346,9 +346,9 @@ describe('Phase 3: VPS ffmpeg/YouTube streamer, Flows v2 & Knowledge AI Reply Ag
         triggerType: 'comment',
         keywords: ['GUIDE'],
         dmText: 'Here is your unlocked guide:',
-        buttonUrl: 'https://voutio.app/guide',
+        buttonUrl: 'https://voution.app/guide',
         requireFollow: true,
-        followPromptText: 'Please follow @voutio first, then reply DONE!'
+        followPromptText: 'Please follow @voution first, then reply DONE!'
       }
     });
     expect(fFollow.statusCode).toBe(200);
@@ -364,8 +364,8 @@ describe('Phase 3: VPS ffmpeg/YouTube streamer, Flows v2 & Knowledge AI Reply Ag
         network: 'instagram',
         triggerType: 'story_reply',
         keywords: ['PROMO'],
-        dmText: 'Story promo code VOUTIO50!',
-        buttonUrl: 'https://voutio.app/promo'
+        dmText: 'Story promo code VOUTION50!',
+        buttonUrl: 'https://voution.app/promo'
       }
     });
 
@@ -382,7 +382,7 @@ describe('Phase 3: VPS ffmpeg/YouTube streamer, Flows v2 & Knowledge AI Reply Ag
         commentTrigger: 'all',
         delayPreset: 'human',
         dmText: 'Thank you for mentioning us in your Story!',
-        buttonUrl: 'https://voutio.app'
+        buttonUrl: 'https://voution.app'
       }
     });
     const mentionFlowId = fMention.json().data.id as string;
@@ -401,7 +401,7 @@ describe('Phase 3: VPS ffmpeg/YouTube streamer, Flows v2 & Knowledge AI Reply Ag
         triggerType: 'dm_keyword',
         keywords: ['KATALOG'],
         dmText: 'Cek katalog kami:',
-        buttonUrl: 'https://voutio.app/catalog'
+        buttonUrl: 'https://voution.app/catalog'
       }
     });
     await app.inject({
@@ -415,7 +415,7 @@ describe('Phase 3: VPS ffmpeg/YouTube streamer, Flows v2 & Knowledge AI Reply Ag
         triggerType: 'comment',
         keywords: ['INFO'],
         dmText: 'Sent FB info!',
-        buttonUrl: 'https://voutio.app/info',
+        buttonUrl: 'https://voution.app/info',
         autoLikeComment: true,
         autoHideSpam: true,
         spamKeywords: ['SCAMLINK']
@@ -472,8 +472,8 @@ describe('Phase 3: VPS ffmpeg/YouTube streamer, Flows v2 & Knowledge AI Reply Ag
       text: 'Mau GUIDE dong'
     });
     expect(nonFol.json().deliveredFlows).toBe(1);
-    expect(fetchCalls.some((c) => c.body.includes('Please follow @voutio first'))).toBe(true);
-    expect(fetchCalls.some((c) => c.body.includes('https://voutio.app/guide'))).toBe(false);
+    expect(fetchCalls.some((c) => c.body.includes('Please follow @voution first'))).toBe(true);
+    expect(fetchCalls.some((c) => c.body.includes('https://voution.app/guide'))).toBe(false);
 
     // C) IG verified follower comments GUIDE -> releases full guide link
     fetchCalls.length = 0;
@@ -488,7 +488,7 @@ describe('Phase 3: VPS ffmpeg/YouTube streamer, Flows v2 & Knowledge AI Reply Ag
       text: 'GUIDE please!'
     });
     expect(fol.json().deliveredFlows).toBe(1);
-    expect(fetchCalls.some((c) => c.body.includes('https://voutio.app/guide'))).toBe(true);
+    expect(fetchCalls.some((c) => c.body.includes('https://voution.app/guide'))).toBe(true);
 
     // D) IG Story reply triggers story_reply flow immediately
     fetchCalls.length = 0;
@@ -510,7 +510,7 @@ describe('Phase 3: VPS ffmpeg/YouTube streamer, Flows v2 & Knowledge AI Reply Ag
       ]
     });
     expect(storyRep.json().deliveredFlows).toBe(1);
-    expect(fetchCalls.some((c) => c.body.includes('Story promo code VOUTIO50!'))).toBe(true);
+    expect(fetchCalls.some((c) => c.body.includes('Story promo code VOUTION50!'))).toBe(true);
 
     // E) IG Story mention queues delayed delivery (delayPreset='human' -> NOT delivered immediately!)
     fetchCalls.length = 0;
@@ -573,7 +573,7 @@ describe('Phase 3: VPS ffmpeg/YouTube streamer, Flows v2 & Knowledge AI Reply Ag
       ]
     });
     expect(fbMsg.json().deliveredFlows).toBe(1);
-    expect(fetchCalls.some((c) => c.body.includes('https://voutio.app/catalog'))).toBe(true);
+    expect(fetchCalls.some((c) => c.body.includes('https://voution.app/catalog'))).toBe(true);
 
     const messengerThreads = await app.inject({
       method: 'GET',
@@ -679,13 +679,13 @@ describe('Phase 3: VPS ffmpeg/YouTube streamer, Flows v2 & Knowledge AI Reply Ag
     const reg = await app.inject({
       method: 'POST',
       url: '/api/v2/auth/register',
-      payload: { name: 'KB Owner', email: 'kb-p3@voutio.app', password: 'StrongPassword99!' }
+      payload: { name: 'KB Owner', email: 'kb-p3@voution.app', password: 'StrongPassword99!' }
     });
     const cookie = extractCookie(reg.headers['set-cookie']);
     const otherReg = await app.inject({
       method: 'POST',
       url: '/api/v2/auth/register',
-      payload: { name: 'Other', email: 'kb-other@voutio.app', password: 'StrongPassword99!' }
+      payload: { name: 'Other', email: 'kb-other@voution.app', password: 'StrongPassword99!' }
     });
     const otherCookie = extractCookie(otherReg.headers['set-cookie']);
 
@@ -729,12 +729,12 @@ describe('Phase 3: VPS ffmpeg/YouTube streamer, Flows v2 & Knowledge AI Reply Ag
           tone: 'Friendly concise Indonesian',
           language: 'id',
           handoffKeywords: ['refund', 'komplain', 'rusak'],
-          signature: '- Tim Voutio'
+          signature: '- Tim Voution'
         }
       }
     });
     expect(cfgRes.statusCode).toBe(200);
-    expect(cfgRes.json().data.signature).toBe('- Tim Voutio');
+    expect(cfgRes.json().data.signature).toBe('- Tim Voution');
 
     // Seed two inbox threads via signed webhook:
     // (a) Shipping question (should cite PDF with high confidence, no handoff)
@@ -770,7 +770,7 @@ describe('Phase 3: VPS ffmpeg/YouTube streamer, Flows v2 & Knowledge AI Reply Ag
     expect(draftShip.json().data.citations[0].title).toBe('Shipping Policy PDF');
     expect(draftShip.json().data.suggestHandoff).toBe(false);
     expect(draftShip.json().data.draftText).toContain('Rp15000');
-    expect(draftShip.json().data.draftText).toContain('- Tim Voutio');
+    expect(draftShip.json().data.draftText).toContain('- Tim Voution');
 
     // (b) Refund complaint (should flag suggestHandoff=true + autoFlagHandoff -> NEEDS_HUMAN)
     const rawRefund = JSON.stringify({

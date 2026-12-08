@@ -12,8 +12,8 @@
         v-else-if="errorMsg || !smartLink"
         kind="error"
         title="SmartLink not found"
-        :description="errorMsg || 'This bio URL does not map to a published Voutio SmartLink.'"
-        action-label="Back to Voutio"
+        :description="errorMsg || 'This bio URL does not map to a published Voution SmartLink.'"
+        action-label="Back to Voution"
         @action="router.push('/')"
       />
 

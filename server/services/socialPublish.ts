@@ -193,7 +193,7 @@ async function loadMediaBytesForUpload(
   }
   const safeUrl = sanitizePublicHttpsUrl(url);
   if (!safeUrl) {
-    return { error: 'Media URL must be a valid public https:// URL or internal Voutio media asset' };
+    return { error: 'Media URL must be a valid public https:// URL or internal Voution media asset' };
   }
   const res = await fetchWithTimeout(safeUrl, { method: 'GET' });
   if (!res.ok) {

@@ -67,15 +67,15 @@ import { resolveZonedLocalDateTime, type DstGapPolicy } from './timezone.js';
 export const SUPPORTED_MCP_PROTOCOL_VERSIONS = ['2025-03-26', '2024-11-05'] as const;
 
 export const MCP_SERVER_INFO = {
-  name: 'voutio',
+  name: 'voution',
   version: '1.0.0'
 } as const;
 
 const MCP_INSTRUCTIONS = [
-  'Voutio MCP server for verified social media analytics, UMKM Command Center, content pillars, mirror comparisons, planner drafts, and human-approved live publishing.',
+  'Voution MCP server for verified social media analytics, UMKM Command Center, content pillars, mirror comparisons, planner drafts, and human-approved live publishing.',
   'Always preserve null vs zero honesty: when a metric is null or marked unavailable, report it as unavailable rather than 0, and always cite sample size (n=) and date window.',
   'Never assume an unapproved post can be published live. Create DRAFT or SCHEDULED posts with create_planner_post, or queue high-impact writes via request_publish_approval, request_inbox_reply_approval, or request_ad_campaign_approval.',
-  'After requesting approval, tell the human reviewer the exact taskId and ask them to open My Tasks in Voutio (browser session required; API tokens cannot self-approve). Only call execute_approved_action once get_approval_status reports status=APPROVED.'
+  'After requesting approval, tell the human reviewer the exact taskId and ask them to open My Tasks in Voution (browser session required; API tokens cannot self-approve). Only call execute_approved_action once get_approval_status reports status=APPROVED.'
 ].join(' ');
 
 interface JsonRpcRequest {
@@ -1346,7 +1346,7 @@ export async function handleMcpJsonRpc(params: {
             networks: validNetworks,
             media,
             firstComment,
-            notes: 'Created via Voutio MCP connector.',
+            notes: 'Created via Voution MCP connector.',
             ...(cleanOverrides ? { networkOverrides: cleanOverrides } : {}),
             ...(idempotencyKey ? { idempotencyKey } : {})
           };
@@ -1748,7 +1748,7 @@ export async function handleMcpJsonRpc(params: {
           postId: queued.value.post.id,
           contentRevision: queued.value.task.contentRevision,
           reviewPath: '/my-tasks/received',
-          nextStep: 'Ask a signed-in human reviewer to approve this exact revision in Voutio -> My Tasks (API tokens cannot self-approve), then call execute_approved_action with this taskId.'
+          nextStep: 'Ask a signed-in human reviewer to approve this exact revision in Voution -> My Tasks (API tokens cannot self-approve), then call execute_approved_action with this taskId.'
         }),
         negotiatedProto
       );
@@ -1847,7 +1847,7 @@ export async function handleMcpJsonRpc(params: {
           threadId,
           actionPayloadHash,
           reviewPath: '/my-tasks/received',
-          nextStep: 'Ask a signed-in human reviewer to approve this exact reply in Voutio -> My Tasks, then call execute_approved_action.'
+          nextStep: 'Ask a signed-in human reviewer to approve this exact reply in Voution -> My Tasks, then call execute_approved_action.'
         }),
         negotiatedProto
       );
@@ -1961,7 +1961,7 @@ export async function handleMcpJsonRpc(params: {
           actionPayloadHash,
           summary: changeParts.join(', '),
           reviewPath: '/my-tasks/received',
-          nextStep: 'Ask a signed-in human reviewer to approve this exact campaign update in Voutio -> My Tasks, then call execute_approved_action.'
+          nextStep: 'Ask a signed-in human reviewer to approve this exact campaign update in Voution -> My Tasks, then call execute_approved_action.'
         }),
         negotiatedProto
       );

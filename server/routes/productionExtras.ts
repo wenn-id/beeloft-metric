@@ -4417,9 +4417,9 @@ export function registerProductionExtraRoutes(
     const delivery = await sendTransactionalEmail(req.env, {
       to: member.email,
       ...mailTransport,
-      subject: `${user.name} invited you to Voutio`,
+      subject: `${user.name} invited you to Voution`,
       text: `You have been invited as ${member.role} to ${user.workspace.agencySettings.organizationName}.\nAccept your invitation:\n${acceptUrl}`,
-      html: `<p><strong>${escapeHtml(user.name)}</strong> invited you as <strong>${escapeHtml(member.role)}</strong> on Voutio.</p><p><a href="${escapeHtml(acceptUrl)}">Accept invitation</a></p>`
+      html: `<p><strong>${escapeHtml(user.name)}</strong> invited you as <strong>${escapeHtml(member.role)}</strong> on Voution.</p><p><a href="${escapeHtml(acceptUrl)}">Accept invitation</a></p>`
     });
 
     return {
@@ -4614,9 +4614,9 @@ export function registerProductionExtraRoutes(
     const result = await sendTransactionalEmail(req.env, {
       to,
       ...mailTransport,
-      subject: `Voutio Test Email (${orgName})`,
-      text: `This is a live test email sent from Voutio for ${orgName}.`,
-      html: `<p>This is a live test email sent from <strong>Voutio</strong> for ${escapeHtml(orgName)}.</p>`
+      subject: `Voution Test Email (${orgName})`,
+      text: `This is a live test email sent from Voution for ${orgName}.`,
+      html: `<p>This is a live test email sent from <strong>Voution</strong> for ${escapeHtml(orgName)}.</p>`
     });
 
     user.workspace.agencySettings.lastTestStatus = `${result.delivered ? 'Delivered' : 'Not delivered'} (${result.provider}): ${result.detail}`;

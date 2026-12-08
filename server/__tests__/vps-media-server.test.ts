@@ -13,7 +13,7 @@ function extractCookie(raw: string | string[] | undefined): string {
   return list.map((c) => c.split(';')[0]).join('; ');
 }
 
-describe('Oracle VPS Self-Hosted Voutio Media Server (End-to-End HTTP + Worker Integration)', () => {
+describe('Oracle VPS Self-Hosted Voution Media Server (End-to-End HTTP + Worker Integration)', () => {
   const cleanups: Array<() => Promise<void>> = [];
 
   afterEach(async () => {
@@ -55,7 +55,7 @@ describe('Oracle VPS Self-Hosted Voutio Media Server (End-to-End HTTP + Worker I
     const reg = await app.inject({
       method: 'POST',
       url: '/api/v2/auth/register',
-      payload: { name: 'VPS Owner', email: 'vps@voutio.app', password: 'StrongPassword99!' }
+      payload: { name: 'VPS Owner', email: 'vps@voution.app', password: 'StrongPassword99!' }
     });
     const cookie = extractCookie(reg.headers['set-cookie']);
     const status = await app.inject({ method: 'GET', url: '/api/admin/userstatus', headers: { cookie } });
@@ -64,7 +64,7 @@ describe('Oracle VPS Self-Hosted Voutio Media Server (End-to-End HTTP + Worker I
     const otherReg = await app.inject({
       method: 'POST',
       url: '/api/v2/auth/register',
-      payload: { name: 'Other Tenant', email: 'other-vps@voutio.app', password: 'StrongPassword99!' }
+      payload: { name: 'Other Tenant', email: 'other-vps@voution.app', password: 'StrongPassword99!' }
     });
     const otherCookie = extractCookie(otherReg.headers['set-cookie']);
 
@@ -93,7 +93,7 @@ describe('Oracle VPS Self-Hosted Voutio Media Server (End-to-End HTTP + Worker I
 
     // 3. Init multipart via Worker
     const part1 = new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
-    const part2 = new Uint8Array([0x56, 0x4f, 0x55, 0x54, 0x49, 0x4f, 0x32, 0x36]); // VOUTIO26
+    const part2 = new Uint8Array([0x56, 0x4f, 0x55, 0x54, 0x49, 0x4f, 0x32, 0x36]); // VOUTION26
     const init = await app.inject({
       method: 'POST',
       url: '/api/v2/media/multipart/init',
@@ -228,7 +228,7 @@ describe('Oracle VPS Self-Hosted Voutio Media Server (End-to-End HTTP + Worker I
     expect(redir.headers.location).toBe(`${mediaSrv.baseUrl}/m/${mediaId}.mp4`);
 
     // 4. Single-shot PDF upload routes to VPS
-    const pdfB64 = Buffer.from('%PDF-1.7 Voutio Carousel').toString('base64');
+    const pdfB64 = Buffer.from('%PDF-1.7 Voution Carousel').toString('base64');
     const upPdf = await app.inject({
       method: 'POST',
       url: '/api/v2/media/upload',
@@ -262,7 +262,7 @@ describe('Oracle VPS Self-Hosted Voutio Media Server (End-to-End HTTP + Worker I
     const reg = await app.inject({
       method: 'POST',
       url: '/api/v2/auth/register',
-      payload: { name: 'Quota User', email: 'quota@voutio.app', password: 'StrongPassword99!' }
+      payload: { name: 'Quota User', email: 'quota@voution.app', password: 'StrongPassword99!' }
     });
     const cookie = extractCookie(reg.headers['set-cookie']);
     const status = await app.inject({ method: 'GET', url: '/api/admin/userstatus', headers: { cookie } });

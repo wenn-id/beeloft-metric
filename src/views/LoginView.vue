@@ -21,7 +21,7 @@
           {{
             inviteNeedsTwoFactor
               ? 'Enter the 6-digit authenticator code from your existing account to finish joining.'
-              : 'Set a password (or enter your existing account password) to activate your collaborator access on Voutio.'
+              : 'Set a password (or enter your existing account password) to activate your collaborator access on Voution.'
           }}
         </p>
         <form class="bm-auth-form" @submit.prevent="submitAcceptInvite">
@@ -62,7 +62,7 @@
       <!-- 3. Password Reset Confirmation (/new-password?token=...) -->
       <div v-else-if="mode === 'reset'" class="bm-auth-card">
         <h1>Set a New Password</h1>
-        <p class="bm-auth-sub">Choose a new password for your Voutio account.</p>
+        <p class="bm-auth-sub">Choose a new password for your Voution account.</p>
         <form class="bm-auth-form" @submit.prevent="submitResetPassword">
           <div>
             <label for="rst-pwd" class="bm-label">New password</label>
@@ -122,7 +122,7 @@
 
       <!-- 5. Standard Sign-In + TOTP 2FA Challenge -->
       <div v-else class="bm-auth-card">
-        <h1>Sign in to Voutio</h1>
+        <h1>Sign in to Voution</h1>
         <p class="bm-auth-sub">
           Access your brand analytics, publishing calendar, unified inbox, and SmartLinks.
         </p>
@@ -186,7 +186,7 @@
         </form>
 
         <p class="bm-auth-foot">
-          New to Voutio?
+          New to Voution?
           <router-link to="/register">Create a free workspace</router-link>
         </p>
       </div>

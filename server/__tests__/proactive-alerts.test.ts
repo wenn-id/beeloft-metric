@@ -212,7 +212,7 @@ describe('Paket C: Proactive Viral, Drop & Health Alerts + SSRF-Safe Webhook Del
     expect(testRes.statusCode).toBe(200);
     expect(testRes.json().data).toMatchObject({ inApp: true, webhookStatus: 200 });
     expect(webhookCalls.length).toBe(1);
-    expect(webhookCalls[0].body.source).toBe('Voutio');
+    expect(webhookCalls[0].body.source).toBe('Voution');
     expect(typeof webhookCalls[0].body.text).toBe('string');
 
     // Notifications list contains the new test alert.

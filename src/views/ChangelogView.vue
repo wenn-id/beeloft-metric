@@ -6,7 +6,7 @@
     <main id="changelog-main" class="bm-cl-container" tabindex="-1">
       <header class="bm-cl-hero">
         <span class="bm-cl-eyebrow">Product Updates</span>
-        <h1>Voutio Changelog</h1>
+        <h1>Voution Changelog</h1>
         <p class="bm-cl-sub">
           Honest, reverse-chronological record of shipped features, data-accuracy fixes, and infrastructure upgrades.
         </p>
@@ -63,17 +63,17 @@ const releases = [
     ]
   },
   {
-    version: '2026.12.08-voutio',
+    version: '2026.12.08-voution',
     date: 'Dec 8, 2026',
     tag: 'Rebrand & Pricing',
-    title: 'BeeloftMetric is now Voutio',
+    title: 'BeeloftMetric is now Voution',
     summary:
-      'Introduced the Voutio global brand identity, aggressive Creator pricing ($5 / Rp49k per month), 14-day Growth free trial, and public Docs & Changelog pages.',
+      'Introduced the Voution global brand identity, aggressive Creator pricing ($5 / Rp49k per month), 14-day Growth free trial, and public Docs & Changelog pages.',
     items: [
-      'Centralized brand configuration (src/config/brand.ts & server/config/brand.ts) for zero-downtime domain cutover to voutio.app.',
+      'Centralized brand configuration (src/config/brand.ts & server/config/brand.ts) for zero-downtime domain cutover to voution.app.',
       'New pricing ladder: Free ($0), Creator ($5 / Rp49k), Growth ($19 / Rp199k), and Agency ($59 / Rp649k) with USD/IDR toggle.',
       'Added public /docs (MCP + OpenAPI 3.1 quickstart and 18-tool catalog) and /changelog with canonical SEO and sitemap entries.',
-      'Replaced legacy plugin bundle with plugins/voutio/ (zero hardcoded tokens).'
+      'Replaced legacy plugin bundle with plugins/voution/ (zero hardcoded tokens).'
     ]
   },
   {

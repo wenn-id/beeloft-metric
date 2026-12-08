@@ -21,12 +21,12 @@ const PUBLIC_SEO_ROUTES: Record<string, Omit<RouteSeoMeta, 'indexable' | 'canoni
   '/docs': {
     title: `API & MCP Docs | ${BRAND_NAME}`,
     description:
-      'Connect Claude, ChatGPT, Antigravity, Cursor, or n8n to Voutio via Remote MCP Streamable HTTP or OpenAPI 3.1 with strict 6-gate SHA-256 human approval.'
+      'Connect Claude, ChatGPT, Antigravity, Cursor, or n8n to Voution via Remote MCP Streamable HTTP or OpenAPI 3.1 with strict 6-gate SHA-256 human approval.'
   },
   '/changelog': {
     title: `Changelog | ${BRAND_NAME}`,
     description:
-      'Chronological product updates shipped on Voutio: rebrand, 6-gate MCP connector, 90-day Instagram rebackfill, proactive alerts, content pillars, and mirror comparisons.'
+      'Chronological product updates shipped on Voution: rebrand, 6-gate MCP connector, 90-day Instagram rebackfill, proactive alerts, content pillars, and mirror comparisons.'
   },
   '/register': {
     title: `Start 14-Day Free Trial | ${BRAND_NAME}`,

@@ -618,9 +618,9 @@ export function registerProductionCoreRoutes(
     const safeName = escapeHtml(name);
     const emailDelivery = await sendTransactionalEmail(req.env, {
       to: email,
-      subject: 'Verify your Voutio account (14-day Growth free trial active)',
-      text: `Welcome to Voutio, ${name}.\n\nYour 14-day Growth free trial is now active.\nVerify your email address by opening:\n${verifyUrl}`,
-      html: `<p>Welcome to <strong>Voutio</strong>, ${safeName}. Your <strong>14-day Growth free trial</strong> is now active.</p><p><a href="${escapeHtml(verifyUrl)}">Verify your email address</a> to confirm account ownership.</p>`
+      subject: 'Verify your Voution account (14-day Growth free trial active)',
+      text: `Welcome to Voution, ${name}.\n\nYour 14-day Growth free trial is now active.\nVerify your email address by opening:\n${verifyUrl}`,
+      html: `<p>Welcome to <strong>Voution</strong>, ${safeName}. Your <strong>14-day Growth free trial</strong> is now active.</p><p><a href="${escapeHtml(verifyUrl)}">Verify your email address</a> to confirm account ownership.</p>`
     });
 
     await issueUserSession({ repo, req, reply, userId });
@@ -832,9 +832,9 @@ export function registerProductionCoreRoutes(
     const resetUrl = `${origin}/new-password?token=${encodeURIComponent(rawToken)}`;
     const delivery = await sendTransactionalEmail(req.env, {
       to: user.email,
-      subject: 'Reset your Voutio password',
+      subject: 'Reset your Voution password',
       text: `Reset your password within 60 minutes:\n${resetUrl}`,
-      html: `<p>A password reset was requested for your Voutio account.</p><p><a href="${resetUrl}">Set a new password</a> (valid for 60 minutes).</p>`
+      html: `<p>A password reset was requested for your Voution account.</p><p><a href="${resetUrl}">Set a new password</a> (valid for 60 minutes).</p>`
     });
 
     return {
@@ -1071,9 +1071,9 @@ export function registerProductionCoreRoutes(
         const verifyUrl = `${getRequestOrigin(req)}/activate-user?token=${encodeURIComponent(tokenToVerify)}`;
         const mailRes = await sendTransactionalEmail(req.env, {
           to: collaborator.email,
-          subject: 'Verify your Voutio email address',
-          text: `Welcome to Voutio, ${collaborator.name}.\nConfirm control of your email address by opening:\n${verifyUrl}`,
-          html: `<p>Welcome to Voutio, <strong>${escapeHtml(collaborator.name)}</strong>.</p><p><a href="${escapeHtml(verifyUrl)}">Verify your email address</a></p>`
+          subject: 'Verify your Voution email address',
+          text: `Welcome to Voution, ${collaborator.name}.\nConfirm control of your email address by opening:\n${verifyUrl}`,
+          html: `<p>Welcome to Voution, <strong>${escapeHtml(collaborator.name)}</strong>.</p><p><a href="${escapeHtml(verifyUrl)}">Verify your email address</a></p>`
         });
         verificationEmailSent = mailRes.delivered;
       }
@@ -1182,9 +1182,9 @@ export function registerProductionCoreRoutes(
       const verifyUrl = `${origin}/activate-user?token=${encodeURIComponent(freshVerificationToken)}`;
       await sendTransactionalEmail(req.env, {
         to: user.email,
-        subject: 'Verify your new Voutio email address',
-        text: `Your Voutio account email was updated. Confirm this new address:\n${verifyUrl}`,
-        html: `<p>Your Voutio account email was updated.</p><p><a href="${escapeHtml(verifyUrl)}">Verify your new email address</a></p>`
+        subject: 'Verify your new Voution email address',
+        text: `Your Voution account email was updated. Confirm this new address:\n${verifyUrl}`,
+        html: `<p>Your Voution account email was updated.</p><p><a href="${escapeHtml(verifyUrl)}">Verify your new email address</a></p>`
       });
     }
     if (passwordRotated) {
@@ -2749,7 +2749,7 @@ export function registerProductionCoreRoutes(
     reply.header('Content-Type', 'text/csv; charset=utf-8');
     reply.header(
       'Content-Disposition',
-      `attachment; filename="voutio-${network.replace(/[^a-zA-Z0-9_-]/g, '')}-${today}.csv"`
+      `attachment; filename="voution-${network.replace(/[^a-zA-Z0-9_-]/g, '')}-${today}.csv"`
     );
     return csv;
   });
@@ -4745,7 +4745,7 @@ export function registerProductionCoreRoutes(
       endpoint: `${getRequestOrigin(req) || 'https://beeloftmetric.biz.id'}/mcp`,
       openApiUrl: `${getRequestOrigin(req) || 'https://beeloftmetric.biz.id'}/api/v2/openapi.json`,
       auth: {
-        schemes: ['Authorization: Bearer <VOUTIO_API_TOKEN>', 'X-Mc-Auth: <VOUTIO_API_TOKEN>'],
+        schemes: ['Authorization: Bearer <VOUTION_API_TOKEN>', 'X-Mc-Auth: <VOUTION_API_TOKEN>'],
         settingsPath: '/user-settings/api'
       },
       toolsCount: MCP_TOOL_DEFINITIONS.length,
@@ -4757,13 +4757,13 @@ export function registerProductionCoreRoutes(
   app.post('/mcp', async (req, reply) => {
     const auth = await requireAuthContext(req, reply, repo);
     if (!auth) {
-      reply.header('WWW-Authenticate', 'Bearer realm="voutio-mcp"');
+      reply.header('WWW-Authenticate', 'Bearer realm="voution-mcp"');
       return {
         jsonrpc: '2.0',
         id: null,
         error: {
           code: -32001,
-          message: 'Authentication required. Provide Authorization: Bearer <VOUTIO_API_TOKEN> or X-Mc-Auth header.'
+          message: 'Authentication required. Provide Authorization: Bearer <VOUTION_API_TOKEN> or X-Mc-Auth header.'
         }
       };
     }

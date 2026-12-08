@@ -1,6 +1,6 @@
-# Contributing to Voutio
+# Contributing to Voution
 
-Thank you for your interest in Voutio. Please review [LICENSE](./LICENSE) before submitting code or opening derivative work.
+Thank you for your interest in Voution. Please review [LICENSE](./LICENSE) before submitting code or opening derivative work.
 
 ## Development Workflow
 

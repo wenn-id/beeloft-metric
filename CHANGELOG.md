@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes shipped to **Voutio** (formerly BeeloftMetric) are documented here.
+All notable changes shipped to **Voution** (formerly BeeloftMetric) are documented here.
 A public web view is also served at `https://beeloftmetric.biz.id/changelog`.
 
 ## 2026-12-08 - Phase 3: Automation Flows v2, Knowledge AI Reply Agent & VPS ffmpeg Pipeline
@@ -19,7 +19,7 @@ A public web view is also served at `https://beeloftmetric.biz.id/changelog`.
   - Added `POST /api/v2/inbox/threads/:id/draft-ai` (`Draft AI` button with grounded citations, confidence badge, Workers AI / Gemini / OpenAI / deterministic fallback, never auto-sends), `PATCH /api/v2/inbox/threads/:id/handoff` (`BOT_READY` / `NEEDS_HUMAN` / `HUMAN_ACTIVE`), and manual comment moderation (`POST /hide-comment`, `POST /like-comment`).
 
 ## 2026-12-08 - Phase 2: 11-Platform Publishing Parity, R2 Multipart & Pro Planner
-- **GitHub rebrand:** Renamed repository from `wenn-id/beeloft-metric` to `wenn-id/voutio`; added `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, and `.github/` templates.
+- **GitHub rebrand:** Renamed repository from `wenn-id/beeloft-metric` to `wenn-id/voution`; added `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, and `.github/` templates.
 - **Publishing expanded from 6 to 11 live destinations:**
   - Added **TikTok** Content Posting API v2 (direct video post, Creator Inbox draft export, and multi-photo carousel up to 35 images).
   - Added **YouTube / Shorts** Data API v3 resumable video upload with `#Shorts` helper and privacy controls.
@@ -40,12 +40,12 @@ A public web view is also served at `https://beeloftmetric.biz.id/changelog`.
   - Added RFC 4180 **CSV Bulk Import** (`POST /api/v2/planner/bulk-import`) with `dryRun` preview & validation (up to 100 rows).
   - Added **Idea Board** (`BACKLOG`, `WRITING`, `READY`, `SCHEDULED`) with 1-click promote to Planner draft.
 
-## 2026-12-08 - Phase 1: Voutio Rebrand, Pricing, Public Docs & Plugin (`23732da`)
-- Rebranded user-facing UI, metadata, SEO canonicals, transactional emails, PDF/CSV exports, OpenAPI 3.1, and Remote MCP (`server.name: "voutio"`) from **BeeloftMetric** to **Voutio** with zero downtime on `beeloftmetric.biz.id`.
+## 2026-12-08 - Phase 1: Voution Rebrand, Pricing, Public Docs & Plugin (`23732da`)
+- Rebranded user-facing UI, metadata, SEO canonicals, transactional emails, PDF/CSV exports, OpenAPI 3.1, and Remote MCP (`server.name: "voution"`) from **BeeloftMetric** to **Voution** with zero downtime on `beeloftmetric.biz.id`.
 - Updated pricing tiers with USD/IDR dual currency toggle: Free (\$0 / Rp0, 14-day Growth trial), Creator (\$5 / Rp49k), Growth (\$19 / Rp199k), Agency (\$59 / Rp649k).
 - Added public `/docs` (`DocsView.vue`) and `/changelog` (`ChangelogView.vue`) routes and updated `sitemap.xml`.
-- Replaced `plugins/beeloft-metric/` with `plugins/voutio/`.
-- Added `docs/VOUTIO_DOMAIN_CUTOVER.md` for future `voutio.app` cutover and billing secrets setup.
+- Replaced `plugins/beeloft-metric/` with `plugins/voution/`.
+- Added `docs/VOUTION_DOMAIN_CUTOVER.md` for future `voution.app` cutover and billing secrets setup.
 
 ## 2026-12-08 - Earlier Production Hardening
 - **`e1bdb80`:** Fixed Resend `422` sender validation via `parseSenderAddress()` guard and updated live `EMAIL_FROM` secret.

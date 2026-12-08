@@ -1,6 +1,6 @@
 {
-  "name": "Voutio",
-  "short_name": "Voutio",
+  "name": "Voution",
+  "short_name": "Voution",
   "description": "Verified multi-channel social analytics, scheduling calendar, Ads ROAS, 3D real-time web telemetry, SmartLinks, and human-approved AI Agent MCP on Cloudflare Edge.",
   "start_url": "/",
   "display": "standalone",

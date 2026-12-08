@@ -1,10 +1,10 @@
-# Voutio
+# Voution
 
 > **Run social media with AI. Publish only what you approve.**
 
 Multi-tenant social media analytics, **11-platform live publishing**, Cloudflare R2 chunked multipart media, 3D real-time web telemetry, Unified Inbox, SmartLinks (`/bio/:slug`), binary PDF/CSV reporting, and a **Remote MCP + OpenAPI 3.1 AI Agent Connector** protected by **6-gate SHA-256 human-in-the-loop approval** on Cloudflare Edge.
 
-- **Live Production App:** [beeloftmetric.biz.id](https://beeloftmetric.biz.id) *(transitioning to `voutio.app` via [docs/VOUTIO_DOMAIN_CUTOVER.md](./docs/VOUTIO_DOMAIN_CUTOVER.md))*
+- **Live Production App:** [beeloftmetric.biz.id](https://beeloftmetric.biz.id) *(transitioning to `voution.app` via [docs/VOUTION_DOMAIN_CUTOVER.md](./docs/VOUTION_DOMAIN_CUTOVER.md))*
 - **Public API & MCP Docs:** [beeloftmetric.biz.id/docs](https://beeloftmetric.biz.id/docs)
 - **Public Changelog:** [beeloftmetric.biz.id/changelog](https://beeloftmetric.biz.id/changelog)
 - **Remote MCP Endpoint:** `https://beeloftmetric.biz.id/mcp`
@@ -46,7 +46,7 @@ Multi-tenant social media analytics, **11-platform live publishing**, Cloudflare
 
 ### 5. Universal AI Agent Connector (Remote MCP + OpenAPI 3.1)
 - Works with **Antigravity**, **Cursor**, **Claude Code / Desktop**, **ChatGPT Custom GPT Actions**, **n8n**, and any JSON-RPC 2.0 MCP client.
-- Installable local plugin bundle at [`plugins/voutio/`](./plugins/voutio/README.md) (zero committed secrets; uses `${VOUTIO_API_TOKEN}`).
+- Installable local plugin bundle at [`plugins/voution/`](./plugins/voution/README.md) (zero committed secrets; uses `${VOUTION_API_TOKEN}`).
 - **18 tools** + **3 prompts** (`weekly-umkm-review`, `mirror-audit`, `draft-week-content`).
 - **6-Gate Human-in-the-Loop Approval:** API tokens can never self-approve or publish live without a signed-in browser human approval matching the exact SHA-256 revision hash (single-use `consumedAt` lock).
 
@@ -93,13 +93,13 @@ npm run cf:deploy
 ```
 
 - Deployment & R2 setup details: [CLOUDFLARE_DEPLOY.md](./CLOUDFLARE_DEPLOY.md)
-- Custom domain (`voutio.app`) & Stripe/Midtrans secrets cutover: [docs/VOUTIO_DOMAIN_CUTOVER.md](./docs/VOUTIO_DOMAIN_CUTOVER.md)
+- Custom domain (`voution.app`) & Stripe/Midtrans secrets cutover: [docs/VOUTION_DOMAIN_CUTOVER.md](./docs/VOUTION_DOMAIN_CUTOVER.md)
 - 5-Phase product roadmap spec: [docs/superpowers/specs/2026-12-08-voutio-rebrand-and-roadmap-design.md](./docs/superpowers/specs/2026-12-08-voutio-rebrand-and-roadmap-design.md)
 - Security policy & vulnerability disclosure: [SECURITY.md](./SECURITY.md)
 - Release history: [CHANGELOG.md](./CHANGELOG.md)
 
-> Zero-downtime note: Internal Cloudflare Worker (`beeloft-metric`), D1 binding (`beeloft-metric-db`), and token prefixes (`bm_live_`, `bm_trk_`) remain intentionally stable across the Voutio rebrand.
+> Zero-downtime note: Internal Cloudflare Worker (`beeloft-metric`), D1 binding (`beeloft-metric-db`), and token prefixes (`bm_live_`, `bm_trk_`) remain intentionally stable across the Voution rebrand.
 
 ## License
 
-Copyright (c) 2026 Voutio (`wenn-id`). All Rights Reserved. See [LICENSE](./LICENSE).
+Copyright (c) 2026 Voution (`wenn-id`). All Rights Reserved. See [LICENSE](./LICENSE).

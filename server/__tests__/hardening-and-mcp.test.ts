@@ -702,19 +702,19 @@ describe('Hardening & Universal AI Agent Connector (MCP + OpenAPI + 6-Gate Appro
 
   it('ships valid secret-free plugin bundle JSON files and frontend stale-response guards', async () => {
     const root = process.cwd();
-    const pluginJsonRaw = await fs.readFile(path.join(root, 'plugins/voutio/plugin.json'), 'utf8');
-    const mcpCfgRaw = await fs.readFile(path.join(root, 'plugins/voutio/mcp_config.json'), 'utf8');
-    const dotMcpRaw = await fs.readFile(path.join(root, 'plugins/voutio/.mcp.json'), 'utf8');
-    const skillRaw = await fs.readFile(path.join(root, 'plugins/voutio/skills/voutio/SKILL.md'), 'utf8');
+    const pluginJsonRaw = await fs.readFile(path.join(root, 'plugins/voution/plugin.json'), 'utf8');
+    const mcpCfgRaw = await fs.readFile(path.join(root, 'plugins/voution/mcp_config.json'), 'utf8');
+    const dotMcpRaw = await fs.readFile(path.join(root, 'plugins/voution/.mcp.json'), 'utf8');
+    const skillRaw = await fs.readFile(path.join(root, 'plugins/voution/skills/voution/SKILL.md'), 'utf8');
 
     const pluginJson = JSON.parse(pluginJsonRaw);
     const mcpCfg = JSON.parse(mcpCfgRaw);
     const dotMcp = JSON.parse(dotMcpRaw);
 
-    expect(pluginJson.name).toBe('voutio');
+    expect(pluginJson.name).toBe('voution');
     expect(pluginJson.suggestedPrompts).toHaveLength(3);
-    expect(mcpCfg.mcpServers.voutio.serverUrl).toBe('https://beeloftmetric.biz.id/mcp');
-    expect(dotMcp.mcpServers.voutio.url).toBe('https://beeloftmetric.biz.id/mcp');
+    expect(mcpCfg.mcpServers.voution.serverUrl).toBe('https://beeloftmetric.biz.id/mcp');
+    expect(dotMcp.mcpServers.voution.url).toBe('https://beeloftmetric.biz.id/mcp');
 
     for (const raw of [pluginJsonRaw, mcpCfgRaw, dotMcpRaw, skillRaw]) {
       expect(raw).not.toMatch(/bm_live_\d+_[a-zA-Z0-9]+/);

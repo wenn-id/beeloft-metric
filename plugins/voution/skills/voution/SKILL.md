@@ -1,11 +1,11 @@
 ---
-name: voutio
-description: Operate Voutio social analytics, Command Center, content pillars, mirror audits, Planner drafts, and human-approved live publishing via the Remote MCP connector.
+name: voution
+description: Operate Voution social analytics, Command Center, content pillars, mirror audits, Planner drafts, and human-approved live publishing via the Remote MCP connector.
 ---
 
-# Voutio AI Agent Playbook
+# Voution AI Agent Playbook
 
-Use the `voutio` MCP server (`https://beeloftmetric.biz.id/mcp`, shifting to `https://voutio.app/mcp` after domain cutover) when the user asks about their social media analytics, monthly goal pace, weekly briefs, content pillars, cross-channel mirrored posts, proactive alerts, inbox threads, ad campaigns, reports, or Planner drafts and live publishing.
+Use the `voution` MCP server (`https://beeloftmetric.biz.id/mcp`, shifting to `https://voution.app/mcp` after domain cutover) when the user asks about their social media analytics, monthly goal pace, weekly briefs, content pillars, cross-channel mirrored posts, proactive alerts, inbox threads, ad campaigns, reports, or Planner drafts and live publishing.
 
 ## 1. Strict Data Honesty Rules
 - **Never turn `null` or unavailable into `0`.** If a channel or metric is `null`, listed in `unavailableChannels`, or marked `unavailable`, explicitly tell the user that the provider did not supply that observation.

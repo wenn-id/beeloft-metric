@@ -78,7 +78,7 @@ export default {
 
     const fallbackHeaders = new Headers({ 'Content-Type': 'text/plain; charset=utf-8' });
     applySecurityHeaders(fallbackHeaders, url.protocol === 'https:');
-    return new Response('Voutio Edge Worker active. Static assets not bound.', {
+    return new Response('Voution Edge Worker active. Static assets not bound.', {
       status: 200,
       headers: fallbackHeaders
     });

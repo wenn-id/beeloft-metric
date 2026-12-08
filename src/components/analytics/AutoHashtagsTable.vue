@@ -10,7 +10,7 @@
       label="List of Hashtags"
       search-label="Search hashtags"
       empty-text="No hashtags found in published content for this period."
-      filename="voutio-hashtags.csv"
+      filename="voution-hashtags.csv"
       default-sort="postsCount"
     />
   </section>

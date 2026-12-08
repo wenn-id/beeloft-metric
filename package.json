@@ -1,5 +1,5 @@
 {
-  "name": "voutio",
+  "name": "voution",
   "private": true,
   "version": "1.0.0",
   "description": "AI-ready multi-platform social analytics, 11-channel publishing, and 6-gate human-approved Remote MCP on Cloudflare Edge",
@@ -7,7 +7,7 @@
   "license": "UNLICENSED",
   "repository": {
     "type": "git",
-    "url": "https://github.com/wenn-id/voutio.git"
+    "url": "https://github.com/wenn-id/voution.git"
   },
   "type": "module",
   "scripts": {

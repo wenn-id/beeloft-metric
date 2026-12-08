@@ -35,7 +35,7 @@
               />
               <circle cx="46.5" cy="45.5" r="4.5" fill="#10b981" />
             </svg>
-            <strong class="bm-pub-wordmark">Voutio</strong>
+            <strong class="bm-pub-wordmark">Voution</strong>
           </router-link>
 
           <nav class="bm-pub-nav" aria-label="Primary navigation">
@@ -179,7 +179,7 @@
       <div class="bm-announce-bar__inner">
         <span class="bm-announce-pill">NEW</span>
         <p class="bm-announce-text">
-          BeeloftMetric is now Voutio: Remote MCP + 6-gate human approval live, Creator plans from $5/mo (Rp49k)
+          BeeloftMetric is now Voution: Remote MCP + 6-gate human approval live, Creator plans from $5/mo (Rp49k)
         </p>
         <span class="bm-announce-sep" aria-hidden="true">|</span>
         <router-link to="/docs" class="bm-announce-link">

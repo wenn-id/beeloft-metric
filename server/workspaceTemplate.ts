@@ -361,9 +361,9 @@ export function createCleanUserWorkspace(params: {
           ? 'Unlimited Owner Workspace Active'
           : useTrial
             ? '14-day Growth free trial active'
-            : 'Workspace ready on Voutio',
+            : 'Workspace ready on Voution',
         body: params.isAdmin
-          ? 'All Voutio features, brands, scheduled posts, PDF reports, White Label branding, and Operator Backoffice are permanently unlocked without limits.'
+          ? 'All Voution features, brands, scheduled posts, PDF reports, White Label branding, and Operator Backoffice are permanently unlocked without limits.'
           : useTrial
             ? `Your 14-day Growth free trial is active until ${trialEndsAt!.slice(0, 10)} (up to 8 brands, unlimited scheduled posts, Paid Ads ROAS, PDF reports, and Remote MCP).`
             : 'Connect your website tracker or social channels in Brand Connections to start recording live telemetry.',

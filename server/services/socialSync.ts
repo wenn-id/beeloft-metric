@@ -3652,7 +3652,7 @@ export async function verifyLiveWebsiteTracker(params: {
           redirect: 'manual',
           headers: {
             Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
-            'User-Agent': 'Voutio-SiteVerifier/1.0'
+            'User-Agent': 'Voution-SiteVerifier/1.0'
           }
         },
         8000

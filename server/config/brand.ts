@@ -1,12 +1,12 @@
 import type { EdgeEnv } from '../types.js';
 
 /**
- * Single source of truth for Voutio brand identity and default public URLs.
- * When cutting over to voutio.app / voutio.com, update PUBLIC_APP_URL in wrangler.toml,
+ * Single source of truth for Voution brand identity and default public URLs.
+ * When cutting over to voution.app / voution.com, update PUBLIC_APP_URL in wrangler.toml,
  * EMAIL_FROM via `wrangler secret put EMAIL_FROM`, and the fallback defaults below.
  */
-export const BRAND_NAME = 'Voutio';
-export const BRAND_SLUG = 'voutio';
+export const BRAND_NAME = 'Voution';
+export const BRAND_SLUG = 'voution';
 export const BRAND_TAGLINE = 'Run social media with AI. Publish only what you approve.';
 export const DEFAULT_PUBLIC_URL = 'https://beeloftmetric.biz.id';
 export const DEFAULT_FROM_EMAIL = 'no-reply@beeloftmetric.biz.id';

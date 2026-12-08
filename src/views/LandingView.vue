@@ -25,7 +25,7 @@
               />
               <circle cx="46.5" cy="45.5" r="4.5" fill="#10b981" />
             </svg>
-            <span>Voutio</span>
+            <span>Voution</span>
             <div class="bm-lang-toggle" role="group" aria-label="Hero language">
               <button type="button" :class="['bm-lang-btn', { 'bm-lang-btn--active': heroLang === 'en' }]" @click="heroLang = 'en'">EN</button>
               <button type="button" :class="['bm-lang-btn', { 'bm-lang-btn--active': heroLang === 'id' }]" @click="heroLang = 'id'">ID</button>
@@ -103,7 +103,7 @@
           <div class="bm-ag-stage__bar">
             <div class="bm-ag-stage__brand">
               <span class="bm-stage-dot" aria-hidden="true"></span>
-              <span>Voutio Live Workspace Sandbox</span>
+              <span>Voution Live Workspace Sandbox</span>
             </div>
             <div class="bm-stage-tabs" role="tablist" aria-label="Interactive preview modes">
               <button
@@ -274,7 +274,7 @@
           <h2 id="platform-statement" class="bm-statement-text">
             <TypewriterText
               :lines="[
-                'Voutio is our real-time analytics and',
+                'Voution is our real-time analytics and',
                 'publishing platform, letting teams manage',
                 'every brand from one Cloudflare Edge workspace.'
               ]"
@@ -293,7 +293,7 @@
         <!-- Row 1: Analytics & 3D Telemetry (Light Atmospheric Frame) -->
         <article class="bm-surface-row" data-scroll-reveal>
           <div class="bm-surface-copy">
-            <h3>Voutio Analytics</h3>
+            <h3>Voution Analytics</h3>
             <p>
               Compare impressions, reach, followers, and paid ROAS across 15 channels. Inspect active website visitors on a live 3D globe backed by Cloudflare country headers.
             </p>
@@ -328,7 +328,7 @@
         <!-- Row 2: Planner, Cron & Comment-to-DM (Dark Obsidian Surface) -->
         <article class="bm-surface-row" data-scroll-reveal>
           <div class="bm-surface-copy">
-            <h3>Voutio Planner</h3>
+            <h3>Voution Planner</h3>
             <p>
               Schedule campaigns across networks from one calendar, automate evergreen queues with AutoLists, and answer comments instantly via signed Comment-to-DM webhooks.
             </p>
@@ -363,7 +363,7 @@
         <!-- Row 3: SmartLinks & Reporting Studio (Crisp White Surface) -->
         <article class="bm-surface-row" data-scroll-reveal>
           <div class="bm-surface-copy">
-            <h3>Voutio Studio &amp; SmartLinks</h3>
+            <h3>Voution Studio &amp; SmartLinks</h3>
             <p>
               Publish custom bio pages at <code>/bio/:slug</code> with outbound click tracking, assemble modular Reporting Studio decks, and export binary PDF 1.4 client reports.
             </p>
@@ -401,7 +401,7 @@
         <div class="bm-usecases-head" data-scroll-reveal>
           <h2 id="usecases-heading">Built for teams managing multiple brands</h2>
           <p>
-            Voutio scales cleanly whether you run a solo creator channel, an agency portfolio, or cross-network paid media campaigns.
+            Voution scales cleanly whether you run a solo creator channel, an agency portfolio, or cross-network paid media campaigns.
           </p>
         </div>
 
@@ -495,8 +495,8 @@
             <h3>OAuth 2.1 Connectors &amp; Public App Reviews</h3>
             <ul>
               <li>OAuth 2.1 PKCE one-click connector listing for Claude &amp; ChatGPT directories (Phase 4)</li>
-              <li>Public Meta, Threads, TikTok &amp; Google OAuth App Reviews on <code>voutio.app</code> (Phase 5)</li>
-              <li>Domain cutover from <code>beeloftmetric.biz.id</code> to <code>voutio.app</code> and live Stripe/Midtrans checkout keys</li>
+              <li>Public Meta, Threads, TikTok &amp; Google OAuth App Reviews on <code>voution.app</code> (Phase 5)</li>
+              <li>Domain cutover from <code>beeloftmetric.biz.id</code> to <code>voution.app</code> and live Stripe/Midtrans checkout keys</li>
             </ul>
           </article>
         </div>
@@ -526,7 +526,7 @@
 
     <footer class="bm-ag-footer">
       <div class="bm-ag-container bm-ag-footer__inner">
-        <router-link to="/" class="bm-footer-brand">Voutio</router-link>
+        <router-link to="/" class="bm-footer-brand">Voution</router-link>
         <nav aria-label="Footer navigation">
           <a href="#showcase" class="bm-footer-link">Live Demo</a>
           <a href="#capabilities" class="bm-footer-link">Capabilities</a>

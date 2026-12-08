@@ -197,7 +197,7 @@ describe('Phase 2: 11-Platform Publishing Parity, R2 Multipart, CSV Bulk Import 
 
   it('gates R2 multipart cleanly with 501 when MEDIA_BUCKET is absent, and executes full multipart + 206 Range when bound', async () => {
     const repoNoR2 = new MemoryPlatformRepository();
-    const ctxNoR2 = await registerAndGetContext(repoNoR2, 'nor2@voutio.app');
+    const ctxNoR2 = await registerAndGetContext(repoNoR2, 'nor2@voution.app');
     const capsOff = await ctxNoR2.app.inject({
       method: 'GET',
       url: '/api/v2/media/capabilities',
@@ -226,7 +226,7 @@ describe('Phase 2: 11-Platform Publishing Parity, R2 Multipart, CSV Bulk Import 
     const mockR2 = createMockR2Bucket();
     const repo = new MemoryPlatformRepository();
     const encKey = 'test_encryption_key_32_characters_minimum_ok';
-    const ctx = await registerAndGetContext(repo, 'r2owner@voutio.app', {
+    const ctx = await registerAndGetContext(repo, 'r2owner@voution.app', {
       MEDIA_BUCKET: mockR2.bucket,
       APP_ENCRYPTION_KEY: encKey
     });
@@ -235,7 +235,7 @@ describe('Phase 2: 11-Platform Publishing Parity, R2 Multipart, CSV Bulk Import 
     const otherReg = await ctx.app.inject({
       method: 'POST',
       url: '/api/v2/auth/register',
-      payload: { name: 'Other', email: 'other@voutio.app', password: 'StrongPassword99!' }
+      payload: { name: 'Other', email: 'other@voution.app', password: 'StrongPassword99!' }
     });
     const otherCookie = extractCookie(otherReg.headers['set-cookie']);
 
@@ -383,7 +383,7 @@ describe('Phase 2: 11-Platform Publishing Parity, R2 Multipart, CSV Bulk Import 
     ]);
 
     const repo = new MemoryPlatformRepository();
-    const ctx = await registerAndGetContext(repo, 'pub11@voutio.app');
+    const ctx = await registerAndGetContext(repo, 'pub11@voution.app');
     const userRow = (await repo.getUserById(ctx.userId))!;
 
     // Store credentials for all tested Phase 2 networks
@@ -512,7 +512,7 @@ describe('Phase 2: 11-Platform Publishing Parity, R2 Multipart, CSV Bulk Import 
       id: 'pln-vid-1',
       blogId: ctx.blogId,
       scheduledAt: new Date().toISOString(),
-      text: 'Shipping Voutio Phase 2 today',
+      text: 'Shipping Voution Phase 2 today',
       firstComment: 'Full docs at /docs',
       media: [{ id: 'med_vid1', url: 'https://beeloftmetric.biz.id/api/v2/media/med_vid1', type: 'VIDEO' }],
       networks: ['tiktok', 'youtube', 'instagram'],
@@ -520,7 +520,7 @@ describe('Phase 2: 11-Platform Publishing Parity, R2 Multipart, CSV Bulk Import 
       notes: '',
       networkOverrides: {
         tiktok: { mode: 'DRAFT_INBOX', firstComment: '' },
-        youtube: { title: 'Voutio Phase 2 Demo', isShort: true, privacyLevel: 'unlisted', firstComment: '' },
+        youtube: { title: 'Voution Phase 2 Demo', isShort: true, privacyLevel: 'unlisted', firstComment: '' },
         instagram: { igPlacement: 'REELS', collaborators: ['partner_id'] }
       }
     };
@@ -582,8 +582,8 @@ describe('Phase 2: 11-Platform Publishing Parity, R2 Multipart, CSV Bulk Import 
       status: 'SCHEDULED',
       notes: '',
       networkOverrides: {
-        linkedin: { title: 'Voutio Playbook 2026' },
-        discord: { embedTitle: 'New Playbook Released', username: 'Voutio Bot' }
+        linkedin: { title: 'Voution Playbook 2026' },
+        discord: { embedTitle: 'New Playbook Released', username: 'Voution Bot' }
       }
     };
     const pdfRes = await publishPostToConnectedNetworks({ repo, workspace: userRow.workspace, post: pdfPost });
@@ -607,7 +607,7 @@ describe('Phase 2: 11-Platform Publishing Parity, R2 Multipart, CSV Bulk Import 
       status: 'SCHEDULED',
       notes: '',
       networkOverrides: {
-        pinterest: { boardId: 'board_99', title: 'Lookbook', link: 'https://voutio.app' },
+        pinterest: { boardId: 'board_99', title: 'Lookbook', link: 'https://voution.app' },
         instagram: { igPlacement: 'STORY' },
         tiktok: { mode: 'DIRECT_POST', privacyLevel: 'PUBLIC_TO_EVERYONE' }
       }
@@ -623,15 +623,15 @@ describe('Phase 2: 11-Platform Publishing Parity, R2 Multipart, CSV Bulk Import 
 
   it('verifies Telegram bot and Discord webhook connections via /connections/:network/toggle', async () => {
     const repo = new MemoryPlatformRepository();
-    const ctx = await registerAndGetContext(repo, 'conn@voutio.app');
+    const ctx = await registerAndGetContext(repo, 'conn@voution.app');
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes('/getMe')) {
-        return new Response(JSON.stringify({ ok: true, result: { username: 'voutio_bot' } }), { status: 200 });
+        return new Response(JSON.stringify({ ok: true, result: { username: 'voution_bot' } }), { status: 200 });
       }
       if (url.includes('/getChat')) {
-        return new Response(JSON.stringify({ ok: true, result: { id: -100123456, username: 'voutio_news' } }), {
+        return new Response(JSON.stringify({ ok: true, result: { id: -100123456, username: 'voution_news' } }), {
           status: 200
         });
       }
@@ -650,7 +650,7 @@ describe('Phase 2: 11-Platform Publishing Parity, R2 Multipart, CSV Bulk Import 
       payload: {
         blogId: ctx.blogId,
         connect: true,
-        handle: '@voutio_news',
+        handle: '@voution_news',
         accessToken: '123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw'
       }
     });
@@ -713,7 +713,7 @@ describe('Phase 2: 11-Platform Publishing Parity, R2 Multipart, CSV Bulk Import 
     expect(revStory).not.toBe(revBase);
 
     const repo = new MemoryPlatformRepository();
-    const ctx = await registerAndGetContext(repo, 'idem@voutio.app');
+    const ctx = await registerAndGetContext(repo, 'idem@voution.app');
     const payload = {
       blogId: ctx.blogId,
       text: 'Idempotent launch post',
@@ -768,7 +768,7 @@ describe('Phase 2: 11-Platform Publishing Parity, R2 Multipart, CSV Bulk Import 
     expect(pure.rows[1].post?.networkOverrides?.threads?.threadParts).toEqual(['Part A', 'Part B', 'Part C']);
 
     const repo = new MemoryPlatformRepository();
-    const ctx = await registerAndGetContext(repo, 'bulk@voutio.app');
+    const ctx = await registerAndGetContext(repo, 'bulk@voution.app');
 
     // dryRun creates 0 posts
     const dry = await ctx.app.inject({

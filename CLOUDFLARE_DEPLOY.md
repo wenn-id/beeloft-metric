@@ -1,4 +1,4 @@
-# Panduan Deploy Produksi Voutio ke `beeloftmetric.biz.id` (Cloudflare)
+# Panduan Deploy Produksi Voution ke `beeloftmetric.biz.id` (Cloudflare)
 
 Zona domain `beeloftmetric.biz.id` sudah aktif di Cloudflare DNS. Seluruh infrastruktur aplikasi ini telah dikonfigurasi agar langsung berjalan secara real-time di Cloudflare Workers + D1 + R2 + Cron Triggers.
 

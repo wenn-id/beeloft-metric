@@ -21,7 +21,7 @@
               />
               <circle cx="46.5" cy="45.5" r="4.5" fill="#10b981" />
             </svg>
-            <strong class="bm-shell-wordmark">Voutio</strong>
+            <strong class="bm-shell-wordmark">Voution</strong>
           </router-link>
 
           <nav class="bm-primary-nav" aria-label="Primary sections">

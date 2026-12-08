@@ -7,7 +7,7 @@
       <div class="bm-auth-card">
         <h1>Start your 14-day free trial</h1>
         <p class="bm-auth-sub">
-          Every new Voutio account unlocks 14 days of full Growth access (up to 8 brands, unlimited
+          Every new Voution account unlocks 14 days of full Growth access (up to 8 brands, unlimited
           scheduled posts, Paid Ads ROAS, PDF reports, real-time web tracking, and Remote MCP), no
           credit card required upfront.
         </p>

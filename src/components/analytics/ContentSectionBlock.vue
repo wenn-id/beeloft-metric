@@ -44,7 +44,7 @@
           :label="'Published ' + labels[kind].toLowerCase()"
           search-label="Search published content"
           :empty-text="'No ' + labels[kind].toLowerCase() + ' are available for this period.'"
-          :filename="'voutio-' + kind + '.csv'"
+          :filename="'voution-' + kind + '.csv'"
           default-sort="published"
         >
           <template #primary="{ row }">
