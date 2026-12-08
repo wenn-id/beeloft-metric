@@ -3,6 +3,17 @@
 All notable changes shipped to **Voution** (formerly BeeloftMetric) are documented here.
 A public web view is also served at `https://beeloftmetric.biz.id/changelog`.
 
+## 2026-12-09 - Phase 4: Voution Identity + OAuth 2.1 PKCE Remote MCP & Dynamic Client Registration
+- **Brand & Repo Update (`ef15775`):** Renamed brand from Voutio to **Voution** (`voution.app`, repo `wenn-id/voution` with `301` redirect from `wenn-id/voutio`; internal VPS daemon `voutio-media` preserved for zero downtime).
+- **MCP OAuth 2.1 + PKCE (`S256`) Server (`server/services/mcpOAuth.ts`, zero D1 migration):**
+  - Added RFC 9728 Protected Resource Metadata (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-protected-resource/mcp`) and RFC 8414 Authorization Server Metadata (`/.well-known/oauth-authorization-server`, `/.well-known/openid-configuration`).
+  - Updated `401` on `POST /mcp` to emit `WWW-Authenticate: Bearer realm="voution-mcp", resource_metadata="..."` and updated `GET /mcp` discovery JSON (MCP tool count remains `18`).
+  - Added RFC 7591 Dynamic Client Registration (`POST /oauth/register`) with self-authenticating HMAC-signed `client_id` (zero D1 table bloat) and strict `redirect_uri` allowlisting (public HTTPS without IP literals/fragments, loopback `localhost`/`127.0.0.1`/`[::1]`, approved desktop MCP schemes).
+  - Added `GET /oauth/authorize` -> Vue SPA consent view (`/oauth/consent`, [OAuthConsentView.vue](src/views/OAuthConsentView.vue)) requiring signed-in human browser session (`403 HUMAN_SESSION_REQUIRED` for API tokens), mandatory PKCE `S256` (`plain` rejected), granular MCP scope selection, and optional **per-brand restriction** for role-scoped team MCP.
+  - Added `POST /oauth/token` (`authorization_code` + rotating `refresh_token`, accepts both `application/x-www-form-urlencoded` and JSON in Cloudflare Workers and Fastify) with atomic CAS single-use auth-code replay revocation and rotated refresh-token reuse detection.
+  - Added RFC 7009 `POST /oauth/revoke`, plus `GET /api/v2/mcp/oauth/grants` and `DELETE /api/v2/mcp/oauth/grants/:id` inside Settings -> API, MCP & 2FA.
+  - Preserved all **6-gate human approval invariants**: OAuth 2.1 access tokens (`bmo_at_*`) always resolve to `authMethod: 'api_token'` and effective scopes are the intersection of grant scopes and account-level MCP scopes.
+
 ## 2026-12-08 - Phase 3: Automation Flows v2, Knowledge AI Reply Agent & VPS ffmpeg Pipeline
 - **Self-Hosted Oracle VPS Media Server (`services/voutio-media`, `media.beeloftmetric.biz.id`):**
   - Added `ffmpeg`/`ffprobe` serial FIFO worker (`MAX_FFMPEG_JOBS = 1`, `-threads 2`, `Nice=10`, `MemoryMax=1536M`) to auto-transcode incompatible videos (`.webm`, `.mov`, non-H.264/yuv420p/AAC, width > 1920) to social-ready H.264 + AAC `+faststart` MP4.

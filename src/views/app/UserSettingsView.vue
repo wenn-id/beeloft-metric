@@ -231,6 +231,15 @@
                 </BmButton>
               </div>
             </div>
+            <div class="bm-token-box">
+              <div class="bm-endpoint-label">OAuth 2.1 Discovery (1-Click Claude / ChatGPT MCP)</div>
+              <div class="bm-endpoint-row">
+                <code>{{ oauthDiscoveryUrl }}</code>
+                <BmButton variant="secondary" size="sm" @click="copyText(oauthDiscoveryUrl, 'oauth-url')">
+                  {{ copiedKey === 'oauth-url' ? 'Copied' : 'Copy' }}
+                </BmButton>
+              </div>
+            </div>
           </div>
 
           <BmTabs v-model="snippetTab" :tabs="snippetTabs" label="AI Agent config snippets" />
@@ -239,6 +248,52 @@
             <BmButton variant="primary" size="sm" @click="copyText(activeConfigSnippet, 'snippet')">
               {{ copiedKey === 'snippet' ? 'Copied config' : 'Copy config snippet' }}
             </BmButton>
+          </div>
+        </article>
+
+        <article class="bm-card bm-settings-card bm-wide-card">
+          <div class="bm-card-head-row">
+            <div>
+              <h2>Connected AI Apps (OAuth 2.1 PKCE)</h2>
+              <p class="bm-page-sub">
+                External MCP connectors authorized via OAuth 2.1 + PKCE (S256). Effective permissions are the intersection of each app's granted scopes and your account MCP scopes below.
+              </p>
+            </div>
+            <BmButton variant="secondary" size="sm" :disabled="loadingGrants" @click="loadOAuthGrants">
+              {{ loadingGrants ? 'Refreshing...' : 'Refresh apps' }}
+            </BmButton>
+          </div>
+          <p v-if="oauthGrants.length === 0" class="bm-page-sub">
+            No OAuth 2.1 AI apps connected yet. Paste <code>{{ mcpEndpointUrl }}</code> into Claude Connectors, ChatGPT Custom MCP, or Cursor to authorize in 1 click.
+          </p>
+          <div v-else class="bm-scope-list">
+            <div v-for="g in oauthGrants" :key="g.id" class="bm-oauth-grant-row">
+              <div class="bm-scope-item__body">
+                <span class="bm-scope-item__title">
+                  <strong>{{ g.clientName }}</strong>
+                  <BmBadge :tone="g.active ? 'success' : 'warning'">
+                    {{ g.active ? 'Active' : 'Revoked' }}
+                  </BmBadge>
+                  <BmBadge tone="neutral">
+                    {{ g.allowedBrandIds?.length ? `${g.allowedBrandIds.length} brand(s)` : 'All accessible brands' }}
+                  </BmBadge>
+                </span>
+                <small>
+                  Scopes: <code>{{ g.scopes.join(', ') }}</code> · Connected {{ formatAuditTime(g.createdAt) }}
+                  <span v-if="g.lastUsedAt"> · Refreshed {{ formatAuditTime(g.lastUsedAt) }}</span>
+                  <span v-if="g.revokeReason"> · {{ g.revokeReason }}</span>
+                </small>
+              </div>
+              <BmButton
+                v-if="g.active"
+                variant="secondary"
+                size="sm"
+                :disabled="revokingGrantId === g.id"
+                @click="revokeOAuthGrant(g.id)"
+              >
+                {{ revokingGrantId === g.id ? 'Revoking...' : 'Revoke' }}
+              </BmButton>
+            </div>
           </div>
         </article>
 
@@ -540,7 +595,7 @@ import BmModal from '@/components/common/designSystem/atoms/BmModal.vue';
 import BmTabs from '@/components/common/designSystem/atoms/BmTabs.vue';
 import { useAppStore } from '@/stores/appStore';
 import { apiRequest } from '@/services/api';
-import type { McpAuditEntry, McpScopeDefinition } from '@/types/api';
+import type { McpAuditEntry, McpOAuthGrantSummary, McpScopeDefinition } from '@/types/api';
 
 const route = useRoute();
 const router = useRouter();
@@ -604,6 +659,9 @@ const scopeCatalog = ref<McpScopeDefinition[]>([]);
 const savingScopes = ref(false);
 const mcpAuditLog = ref<McpAuditEntry[]>([]);
 const loadingAudit = ref(false);
+const oauthGrants = ref<McpOAuthGrantSummary[]>([]);
+const loadingGrants = ref(false);
+const revokingGrantId = ref<string | null>(null);
 
 const publicOrigin = computed(() => {
   if (typeof window !== 'undefined' && window.location.origin.startsWith('https://')) {
@@ -613,6 +671,7 @@ const publicOrigin = computed(() => {
 });
 const mcpEndpointUrl = computed(() => `${publicOrigin.value}/mcp`);
 const openApiUrl = computed(() => `${publicOrigin.value}/api/v2/openapi.json`);
+const oauthDiscoveryUrl = computed(() => `${publicOrigin.value}/.well-known/oauth-protected-resource`);
 const maskedApiToken = computed(() => {
   const t = apiToken.value || '';
   if (t.length <= 12) return '••••••••••••';
@@ -796,6 +855,33 @@ async function loadMcpAudit(): Promise<void> {
     errMsg.value = err instanceof Error ? err.message : 'Unable to refresh AI Agent activity log.';
   } finally {
     loadingAudit.value = false;
+  }
+}
+
+async function loadOAuthGrants(): Promise<void> {
+  loadingGrants.value = true;
+  try {
+    const res = await apiRequest<{ data: McpOAuthGrantSummary[] }>('/api/v2/mcp/oauth/grants');
+    oauthGrants.value = res.data || [];
+  } catch {
+    // Non-blocking on initial mount
+  } finally {
+    loadingGrants.value = false;
+  }
+}
+
+async function revokeOAuthGrant(id: string): Promise<void> {
+  revokingGrantId.value = id;
+  errMsg.value = '';
+  savedMsg.value = '';
+  try {
+    await apiRequest(`/api/v2/mcp/oauth/grants/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    savedMsg.value = 'OAuth 2.1 AI app connection revoked immediately.';
+    await loadOAuthGrants();
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : 'Unable to revoke OAuth 2.1 connection.';
+  } finally {
+    revokingGrantId.value = null;
   }
 }
 
@@ -1090,11 +1176,23 @@ async function sendTestBrandAlert(): Promise<void> {
 watch(() => store.activeBlogId, loadBrandAlerts);
 watch(() => store.user, syncInputs);
 onMounted(async () => {
-  await Promise.all([syncInputs(), loadBrandAlerts()]);
+  await Promise.all([syncInputs(), loadBrandAlerts(), loadOAuthGrants()]);
 });
 </script>
 
 <style scoped>
+.bm-oauth-grant-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.7rem 0.85rem;
+  border-radius: var(--radius-inputs);
+  border: 1px solid var(--bm-divider);
+  background: var(--bm-subtle);
+}
+
 .bm-notif-stack {
   display: flex;
   flex-direction: column;

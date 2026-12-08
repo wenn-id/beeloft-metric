@@ -354,10 +354,71 @@ export function buildOpenApiSpec(baseUrl = 'https://beeloftmetric.biz.id'): Reco
           responses: { '200': { description: 'Archived reports' } }
         }
       },
+      '/.well-known/oauth-protected-resource': {
+        get: {
+          operationId: 'getOAuthProtectedResourceMetadata',
+          summary: 'RFC 9728 OAuth 2.1 Protected Resource Metadata for Remote MCP discovery',
+          security: [],
+          responses: { '200': { description: 'Protected resource metadata JSON' } }
+        }
+      },
+      '/.well-known/oauth-authorization-server': {
+        get: {
+          operationId: 'getOAuthAuthorizationServerMetadata',
+          summary: 'RFC 8414 OAuth 2.1 Authorization Server Metadata (PKCE S256 + Dynamic Client Registration)',
+          security: [],
+          responses: { '200': { description: 'Authorization server metadata JSON' } }
+        }
+      },
+      '/oauth/register': {
+        post: {
+          operationId: 'registerMcpOAuthClient',
+          summary: 'RFC 7591 Dynamic Client Registration for 1-click Claude, ChatGPT, and Cursor MCP setup',
+          security: [],
+          responses: {
+            '201': { description: 'Issued dynamic client_id and optional client_secret' },
+            '400': { description: 'Invalid redirect_uri or client metadata' }
+          }
+        }
+      },
+      '/oauth/authorize': {
+        get: {
+          operationId: 'startMcpOAuthAuthorize',
+          summary: 'Start OAuth 2.1 Authorization Code + PKCE (S256) browser consent flow',
+          security: [],
+          responses: { '302': { description: 'Redirect to Voution human consent screen (/oauth/consent)' } }
+        }
+      },
+      '/oauth/token': {
+        post: {
+          operationId: 'exchangeMcpOAuthToken',
+          summary: 'Exchange authorization_code (PKCE S256) or refresh_token (rotating) for Bearer tokens',
+          security: [],
+          responses: {
+            '200': { description: 'Issued Bearer access_token and rotating refresh_token' },
+            '400': { description: 'invalid_grant or unsupported_grant_type' }
+          }
+        }
+      },
+      '/oauth/revoke': {
+        post: {
+          operationId: 'revokeMcpOAuthToken',
+          summary: 'RFC 7009 token revocation endpoint for OAuth 2.1 MCP tokens',
+          security: [],
+          responses: { '200': { description: 'Revocation acknowledged' } }
+        }
+      },
+      '/api/v2/mcp/oauth/grants': {
+        get: {
+          operationId: 'listMcpOAuthGrants',
+          summary: 'List connected OAuth 2.1 AI agent grants on the authenticated account',
+          responses: { '200': { description: 'Connected OAuth 2.1 MCP grants' } }
+        }
+      },
       '/mcp': {
         post: {
           operationId: 'mcpJsonRpc',
-          summary: 'Model Context Protocol (MCP) Streamable HTTP JSON-RPC 2.0 endpoint (18 tools + 3 prompts + 6-gate human approval flow)',
+          summary: 'Model Context Protocol (MCP) Streamable HTTP JSON-RPC 2.0 endpoint (OAuth 2.1 PKCE or Bearer token, 18 tools + 3 prompts + 6-gate human approval flow)',
           requestBody: {
             required: true,
             content: {

@@ -1152,6 +1152,40 @@ export interface ReviewTask {
   executionDetail?: string;
 }
 
+export interface McpOAuthGrantSummary {
+  id: string;
+  clientName: string;
+  redirectUri: string;
+  scopes: string[];
+  allowedBrandIds: number[] | null;
+  resource: string | null;
+  accessExpiresAt: string;
+  refreshExpiresAt: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+  revokeReason: string | null;
+  active: boolean;
+}
+
+export interface McpOAuthAuthorizePreview {
+  clientId: string;
+  clientName: string;
+  redirectUri: string;
+  state: string | null;
+  resource: string | null;
+  requestedScopes: string[];
+  ignoredScopes: string[];
+  accountApprovedScopes: string[];
+  scopeCatalog: McpScopeDefinition[];
+  accessibleBrands: Array<{
+    blogId: number;
+    name: string;
+    isShared: boolean;
+    accessRole: string;
+  }>;
+}
+
 export interface McpAuditEntry {
   id: string;
   at: string;

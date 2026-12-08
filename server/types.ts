@@ -1222,6 +1222,31 @@ export interface ReviewTask {
   executionDetail?: string;
 }
 
+export interface McpOAuthGrant {
+  id: string;
+  clientId: string;
+  clientName: string;
+  redirectUri: string;
+  scopes: string[];
+  allowedBrandIds?: number[] | null;
+  resource?: string | null;
+  accessTokenHash: string;
+  refreshTokenHash: string;
+  previousRefreshTokenHash?: string | null;
+  accessExpiresAt: string;
+  refreshExpiresAt: string;
+  createdAt: string;
+  lastUsedAt?: string | null;
+  revokedAt?: string | null;
+  revokeReason?: string | null;
+}
+
+export interface McpOAuthUsedCode {
+  jti: string;
+  grantId: string;
+  expMs: number;
+}
+
 export interface McpAuditEntry {
   id: string;
   at: string;
@@ -1523,6 +1548,10 @@ export interface BeeloftDatabase {
   notifications: AppNotification[];
   /** Bounded audit trail (latest 50) of AI Agent / MCP tool invocations. */
   mcpAuditLog?: McpAuditEntry[];
+  /** OAuth 2.1 PKCE grants issued to external MCP clients (Claude, ChatGPT, Cursor, etc.). */
+  mcpOAuthGrants?: McpOAuthGrant[];
+  /** Short-lived consumed authorization code JTIs for single-use replay protection. */
+  mcpOAuthUsedCodes?: McpOAuthUsedCode[];
 }
 
 export interface DataStore {

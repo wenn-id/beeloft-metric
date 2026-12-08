@@ -755,15 +755,43 @@ export async function handleMcpJsonRpc(params: {
 
   const toolName = typeof rpcParams.name === 'string' ? rpcParams.name.trim() : '';
   const args = (rpcParams.arguments && typeof rpcParams.arguments === 'object'
-    ? rpcParams.arguments
+    ? { ...(rpcParams.arguments as Record<string, unknown>) }
     : {}) as Record<string, unknown>;
   const def = MCP_TOOL_DEFINITIONS.find((t) => t.name === toolName);
   if (!def) {
     return rpcError(req.id, -32602, `Unknown MCP tool: "${toolName}".`, negotiatedProto);
   }
 
-  const approvedScopes = user.workspace.user.approvedMcpScopes;
-  const argBlogId = parseBlogIdArg(args.blogId) ?? null;
+  const accountScopes = user.workspace.user.approvedMcpScopes ?? [];
+  const approvedScopes = auth.grantedMcpScopes
+    ? accountScopes.filter((s) => auth.grantedMcpScopes!.includes(s))
+    : accountScopes;
+  const allowedBrandIds =
+    auth.allowedBrandIds && auth.allowedBrandIds.length > 0 ? auth.allowedBrandIds : null;
+  const rawArgBlogId = parseBlogIdArg(args.blogId) ?? null;
+  if (allowedBrandIds && rawArgBlogId !== null && !allowedBrandIds.includes(rawArgBlogId)) {
+    await recordAudit({
+      repo,
+      userId: user.userId,
+      tool: toolName,
+      scope: def.requiredScope === 'dynamic_action_scope' ? 'mcp:approval:execute' : def.requiredScope,
+      blogId: rawArgBlogId,
+      status: 'denied',
+      authMethod: auth.authMethod,
+      detail: `Brand ${rawArgBlogId} is outside OAuth 2.1 grant scope (${auth.oauthClientName || 'client'})`
+    });
+    return rpcError(
+      req.id,
+      -32003,
+      `Brand ${rawArgBlogId} was not authorized in this OAuth 2.1 connection. Re-authorize and include this brand on the consent screen.`,
+      negotiatedProto,
+      { code: 'BRAND_SCOPE_DENIED', allowedBrandIds }
+    );
+  }
+  if (allowedBrandIds && rawArgBlogId === null && toolName !== 'list_brands') {
+    args.blogId = allowedBrandIds[0];
+  }
+  const argBlogId = rawArgBlogId ?? (allowedBrandIds && toolName !== 'list_brands' ? allowedBrandIds[0] : null);
 
   if (def.requiredScope !== 'dynamic_action_scope' && !hasMcpScope(approvedScopes, def.requiredScope)) {
     await recordAudit({
@@ -774,12 +802,14 @@ export async function handleMcpJsonRpc(params: {
       blogId: argBlogId,
       status: 'denied',
       authMethod: auth.authMethod,
-      detail: `Missing required scope ${def.requiredScope}`
+      detail: auth.grantedMcpScopes
+        ? `Missing required scope ${def.requiredScope} on OAuth grant (${auth.oauthClientName || 'client'}) or account settings`
+        : `Missing required scope ${def.requiredScope}`
     });
     return rpcError(
       req.id,
       -32003,
-      `Insufficient MCP scope "${def.requiredScope}". Ask the account owner to enable it in Settings -> API, MCP & 2FA (/user-settings/api).`,
+      `Insufficient MCP scope "${def.requiredScope}". Enable it in Settings -> API, MCP & 2FA (/user-settings/api) and include it in your OAuth 2.1 grant.`,
       negotiatedProto,
       { requiredScope: def.requiredScope, settingsPath: '/user-settings/api' }
     );
@@ -790,7 +820,10 @@ export async function handleMcpJsonRpc(params: {
     // READ TOOLS
     // ==========================================
     if (toolName === 'list_brands') {
-      const brands = await listAccessibleBrands(repo, user);
+      const allBrands = await listAccessibleBrands(repo, user);
+      const brands = allowedBrandIds
+        ? allBrands.filter((b) => allowedBrandIds.includes(b.blogId))
+        : allBrands;
       const summary = await Promise.all(
         brands.map(async (b) => {
           const detail = await resolveBrandAccess(repo, user, b.blogId);
@@ -1773,6 +1806,10 @@ export async function handleMcpJsonRpc(params: {
         await recordAudit({ repo, userId: user.userId, tool: toolName, scope: 'mcp:inbox:write', blogId: null, status: 'denied', authMethod: auth.authMethod, detail: found.error });
         return rpcResult(req.id, toolErr(found.status === 404 ? 'THREAD_NOT_FOUND' : 'ACCESS_DENIED', found.error), negotiatedProto);
       }
+      if (allowedBrandIds && !allowedBrandIds.includes(found.blogId)) {
+        await recordAudit({ repo, userId: user.userId, tool: toolName, scope: 'mcp:inbox:write', blogId: found.blogId, status: 'denied', authMethod: auth.authMethod, detail: `Thread brand ${found.blogId} outside OAuth 2.1 grant scope` });
+        return rpcResult(req.id, toolErr('BRAND_SCOPE_DENIED', 'Thread belongs to a brand outside this OAuth 2.1 grant.'), negotiatedProto);
+      }
       const brand = found.owner.workspace.brands.find((b) => b.blogId === found.blogId);
       const assigneeEmail =
         typeof args.assigneeEmail === 'string' && args.assigneeEmail.trim()
@@ -1875,6 +1912,10 @@ export async function handleMcpJsonRpc(params: {
       if (!found.ok) {
         await recordAudit({ repo, userId: user.userId, tool: toolName, scope: 'mcp:ads:write', blogId: null, status: 'denied', authMethod: auth.authMethod, detail: found.error });
         return rpcResult(req.id, toolErr(found.status === 404 ? 'CAMPAIGN_NOT_FOUND' : 'ACCESS_DENIED', found.error), negotiatedProto);
+      }
+      if (allowedBrandIds && !allowedBrandIds.includes(found.blogId)) {
+        await recordAudit({ repo, userId: user.userId, tool: toolName, scope: 'mcp:ads:write', blogId: found.blogId, status: 'denied', authMethod: auth.authMethod, detail: `Campaign brand ${found.blogId} outside OAuth 2.1 grant scope` });
+        return rpcResult(req.id, toolErr('BRAND_SCOPE_DENIED', 'Campaign belongs to a brand outside this OAuth 2.1 grant.'), negotiatedProto);
       }
       const cmp = found.item;
       const brand = found.owner.workspace.brands.find((b) => b.blogId === found.blogId);
@@ -1989,6 +2030,10 @@ export async function handleMcpJsonRpc(params: {
       if (!found.ok) {
         await recordAudit({ repo, userId: user.userId, tool: toolName, scope: 'mcp:approval:execute', blogId: null, status: 'denied', authMethod: auth.authMethod, detail: found.error });
         return rpcResult(req.id, toolErr(found.status === 404 ? 'TASK_NOT_FOUND' : 'ACCESS_DENIED', found.error), negotiatedProto);
+      }
+      if (allowedBrandIds && !allowedBrandIds.includes(found.blogId)) {
+        await recordAudit({ repo, userId: user.userId, tool: toolName, scope: 'mcp:approval:execute', blogId: found.blogId, status: 'denied', authMethod: auth.authMethod, detail: `Task brand ${found.blogId} outside OAuth 2.1 grant scope` });
+        return rpcResult(req.id, toolErr('BRAND_SCOPE_DENIED', 'Task belongs to a brand outside this OAuth 2.1 grant.'), negotiatedProto);
       }
       const task = found.item;
       const inferredKind: ReviewTask['actionKind'] | undefined =

@@ -31,7 +31,20 @@
                 {{ copied === 'mcp' ? 'Copied' : 'Copy' }}
               </button>
             </div>
-            <p class="bm-docs-note">Stateless Cloudflare Edge server supporting MCP protocol versions <code>2025-03-26</code> and <code>2024-11-05</code>. Rate limit: 60 tool calls/min per account.</p>
+            <p class="bm-docs-note">Stateless Cloudflare Edge server supporting MCP protocol versions <code>2025-03-26</code> and <code>2024-11-05</code>, OAuth 2.1 + PKCE (<code>S256</code>) + Dynamic Client Registration, and static Bearer tokens. Rate limit: 60 tool calls/min per account.</p>
+          </article>
+
+          <article class="bm-docs-card">
+            <div class="bm-docs-card__label">OAuth 2.1 Discovery (1-Click Claude &amp; ChatGPT MCP)</div>
+            <div class="bm-docs-code-row">
+              <code>{{ oauthResourceMetaUrl }}</code>
+              <button type="button" class="bm-docs-copy" @click="copy(oauthResourceMetaUrl, 'oauth-meta')">
+                {{ copied === 'oauth-meta' ? 'Copied' : 'Copy' }}
+              </button>
+            </div>
+            <p class="bm-docs-note">
+              RFC 9728 Protected Resource &amp; RFC 8414 Auth Server (<code>/.well-known/oauth-authorization-server</code>), RFC 7591 DCR (<code>POST /oauth/register</code>), mandatory PKCE <code>S256</code>, rotating 30-day refresh tokens, and RFC 7009 revocation.
+            </p>
           </article>
 
           <article class="bm-docs-card">
@@ -121,12 +134,14 @@ import { useAppStore } from '@/stores/appStore';
 const store = useAppStore();
 const origin = computed(() => resolveLiveOrigin());
 const mcpUrl = computed(() => `${origin.value}/mcp`);
+const oauthResourceMetaUrl = computed(() => `${origin.value}/.well-known/oauth-protected-resource`);
 const openApiUrl = computed(() => `${origin.value}/api/v2/openapi.json`);
 
 const copied = ref('');
-const activeClient = ref<'antigravity' | 'claude' | 'chatgpt' | 'curl'>('antigravity');
+const activeClient = ref<'oauth2' | 'antigravity' | 'claude' | 'chatgpt' | 'curl'>('oauth2');
 
 const clientTabs = [
+  { id: 'oauth2' as const, label: '1-Click OAuth 2.1 (Claude / ChatGPT)' },
   { id: 'antigravity' as const, label: 'Antigravity / Cursor' },
   { id: 'claude' as const, label: 'Claude Code / Desktop' },
   { id: 'chatgpt' as const, label: 'ChatGPT Actions / n8n' },
@@ -134,6 +149,9 @@ const clientTabs = [
 ];
 
 const activeSnippet = computed(() => {
+  if (activeClient.value === 'oauth2') {
+    return `# 1-Click Remote MCP OAuth 2.1 Setup (Claude Connectors / ChatGPT Custom MCP / MCP Inspector)\n# Paste this single MCP URL - the client auto-discovers OAuth 2.1 + PKCE (S256) + Dynamic Client Registration:\n${mcpUrl.value}\n\n# Discovery & OAuth endpoints (auto-discovered via 401 WWW-Authenticate):\n# - Protected Resource (RFC 9728): ${origin.value}/.well-known/oauth-protected-resource\n# - Auth Server (RFC 8414):        ${origin.value}/.well-known/oauth-authorization-server\n# - Dynamic Registration (7591):   POST ${origin.value}/oauth/register\n# - Authorize (PKCE S256):         GET  ${origin.value}/oauth/authorize\n# - Token (rotating refresh):      POST ${origin.value}/oauth/token\n# - Revocation (RFC 7009):         POST ${origin.value}/oauth/revoke\n#\n# Note: On the browser consent screen you can pick exact MCP scopes AND restrict specific brands.\n# Every OAuth token keeps authMethod=api_token (6-gate human approval in My Tasks still applies).`;
+  }
   if (activeClient.value === 'antigravity') {
     return JSON.stringify(
       {

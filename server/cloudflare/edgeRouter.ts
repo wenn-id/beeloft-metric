@@ -183,7 +183,12 @@ export async function handleEdgeApiRequest(
   const isPublicBeacon =
     url.pathname === '/s/collect' ||
     url.pathname === '/tracker.js' ||
-    url.pathname === '/api/v2/openapi.json';
+    url.pathname === '/api/v2/openapi.json' ||
+    url.pathname.startsWith('/.well-known/oauth-') ||
+    url.pathname === '/.well-known/openid-configuration' ||
+    url.pathname === '/oauth/register' ||
+    url.pathname === '/oauth/token' ||
+    url.pathname === '/oauth/revoke';
 
   if (request.method === 'OPTIONS') {
     const preflightHeaders = new Headers({
@@ -191,7 +196,7 @@ export async function handleEdgeApiRequest(
       'Access-Control-Allow-Headers':
         'Content-Type, X-Mc-Auth, Authorization, Stripe-Signature, X-Hub-Signature-256, Mcp-Session-Id, MCP-Protocol-Version, Idempotency-Key, X-Upload-Token',
       'Access-Control-Expose-Headers':
-        'Mcp-Session-Id, MCP-Protocol-Version, X-Idempotent-Replay, Accept-Ranges, Content-Range'
+        'Mcp-Session-Id, MCP-Protocol-Version, X-Idempotent-Replay, Accept-Ranges, Content-Range, WWW-Authenticate'
     });
     if (isPublicBeacon) {
       preflightHeaders.set('Access-Control-Allow-Origin', '*');
@@ -347,10 +352,19 @@ export async function handleEdgeApiRequest(
         );
       }
       if (rawBody.length > 0) {
-        try {
-          parsedBody = JSON.parse(rawBody);
-        } catch {
-          parsedBody = rawBody;
+        const reqContentType = (request.headers.get('content-type') || '').toLowerCase();
+        if (reqContentType.includes('application/x-www-form-urlencoded')) {
+          const formObj: Record<string, string> = {};
+          new URLSearchParams(rawBody).forEach((v, k) => {
+            formObj[k] = v;
+          });
+          parsedBody = formObj;
+        } else {
+          try {
+            parsedBody = JSON.parse(rawBody);
+          } catch {
+            parsedBody = rawBody;
+          }
         }
       }
     }
@@ -360,7 +374,9 @@ export async function handleEdgeApiRequest(
   const responseHeaders = new Headers();
   const setCookies: string[] = [];
 
-  if (isTrustedOrigin(reqOrigin, env) && reqOrigin) {
+  if (isPublicBeacon) {
+    responseHeaders.set('Access-Control-Allow-Origin', '*');
+  } else if (isTrustedOrigin(reqOrigin, env) && reqOrigin) {
     responseHeaders.set('Access-Control-Allow-Origin', reqOrigin);
     responseHeaders.set('Access-Control-Allow-Credentials', 'true');
     responseHeaders.set('Vary', 'Origin');

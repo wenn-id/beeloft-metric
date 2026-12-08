@@ -74,16 +74,23 @@ export async function buildApp(
 
   await app.register(cors, () => (req, cb) => {
     const pathOnly = (req.url || '').split('?')[0];
-    if (pathOnly === '/s/collect' || pathOnly === '/tracker.js') {
-      // Public tracker endpoints are embedded on customer websites (any origin) and never use cookies.
-      // Mirror the edge router: wildcard origin, no credentials, so the JSON preflight succeeds (#114).
+    if (
+      pathOnly === '/s/collect' ||
+      pathOnly === '/tracker.js' ||
+      pathOnly === '/api/v2/openapi.json' ||
+      pathOnly.startsWith('/.well-known/oauth-') ||
+      pathOnly === '/.well-known/openid-configuration' ||
+      pathOnly === '/oauth/register' ||
+      pathOnly === '/oauth/token' ||
+      pathOnly === '/oauth/revoke'
+    ) {
+      // Public tracker and OAuth 2.1 discovery/token endpoints never rely on browser cookies.
       cb(null, {
         origin: '*',
         credentials: false,
         methods: ['GET', 'POST', 'OPTIONS'],
-        allowedHeaders: ['Content-Type'],
-        // Lets the embed read how long to wait before its bounded retry (#142).
-        exposedHeaders: ['Retry-After']
+        allowedHeaders: ['Content-Type', 'Authorization', 'MCP-Protocol-Version'],
+        exposedHeaders: ['Retry-After', 'WWW-Authenticate']
       });
       return;
     }
@@ -135,6 +142,23 @@ export async function buildApp(
       const view = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
       (req as unknown as { rawBytes?: Uint8Array }).rawBytes = view;
       done(null, view);
+    }
+  );
+
+  // Support OAuth 2.1 application/x-www-form-urlencoded POST bodies (/oauth/token, /oauth/revoke)
+  app.addContentTypeParser(
+    'application/x-www-form-urlencoded',
+    { parseAs: 'string' },
+    (req, body, done) => {
+      const raw = typeof body === 'string' ? body : body.toString('utf-8');
+      (req as unknown as { rawBody?: string }).rawBody = raw;
+      const parsed: Record<string, string> = {};
+      if (raw) {
+        new URLSearchParams(raw).forEach((v, k) => {
+          parsed[k] = v;
+        });
+      }
+      done(null, parsed);
     }
   );
 

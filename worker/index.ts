@@ -17,6 +17,12 @@ function isBackendPath(pathname: string): boolean {
   return (
     pathname.startsWith('/api/') ||
     pathname === '/mcp' ||
+    pathname.startsWith('/.well-known/oauth-') ||
+    pathname === '/.well-known/openid-configuration' ||
+    pathname === '/oauth/authorize' ||
+    pathname === '/oauth/register' ||
+    pathname === '/oauth/token' ||
+    pathname === '/oauth/revoke' ||
     pathname === '/s' ||
     pathname.startsWith('/s/') ||
     pathname === '/p' ||

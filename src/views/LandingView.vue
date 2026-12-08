@@ -487,15 +487,16 @@
               <li>Live publish to 11 channels (IG Feed/Reels/Stories/Collab, FB, Threads 11-part, TikTok + drafts, YouTube/Shorts up to 1 GB via VPS streamer, LinkedIn PDF carousel, X, Bluesky, Pinterest, Telegram, Discord)</li>
               <li>Self-hosted VPS media server (97 GiB) with multipart uploads up to 1 GB, Range streaming, <code>ffmpeg</code> H.264/AAC auto-transcode &amp; JPEG poster thumbnails</li>
               <li>Flows v2 (Comment-to-DM, keyword DM, Story reply/mention, mandatory-follow gate, natural human delays, spam keyword auto-hide, FB comment auto-like)</li>
-              <li>Unified Inbox (incl. FB Messenger) with Knowledge-backed AI Reply Agent (FAQ/catalog/PDF), <code>Draft AI</code> citations, human handoff &amp; Remote MCP (<code>/mcp</code>, 18 tools)</li>
+              <li>Unified Inbox (incl. FB Messenger) with Knowledge-backed AI Reply Agent (FAQ/catalog/PDF), <code>Draft AI</code> citations &amp; human handoff</li>
+              <li>Remote MCP (<code>/mcp</code>, 18 tools) with <strong>OAuth 2.1 + PKCE (S256) + Dynamic Client Registration</strong>, per-brand consent scoping &amp; 6-gate human approval</li>
             </ul>
           </article>
           <article class="bm-roadmap-card">
             <span class="bm-rm-badge">In progress · Roadmap</span>
-            <h3>OAuth 2.1 Connectors &amp; Public App Reviews</h3>
+            <h3>Public App Reviews &amp; Domain Cutover</h3>
             <ul>
-              <li>OAuth 2.1 PKCE one-click connector listing for Claude &amp; ChatGPT directories (Phase 4)</li>
               <li>Public Meta, Threads, TikTok &amp; Google OAuth App Reviews on <code>voution.app</code> (Phase 5)</li>
+              <li>Official Claude &amp; ChatGPT connector directory submission after domain cutover</li>
               <li>Domain cutover from <code>beeloftmetric.biz.id</code> to <code>voution.app</code> and live Stripe/Midtrans checkout keys</li>
             </ul>
           </article>

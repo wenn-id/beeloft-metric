@@ -9,6 +9,7 @@ const PricingView = () => import('@/views/PricingView.vue');
 const DocsView = () => import('@/views/DocsView.vue');
 const ChangelogView = () => import('@/views/ChangelogView.vue');
 const LoginView = () => import('@/views/LoginView.vue');
+const OAuthConsentView = () => import('@/views/OAuthConsentView.vue');
 const RegisterView = () => import('@/views/RegisterView.vue');
 const PublicBioView = () => import('@/views/PublicBioView.vue');
 const LegalView = () => import('@/views/LegalView.vue');
@@ -83,6 +84,11 @@ const router = createRouter({
       meta: { ...editorialPublic, title: 'Reset Password | Voution' }
     },
     { path: '/logout', redirect: '/login' },
+    {
+      path: '/oauth/consent',
+      component: OAuthConsentView,
+      meta: { ...editorialPublic, title: 'Authorize AI Connector | Voution' }
+    },
     { path: '/oauth/:action', component: LoginView, meta: { ...editorialPublic, title: 'Connect Account | Voution' } },
     { path: '/legal', component: LegalView, meta: { ...editorialPublic, title: 'Privacy & Terms | Voution' } },
     { path: '/privacy', component: LegalView, meta: { ...editorialPublic, title: 'Privacy Policy | Voution' } },

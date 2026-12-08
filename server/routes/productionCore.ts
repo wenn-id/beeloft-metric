@@ -20,7 +20,25 @@ import {
   resolveAuthenticatedUser,
   sanitizeExternalUrl
 } from '../security/authGuard.js';
-import { computeActionPayloadHash } from '../services/mcpScopes.js';
+import {
+  computeActionPayloadHash,
+  MCP_SCOPE_CATALOG,
+  validateMcpScopesInput
+} from '../services/mcpScopes.js';
+import {
+  buildAuthorizationServerMetadata,
+  buildOAuthRedirectUrl,
+  buildProtectedResourceMetadata,
+  exchangeAuthorizationCodeForTokens,
+  extractClientCredentials,
+  issueAuthorizationCode,
+  parseOAuthRequestBody,
+  presentOAuthGrant,
+  registerDynamicOAuthClient,
+  revokeOAuthToken,
+  rotateRefreshToken,
+  validateAuthorizeRequestParams
+} from '../services/mcpOAuth.js';
 import {
   handleMcpJsonRpc,
   MCP_PROMPTS,
@@ -4726,6 +4744,349 @@ export function registerProductionCoreRoutes(
     return buildOpenApiSpec(origin);
   });
 
+  // ==========================================
+  // Phase 4: OAuth 2.1 + PKCE (S256) + Dynamic Client Registration for Remote MCP
+  // (RFC 9728, RFC 8414, RFC 7591, RFC 7009)
+  // ==========================================
+  const serveProtectedResourceMeta = async (req: Parameters<Parameters<typeof app.get>[1]>[0], reply: Parameters<Parameters<typeof app.get>[1]>[1]) => {
+    const origin = getRequestOrigin(req) || 'https://beeloftmetric.biz.id';
+    reply.header('Cache-Control', 'public, max-age=300');
+    return buildProtectedResourceMetadata(origin);
+  };
+  app.get('/.well-known/oauth-protected-resource', serveProtectedResourceMeta);
+  app.get('/.well-known/oauth-protected-resource/mcp', serveProtectedResourceMeta);
+
+  const serveAuthServerMeta = async (req: Parameters<Parameters<typeof app.get>[1]>[0], reply: Parameters<Parameters<typeof app.get>[1]>[1]) => {
+    const origin = getRequestOrigin(req) || 'https://beeloftmetric.biz.id';
+    reply.header('Cache-Control', 'public, max-age=300');
+    return buildAuthorizationServerMetadata(origin);
+  };
+  app.get('/.well-known/oauth-authorization-server', serveAuthServerMeta);
+  app.get('/.well-known/openid-configuration', serveAuthServerMeta);
+
+  app.post('/oauth/register', async (req, reply) => {
+    const rl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:mcp-dcr:ip:${getClientIp(req)}`,
+      maxHits: 30,
+      windowSeconds: 900,
+      message: 'Dynamic client registration rate limit reached. Try again later.'
+    });
+    if (rl) {
+      return { error: 'temporarily_unavailable', error_description: rl.error };
+    }
+    const body =
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : {};
+    const res = await registerDynamicOAuthClient(req.env, body);
+    reply.header('Cache-Control', 'no-store');
+    if (!res.ok) {
+      reply.code(res.status);
+      return { error: res.error, error_description: res.errorDescription };
+    }
+    reply.code(201);
+    return res.response;
+  });
+
+  app.get('/oauth/authorize', async (req, reply) => {
+    const q = (req.query ?? {}) as Record<string, string | undefined>;
+    const checked = await validateAuthorizeRequestParams(req.env, q);
+    reply.header('Cache-Control', 'no-store');
+    if (!checked.ok) {
+      if (checked.safeRedirectUri) {
+        const errUrl = buildOAuthRedirectUrl(checked.safeRedirectUri, {
+          error: checked.error,
+          error_description: checked.errorDescription,
+          state: checked.state
+        });
+        return { __redirectResponse: true as const, __redirectUrl: errUrl };
+      }
+      reply.code(checked.status);
+      return { error: checked.error, error_description: checked.errorDescription };
+    }
+    const origin = getRequestOrigin(req) || 'https://beeloftmetric.biz.id';
+    const consentUrl = buildOAuthRedirectUrl(`${origin}/oauth/consent`, {
+      response_type: 'code',
+      client_id: checked.client.clientId,
+      redirect_uri: checked.redirectUri,
+      code_challenge: checked.codeChallenge,
+      code_challenge_method: 'S256',
+      scope: checked.requestedScopes.join(' '),
+      state: checked.state,
+      resource: checked.resource
+    });
+    return { __redirectResponse: true as const, __redirectUrl: consentUrl };
+  });
+
+  app.post('/oauth/token', async (req, reply) => {
+    const rl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:mcp-token:ip:${getClientIp(req)}`,
+      maxHits: 60,
+      windowSeconds: 900,
+      message: 'OAuth token rate limit reached. Try again shortly.'
+    });
+    reply.header('Cache-Control', 'no-store');
+    reply.header('Pragma', 'no-cache');
+    if (rl) {
+      return { error: 'temporarily_unavailable', error_description: rl.error };
+    }
+    const params = parseOAuthRequestBody(req.body, req.rawBody, req.headers?.['content-type']);
+    const { clientId, clientSecret } = extractClientCredentials(req.headers, params);
+    const grantType = params.grant_type || '';
+
+    if (grantType === 'authorization_code') {
+      const exchanged = await exchangeAuthorizationCodeForTokens({
+        repo,
+        env: req.env,
+        code: params.code,
+        codeVerifier: params.code_verifier,
+        redirectUri: params.redirect_uri,
+        clientId,
+        clientSecret,
+        resource: params.resource
+      });
+      if (!exchanged.ok) {
+        reply.code(exchanged.status);
+        return { error: exchanged.error, error_description: exchanged.errorDescription };
+      }
+      return exchanged.tokenResponse;
+    }
+
+    if (grantType === 'refresh_token') {
+      const rotated = await rotateRefreshToken({
+        repo,
+        env: req.env,
+        refreshToken: params.refresh_token,
+        clientId,
+        clientSecret
+      });
+      if (!rotated.ok) {
+        reply.code(rotated.status);
+        return { error: rotated.error, error_description: rotated.errorDescription };
+      }
+      return rotated.tokenResponse;
+    }
+
+    reply.code(400);
+    return {
+      error: 'unsupported_grant_type',
+      error_description: 'Supported grant_type values: authorization_code, refresh_token.'
+    };
+  });
+
+  app.post('/oauth/revoke', async (req, reply) => {
+    const params = parseOAuthRequestBody(req.body, req.rawBody, req.headers?.['content-type']);
+    await revokeOAuthToken(repo, params.token);
+    reply.header('Cache-Control', 'no-store');
+    // RFC 7009: always return 200 even for unknown/already-revoked tokens
+    return { ok: true };
+  });
+
+  app.get('/api/v2/mcp/oauth/authorize-preview', async (req, reply) => {
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    if (auth.authMethod !== 'session') {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'OAuth 2.1 consent requires a signed-in human browser session.'
+      };
+    }
+    const q = (req.query ?? {}) as Record<string, string | undefined>;
+    const checked = await validateAuthorizeRequestParams(req.env, q);
+    if (!checked.ok) {
+      reply.code(checked.status);
+      return { error: checked.errorDescription, oauthError: checked.error };
+    }
+    const accessibleBrands = await listAccessibleBrands(repo, auth.user);
+    return {
+      data: {
+        clientId: checked.client.clientId,
+        clientName: checked.client.clientName,
+        redirectUri: checked.redirectUri,
+        state: checked.state,
+        resource: checked.resource,
+        requestedScopes: checked.requestedScopes,
+        ignoredScopes: checked.ignoredScopes,
+        accountApprovedScopes: [...(auth.user.workspace.user.approvedMcpScopes ?? [])],
+        scopeCatalog: MCP_SCOPE_CATALOG,
+        accessibleBrands: accessibleBrands.map((b) => ({
+          blogId: b.blogId,
+          name: b.name,
+          isShared: b.isShared,
+          accessRole: b.accessRole || 'OWNER'
+        }))
+      }
+    };
+  });
+
+  app.post('/api/v2/mcp/oauth/authorize', async (req, reply) => {
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    if (auth.authMethod !== 'session') {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Approving an OAuth 2.1 AI client requires a signed-in human browser session (API tokens cannot self-authorize).'
+      };
+    }
+    const body = (req.body ?? {}) as {
+      decision?: 'approve' | 'deny';
+      client_id?: string;
+      redirect_uri?: string;
+      response_type?: string;
+      code_challenge?: string;
+      code_challenge_method?: string;
+      scope?: string;
+      state?: string;
+      resource?: string;
+      scopes?: unknown;
+      allowedBrandIds?: unknown;
+    };
+    const checked = await validateAuthorizeRequestParams(req.env, {
+      client_id: body.client_id,
+      redirect_uri: body.redirect_uri,
+      response_type: body.response_type || 'code',
+      code_challenge: body.code_challenge,
+      code_challenge_method: body.code_challenge_method,
+      scope: body.scope,
+      state: body.state,
+      resource: body.resource
+    });
+    if (!checked.ok) {
+      reply.code(checked.status);
+      return { error: checked.errorDescription, oauthError: checked.error };
+    }
+
+    if (body.decision === 'deny') {
+      return {
+        data: {
+          decision: 'deny',
+          redirectUrl: buildOAuthRedirectUrl(checked.redirectUri, {
+            error: 'access_denied',
+            error_description: 'The user denied the authorization request.',
+            state: checked.state
+          })
+        }
+      };
+    }
+
+    let finalScopes = checked.requestedScopes;
+    if (body.scopes !== undefined) {
+      const validated = validateMcpScopesInput(body.scopes);
+      if (!validated.ok) {
+        reply.code(400);
+        return { error: validated.error };
+      }
+      if (validated.scopes.length === 0) {
+        reply.code(400);
+        return { error: 'Select at least one MCP scope to approve this connection.' };
+      }
+      finalScopes = validated.scopes;
+    }
+
+    // Optional per-brand restriction (team / role-scoped MCP access)
+    let allowedBrandIds: number[] | null = null;
+    if (Array.isArray(body.allowedBrandIds) && body.allowedBrandIds.length > 0) {
+      const accessibleSet = new Set(await listAccessibleBlogIds(repo, auth.user));
+      const cleanIds: number[] = [];
+      for (const rawId of body.allowedBrandIds) {
+        const num = Number(rawId);
+        if (!Number.isInteger(num) || !accessibleSet.has(num)) {
+          reply.code(400);
+          return { error: `Brand ID ${String(rawId)} is not accessible to your account.` };
+        }
+        if (!cleanIds.includes(num)) cleanIds.push(num);
+      }
+      if (cleanIds.length > 0 && cleanIds.length < accessibleSet.size) {
+        allowedBrandIds = cleanIds;
+      }
+    }
+
+    // Sync any newly approved scopes selected explicitly by the signed-in human on the consent screen
+    await runAtomicUserMutation(repo, auth.user.userId, (fresh) => {
+      const cur = Array.isArray(fresh.workspace.user.approvedMcpScopes)
+        ? [...fresh.workspace.user.approvedMcpScopes]
+        : [];
+      let changed = false;
+      for (const sc of finalScopes) {
+        if (!cur.includes(sc)) {
+          cur.push(sc);
+          changed = true;
+        }
+      }
+      if (changed) {
+        fresh.workspace.user.approvedMcpScopes = cur;
+      }
+      return { save: changed, value: true };
+    });
+
+    const code = await issueAuthorizationCode(req.env, {
+      userId: auth.user.userId,
+      client: checked.client,
+      redirectUri: checked.redirectUri,
+      scopes: finalScopes,
+      allowedBrandIds,
+      codeChallenge: checked.codeChallenge,
+      resource: checked.resource
+    });
+    if (!code) {
+      reply.code(503);
+      return { error: 'APP_ENCRYPTION_KEY must be configured to issue OAuth authorization codes.' };
+    }
+
+    reply.header('Cache-Control', 'no-store');
+    return {
+      data: {
+        decision: 'approve',
+        redirectUrl: buildOAuthRedirectUrl(checked.redirectUri, {
+          code,
+          state: checked.state
+        })
+      }
+    };
+  });
+
+  app.get('/api/v2/mcp/oauth/grants', async (req, reply) => {
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    const grants = (auth.user.workspace.mcpOAuthGrants ?? []).map(presentOAuthGrant);
+    return { data: grants };
+  });
+
+  app.delete('/api/v2/mcp/oauth/grants/:id', async (req, reply) => {
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    if (auth.authMethod !== 'session') {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Revoking OAuth 2.1 AI client grants requires a signed-in human browser session.'
+      };
+    }
+    const { id } = req.params as { id: string };
+    const nowIso = new Date().toISOString();
+    const updated = await runAtomicUserMutation(repo, auth.user.userId, (fresh) => {
+      const hit = (fresh.workspace.mcpOAuthGrants ?? []).find((g) => g.id === id);
+      if (!hit) return { save: false, value: null };
+      if (!hit.revokedAt) {
+        hit.revokedAt = nowIso;
+        hit.revokeReason = 'Revoked by account owner in Settings.';
+        return { save: true, value: presentOAuthGrant(hit) };
+      }
+      return { save: false, value: presentOAuthGrant(hit) };
+    });
+    if (!updated?.value) {
+      reply.code(404);
+      return { error: 'OAuth grant not found.' };
+    }
+    return { ok: true, data: updated.value };
+  });
+
   app.get('/mcp', async (req, reply) => {
     const accept = String(req.headers?.accept || '').toLowerCase();
     if (accept.includes('text/event-stream')) {
@@ -4735,6 +5096,7 @@ export function registerProductionCoreRoutes(
         error: 'Stateless Streamable HTTP MCP server does not open standalone SSE streams. Send JSON-RPC 2.0 requests via POST /mcp.'
       };
     }
+    const origin = getRequestOrigin(req) || 'https://beeloftmetric.biz.id';
     reply.header('Cache-Control', 'public, max-age=60');
     reply.header('MCP-Protocol-Version', SUPPORTED_MCP_PROTOCOL_VERSIONS[0]);
     return {
@@ -4742,10 +5104,23 @@ export function registerProductionCoreRoutes(
       transport: 'streamable-http',
       stateless: true,
       protocolVersions: [...SUPPORTED_MCP_PROTOCOL_VERSIONS],
-      endpoint: `${getRequestOrigin(req) || 'https://beeloftmetric.biz.id'}/mcp`,
-      openApiUrl: `${getRequestOrigin(req) || 'https://beeloftmetric.biz.id'}/api/v2/openapi.json`,
+      endpoint: `${origin}/mcp`,
+      openApiUrl: `${origin}/api/v2/openapi.json`,
       auth: {
-        schemes: ['Authorization: Bearer <VOUTION_API_TOKEN>', 'X-Mc-Auth: <VOUTION_API_TOKEN>'],
+        schemes: [
+          'OAuth 2.1 Authorization Code + PKCE (S256) + Dynamic Client Registration',
+          'Authorization: Bearer <VOUTION_API_TOKEN>',
+          'X-Mc-Auth: <VOUTION_API_TOKEN>'
+        ],
+        oauth2: {
+          resourceMetadataUrl: `${origin}/.well-known/oauth-protected-resource`,
+          authorizationServerUrl: `${origin}/.well-known/oauth-authorization-server`,
+          authorizationEndpoint: `${origin}/oauth/authorize`,
+          tokenEndpoint: `${origin}/oauth/token`,
+          registrationEndpoint: `${origin}/oauth/register`,
+          revocationEndpoint: `${origin}/oauth/revoke`,
+          pkce: 'S256'
+        },
         settingsPath: '/user-settings/api'
       },
       toolsCount: MCP_TOOL_DEFINITIONS.length,
@@ -4757,13 +5132,18 @@ export function registerProductionCoreRoutes(
   app.post('/mcp', async (req, reply) => {
     const auth = await requireAuthContext(req, reply, repo);
     if (!auth) {
-      reply.header('WWW-Authenticate', 'Bearer realm="voution-mcp"');
+      const origin = getRequestOrigin(req) || 'https://beeloftmetric.biz.id';
+      reply.header(
+        'WWW-Authenticate',
+        `Bearer realm="voution-mcp", resource_metadata="${origin}/.well-known/oauth-protected-resource"`
+      );
       return {
         jsonrpc: '2.0',
         id: null,
         error: {
           code: -32001,
-          message: 'Authentication required. Provide Authorization: Bearer <VOUTION_API_TOKEN> or X-Mc-Auth header.'
+          message:
+            'Authentication required. Authorize via OAuth 2.1 PKCE (/.well-known/oauth-protected-resource) or provide Authorization: Bearer <VOUTION_API_TOKEN> / X-Mc-Auth.'
         }
       };
     }

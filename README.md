@@ -44,11 +44,12 @@ Multi-tenant social media analytics, **11-platform live publishing**, Cloudflare
 - Cross-channel KPI aggregation, 90-day Instagram `rebackfill=1`, ephemeral Instagram Stories archiving, organic vs paid separation, Content Pillar & Cross-Channel Mirror comparison, monthly goal pacing, proactive viral/drop alerts, 3D real-time web telemetry (`/tracker.js`), and binary PDF 1.4 / RFC 4180 CSV exports.
 - Strict data honesty: `null` / unavailable provider metrics are never coerced to `0`.
 
-### 5. Universal AI Agent Connector (Remote MCP + OpenAPI 3.1)
-- Works with **Antigravity**, **Cursor**, **Claude Code / Desktop**, **ChatGPT Custom GPT Actions**, **n8n**, and any JSON-RPC 2.0 MCP client.
+### 5. Universal AI Agent Connector (Remote MCP + OAuth 2.1 PKCE + OpenAPI 3.1)
+- Works with **Antigravity**, **Cursor**, **Claude (1-click OAuth 2.1 Remote Connector & Code/Desktop)**, **ChatGPT (Custom MCP & GPT Actions)**, **n8n**, and any JSON-RPC 2.0 MCP client.
+- **OAuth 2.1 + PKCE (`S256`) + Dynamic Client Registration:** Full RFC 9728 (`/.well-known/oauth-protected-resource`), RFC 8414 (`/.well-known/oauth-authorization-server`), RFC 7591 (`POST /oauth/register`), browser consent UI (`/oauth/consent`) with granular scope + **per-brand** access restriction, rotating 30-day refresh tokens with reuse detection, and RFC 7009 (`POST /oauth/revoke`) alongside static Bearer tokens (`VOUTION_API_TOKEN`).
 - Installable local plugin bundle at [`plugins/voution/`](./plugins/voution/README.md) (zero committed secrets; uses `${VOUTION_API_TOKEN}`).
 - **18 tools** + **3 prompts** (`weekly-umkm-review`, `mirror-audit`, `draft-week-content`).
-- **6-Gate Human-in-the-Loop Approval:** API tokens can never self-approve or publish live without a signed-in browser human approval matching the exact SHA-256 revision hash (single-use `consumedAt` lock).
+- **6-Gate Human-in-the-Loop Approval:** Neither static API tokens nor OAuth 2.1 access tokens (`authMethod: 'api_token'`) can self-approve or publish live without a signed-in browser human approval matching the exact SHA-256 revision hash (single-use `consumedAt` lock).
 
 ---
 

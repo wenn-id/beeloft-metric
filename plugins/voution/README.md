@@ -3,6 +3,9 @@
 Universal connector bundle for connecting AI Agents to your live **Voution** workspace over **Remote MCP (Streamable HTTP JSON-RPC 2.0)** or **OpenAPI 3.1**.
 
 - **Remote MCP Endpoint:** `https://beeloftmetric.biz.id/mcp`
+- **OAuth 2.1 Discovery (RFC 9728):** `https://beeloftmetric.biz.id/.well-known/oauth-protected-resource`
+- **OAuth 2.1 Auth Server (RFC 8414):** `https://beeloftmetric.biz.id/.well-known/oauth-authorization-server`
+- **Dynamic Client Registration (RFC 7591):** `POST https://beeloftmetric.biz.id/oauth/register` (mandatory PKCE `S256`)
 - **OpenAPI 3.1 Schema:** `https://beeloftmetric.biz.id/api/v2/openapi.json`
 - **Public Docs:** `https://beeloftmetric.biz.id/docs`
 - **Supported MCP Protocol Versions:** `2025-03-26`, `2024-11-05` (stateless edge-native)

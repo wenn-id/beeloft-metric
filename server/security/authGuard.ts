@@ -1,4 +1,5 @@
 import { randomToken, sha256Hex } from './crypto.js';
+import { OAUTH_ACCESS_PREFIX, verifyOAuthAccessToken } from '../services/mcpOAuth.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { evaluateUserTrialStatus } from '../workspaceTemplate.js';
 import {
@@ -286,6 +287,12 @@ export type AuthMethod = 'session' | 'api_token';
 export interface AuthContext {
   user: UserAccountRow;
   authMethod: AuthMethod;
+  /** Narrowed MCP scopes granted to an OAuth 2.1 access token (intersected with account scopes). */
+  grantedMcpScopes?: string[];
+  /** Optional brand blogId restriction selected by the human user on the OAuth 2.1 consent screen. */
+  allowedBrandIds?: number[] | null;
+  oauthClientName?: string;
+  oauthGrantId?: string;
 }
 
 export async function resolveAuthContext(
@@ -306,10 +313,26 @@ export async function resolveAuthContext(
     }
   }
 
-  // 2. Check X-Mc-Auth or Bearer API token
+  // 2. Check OAuth 2.1 MCP access token (bmo_at_*) - strictly authMethod: 'api_token' (zero self-approval)
   const mcAuth = req.headers?.['x-mc-auth'];
   const authHeader = req.headers?.authorization;
   const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+  if (bearer && bearer.startsWith(OAUTH_ACCESS_PREFIX)) {
+    const oauthHit = await verifyOAuthAccessToken(repo, bearer, options);
+    if (oauthHit) {
+      return {
+        user: await enforceUserEntitlements(repo, oauthHit.user),
+        authMethod: 'api_token',
+        grantedMcpScopes: [...oauthHit.grant.scopes],
+        allowedBrandIds: oauthHit.grant.allowedBrandIds ? [...oauthHit.grant.allowedBrandIds] : null,
+        oauthClientName: oauthHit.grant.clientName,
+        oauthGrantId: oauthHit.grant.id
+      };
+    }
+    return null;
+  }
+
+  // 3. Check X-Mc-Auth or static Bearer API token (bm_live_*)
   const apiToken = mcAuth || bearer;
   if (apiToken) {
     const user = await repo.getUserByApiToken(apiToken, options);

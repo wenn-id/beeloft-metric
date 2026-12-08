@@ -34,6 +34,21 @@ import BrandHeaderPublic from '@/components/common/BrandHeaderPublic.vue';
 
 const releases = [
   {
+    version: '2026.12.09-phase4',
+    date: 'Dec 9, 2026',
+    tag: 'MCP OAuth 2.1',
+    title: 'Phase 4: Brand update to Voution + OAuth 2.1 PKCE Remote MCP & DCR',
+    summary:
+      'Updated the brand identity to Voution (github.com/wenn-id/voution) and shipped spec-compliant OAuth 2.1 + PKCE (S256) + Dynamic Client Registration for 1-click Remote MCP setup in Claude, ChatGPT, Cursor, and MCP Inspector while keeping 6-gate human approval intact.',
+    items: [
+      'Added RFC 9728 Protected Resource Metadata (/.well-known/oauth-protected-resource & /mcp suffix) and RFC 8414 Authorization Server Metadata (/.well-known/oauth-authorization-server & /.well-known/openid-configuration), plus RFC 9728 WWW-Authenticate discovery header on 401 POST /mcp.',
+      'Added RFC 7591 Dynamic Client Registration (POST /oauth/register) using self-authenticating HMAC-signed client_id values (zero database bloat on public registration) with strict redirect_uri validation (public HTTPS, loopback localhost/127.0.0.1, approved desktop MCP schemes).',
+      'Built browser consent UI at /oauth/consent with mandatory PKCE S256 (rejects plain), granular MCP scope checkboxes, and optional per-brand role-scoped restriction; strictly requires a signed-in human browser session (API tokens receive 403 HUMAN_SESSION_REQUIRED).',
+      'Added POST /oauth/token (supports application/x-www-form-urlencoded and JSON) with atomic single-use authorization code replay protection (revokes issued grant on replay), 1-hour access tokens, rotating 30-day refresh tokens with reuse-detection revocation, and RFC 7009 POST /oauth/revoke.',
+      'Added Connected OAuth 2.1 AI Apps management and 1-click revocation in Settings -> API, MCP & 2FA; effective scopes intersect OAuth grant scopes with account-level MCP scopes for instant global kill-switch.'
+    ]
+  },
+  {
     version: '2026.12.08-phase3',
     date: 'Dec 8, 2026',
     tag: 'Automation & Media',
