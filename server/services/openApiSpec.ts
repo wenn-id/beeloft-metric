@@ -266,23 +266,73 @@ export function buildOpenApiSpec(baseUrl = 'https://beeloftmetric.biz.id'): Reco
       '/api/v2/media/multipart/init': {
         post: {
           operationId: 'initMultipartMediaUpload',
-          summary: 'Start a Cloudflare R2 multipart upload (videos up to 1 GB, MOV, PDF)',
+          summary: 'Start a multipart media upload up to 1 GB (R2 or self-hosted VPS media server)',
           responses: {
-            '200': { description: 'Signed HMAC uploadToken and R2 uploadId' },
-            '501': { description: 'R2 MEDIA_BUCKET binding not yet configured' }
+            '200': { description: 'Signed HMAC uploadToken and uploadId' },
+            '501': { description: 'Large media storage backend not configured' }
+          }
+        }
+      },
+      '/api/v2/media/{id}/meta': {
+        get: {
+          operationId: 'getMediaMetadata',
+          summary: 'Inspect VPS media probe metadata, ffmpeg transcode status, and JPEG thumbnail URL',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { '200': { description: 'Media processing and codec metadata' } }
+        }
+      },
+      '/api/v2/media/{id}/process': {
+        post: {
+          operationId: 'processMediaVideo',
+          summary: 'Trigger ffmpeg H.264/AAC auto-transcode and JPEG poster thumbnail extraction on VPS media server',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: {
+            '200': { description: 'Completed media metadata when wait=true' },
+            '202': { description: 'Video queued for background ffmpeg processing' }
           }
         }
       },
       '/api/v2/inbox/threads': {
         get: {
           operationId: 'listInboxThreads',
-          summary: 'List Unified Inbox threads for a brand',
+          summary: 'List Unified Inbox threads for a brand (incl. FB Messenger, IG Story replies, handoff filter)',
           parameters: [
             { name: 'blogId', in: 'query', required: true, schema: { type: 'integer' } },
             { name: 'status', in: 'query', required: false, schema: { type: 'string' } },
-            { name: 'network', in: 'query', required: false, schema: { type: 'string' } }
+            { name: 'network', in: 'query', required: false, schema: { type: 'string' } },
+            { name: 'subtype', in: 'query', required: false, schema: { type: 'string' } },
+            { name: 'handoff', in: 'query', required: false, schema: { type: 'string' } }
           ],
           responses: { '200': { description: 'Inbox threads' } }
+        }
+      },
+      '/api/v2/inbox/knowledge': {
+        get: {
+          operationId: 'listInboxKnowledge',
+          summary: 'List brand Knowledge Base documents (FAQ, catalog, policy, PDF text) and AI Reply Agent settings',
+          parameters: [{ name: 'blogId', in: 'query', required: true, schema: { type: 'integer' } }],
+          responses: { '200': { description: 'Knowledge documents and AI agent config' } }
+        },
+        post: {
+          operationId: 'createInboxKnowledge',
+          summary: 'Add a Knowledge Base document or upload plain-text/uncompressed PDF for AI Reply Agent citations',
+          responses: { '200': { description: 'Created knowledge entry' } }
+        }
+      },
+      '/api/v2/inbox/threads/{id}/draft-ai': {
+        post: {
+          operationId: 'draftInboxAiReply',
+          summary: 'Generate a knowledge-grounded AI reply draft with citations, confidence badge, and human-handoff suggestion',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { '200': { description: 'AI reply draft and retrieved citations' } }
+        }
+      },
+      '/api/v2/inbox/threads/{id}/handoff': {
+        patch: {
+          operationId: 'updateInboxThreadHandoff',
+          summary: 'Set human-handoff state (BOT_READY, NEEDS_HUMAN, HUMAN_ACTIVE) on an inbox thread',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { '200': { description: 'Updated inbox thread' } }
         }
       },
       '/api/v2/advertising/campaigns': {

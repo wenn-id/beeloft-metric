@@ -3,7 +3,12 @@ import { fetchWithTimeout, sanitizePublicHttpsUrl } from '../security/authGuard.
 import { hmacSha256Hex, randomToken, sha256Hex, timingSafeEqualStr } from '../security/crypto.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { isFeatureEnabledForAccount } from './featureFlags.js';
-import { readMediaObject } from './media.js';
+import {
+  extractVpsMediaIdFromUrl,
+  readMediaObject,
+  resolveVpsMediaConfig,
+  uploadVpsVideoToYoutube
+} from './media.js';
 import { parseDiscordWebhookUrl } from './oauthFlow.js';
 import { computePlannerContentRevision } from './plannerRevision.js';
 import {
@@ -1197,89 +1202,133 @@ export async function publishPostToConnectedNetworks(params: {
         if (videoItems.length === 0) {
           recordFail('YouTube publishing requires a video attachment');
         } else {
-          const loaded = await loadMediaBytesForUpload(
-            videoItems[0].url,
-            params.repo,
-            params.env,
-            64 * 1024 * 1024
-          );
-          if ('error' in loaded) {
-            recordFail(loaded.error);
-          } else {
-            const rawTitle = (
-              override.title ||
-              effectiveText.split(/\r?\n/)[0] ||
-              'Untitled Video'
-            ).trim();
-            const withShortTag =
-              override.isShort && !/#shorts\b/i.test(rawTitle)
-                ? `${rawTitle.slice(0, 92)} #Shorts`
-                : rawTitle.slice(0, 100);
-            const rawDesc = (override.description || effectiveText).trim();
-            const privacyStatus =
-              override.privacyLevel === 'public' ||
-              override.privacyLevel === 'unlisted' ||
-              override.privacyLevel === 'private'
-                ? override.privacyLevel
-                : 'private';
+          const rawTitle = (
+            override.title ||
+            effectiveText.split(/\r?\n/)[0] ||
+            'Untitled Video'
+          ).trim();
+          const withShortTag =
+            override.isShort && !/#shorts\b/i.test(rawTitle)
+              ? `${rawTitle.slice(0, 92)} #Shorts`
+              : rawTitle.slice(0, 100);
+          const rawDesc = (override.description || effectiveText).trim();
+          const privacyStatus =
+            override.privacyLevel === 'public' ||
+            override.privacyLevel === 'unlisted' ||
+            override.privacyLevel === 'private'
+              ? override.privacyLevel
+              : 'private';
 
-            const initRes = await fetchWithTimeout(
-              'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',
-              {
-                method: 'POST',
-                headers: {
-                  Authorization: `Bearer ${cred.accessToken}`,
-                  'Content-Type': 'application/json; charset=UTF-8',
-                  'X-Upload-Content-Type': loaded.contentType.startsWith('video/')
-                    ? loaded.contentType
-                    : 'video/mp4',
-                  'X-Upload-Content-Length': String(loaded.bytes.byteLength)
-                },
-                body: JSON.stringify({
-                  snippet: {
-                    title: withShortTag,
-                    description: rawDesc.slice(0, 5000),
-                    categoryId: '22'
-                  },
-                  status: {
-                    privacyStatus,
-                    selfDeclaredMadeForKids: false
-                  }
-                })
+          // Delegate VPS-hosted videos straight to voutio-media chunked disk streamer (supports up to 1 GB, zero Worker RAM)
+          let vpsMediaId: string | null = null;
+          if (resolveVpsMediaConfig(params.env)) {
+            vpsMediaId = extractVpsMediaIdFromUrl(videoItems[0].url, params.env);
+            if (!vpsMediaId) {
+              const internalMatch = videoItems[0].url.match(/\/api\/v2\/media\/(med_[a-zA-Z0-9_-]+)(?:\?.*)?$/);
+              if (internalMatch) {
+                const assetRow = await params.repo.getMediaAsset(internalMatch[1]);
+                if (assetRow?.r2Key.startsWith('vps:')) {
+                  vpsMediaId = assetRow.id;
+                }
               }
-            );
-            const uploadSessionUrl = initRes.headers.get('location');
-            if (!initRes.ok || !uploadSessionUrl) {
-              recordFail(`resumable init HTTP ${initRes.status}`);
+            }
+          }
+
+          if (vpsMediaId) {
+            const streamed = await uploadVpsVideoToYoutube(params.env, {
+              mediaId: vpsMediaId,
+              accessToken: cred.accessToken,
+              title: rawTitle,
+              description: rawDesc.slice(0, 5000),
+              privacyStatus,
+              isShort: Boolean(override.isShort),
+              categoryId: '22'
+            });
+            if (!streamed.ok) {
+              recordFail(streamed.error);
             } else {
-              const putRes = await fetchWithTimeout(uploadSessionUrl, {
-                method: 'PUT',
-                headers: {
-                  Authorization: `Bearer ${cred.accessToken}`,
-                  'Content-Type': loaded.contentType.startsWith('video/')
-                    ? loaded.contentType
-                    : 'video/mp4',
-                  'Content-Length': String(loaded.bytes.byteLength)
-                },
-                body: loaded.bytes as BodyInit
+              const detail = override.isShort
+                ? `Stream-uploaded YouTube Short via VPS (${privacyStatus}, ${streamed.data.chunksUploaded} chunks)`
+                : `Stream-uploaded YouTube video via VPS (${privacyStatus}, ${streamed.data.chunksUploaded} chunks)`;
+              recordReceipt({
+                network: net,
+                status: 'PUBLISHED',
+                detail,
+                attemptedAt: attemptIso,
+                providerPostId: streamed.data.id || undefined,
+                acceptedParts: capCheck.acceptedParts,
+                acceptedAttachmentIds: capCheck.acceptedAttachmentIds
               });
-              const putJson = (await putRes.json().catch(() => ({}))) as { id?: string };
-              if (!putRes.ok) {
-                recordFail(`video upload HTTP ${putRes.status}`);
+              results.push(`youtube: ${detail.toLowerCase()}`);
+            }
+          } else {
+            const loaded = await loadMediaBytesForUpload(
+              videoItems[0].url,
+              params.repo,
+              params.env,
+              64 * 1024 * 1024
+            );
+            if ('error' in loaded) {
+              recordFail(loaded.error);
+            } else {
+              const initRes = await fetchWithTimeout(
+                'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',
+                {
+                  method: 'POST',
+                  headers: {
+                    Authorization: `Bearer ${cred.accessToken}`,
+                    'Content-Type': 'application/json; charset=UTF-8',
+                    'X-Upload-Content-Type': loaded.contentType.startsWith('video/')
+                      ? loaded.contentType
+                      : 'video/mp4',
+                    'X-Upload-Content-Length': String(loaded.bytes.byteLength)
+                  },
+                  body: JSON.stringify({
+                    snippet: {
+                      title: withShortTag,
+                      description: rawDesc.slice(0, 5000),
+                      categoryId: '22'
+                    },
+                    status: {
+                      privacyStatus,
+                      selfDeclaredMadeForKids: false
+                    }
+                  })
+                }
+              );
+              const uploadSessionUrl = initRes.headers.get('location');
+              if (!initRes.ok || !uploadSessionUrl) {
+                recordFail(`resumable init HTTP ${initRes.status}`);
               } else {
-                const detail = override.isShort
-                  ? `Uploaded YouTube Short (${privacyStatus})`
-                  : `Uploaded YouTube video (${privacyStatus})`;
-                recordReceipt({
-                  network: net,
-                  status: 'PUBLISHED',
-                  detail,
-                  attemptedAt: attemptIso,
-                  providerPostId: putJson.id,
-                  acceptedParts: capCheck.acceptedParts,
-                  acceptedAttachmentIds: capCheck.acceptedAttachmentIds
+                const putRes = await fetchWithTimeout(uploadSessionUrl, {
+                  method: 'PUT',
+                  headers: {
+                    Authorization: `Bearer ${cred.accessToken}`,
+                    'Content-Type': loaded.contentType.startsWith('video/')
+                      ? loaded.contentType
+                      : 'video/mp4',
+                    'Content-Length': String(loaded.bytes.byteLength)
+                  },
+                  body: loaded.bytes as BodyInit
                 });
-                results.push(`youtube: ${detail.toLowerCase()}`);
+                const putJson = (await putRes.json().catch(() => ({}))) as { id?: string };
+                if (!putRes.ok) {
+                  recordFail(`video upload HTTP ${putRes.status}`);
+                } else {
+                  const detail = override.isShort
+                    ? `Uploaded YouTube Short (${privacyStatus})`
+                    : `Uploaded YouTube video (${privacyStatus})`;
+                  recordReceipt({
+                    network: net,
+                    status: 'PUBLISHED',
+                    detail,
+                    attemptedAt: attemptIso,
+                    providerPostId: putJson.id,
+                    acceptedParts: capCheck.acceptedParts,
+                    acceptedAttachmentIds: capCheck.acceptedAttachmentIds
+                  });
+                  results.push(`youtube: ${detail.toLowerCase()}`);
+                }
               }
             }
           }
@@ -1923,7 +1972,7 @@ export async function processPendingFlowDeliveries(params: {
         env: params.env,
         blogId: row.blogId,
         network: row.network,
-        channelType: 'COMMENT',
+        channelType: row.commentId ? 'COMMENT' : 'DM',
         mode: 'dm',
         recipientId: row.senderId,
         commentId: row.commentId,

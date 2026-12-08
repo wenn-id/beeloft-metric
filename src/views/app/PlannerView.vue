@@ -237,10 +237,12 @@
         <div class="bm-card bm-autolist-create">
           <div class="bm-flow-head">
             <div>
-              <h2>Automated Comment-to-DM Flows</h2>
-              <p class="bm-page-sub">Automatically reply to comments and deliver links inside DMs.</p>
+              <h2>Automation Flows v2</h2>
+              <p class="bm-page-sub">
+                Comment-to-DM, keyword DM, Story reply/mention, mandatory-follow gates, natural human delays, spam auto-hide, and FB comment auto-like.
+              </p>
             </div>
-            <BmButton variant="primary" size="sm" @click="flowModalOpen = true">+ New flow</BmButton>
+            <BmButton variant="primary" size="sm" @click="openNewFlowModal">+ New flow</BmButton>
           </div>
         </div>
 
@@ -251,6 +253,14 @@
               <div class="bm-al-card__head">
                 <strong>{{ ftpl.name }}</strong>
                 <NetworkBadge :network="ftpl.network" />
+              </div>
+              <div class="bm-flow-tags">
+                <BmBadge tone="accent">{{ formatTriggerLabel(ftpl.triggerType) }}</BmBadge>
+                <BmBadge v-if="ftpl.requireFollow" tone="warning">Follow gate</BmBadge>
+                <BmBadge v-if="ftpl.autoHideSpam || ftpl.triggerType === 'spam_guard'" tone="danger">Spam auto-hide</BmBadge>
+                <BmBadge v-if="ftpl.delayPreset && ftpl.delayPreset !== 'instant'" tone="neutral">
+                  Delay: {{ ftpl.delayPreset }}
+                </BmBadge>
               </div>
               <p class="bm-al-card__rule">{{ ftpl.description }}</p>
               <BmButton variant="secondary" size="sm" @click="applyFlowTemplate(ftpl)">
@@ -265,7 +275,7 @@
           kind="empty"
           badge-text="No flows"
           title="No automation flows configured for this brand"
-          description="Create a Comment-to-DM flow or apply one of the templates above."
+          description="Create a Comment-to-DM, Story reply, keyword DM, or spam-guard flow, or apply a template above."
         />
 
         <div v-else class="bm-autolist-grid">
@@ -277,13 +287,33 @@
               </span>
               <BmBadge :tone="fl.status === 'ACTIVE' ? 'success' : 'warning'">{{ fl.status }}</BmBadge>
             </div>
-            <p class="bm-al-card__rule">Keywords: {{ fl.keywords.join(', ') }}</p>
+            <div class="bm-flow-tags">
+              <BmBadge tone="accent">{{ formatTriggerLabel(fl.triggerType) }}</BmBadge>
+              <BmBadge v-if="fl.delayPreset && fl.delayPreset !== 'instant'" tone="neutral">
+                Delay: {{ formatDelayLabel(fl.delayPreset) }}
+              </BmBadge>
+              <BmBadge v-if="fl.requireFollow" tone="warning">Follow gate</BmBadge>
+              <BmBadge v-if="fl.autoHideSpam || fl.triggerType === 'spam_guard'" tone="danger">Spam auto-hide</BmBadge>
+              <BmBadge v-if="fl.autoLikeComment" tone="success">Auto-like</BmBadge>
+              <BmBadge v-if="fl.sendPublicReply" tone="neutral">Public reply</BmBadge>
+            </div>
+            <p class="bm-al-card__rule">
+              {{ fl.commentTrigger === 'all' ? 'Trigger: all inbound items' : `Keywords: ${fl.keywords.join(', ')}` }}
+            </p>
+            <p v-if="fl.spamKeywords?.length" class="bm-al-card__rule">
+              Spam hide keywords: {{ fl.spamKeywords.join(', ') }}
+            </p>
             <p class="bm-post-slot__copy">{{ fl.dmText }}</p>
             <div class="bm-al-card__foot">
               <span class="tabular-nums">{{ fl.executionsCount }} runs</span>
-              <BmButton variant="secondary" size="sm" @click="toggleFlowStatus(fl)">
-                {{ fl.status === 'ACTIVE' ? 'Pause' : 'Activate' }}
-              </BmButton>
+              <div class="bm-flow-actions">
+                <BmButton variant="secondary" size="sm" @click="toggleFlowStatus(fl)">
+                  {{ fl.status === 'ACTIVE' ? 'Pause' : 'Activate' }}
+                </BmButton>
+                <BmButton variant="secondary" size="sm" @click="deleteFlow(fl)">
+                  Delete
+                </BmButton>
+              </div>
             </div>
           </article>
         </div>
@@ -636,8 +666,27 @@
               </button>
             </div>
             <div v-if="postForm.media.length > 0" class="bm-net-list">
-              <span v-for="(m, mIdx) in postForm.media" :key="`${m.url}-${mIdx}`" class="bm-check-pill">
+              <span v-for="(m, mIdx) in postForm.media" :key="`${m.url}-${mIdx}`" class="bm-check-pill bm-media-pill">
+                <img
+                  v-if="m.thumbnailUrl"
+                  :src="m.thumbnailUrl"
+                  :alt="`${m.title || 'Video'} thumbnail`"
+                  class="bm-media-pill__thumb"
+                />
                 <span>{{ m.type }}{{ m.title ? `: ${m.title}` : '' }}</span>
+                <span v-if="m.transcoded" class="bm-media-pill__tag">H.264 ready</span>
+                <span v-else-if="m.processingStatus && m.processingStatus !== 'idle' && m.processingStatus !== 'unsupported'" class="bm-media-pill__tag">
+                  {{ m.processingStatus }}
+                </span>
+                <button
+                  v-if="m.type === 'VIDEO' && m.id && m.processingStatus !== 'unsupported'"
+                  type="button"
+                  class="bm-media-pill__proc"
+                  :disabled="processingMediaId === m.id"
+                  @click="processAttachedVideo(m)"
+                >
+                  {{ processingMediaId === m.id ? 'Processing...' : m.thumbnailUrl ? 'Refresh meta' : 'Optimize / Thumb' }}
+                </button>
                 <button type="button" class="bm-slot-del" @click="postForm.media.splice(mIdx, 1)">x</button>
               </span>
             </div>
@@ -999,8 +1048,8 @@
                 </header>
                 <div v-if="postForm.media.length > 0" class="bm-sbs-media">
                   <img
-                    v-if="postForm.media[0].type === 'IMAGE'"
-                    :src="postForm.media[0].url"
+                    v-if="postForm.media[0].type === 'IMAGE' || postForm.media[0].thumbnailUrl"
+                    :src="postForm.media[0].type === 'IMAGE' ? postForm.media[0].url : postForm.media[0].thumbnailUrl"
                     :alt="`${net} attachment preview`"
                   />
                   <div v-else class="bm-post-preview__video">
@@ -1055,8 +1104,8 @@
 
                 <div v-if="postForm.media.length > 0" class="bm-post-preview__media">
                   <img
-                    v-if="postForm.media[0].type === 'IMAGE'"
-                    :src="postForm.media[0].url"
+                    v-if="postForm.media[0].type === 'IMAGE' || postForm.media[0].thumbnailUrl"
+                    :src="postForm.media[0].type === 'IMAGE' ? postForm.media[0].url : postForm.media[0].thumbnailUrl"
                     alt="Attached post media preview"
                     width="240"
                     height="240"
@@ -1178,19 +1227,97 @@
               <label for="fl-net" class="bm-label">Network</label>
               <select id="fl-net" v-model="flowForm.network" class="bm-select">
                 <option value="instagram">Instagram</option>
+                <option value="facebook">Facebook / Messenger</option>
                 <option value="tiktok">TikTok</option>
-                <option value="facebook">Facebook</option>
               </select>
             </div>
             <div>
-              <label for="fl-kw" class="bm-label">Trigger keywords (comma-separated)</label>
-              <input id="fl-kw" v-model="flowForm.keywordsText" type="text" class="bm-input" placeholder="GUIDE, CHECKLIST" />
+              <label for="fl-trig" class="bm-label">Trigger type</label>
+              <select id="fl-trig" v-model="flowForm.triggerType" class="bm-select">
+                <option value="comment">Comment-to-DM</option>
+                <option value="dm_keyword">Keyword DM / Messenger</option>
+                <option value="story_reply">Story reply</option>
+                <option value="story_mention">Story mention</option>
+                <option value="spam_guard">Spam keyword auto-hide</option>
+              </select>
             </div>
           </div>
-          <div>
+          <div class="bm-two-col">
+            <div>
+              <label for="fl-mode" class="bm-label">Match rule</label>
+              <select id="fl-mode" v-model="flowForm.commentTrigger" class="bm-select">
+                <option value="withKeywords">Specific keywords</option>
+                <option value="all">All messages / comments</option>
+              </select>
+            </div>
+            <div>
+              <label for="fl-delay" class="bm-label">Natural delay preset</label>
+              <select id="fl-delay" v-model="flowForm.delayPreset" class="bm-select">
+                <option value="instant">Instant (0s)</option>
+                <option value="casual">Casual (15-45s)</option>
+                <option value="human">Natural human (1-3m)</option>
+                <option value="relaxed">Relaxed batch (5-10m)</option>
+              </select>
+            </div>
+          </div>
+          <div v-if="flowForm.commentTrigger === 'withKeywords'">
+            <label for="fl-kw" class="bm-label">
+              {{ flowForm.triggerType === 'spam_guard' ? 'Spam keywords to auto-hide (comma-separated)' : 'Trigger keywords (comma-separated)' }}
+            </label>
+            <input id="fl-kw" v-model="flowForm.keywordsText" type="text" class="bm-input" placeholder="GUIDE, CHECKLIST, PROMO" />
+          </div>
+          <div v-if="flowForm.triggerType !== 'spam_guard'">
             <label for="fl-dm" class="bm-label">Automated DM message</label>
             <textarea id="fl-dm" v-model="flowForm.dmText" class="bm-textarea" placeholder="Here is the requested link..." required></textarea>
           </div>
+          <div v-if="flowForm.triggerType !== 'spam_guard'">
+            <label for="fl-url" class="bm-label">Destination link URL (optional)</label>
+            <input id="fl-url" v-model="flowForm.buttonUrl" type="url" class="bm-input" placeholder="https://example.com/guide" />
+          </div>
+
+          <div v-if="flowForm.triggerType !== 'spam_guard'" class="bm-flow-checks">
+            <label class="bm-check-row">
+              <input v-model="flowForm.requireFollow" type="checkbox" />
+              <span>Mandatory-follow gate (send follow prompt until follower is verified)</span>
+            </label>
+            <input
+              v-if="flowForm.requireFollow"
+              v-model="flowForm.followPromptText"
+              type="text"
+              class="bm-input"
+              placeholder="Please follow our account first, then reply DONE to unlock your link."
+            />
+
+            <label v-if="flowForm.triggerType === 'comment'" class="bm-check-row">
+              <input v-model="flowForm.sendPublicReply" type="checkbox" />
+              <span>Rotate optional public reply under the comment</span>
+            </label>
+            <input
+              v-if="flowForm.triggerType === 'comment' && flowForm.sendPublicReply"
+              v-model="flowForm.publicRepliesText"
+              type="text"
+              class="bm-input"
+              placeholder="Sent to your DM!, Check your inbox!"
+            />
+
+            <label v-if="flowForm.triggerType === 'comment'" class="bm-check-row">
+              <input v-model="flowForm.autoLikeComment" type="checkbox" />
+              <span>Auto-like matching comment (FB Graph live; TikTok API unsupported, logs skipped)</span>
+            </label>
+
+            <label v-if="flowForm.triggerType === 'comment'" class="bm-check-row">
+              <input v-model="flowForm.autoHideSpam" type="checkbox" />
+              <span>Also auto-hide spam comments before running DM</span>
+            </label>
+            <input
+              v-if="flowForm.triggerType === 'comment' && flowForm.autoHideSpam"
+              v-model="flowForm.spamKeywordsText"
+              type="text"
+              class="bm-input"
+              placeholder="JUDOL, SLOT, GACOR, CRYPTO SIGNAL"
+            />
+          </div>
+
           <div class="bm-modal-actions">
             <BmButton variant="secondary" @click="flowModalOpen = false">Cancel</BmButton>
             <BmButton type="submit" variant="primary">Create flow</BmButton>
@@ -1223,7 +1350,9 @@ import type {
   AutoList,
   AutomationFlow,
   DeletedPlannerPost,
+  FlowDelayPreset,
   FlowTemplate,
+  FlowTriggerType,
   LibraryPostTemplate,
   MediaCapabilities,
   NetworkKey,
@@ -1584,12 +1713,74 @@ const aiPrompt = ref('');
 const aiLang = ref('id');
 const aiGenerating = ref(false);
 
+const processingMediaId = ref<string | null>(null);
+
 const flowForm = ref({
   name: '',
   network: 'instagram' as 'instagram' | 'tiktok' | 'facebook',
+  triggerType: 'comment' as FlowTriggerType,
+  commentTrigger: 'withKeywords' as 'all' | 'withKeywords',
+  delayPreset: 'instant' as FlowDelayPreset,
   keywordsText: 'GUIDE, LINK',
-  dmText: ''
+  dmText: '',
+  buttonUrl: '',
+  requireFollow: false,
+  followPromptText: '',
+  autoHideSpam: false,
+  spamKeywordsText: '',
+  autoLikeComment: false,
+  sendPublicReply: false,
+  publicRepliesText: 'Sent to your DM!, Check your inbox!'
 });
+
+function formatTriggerLabel(t?: FlowTriggerType): string {
+  switch (t) {
+    case 'dm_keyword':
+      return 'Keyword DM';
+    case 'story_reply':
+      return 'Story reply';
+    case 'story_mention':
+      return 'Story mention';
+    case 'spam_guard':
+      return 'Spam guard';
+    default:
+      return 'Comment-to-DM';
+  }
+}
+
+function formatDelayLabel(d?: FlowDelayPreset): string {
+  switch (d) {
+    case 'casual':
+      return '15-45s';
+    case 'human':
+      return '1-3m';
+    case 'relaxed':
+      return '5-10m';
+    default:
+      return '0s';
+  }
+}
+
+function openNewFlowModal(): void {
+  flowForm.value = {
+    name: '',
+    network: 'instagram',
+    triggerType: 'comment',
+    commentTrigger: 'withKeywords',
+    delayPreset: 'instant',
+    keywordsText: 'GUIDE, LINK',
+    dmText: '',
+    buttonUrl: '',
+    requireFollow: false,
+    followPromptText: '',
+    autoHideSpam: false,
+    spamKeywordsText: '',
+    autoLikeComment: false,
+    sendPublicReply: false,
+    publicRepliesText: 'Sent to your DM!, Check your inbox!'
+  };
+  flowModalOpen.value = true;
+}
 
 const dayNamesShort = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
@@ -2025,7 +2216,15 @@ async function handleMediaFileChange(ev: Event): Promise<void> {
 
       uploadStatusText.value = 'Finalizing media upload...';
       const doneRes = await apiRequest<{
-        data: { id: string; url: string; mimeType: string; mediaType: 'IMAGE' | 'VIDEO' | 'DOCUMENT' };
+        data: {
+          id: string;
+          url: string;
+          mimeType: string;
+          mediaType: 'IMAGE' | 'VIDEO' | 'DOCUMENT';
+          thumbnailUrl?: string;
+          transcoded?: boolean;
+          processingStatus?: string;
+        };
       }>(`/api/v2/media/multipart/${encodeURIComponent(uploadId)}/complete`, {
         method: 'POST',
         headers: { 'X-Upload-Token': uploadToken },
@@ -2037,7 +2236,10 @@ async function handleMediaFileChange(ev: Event): Promise<void> {
         url: doneRes.data.url,
         type: doneRes.data.mediaType,
         title: file.name,
-        mimeType: doneRes.data.mimeType
+        mimeType: doneRes.data.mimeType,
+        ...(doneRes.data.thumbnailUrl ? { thumbnailUrl: doneRes.data.thumbnailUrl } : {}),
+        ...(doneRes.data.transcoded !== undefined ? { transcoded: doneRes.data.transcoded } : {}),
+        ...(doneRes.data.processingStatus ? { processingStatus: doneRes.data.processingStatus } : {})
       });
     } else {
       uploadStatusText.value = `Uploading ${file.name}...`;
@@ -2049,7 +2251,15 @@ async function handleMediaFileChange(ev: Event): Promise<void> {
         reader.readAsDataURL(file);
       });
       const res = await apiRequest<{
-        data: { id?: string; url: string; mimeType: string; mediaType?: 'IMAGE' | 'VIDEO' | 'DOCUMENT' };
+        data: {
+          id?: string;
+          url: string;
+          mimeType: string;
+          mediaType?: 'IMAGE' | 'VIDEO' | 'DOCUMENT';
+          thumbnailUrl?: string;
+          transcoded?: boolean;
+          processingStatus?: string;
+        };
       }>('/api/v2/media/upload', {
         method: 'POST',
         body: JSON.stringify({
@@ -2072,7 +2282,10 @@ async function handleMediaFileChange(ev: Event): Promise<void> {
         url: res.data.url,
         type: inferredType,
         title: file.name,
-        mimeType: res.data.mimeType
+        mimeType: res.data.mimeType,
+        ...(res.data.thumbnailUrl ? { thumbnailUrl: res.data.thumbnailUrl } : {}),
+        ...(res.data.transcoded !== undefined ? { transcoded: res.data.transcoded } : {}),
+        ...(res.data.processingStatus ? { processingStatus: res.data.processingStatus } : {})
       });
     }
   } catch (err) {
@@ -2337,12 +2550,58 @@ async function removeAutoListEntry(al: AutoList, entryId: string): Promise<void>
   }
 }
 
+async function processAttachedVideo(item: PlannerMediaItem): Promise<void> {
+  if (!item.id) return;
+  processingMediaId.value = item.id;
+  formError.value = '';
+  try {
+    const endpoint = item.thumbnailUrl
+      ? `/api/v2/media/${encodeURIComponent(item.id)}/meta`
+      : `/api/v2/media/${encodeURIComponent(item.id)}/process`;
+    const res = await apiRequest<{
+      data: {
+        thumbnailUrl?: string | null;
+        transcoded?: boolean;
+        processingStatus?: string;
+        mimeType?: string;
+        status?: string;
+      };
+    }>(
+      endpoint,
+      item.thumbnailUrl
+        ? { method: 'GET' }
+        : { method: 'POST', body: JSON.stringify({ wait: true }) }
+    );
+    if (res.data.thumbnailUrl) item.thumbnailUrl = res.data.thumbnailUrl;
+    if (typeof res.data.transcoded === 'boolean') item.transcoded = res.data.transcoded;
+    if (res.data.processingStatus) item.processingStatus = res.data.processingStatus;
+    else if (res.data.status) item.processingStatus = res.data.status;
+    if (res.data.mimeType) item.mimeType = res.data.mimeType;
+  } catch (err) {
+    formError.value =
+      err instanceof Error ? err.message : 'Unable to run video optimization / thumbnail extraction.';
+  } finally {
+    processingMediaId.value = null;
+  }
+}
+
 function applyFlowTemplate(ftpl: FlowTemplate): void {
   flowForm.value = {
     name: ftpl.name,
     network: ftpl.network,
+    triggerType: ftpl.triggerType || 'comment',
+    commentTrigger: ftpl.commentTrigger || 'withKeywords',
+    delayPreset: ftpl.delayPreset || 'instant',
     keywordsText: ftpl.keywords.join(', '),
-    dmText: ftpl.dmText
+    dmText: ftpl.dmText,
+    buttonUrl: '',
+    requireFollow: Boolean(ftpl.requireFollow),
+    followPromptText: ftpl.followPromptText || '',
+    autoHideSpam: Boolean(ftpl.autoHideSpam),
+    spamKeywordsText: (ftpl.spamKeywords || []).join(', '),
+    autoLikeComment: Boolean(ftpl.autoLikeComment),
+    sendPublicReply: Boolean(ftpl.sendPublicReply || (ftpl.publicReplies?.length && ftpl.triggerType !== 'spam_guard')),
+    publicRepliesText: (ftpl.publicReplies || []).join(', ')
   };
   flowModalOpen.value = true;
 }
@@ -2350,22 +2609,53 @@ function applyFlowTemplate(ftpl: FlowTemplate): void {
 async function submitFlow(): Promise<void> {
   pageError.value = '';
   try {
+    const keywords = flowForm.value.keywordsText.split(',').map((k) => k.trim()).filter(Boolean);
+    const spamKeywords = flowForm.value.spamKeywordsText
+      .split(',')
+      .map((k) => k.trim())
+      .filter(Boolean);
+    const publicReplies = flowForm.value.publicRepliesText
+      .split(',')
+      .map((r) => r.trim())
+      .filter(Boolean);
     await apiRequest('/api/v2/flows', {
       method: 'POST',
       body: JSON.stringify({
         blogId: store.activeBlogId,
         name: flowForm.value.name,
         network: flowForm.value.network,
-        keywords: flowForm.value.keywordsText.split(',').map((k) => k.trim()).filter(Boolean),
-        dmText: flowForm.value.dmText
+        triggerType: flowForm.value.triggerType,
+        commentTrigger: flowForm.value.commentTrigger,
+        delayPreset: flowForm.value.delayPreset,
+        keywords,
+        dmText: flowForm.value.dmText,
+        buttonUrl: flowForm.value.buttonUrl.trim() || undefined,
+        requireFollow: flowForm.value.requireFollow,
+        followPromptText: flowForm.value.followPromptText.trim() || undefined,
+        autoHideSpam: flowForm.value.autoHideSpam || flowForm.value.triggerType === 'spam_guard',
+        spamKeywords:
+          flowForm.value.triggerType === 'spam_guard' && spamKeywords.length === 0
+            ? keywords
+            : spamKeywords,
+        autoLikeComment: flowForm.value.autoLikeComment,
+        sendPublicReply: flowForm.value.sendPublicReply,
+        publicReplies
       })
     });
-    flowForm.value.name = '';
-    flowForm.value.dmText = '';
     flowModalOpen.value = false;
     await loadPlanner();
   } catch (err) {
     pageError.value = err instanceof Error ? err.message : 'Unable to save automation flow.';
+  }
+}
+
+async function deleteFlow(fl: AutomationFlow): Promise<void> {
+  pageError.value = '';
+  try {
+    await apiRequest(`/api/v2/flows/${encodeURIComponent(fl.id)}`, { method: 'DELETE' });
+    await loadPlanner();
+  } catch (err) {
+    pageError.value = err instanceof Error ? err.message : 'Unable to delete automation flow.';
   }
 }
 
@@ -3276,6 +3566,76 @@ onMounted(async () => {
   padding: 6px 8px;
   text-align: left;
   border-bottom: 1px solid var(--bm-border-soft);
+}
+
+.bm-flow-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.bm-flow-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.bm-flow-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.65rem 0.8rem;
+  border: 1px solid var(--bm-divider);
+  border-radius: var(--radius-inputs);
+  background: var(--bm-subtle);
+}
+
+.bm-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  font-size: 0.85rem;
+  color: var(--bm-text);
+  cursor: pointer;
+}
+
+.bm-media-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.bm-media-pill__thumb {
+  width: 28px;
+  height: 20px;
+  object-fit: cover;
+  border-radius: 4px;
+  border: 1px solid var(--bm-divider);
+}
+
+.bm-media-pill__tag {
+  font-family: var(--font-data);
+  font-size: 0.7rem;
+  padding: 0.1rem 0.35rem;
+  border-radius: 4px;
+  background: var(--bm-surface);
+  border: 1px solid var(--bm-divider);
+  color: var(--bm-text-muted);
+}
+
+.bm-media-pill__proc {
+  border: 1px solid var(--bm-divider);
+  background: var(--bm-surface);
+  color: var(--bm-text);
+  border-radius: 4px;
+  font-size: 0.72rem;
+  padding: 0.12rem 0.42rem;
+  cursor: pointer;
+}
+
+.bm-media-pill__proc:disabled {
+  opacity: 0.6;
+  cursor: wait;
 }
 
 @media (max-width: 1024px) {

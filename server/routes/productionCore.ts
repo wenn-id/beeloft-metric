@@ -2760,7 +2760,13 @@ export function registerProductionCoreRoutes(
   app.get('/api/v2/inbox/threads', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
-    const q = (req.query ?? {}) as { blogId?: string; status?: string; network?: string };
+    const q = (req.query ?? {}) as {
+      blogId?: string;
+      status?: string;
+      network?: string;
+      subtype?: string;
+      handoff?: string;
+    };
     const access = await resolveBrandAccess(repo, user, q.blogId);
     if (!access.ok) {
       reply.code(access.status);
@@ -2772,6 +2778,18 @@ export function registerProductionCoreRoutes(
     }
     if (q.network && q.network !== 'ALL') {
       threads = threads.filter((t) => t.network === q.network);
+    }
+    if (q.subtype && q.subtype !== 'ALL') {
+      if (q.subtype === 'messenger') {
+        threads = threads.filter(
+          (t) => t.channelSubtype === 'messenger' || (t.network === 'facebook' && t.channelType === 'DM')
+        );
+      } else {
+        threads = threads.filter((t) => t.channelSubtype === q.subtype);
+      }
+    }
+    if (q.handoff && q.handoff !== 'ALL') {
+      threads = threads.filter((t) => (t.handoffStatus || 'BOT_READY') === q.handoff);
     }
     return { data: threads };
   });
@@ -2862,6 +2880,10 @@ export function registerProductionCoreRoutes(
         thread.messages.push(msg);
         if (delivery.status === 'SENT') {
           thread.status = 'PENDING';
+        }
+        if (thread.handoffStatus === 'NEEDS_HUMAN') {
+          thread.handoffStatus = 'HUMAN_ACTIVE';
+          thread.handoffAt = msg.sentAt;
         }
         thread.updatedAt = msg.sentAt;
         if (approvedInboxTaskId) {

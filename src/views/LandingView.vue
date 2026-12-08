@@ -482,22 +482,21 @@
         <div class="bm-roadmap-grid">
           <article class="bm-roadmap-card">
             <span class="bm-rm-badge bm-rm-badge--live">Live now</span>
-            <h3>11-Channel Publishing, Analytics &amp; Safe MCP</h3>
+            <h3>11-Channel Publishing, Automation, AI Reply &amp; Safe MCP</h3>
             <ul>
-              <li>Live publish to 11 channels (IG Feed/Reels/Stories/Collab, FB, Threads 11-part, TikTok + drafts, YouTube/Shorts, LinkedIn PDF carousel, X, Bluesky, Pinterest, Telegram, Discord)</li>
-              <li>Pro Planner: per-network overrides, side-by-side preview, CSV bulk import, Idea Board, and <code>Idempotency-Key</code></li>
-              <li>R2 multipart upload API (up to 1 GB video/PDF when enabled), 90-day IG + Stories archive, Ads ROAS &amp; 3D tracker</li>
-              <li>Remote MCP (<code>/mcp</code>, 18 tools) + OpenAPI 3.1 + 6-gate human approval</li>
+              <li>Live publish to 11 channels (IG Feed/Reels/Stories/Collab, FB, Threads 11-part, TikTok + drafts, YouTube/Shorts up to 1 GB via VPS streamer, LinkedIn PDF carousel, X, Bluesky, Pinterest, Telegram, Discord)</li>
+              <li>Self-hosted VPS media server (97 GiB) with multipart uploads up to 1 GB, Range streaming, <code>ffmpeg</code> H.264/AAC auto-transcode &amp; JPEG poster thumbnails</li>
+              <li>Flows v2 (Comment-to-DM, keyword DM, Story reply/mention, mandatory-follow gate, natural human delays, spam keyword auto-hide, FB comment auto-like)</li>
+              <li>Unified Inbox (incl. FB Messenger) with Knowledge-backed AI Reply Agent (FAQ/catalog/PDF), <code>Draft AI</code> citations, human handoff &amp; Remote MCP (<code>/mcp</code>, 18 tools)</li>
             </ul>
           </article>
           <article class="bm-roadmap-card">
             <span class="bm-rm-badge">In progress · Roadmap</span>
-            <h3>Automation, OAuth 2.1 &amp; App Reviews</h3>
+            <h3>OAuth 2.1 Connectors &amp; Public App Reviews</h3>
             <ul>
-              <li>Mandatory-follow Comment-to-DM gates, keyword DM triggers &amp; spam keyword auto-hide (Phase 3)</li>
-              <li>Knowledge-backed AI Reply Agent (FAQ/catalog/PDF) with Draft AI &amp; human handoff (Phase 3)</li>
               <li>OAuth 2.1 PKCE one-click connector listing for Claude &amp; ChatGPT directories (Phase 4)</li>
               <li>Public Meta, Threads, TikTok &amp; Google OAuth App Reviews on <code>voutio.app</code> (Phase 5)</li>
+              <li>Domain cutover from <code>beeloftmetric.biz.id</code> to <code>voutio.app</code> and live Stripe/Midtrans checkout keys</li>
             </ul>
           </article>
         </div>

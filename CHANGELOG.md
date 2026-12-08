@@ -3,6 +3,21 @@
 All notable changes shipped to **Voutio** (formerly BeeloftMetric) are documented here.
 A public web view is also served at `https://beeloftmetric.biz.id/changelog`.
 
+## 2026-12-08 - Phase 3: Automation Flows v2, Knowledge AI Reply Agent & VPS ffmpeg Pipeline
+- **Self-Hosted Oracle VPS Media Server (`services/voutio-media`, `media.beeloftmetric.biz.id`):**
+  - Added `ffmpeg`/`ffprobe` serial FIFO worker (`MAX_FFMPEG_JOBS = 1`, `-threads 2`, `Nice=10`, `MemoryMax=1536M`) to auto-transcode incompatible videos (`.webm`, `.mov`, non-H.264/yuv420p/AAC, width > 1920) to social-ready H.264 + AAC `+faststart` MP4.
+  - Added JPEG poster thumbnail extraction (`<= 720px` wide) served publicly at `GET/HEAD /m/:id/thumb.jpg` and `/thumb/:id.jpg`.
+  - Added Worker API routes `GET /api/v2/media/:id/meta` and `POST /api/v2/media/:id/process` plus thumbnail/status badges & manual optimize button in `PlannerView.vue`.
+  - Added chunked 8 MiB disk-streaming YouTube Data API v3 resumable uploader (`POST /internal/youtube/upload`) with strict `googleapis.com` redirect allowlist; `socialPublish.ts` automatically delegates VPS-hosted YouTube/Shorts uploads up to **1 GB** with zero Worker RAM buffering.
+- **Automation Flows v2 (`server/services/flowEngine.ts`):**
+  - Expanded signed webhook ingestion (`POST /api/v2/webhooks/:network`) to handle `comment`, `dm_keyword`, `story_reply`, and `story_mention` triggers plus `channelSubtype: 'messenger'` for Facebook Page DMs.
+  - Added mandatory-follow gate (`requireFollow` + `followPromptText`), natural human delay presets (`instant` 0s / `casual` 15-45s / `human` 1-3m / `relaxed` 5-10m) backed by existing D1 outbox `nextRetryAt` (zero migration), spam keyword auto-hide (`spam_guard` / `autoHideSpam` via Meta Graph API suppressing DM queueing), optional public reply rotation, and Facebook comment auto-like (TikTok public API v2 honestly logged as `unsupported`).
+  - Added `PATCH /api/v2/flows/:id`, `DELETE /api/v2/flows/:id`, and 4 Phase 3 flow templates.
+- **Unified Inbox, FB Messenger & Knowledge-Backed AI Reply Agent (`server/services/knowledgeReplyAgent.ts`):**
+  - Added `subtype=messenger` and `handoff=NEEDS_HUMAN` filters in `GET /api/v2/inbox/threads` and `InboxView.vue` alongside FB Messenger, Threads, X, and Bluesky channel selectors.
+  - Added brand Knowledge Base CRUD (`GET/POST /api/v2/inbox/knowledge`, `PATCH/DELETE /api/v2/inbox/knowledge/:id`, plain-text + uncompressed PDF `Tj` extractor with honest compressed-PDF note) and per-brand AI settings (`PUT /api/v2/inbox/ai-config`).
+  - Added `POST /api/v2/inbox/threads/:id/draft-ai` (`Draft AI` button with grounded citations, confidence badge, Workers AI / Gemini / OpenAI / deterministic fallback, never auto-sends), `PATCH /api/v2/inbox/threads/:id/handoff` (`BOT_READY` / `NEEDS_HUMAN` / `HUMAN_ACTIVE`), and manual comment moderation (`POST /hide-comment`, `POST /like-comment`).
+
 ## 2026-12-08 - Phase 2: 11-Platform Publishing Parity, R2 Multipart & Pro Planner
 - **GitHub rebrand:** Renamed repository from `wenn-id/beeloft-metric` to `wenn-id/voutio`; added `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, and `.github/` templates.
 - **Publishing expanded from 6 to 11 live destinations:**

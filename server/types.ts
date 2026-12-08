@@ -964,17 +964,33 @@ export interface InboxMessage {
   externalMessageId?: string;
 }
 
+export type InboxChannelSubtype =
+  | 'dm'
+  | 'messenger'
+  | 'comment'
+  | 'story_reply'
+  | 'story_mention'
+  | 'review';
+
+export type InboxHandoffStatus = 'BOT_READY' | 'NEEDS_HUMAN' | 'HUMAN_ACTIVE';
+
 export interface InboxThread {
   id: string;
   blogId: number;
   network: NetworkKey;
   channelType: 'DM' | 'COMMENT' | 'REVIEW';
+  channelSubtype?: InboxChannelSubtype;
   contactName: string;
   contactHandle: string;
   externalSenderId?: string | null;
   externalCommentId?: string | null;
   externalTargetId?: string | null;
   status: 'UNREAD' | 'PENDING' | 'RESOLVED';
+  handoffStatus?: InboxHandoffStatus;
+  handoffReason?: string | null;
+  handoffAt?: string | null;
+  hiddenSpam?: boolean;
+  commentLiked?: boolean;
   updatedAt: string;
   messages: InboxMessage[];
 }
@@ -997,6 +1013,9 @@ export interface PlannerMediaItem {
   type: 'IMAGE' | 'VIDEO' | 'DOCUMENT';
   title?: string;
   mimeType?: string;
+  thumbnailUrl?: string;
+  transcoded?: boolean;
+  processingStatus?: string;
 }
 
 export interface NetworkPostOverride {
@@ -1085,11 +1104,21 @@ export interface FlowExecutionLog {
   timestamp: string;
 }
 
+export type FlowTriggerType =
+  | 'comment'
+  | 'dm_keyword'
+  | 'story_reply'
+  | 'story_mention'
+  | 'spam_guard';
+
+export type FlowDelayPreset = 'instant' | 'casual' | 'human' | 'relaxed';
+
 export interface AutomationFlow {
   id: string;
   blogId: number;
   name: string;
   network: 'instagram' | 'tiktok' | 'facebook';
+  triggerType?: FlowTriggerType;
   commentTrigger: 'all' | 'withKeywords';
   keywords: string[];
   publicReplies: string[];
@@ -1097,9 +1126,40 @@ export interface AutomationFlow {
   followUpText: string;
   buttonText: string;
   buttonUrl: string;
+  requireFollow?: boolean;
+  followPromptText?: string;
+  delayPreset?: FlowDelayPreset;
+  autoHideSpam?: boolean;
+  spamKeywords?: string[];
+  autoLikeComment?: boolean;
+  sendPublicReply?: boolean;
   status: 'ACTIVE' | 'PAUSED';
   executionsCount: number;
   executions: FlowExecutionLog[];
+}
+
+export interface KnowledgeBaseEntry {
+  id: string;
+  blogId: number;
+  title: string;
+  category: 'FAQ' | 'CATALOG' | 'POLICY' | 'PDF' | 'GENERAL';
+  content: string;
+  tags: string[];
+  sourceFilename?: string | null;
+  sourceMediaUrl?: string | null;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AiReplyAgentConfig {
+  enabled: boolean;
+  tone: string;
+  language: string;
+  fallbackToHumanOnLowConfidence: boolean;
+  handoffKeywords: string[];
+  systemNotes: string;
+  signature: string;
 }
 
 export interface FlowTemplate {
@@ -1444,6 +1504,8 @@ export interface BeeloftDatabase {
   plannerIdeas?: PlannerIdea[];
   flows: AutomationFlow[];
   flowTemplates: FlowTemplate[];
+  knowledgeBase?: KnowledgeBaseEntry[];
+  aiReplyConfigs?: Record<string, AiReplyAgentConfig>;
   reviewTasks: ReviewTask[];
   autolists: AutoList[];
   smartLinks: SmartLink[];

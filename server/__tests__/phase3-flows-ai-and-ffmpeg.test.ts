@@ -1,0 +1,851 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import type { AddressInfo } from 'node:net';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { buildApp } from '../app.js';
+import { computeFlowDelaySeconds } from '../services/flowEngine.js';
+import { extractReadablePdfText } from '../services/knowledgeReplyAgent.js';
+import { publishPostToConnectedNetworks } from '../services/socialPublish.js';
+import { MemoryPlatformRepository } from '../storage/memoryRepository.js';
+import type { PlannerPost } from '../types.js';
+// @ts-expect-error Zero-dependency standalone ESM daemon under services/voutio-media/
+import { createVoutioMediaServer, needsSocialVideoTranscode } from '../../services/voutio-media/server.mjs';
+
+function extractCookie(raw: string | string[] | undefined): string {
+  const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  return list.map((c) => c.split(';')[0]).join('; ');
+}
+
+function signMetaWebhook(secret: string, body: string): string {
+  return 'sha256=' + crypto.createHmac('sha256', secret).update(body, 'utf8').digest('hex');
+}
+
+function makeFakeMp4(sizeBytes: number): Buffer {
+  const buf = Buffer.alloc(sizeBytes, 0x42);
+  // ISO BMFF ftyp header so magic-byte check passes
+  buf[0] = 0x00;
+  buf[1] = 0x00;
+  buf[2] = 0x00;
+  buf[3] = 0x18;
+  buf.write('ftypmp42', 4, 'ascii');
+  return buf;
+}
+
+describe('Phase 3: VPS ffmpeg/YouTube streamer, Flows v2 & Knowledge AI Reply Agent', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop()!;
+      await fn().catch(() => {});
+    }
+  });
+
+  it('evaluates needsSocialVideoTranscode codec and resolution matrix accurately', () => {
+    const compliant = {
+      videoCodec: 'h264',
+      pixFmt: 'yuv420p',
+      audioCodec: 'aac',
+      width: 1080,
+      height: 1920
+    };
+    expect(needsSocialVideoTranscode(compliant, 'video/mp4', false)).toBe(false);
+    expect(needsSocialVideoTranscode(compliant, 'video/mp4', true)).toBe(true);
+    expect(needsSocialVideoTranscode(compliant, 'video/quicktime', false)).toBe(true);
+    expect(needsSocialVideoTranscode(compliant, 'video/webm', false)).toBe(true);
+    expect(needsSocialVideoTranscode({ ...compliant, videoCodec: 'hevc' }, 'video/mp4')).toBe(true);
+    expect(needsSocialVideoTranscode({ ...compliant, pixFmt: 'yuv422p' }, 'video/mp4')).toBe(true);
+    expect(needsSocialVideoTranscode({ ...compliant, audioCodec: 'mp3' }, 'video/mp4')).toBe(true);
+    expect(needsSocialVideoTranscode({ ...compliant, width: 3840 }, 'video/mp4')).toBe(true);
+    expect(needsSocialVideoTranscode(null, 'video/mp4')).toBe(false);
+  });
+
+  it('streams YouTube resumable uploads in 256 KiB chunks via VPS with #Shorts tagging, SSRF redirect guard, and socialPublish delegation', async () => {
+    const receivedRanges: string[] = [];
+    const receivedChunks: Buffer[] = [];
+    let lastInitSnippet: { title?: string; description?: string } | null = null;
+    let injectUnsafeRedirect = false;
+
+    const fakeYt = http.createServer(async (req, res) => {
+      const url = req.url || '/';
+      if (req.method === 'POST' && url.startsWith('/upload/youtube/v3/videos')) {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          snippet?: { title?: string; description?: string };
+        };
+        lastInitSnippet = parsed.snippet || null;
+        const port = (fakeYt.address() as AddressInfo).port;
+        res.writeHead(200, {
+          Location: injectUnsafeRedirect
+            ? 'http://169.254.169.254/latest/meta-data/iam'
+            : `http://127.0.0.1:${port}/session/yt_sess_1`
+        });
+        res.end();
+        return;
+      }
+      if (req.method === 'PUT' && url === '/session/yt_sess_1') {
+        const range = String(req.headers['content-range'] || '');
+        receivedRanges.push(range);
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+        const body = Buffer.concat(chunks);
+        receivedChunks.push(body);
+        const m = range.match(/^bytes (\d+)-(\d+)\/(\d+)$/);
+        const end = m ? Number(m[2]) : 0;
+        const total = m ? Number(m[3]) : 0;
+        if (end + 1 < total) {
+          res.writeHead(308, { Range: `bytes=0-${end}` });
+          res.end();
+        } else {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ id: 'yt_stream_vid_999' }));
+        }
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => fakeYt.listen(0, '127.0.0.1', () => resolve()));
+    cleanups.push(() => new Promise((resolve) => fakeYt.close(() => resolve())));
+    const ytBase = `http://127.0.0.1:${(fakeYt.address() as AddressInfo).port}`;
+
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'voutio-p3-yt-'));
+    const secret = 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789';
+    const mediaSrv = createVoutioMediaServer({
+      mediaRoot: tmpRoot,
+      secret,
+      minFreeDiskBytes: 1024,
+      autoProcessVideos: false,
+      youtubeChunkBytes: 256 * 1024,
+      youtubeUploadBaseUrl: ytBase
+    });
+    await new Promise<void>((resolve) => mediaSrv.server.listen(0, '127.0.0.1', () => resolve()));
+    cleanups.push(async () => {
+      await mediaSrv.stop();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    });
+    const mediaBase = `http://127.0.0.1:${(mediaSrv.server.address() as AddressInfo).port}`;
+
+    // Upload a 600 KiB synthetic MP4 (must split into 256K + 256K + 88K = 3 PUT chunks!)
+    const totalSize = 600 * 1024;
+    const sampleMp4 = makeFakeMp4(totalSize);
+    const putResp = await fetch(`${mediaBase}/internal/objects/med_ytbig001`, {
+      method: 'PUT',
+      headers: {
+        'X-Voutio-Media-Secret': secret,
+        'Content-Type': 'video/mp4',
+        'X-Media-Filename': 'demo-short.mp4',
+        'X-Media-Autoprocess': 'false'
+      },
+      body: sampleMp4
+    });
+    expect(putResp.status).toBe(200);
+
+    // 1. SSRF redirect guard rejects non-Google / metadata IP Location
+    injectUnsafeRedirect = true;
+    const badRes = await fetch(`${mediaBase}/internal/youtube/upload`, {
+      method: 'POST',
+      headers: {
+        'X-Voutio-Media-Secret': secret,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        mediaId: 'med_ytbig001',
+        accessToken: 'ya29.fake',
+        title: 'Blocked SSRF',
+        privacyStatus: 'private'
+      })
+    });
+    expect(badRes.status).toBe(502);
+    injectUnsafeRedirect = false;
+
+    // 2. socialPublish.ts automatically delegates VPS URL to /internal/youtube/upload
+    const repo = new MemoryPlatformRepository();
+    const env = {
+      MEDIA_SERVER_URL: mediaBase,
+      MEDIA_SERVER_SECRET: secret,
+      APP_ENCRYPTION_KEY: 'another_key_for_d1_encryption_32chars_ok'
+    };
+    const app = await buildApp(repo, env);
+    cleanups.push(() => app.close());
+
+    const reg = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/register',
+      payload: { name: 'Creator', email: 'yt-p3@voutio.app', password: 'StrongPassword99!' }
+    });
+    const cookie = extractCookie(reg.headers['set-cookie']);
+    const status = await app.inject({ method: 'GET', url: '/api/admin/userstatus', headers: { cookie } });
+    const blogId = status.json().brands[0].blogId as number;
+    const userId = (await repo.getBrandOwner(blogId))!.userId;
+
+    await repo.saveOAuthCredential({
+      userId,
+      blogId,
+      network: 'youtube',
+      accountId: 'UC_demo_123',
+      accountName: 'Voutio Channel',
+      accessToken: 'ya29.valid_token',
+      refreshToken: '1//refresh',
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      scopes: ['https://www.googleapis.com/auth/youtube.upload'],
+      updatedAt: new Date().toISOString()
+    });
+
+    await repo.saveMediaAsset({
+      id: 'med_ytbig001',
+      userId,
+      blogId,
+      r2Key: 'vps:med_ytbig001.mp4',
+      mimeType: 'video/mp4',
+      sizeBytes: totalSize,
+      filename: 'demo-short.mp4',
+      dataBase64: null,
+      createdAt: new Date().toISOString()
+    });
+
+    // Verify GET /api/v2/media/:id/meta returns VPS metadata
+    const metaResp = await app.inject({
+      method: 'GET',
+      url: '/api/v2/media/med_ytbig001/meta',
+      headers: { cookie }
+    });
+    expect(metaResp.statusCode).toBe(200);
+    expect(metaResp.json().data).toMatchObject({
+      id: 'med_ytbig001',
+      storage: 'vps',
+      mimeType: 'video/mp4',
+      sizeBytes: totalSize
+    });
+
+    const post: PlannerPost = {
+      id: 'pst_yt_vps_1',
+      blogId,
+      text: 'Launching Voutio Phase 3!',
+      networks: ['youtube'],
+      scheduledAt: new Date().toISOString(),
+      status: 'SCHEDULED',
+      media: [{ id: 'med_ytbig001', url: `${mediaBase}/m/med_ytbig001.mp4`, type: 'VIDEO' }],
+      networkOverrides: {
+        youtube: { title: 'Phase 3 Demo', isShort: true, privacyLevel: 'unlisted' }
+      }
+    };
+
+    const owner = (await repo.getUserById(userId))!;
+    const pub = await publishPostToConnectedNetworks({
+      repo,
+      env,
+      userId,
+      blogId,
+      workspace: owner.workspace,
+      post
+    });
+
+    expect(pub.allSucceeded).toBe(true);
+    expect(pub.deliveryResults[0].providerPostId).toBe('yt_stream_vid_999');
+    expect(pub.deliveryResults[0].detail).toContain('Stream-uploaded YouTube Short via VPS');
+    expect(pub.deliveryResults[0].detail).toContain('3 chunks');
+    expect(lastInitSnippet?.title).toBe('Phase 3 Demo #Shorts');
+    expect(receivedRanges).toEqual([
+      `bytes 0-262143/${totalSize}`,
+      `bytes 262144-524287/${totalSize}`,
+      `bytes 524288-${totalSize - 1}/${totalSize}`
+    ]);
+    expect(Buffer.concat(receivedChunks).equals(sampleMp4)).toBe(true);
+  });
+
+  it('executes Phase 3 Flows v2: spam auto-hide, IG Story reply/mention, FB Messenger keyword DM, follow gate, natural delay & auto-like', async () => {
+    const webhookSecret = 'meta_test_secret_for_phase3_hmac';
+    const repo = new MemoryPlatformRepository();
+    const env = {
+      META_APP_SECRET: webhookSecret,
+      APP_ENCRYPTION_KEY: 'encryption_key_phase3_32_chars_ok!'
+    };
+    const app = await buildApp(repo, env);
+    cleanups.push(() => app.close());
+
+    const reg = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/register',
+      payload: { name: 'Flow Owner', email: 'flows-p3@voutio.app', password: 'StrongPassword99!' }
+    });
+    const cookie = extractCookie(reg.headers['set-cookie']);
+    const st = await app.inject({ method: 'GET', url: '/api/admin/userstatus', headers: { cookie } });
+    const blogId = st.json().brands[0].blogId as number;
+    const userId = (await repo.getBrandOwner(blogId))!.userId;
+
+    // Seed Instagram, Facebook, and TikTok OAuth credentials
+    for (const [network, accountId] of [
+      ['instagram', 'ig_biz_100'],
+      ['facebook', 'fb_page_200'],
+      ['tiktok', 'tt_acc_300']
+    ] as const) {
+      await repo.saveOAuthCredential({
+        userId,
+        blogId,
+        network,
+        accountId,
+        accountName: `${network} demo`,
+        accessToken: `tok_${network}_live`,
+        refreshToken: null,
+        expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        scopes: ['all'],
+        updatedAt: new Date().toISOString()
+      });
+    }
+
+    // Track outbound Meta Graph API calls
+    const fetchCalls: Array<{ url: string; body: string }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const body = typeof init?.body === 'string' ? init.body : '';
+      fetchCalls.push({ url, body });
+      return new Response(JSON.stringify({ success: true, message_id: `mid_${fetchCalls.length}` }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    });
+
+    // Templates endpoint includes Phase 3 templates
+    const tplRes = await app.inject({ method: 'GET', url: '/api/v2/flows/templates', headers: { cookie } });
+    expect(tplRes.statusCode).toBe(200);
+    const tplIds = (tplRes.json().data as Array<{ id: string }>).map((t) => t.id);
+    expect(tplIds).toContain('tpl-ig-comment-dm');
+    expect(tplIds).toContain('tpl-spam-auto-hide');
+
+    // Create 1) IG spam_guard (dmText omitted -> allowed!)
+    const fSpam = await app.inject({
+      method: 'POST',
+      url: '/api/v2/flows',
+      headers: { cookie },
+      payload: {
+        blogId,
+        name: 'IG Spam Shield',
+        network: 'instagram',
+        triggerType: 'spam_guard',
+        keywords: ['JUDOL', 'SLOT'],
+        autoHideSpam: true
+      }
+    });
+    expect(fSpam.statusCode).toBe(200);
+
+    // Create 2) IG Comment-to-DM with mandatory-follow gate
+    const fFollow = await app.inject({
+      method: 'POST',
+      url: '/api/v2/flows',
+      headers: { cookie },
+      payload: {
+        blogId,
+        name: 'IG Guide Follow Gate',
+        network: 'instagram',
+        triggerType: 'comment',
+        keywords: ['GUIDE'],
+        dmText: 'Here is your unlocked guide:',
+        buttonUrl: 'https://voutio.app/guide',
+        requireFollow: true,
+        followPromptText: 'Please follow @voutio first, then reply DONE!'
+      }
+    });
+    expect(fFollow.statusCode).toBe(200);
+
+    // Create 3) IG Story reply flow (instant)
+    await app.inject({
+      method: 'POST',
+      url: '/api/v2/flows',
+      headers: { cookie },
+      payload: {
+        blogId,
+        name: 'IG Story Promo',
+        network: 'instagram',
+        triggerType: 'story_reply',
+        keywords: ['PROMO'],
+        dmText: 'Story promo code VOUTIO50!',
+        buttonUrl: 'https://voutio.app/promo'
+      }
+    });
+
+    // Create 4) IG Story mention flow (natural human delay 60-180s)
+    const fMention = await app.inject({
+      method: 'POST',
+      url: '/api/v2/flows',
+      headers: { cookie },
+      payload: {
+        blogId,
+        name: 'IG Mention Thanks',
+        network: 'instagram',
+        triggerType: 'story_mention',
+        commentTrigger: 'all',
+        delayPreset: 'human',
+        dmText: 'Thank you for mentioning us in your Story!',
+        buttonUrl: 'https://voutio.app'
+      }
+    });
+    const mentionFlowId = fMention.json().data.id as string;
+    expect(computeFlowDelaySeconds('human', 'seed-1')).toBeGreaterThanOrEqual(60);
+    expect(computeFlowDelaySeconds('human', 'seed-1')).toBeLessThanOrEqual(180);
+
+    // Create 5) FB Messenger keyword DM + 6) FB comment auto-like + 7) FB spam guard
+    await app.inject({
+      method: 'POST',
+      url: '/api/v2/flows',
+      headers: { cookie },
+      payload: {
+        blogId,
+        name: 'Messenger Catalog',
+        network: 'facebook',
+        triggerType: 'dm_keyword',
+        keywords: ['KATALOG'],
+        dmText: 'Cek katalog kami:',
+        buttonUrl: 'https://voutio.app/catalog'
+      }
+    });
+    await app.inject({
+      method: 'POST',
+      url: '/api/v2/flows',
+      headers: { cookie },
+      payload: {
+        blogId,
+        name: 'FB Comment Auto-Like',
+        network: 'facebook',
+        triggerType: 'comment',
+        keywords: ['INFO'],
+        dmText: 'Sent FB info!',
+        buttonUrl: 'https://voutio.app/info',
+        autoLikeComment: true,
+        autoHideSpam: true,
+        spamKeywords: ['SCAMLINK']
+      }
+    });
+
+    // Helper to send signed webhook
+    const sendHook = async (network: string, payload: unknown) => {
+      const raw = JSON.stringify(payload);
+      return app.inject({
+        method: 'POST',
+        url: `/api/v2/webhooks/${network}`,
+        headers: {
+          'content-type': 'application/json',
+          'x-hub-signature-256': signMetaWebhook(webhookSecret, raw)
+        },
+        payload: raw
+      });
+    };
+
+    // A) IG spam comment containing both GUIDE and JUDOL -> auto-hides AND suppresses DM!
+    const spamRes = await sendHook('instagram', {
+      entry: [
+        {
+          id: 'ig_biz_100',
+          changes: [
+            {
+              field: 'comments',
+              value: {
+                id: 'ig_cmt_spam_1',
+                text: 'GUIDE free JUDOL bonus',
+                from: { id: 'spammer_1', username: 'spambot' }
+              }
+            }
+          ]
+        }
+      ]
+    });
+    expect(spamRes.statusCode).toBe(200);
+    expect(spamRes.json().hiddenSpamCount).toBe(1);
+    expect(spamRes.json().triggeredFlows).toBe(0);
+    expect(fetchCalls.some((c) => c.url.includes('/ig_cmt_spam_1') && c.body.includes('"hide":true'))).toBe(true);
+
+    // B) IG non-follower comments GUIDE -> sends followPromptText instead of secret link
+    fetchCalls.length = 0;
+    const nonFol = await sendHook('instagram', {
+      blogId,
+      eventId: 'evt_nf_1',
+      channelType: 'COMMENT',
+      commentId: 'ig_cmt_nf_1',
+      senderId: 'user_nf',
+      contactHandle: '@nonfollower',
+      isFollower: false,
+      text: 'Mau GUIDE dong'
+    });
+    expect(nonFol.json().deliveredFlows).toBe(1);
+    expect(fetchCalls.some((c) => c.body.includes('Please follow @voutio first'))).toBe(true);
+    expect(fetchCalls.some((c) => c.body.includes('https://voutio.app/guide'))).toBe(false);
+
+    // C) IG verified follower comments GUIDE -> releases full guide link
+    fetchCalls.length = 0;
+    const fol = await sendHook('instagram', {
+      blogId,
+      eventId: 'evt_fol_1',
+      channelType: 'COMMENT',
+      commentId: 'ig_cmt_fol_1',
+      senderId: 'user_fol',
+      contactHandle: '@real_follower',
+      isFollower: true,
+      text: 'GUIDE please!'
+    });
+    expect(fol.json().deliveredFlows).toBe(1);
+    expect(fetchCalls.some((c) => c.body.includes('https://voutio.app/guide'))).toBe(true);
+
+    // D) IG Story reply triggers story_reply flow immediately
+    fetchCalls.length = 0;
+    const storyRep = await sendHook('instagram', {
+      entry: [
+        {
+          id: 'ig_biz_100',
+          messaging: [
+            {
+              sender: { id: 'ig_fan_55' },
+              message: {
+                mid: 'mid_sr_1',
+                text: 'PROMO masih ada?',
+                reply_to: { story: { id: 'story_77', url: 'https://cdn.example/s.jpg' } }
+              }
+            }
+          ]
+        }
+      ]
+    });
+    expect(storyRep.json().deliveredFlows).toBe(1);
+    expect(fetchCalls.some((c) => c.body.includes('Story promo code VOUTIO50!'))).toBe(true);
+
+    // E) IG Story mention queues delayed delivery (delayPreset='human' -> NOT delivered immediately!)
+    fetchCalls.length = 0;
+    const beforeMention = Date.now();
+    const storyMent = await sendHook('instagram', {
+      entry: [
+        {
+          id: 'ig_biz_100',
+          messaging: [
+            {
+              sender: { id: 'ig_fan_88' },
+              message: {
+                mid: 'mid_sm_1',
+                attachments: [{ type: 'story_mention', payload: { url: 'https://cdn.example/m.jpg' } }]
+              }
+            }
+          ]
+        }
+      ]
+    });
+    expect(storyMent.json().delayedFlows).toBe(1);
+    expect(storyMent.json().triggeredFlows).toBe(0);
+    expect(fetchCalls.length).toBe(0);
+    // Due right now should be empty; due +200s should contain the delayed mention delivery
+    const dueNow = await repo.listDueFlowDeliveries(new Date(beforeMention + 5_000).toISOString(), {
+      onlyUserId: userId
+    });
+    expect(dueNow.length).toBe(0);
+    const dueLater = await repo.listDueFlowDeliveries(new Date(beforeMention + 200_000).toISOString(), {
+      onlyUserId: userId
+    });
+    expect(dueLater.length).toBe(1);
+    expect(dueLater[0].flowId).toBe(mentionFlowId);
+
+    // Deleting the flow cancels its pending delayed delivery
+    const delFlow = await app.inject({
+      method: 'DELETE',
+      url: `/api/v2/flows/${mentionFlowId}`,
+      headers: { cookie }
+    });
+    expect(delFlow.statusCode).toBe(200);
+    const dueAfterDel = await repo.listDueFlowDeliveries(new Date(beforeMention + 200_000).toISOString(), {
+      onlyUserId: userId
+    });
+    expect(dueAfterDel.length).toBe(0);
+
+    // F) FB Messenger DM gets channelSubtype='messenger', triggers dm_keyword, and shows in ?subtype=messenger
+    fetchCalls.length = 0;
+    const fbMsg = await sendHook('facebook', {
+      entry: [
+        {
+          id: 'fb_page_200',
+          messaging: [
+            {
+              sender: { id: 'psid_901' },
+              message: { mid: 'mid_fb_1', text: 'Boleh kirim KATALOG?' }
+            }
+          ]
+        }
+      ]
+    });
+    expect(fbMsg.json().deliveredFlows).toBe(1);
+    expect(fetchCalls.some((c) => c.body.includes('https://voutio.app/catalog'))).toBe(true);
+
+    const messengerThreads = await app.inject({
+      method: 'GET',
+      url: `/api/v2/inbox/threads?blogId=${blogId}&subtype=messenger`,
+      headers: { cookie }
+    });
+    expect(messengerThreads.statusCode).toBe(200);
+    expect(messengerThreads.json().data.length).toBe(1);
+    expect(messengerThreads.json().data[0].channelSubtype).toBe('messenger');
+
+    // G) FB comment auto-like calls /{commentId}/likes AND FB spam hides with is_hidden: true
+    fetchCalls.length = 0;
+    const fbLike = await sendHook('facebook', {
+      entry: [
+        {
+          id: 'fb_page_200',
+          changes: [
+            {
+              field: 'feed',
+              value: {
+                item: 'comment',
+                verb: 'add',
+                comment_id: 'fb_cmt_like_1',
+                message: 'INFO harga kak',
+                from: { id: 'fb_u_1', name: 'Budi' }
+              }
+            }
+          ]
+        }
+      ]
+    });
+    expect(fbLike.json().likedCommentsCount).toBe(1);
+    expect(fetchCalls.some((c) => c.url.includes('/fb_cmt_like_1/likes'))).toBe(true);
+
+    fetchCalls.length = 0;
+    const fbSpam = await sendHook('facebook', {
+      entry: [
+        {
+          id: 'fb_page_200',
+          changes: [
+            {
+              field: 'feed',
+              value: {
+                item: 'comment',
+                verb: 'add',
+                comment_id: 'fb_cmt_spam_2',
+                message: 'click SCAMLINK now',
+                from: { id: 'fb_spam_2', name: 'Bot' }
+              }
+            }
+          ]
+        }
+      ]
+    });
+    expect(fbSpam.json().hiddenSpamCount).toBe(1);
+    expect(fetchCalls.some((c) => c.url.includes('/fb_cmt_spam_2') && c.body.includes('"is_hidden":true'))).toBe(true);
+
+    // H) TikTok comment auto-like returns honest unsupported status via manual endpoint
+    const ttHook = await sendHook('tiktok', {
+      blogId,
+      eventId: 'tt_evt_1',
+      channelType: 'COMMENT',
+      commentId: 'tt_cmt_1',
+      senderId: 'tt_user_1',
+      contactHandle: '@tt_fan',
+      text: 'Keren videonya!'
+    });
+    const ttThreadId = ttHook.json().threadId as string;
+    const ttLikeRes = await app.inject({
+      method: 'POST',
+      url: `/api/v2/inbox/threads/${ttThreadId}/like-comment`,
+      headers: { cookie },
+      payload: {}
+    });
+    expect(ttLikeRes.statusCode).toBe(200);
+    expect(ttLikeRes.json()).toMatchObject({ ok: false, unsupported: true });
+    expect(ttLikeRes.json().detail).toContain('TikTok public API v2');
+  });
+
+  it('manages Knowledge Base (incl. PDF text extraction), drafts grounded AI replies with citations, and tracks human handoff', async () => {
+    // 1. Pure PDF extraction: uncompressed Tj stream succeeds, compressed FlateDecode returns honest note
+    const simplePdf = Buffer.from(
+      '%PDF-1.4\n1 0 obj <<>> stream\nBT (Shipping takes 2 business days to Jakarta and Rp15000 flat fee) Tj ET\nendstream\n%%EOF',
+      'latin1'
+    );
+    const extracted = extractReadablePdfText(new Uint8Array(simplePdf));
+    expect(extracted.text).toContain('Shipping takes 2 business days');
+    expect(extracted.note).toBeUndefined();
+
+    const compressedPdf = Buffer.from('%PDF-1.4\n1 0 obj <</Filter /FlateDecode>> stream\n\x78\x9c\x03\x00\x00\x00\x00\x01\nendstream\n%%EOF', 'latin1');
+    const compRes = extractReadablePdfText(new Uint8Array(compressedPdf));
+    expect(compRes.text).toBe('');
+    expect(compRes.note).toContain('compressed streams');
+
+    const webhookSecret = 'meta_kb_secret_phase3';
+    const repo = new MemoryPlatformRepository();
+    const app = await buildApp(repo, {
+      META_APP_SECRET: webhookSecret,
+      APP_ENCRYPTION_KEY: 'kb_encryption_key_32_chars_valid!'
+    });
+    cleanups.push(() => app.close());
+
+    const reg = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/register',
+      payload: { name: 'KB Owner', email: 'kb-p3@voutio.app', password: 'StrongPassword99!' }
+    });
+    const cookie = extractCookie(reg.headers['set-cookie']);
+    const otherReg = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/register',
+      payload: { name: 'Other', email: 'kb-other@voutio.app', password: 'StrongPassword99!' }
+    });
+    const otherCookie = extractCookie(otherReg.headers['set-cookie']);
+
+    const st = await app.inject({ method: 'GET', url: '/api/admin/userstatus', headers: { cookie } });
+    const blogId = st.json().brands[0].blogId as number;
+
+    // 2. Upload uncompressed PDF via POST /api/v2/inbox/knowledge
+    const createDoc = await app.inject({
+      method: 'POST',
+      url: '/api/v2/inbox/knowledge',
+      headers: { cookie },
+      payload: {
+        blogId,
+        title: 'Shipping Policy PDF',
+        category: 'PDF',
+        tags: ['shipping', 'ongkir', 'jakarta'],
+        filename: 'shipping.pdf',
+        dataBase64: simplePdf.toString('base64')
+      }
+    });
+    expect(createDoc.statusCode).toBe(200);
+    const docId = createDoc.json().data.id as string;
+    expect(createDoc.json().data.content).toContain('Rp15000');
+
+    // Cross-tenant isolation check
+    const crossGet = await app.inject({
+      method: 'GET',
+      url: `/api/v2/inbox/knowledge?blogId=${blogId}`,
+      headers: { cookie: otherCookie }
+    });
+    expect([403, 404]).toContain(crossGet.statusCode);
+
+    // Save custom AI settings
+    const cfgRes = await app.inject({
+      method: 'PUT',
+      url: '/api/v2/inbox/ai-config',
+      headers: { cookie },
+      payload: {
+        blogId,
+        config: {
+          tone: 'Friendly concise Indonesian',
+          language: 'id',
+          handoffKeywords: ['refund', 'komplain', 'rusak'],
+          signature: '- Tim Voutio'
+        }
+      }
+    });
+    expect(cfgRes.statusCode).toBe(200);
+    expect(cfgRes.json().data.signature).toBe('- Tim Voutio');
+
+    // Seed two inbox threads via signed webhook:
+    // (a) Shipping question (should cite PDF with high confidence, no handoff)
+    const rawShip = JSON.stringify({
+      blogId,
+      eventId: 'kb_evt_ship',
+      channelType: 'DM',
+      senderId: 'cust_ship',
+      contactHandle: '@rani',
+      contactName: 'Rani',
+      text: 'Berapa ongkir shipping ke Jakarta?'
+    });
+    const shipHook = await app.inject({
+      method: 'POST',
+      url: '/api/v2/webhooks/instagram',
+      headers: {
+        'content-type': 'application/json',
+        'x-hub-signature-256': signMetaWebhook(webhookSecret, rawShip)
+      },
+      payload: rawShip
+    });
+    const shipThreadId = shipHook.json().threadId as string;
+
+    const draftShip = await app.inject({
+      method: 'POST',
+      url: `/api/v2/inbox/threads/${shipThreadId}/draft-ai`,
+      headers: { cookie },
+      payload: {}
+    });
+    expect(draftShip.statusCode).toBe(200);
+    expect(draftShip.json().data.provider).toBe('knowledge-fallback');
+    expect(draftShip.json().data.citations.length).toBe(1);
+    expect(draftShip.json().data.citations[0].title).toBe('Shipping Policy PDF');
+    expect(draftShip.json().data.suggestHandoff).toBe(false);
+    expect(draftShip.json().data.draftText).toContain('Rp15000');
+    expect(draftShip.json().data.draftText).toContain('- Tim Voutio');
+
+    // (b) Refund complaint (should flag suggestHandoff=true + autoFlagHandoff -> NEEDS_HUMAN)
+    const rawRefund = JSON.stringify({
+      blogId,
+      eventId: 'kb_evt_refund',
+      channelType: 'DM',
+      senderId: 'cust_ref',
+      contactHandle: '@doni',
+      contactName: 'Doni',
+      text: 'Paket rusak, saya mau refund dan komplain!'
+    });
+    const refHook = await app.inject({
+      method: 'POST',
+      url: '/api/v2/webhooks/instagram',
+      headers: {
+        'content-type': 'application/json',
+        'x-hub-signature-256': signMetaWebhook(webhookSecret, rawRefund)
+      },
+      payload: rawRefund
+    });
+    const refThreadId = refHook.json().threadId as string;
+
+    const draftRef = await app.inject({
+      method: 'POST',
+      url: `/api/v2/inbox/threads/${refThreadId}/draft-ai`,
+      headers: { cookie },
+      payload: { autoFlagHandoff: true }
+    });
+    expect(draftRef.statusCode).toBe(200);
+    expect(draftRef.json().data.suggestHandoff).toBe(true);
+    expect(draftRef.json().data.handoffReason).toContain('refund');
+
+    // Filter ?handoff=NEEDS_HUMAN returns only Doni's thread
+    const needsHuman = await app.inject({
+      method: 'GET',
+      url: `/api/v2/inbox/threads?blogId=${blogId}&handoff=NEEDS_HUMAN`,
+      headers: { cookie }
+    });
+    expect(needsHuman.json().data.length).toBe(1);
+    expect(needsHuman.json().data[0].id).toBe(refThreadId);
+
+    // Operator reply automatically transitions NEEDS_HUMAN -> HUMAN_ACTIVE
+    const opReply = await app.inject({
+      method: 'POST',
+      url: `/api/v2/inbox/threads/${refThreadId}/messages`,
+      headers: { cookie },
+      payload: { text: 'Halo Doni, admin kami segera proses penggantian.' }
+    });
+    expect(opReply.statusCode).toBe(200);
+    expect(opReply.json().data.handoffStatus).toBe('HUMAN_ACTIVE');
+
+    // Manual PATCH /handoff returns thread to BOT_READY
+    const backBot = await app.inject({
+      method: 'PATCH',
+      url: `/api/v2/inbox/threads/${refThreadId}/handoff`,
+      headers: { cookie },
+      payload: { handoffStatus: 'BOT_READY' }
+    });
+    expect(backBot.statusCode).toBe(200);
+    expect(backBot.json().data.handoffStatus).toBe('BOT_READY');
+
+    // Pause + Delete knowledge doc
+    const patchDoc = await app.inject({
+      method: 'PATCH',
+      url: `/api/v2/inbox/knowledge/${docId}`,
+      headers: { cookie },
+      payload: { enabled: false }
+    });
+    expect(patchDoc.json().data.enabled).toBe(false);
+
+    const delDoc = await app.inject({
+      method: 'DELETE',
+      url: `/api/v2/inbox/knowledge/${docId}`,
+      headers: { cookie }
+    });
+    expect(delDoc.statusCode).toBe(200);
+  });
+});

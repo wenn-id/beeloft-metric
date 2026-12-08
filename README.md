@@ -26,19 +26,25 @@ Multi-tenant social media analytics, **11-platform live publishing**, Cloudflare
 - **Discord:** SSRF-safe official Discord Webhook publishing with optional rich embeds.
 - **X (Twitter) & Bluesky:** Direct live text posting with character-limit validation.
 
-### 2. Pro Planner & Cloudflare R2 Media
-- **Cloudflare R2 Multipart Uploads:** Chunked binary uploads (`PUT /api/v2/media/multipart/:uploadId/part/:partNumber`, up to 1 GB videos, `.mov`, and `.pdf` documents) bound to HMAC-SHA256 stateless `uploadToken`s, Part 1 magic-byte checks, and HTTP `Range` (`206 Partial Content`) streaming. Falls back cleanly to D1 for assets `<= 1 MB` when `MEDIA_BUCKET` is not yet enabled.
+### 2. Pro Planner & Self-Hosted VPS / R2 Media Pipeline
+- **1 GB Multipart Media & Range Streaming:** Chunked binary uploads (`PUT /api/v2/media/multipart/:uploadId/part/:partNumber`, up to 1 GB videos, `.mov`, `.webm`, and `.pdf` documents) bound to HMAC-SHA256 stateless `uploadToken`s, Part 1 magic-byte checks, and HTTP `Range` (`206 Partial Content`) streaming. Supports Cloudflare R2 (`MEDIA_BUCKET`) or the live self-hosted Oracle VPS media origin (`services/voutio-media`, 97 GiB block volume, Caddy TLS), with clean D1 fallback for assets `<= 1 MB`.
+- **`ffmpeg` Auto-Transcode, Thumbnails & YouTube > 64 MB Uploader:** The Oracle VPS media daemon auto-transcodes incompatible videos into H.264 + AAC `+faststart` MP4 via a serial FIFO queue, serves JPEG poster thumbnails at `/m/:id/thumb.jpg`, and streams YouTube/Shorts resumable uploads in 8 MiB chunks straight from disk (up to 1 GB, zero Worker RAM buffering).
 - **Per-Network Overrides:** Tailor caption, first comment, placement, privacy, title, board ID, collaborators, or thread parts per platform. Every override is hashed into the SHA-256 `contentRevision` approval lock.
 - **Side-by-Side Live Preview:** Compare how each selected network renders your post in real time inside the composer.
 - **CSV Bulk Import:** RFC 4180 parser (`POST /api/v2/planner/bulk-import`) with `dryRun` validation preview (up to 100 rows per batch).
 - **Idea Board:** 4-stage Kanban (`BACKLOG`, `WRITING`, `READY`, `SCHEDULED`) with 1-click promote to Planner draft.
 - **`Idempotency-Key` Deduplication:** Safe retries on `POST /api/v2/planner/posts` without duplicate posts or double quota charges.
 
-### 3. Verified Analytics & Command Center
+### 3. Automation Flows v2, Unified Inbox & Knowledge AI Reply Agent
+- **Flows v2:** Signed webhook automation for IG Comment-to-DM, keyword DMs (`dm_keyword`), IG Story replies & mentions, mandatory-follow gates, natural delay presets (`instant` / `15-45s` / `1-3m` / `5-10m` via durable D1 outbox), spam keyword auto-hide (`spam_guard`), optional public reply rotation, and Facebook comment auto-like.
+- **Unified Inbox + FB Messenger:** Filter conversations by channel (incl. dedicated Facebook Messenger filter), status, and human-handoff state, with manual Hide spam / Like comment moderation controls.
+- **Knowledge-Backed AI Reply Agent:** Per-brand FAQ / catalog / policy / uncompressed PDF knowledge base powering the `Draft AI` button with grounded citations, confidence badge, and `BOT_READY` / `NEEDS_HUMAN` / `HUMAN_ACTIVE` handoff (operators always review and send manually).
+
+### 4. Verified Analytics & Command Center
 - Cross-channel KPI aggregation, 90-day Instagram `rebackfill=1`, ephemeral Instagram Stories archiving, organic vs paid separation, Content Pillar & Cross-Channel Mirror comparison, monthly goal pacing, proactive viral/drop alerts, 3D real-time web telemetry (`/tracker.js`), and binary PDF 1.4 / RFC 4180 CSV exports.
 - Strict data honesty: `null` / unavailable provider metrics are never coerced to `0`.
 
-### 4. Universal AI Agent Connector (Remote MCP + OpenAPI 3.1)
+### 5. Universal AI Agent Connector (Remote MCP + OpenAPI 3.1)
 - Works with **Antigravity**, **Cursor**, **Claude Code / Desktop**, **ChatGPT Custom GPT Actions**, **n8n**, and any JSON-RPC 2.0 MCP client.
 - Installable local plugin bundle at [`plugins/voutio/`](./plugins/voutio/README.md) (zero committed secrets; uses `${VOUTIO_API_TOKEN}`).
 - **18 tools** + **3 prompts** (`weekly-umkm-review`, `mirror-audit`, `draft-week-content`).
@@ -62,7 +68,7 @@ Multi-tenant social media analytics, **11-platform live publishing**, Cloudflare
 - **Frontend (`src/`):** Vue 3 + TypeScript + Vite (lazy-loaded chunks) + Pinia + Vue Router + Three.js (`--bm-*` light/dark semantic token system).
 - **Edge Worker (`worker/index.ts`, `server/`):** Cloudflare Workers + Static Assets (`wrangler.toml`) + cached universal route matcher (`server/cloudflare/edgeRouter.ts`) with security headers and allowlisted CORS.
 - **Database (`DB`):** Cloudflare D1 SQLite (`migrations/0001_production_schema.sql` through `migrations/0010_post_inventory.sql`) with AES-256-GCM (`enc:v1:`) credential encryption.
-- **Media (`MEDIA_BUCKET`, optional):** Cloudflare R2 multipart + Range streaming (requires enabling R2 in Cloudflare Dashboard).
+- **Media (`MEDIA_SERVER_URL` or `MEDIA_BUCKET`):** Live self-hosted Oracle VPS media origin (`services/voutio-media`, 97 GiB ext4 block volume, Caddy Let's Encrypt TLS, `ffmpeg` auto-transcode, thumbnails, 8 MiB chunked YouTube streaming uploader) or optional Cloudflare R2 multipart.
 - **Scheduler:** Cloudflare Cron Trigger `*/5 * * * *` (`server/jobs/scheduler.ts`).
 - **AI:** Cloudflare Workers AI (`env.AI`), Gemini, or OpenAI fallback.
 

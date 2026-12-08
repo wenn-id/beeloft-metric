@@ -35,13 +35,31 @@ import {
   abortMultipartMediaUpload,
   completeMultipartMediaUpload,
   getMediaCapabilities,
+  getVpsMediaMetadata,
   initMultipartMediaUpload,
   readMediaObject,
   resolvePublicMediaUrl,
+  triggerVpsMediaProcess,
   uploadMediaObject,
   uploadMultipartMediaPart,
   verifyMultipartUploadToken
 } from '../services/media.js';
+import {
+  evaluateInboundFlows,
+  hideProviderComment,
+  likeProviderComment,
+  normalizeFlowDelayPreset,
+  normalizeFlowTriggerType,
+  PHASE3_FLOW_TEMPLATES,
+  type MatchedAutomationFlow,
+  type MatchedSpamFlow
+} from '../services/flowEngine.js';
+import {
+  defaultAiReplyConfig,
+  draftKnowledgeBackedReply,
+  extractReadablePdfText,
+  sanitizeAiReplyConfig
+} from '../services/knowledgeReplyAgent.js';
 import {
   buildOAuthAuthorizeUrl,
   buildOAuthPopupBridgeHtml,
@@ -82,6 +100,9 @@ import type {
   Brand,
   CampaignDashboardItem,
   CompetitorProfile,
+  InboxChannelSubtype,
+  InboxHandoffStatus,
+  KnowledgeBaseEntry,
   LibraryPostTemplate,
   NetworkKey,
   PlannerIdea,
@@ -97,6 +118,18 @@ import type {
   UserAccountRow,
   UserProfile
 } from '../types.js';
+
+function decodeBase64ToBytes(raw: string): Uint8Array | null {
+  try {
+    const clean = raw.includes(',') ? raw.slice(raw.indexOf(',') + 1) : raw;
+    const bin = atob(clean.trim());
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch {
+    return null;
+  }
+}
 
 function getOwnerMailTransport(owner: UserAccountRow): {
   senderEmail?: string;
@@ -779,6 +812,77 @@ export function registerProductionExtraRoutes(
     };
   });
 
+  app.get('/api/v2/media/:id/meta', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const { id } = req.params as { id: string };
+    const row = await repo.getMediaAsset(id);
+    if (!row) {
+      reply.code(404);
+      return { error: 'Media asset not found.' };
+    }
+    const access = await resolveBrandAccess(repo, user, row.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    if (!row.r2Key.startsWith('vps:')) {
+      return {
+        data: {
+          id: row.id,
+          filename: row.filename,
+          mimeType: row.mimeType,
+          sizeBytes: row.sizeBytes,
+          storage: req.env?.MEDIA_BUCKET ? 'r2' : 'database',
+          hasThumbnail: false,
+          thumbnailUrl: null,
+          transcoded: false,
+          processingStatus: 'unsupported'
+        }
+      };
+    }
+    const meta = await getVpsMediaMetadata(req.env, row.id);
+    if (!meta.ok) {
+      reply.code(meta.status);
+      return { error: meta.error };
+    }
+    return { data: { ...meta.data, storage: 'vps' } };
+  });
+
+  app.post('/api/v2/media/:id/process', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const { id } = req.params as { id: string };
+    const row = await repo.getMediaAsset(id);
+    if (!row) {
+      reply.code(404);
+      return { error: 'Media asset not found.' };
+    }
+    const access = await resolveBrandAccess(repo, user, row.blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    if (!row.r2Key.startsWith('vps:')) {
+      reply.code(400);
+      return {
+        error:
+          'Server-side ffmpeg auto-transcode and thumbnail extraction require a VPS-hosted media asset.'
+      };
+    }
+    const body = (req.body ?? {}) as { forceTranscode?: boolean; wait?: boolean };
+    const res = await triggerVpsMediaProcess(req.env, row.id, {
+      forceTranscode: Boolean(body.forceTranscode),
+      wait: Boolean(body.wait)
+    });
+    if (!res.ok) {
+      reply.code(res.status);
+      return { error: res.error };
+    }
+    reply.code(res.status);
+    return { data: res.data };
+  });
+
   app.get('/api/v2/media/:id', async (req, reply) => {
     const { id } = req.params as { id: string };
     const payload = await readMediaObject({
@@ -977,6 +1081,9 @@ export function registerProductionExtraRoutes(
       blogId?: number;
       trackingKey?: string;
       channelType: 'DM' | 'COMMENT' | 'REVIEW';
+      channelSubtype: InboxChannelSubtype;
+      eventKind: 'comment' | 'dm_keyword' | 'story_reply' | 'story_mention';
+      isFollower?: boolean | null;
       contactName: string;
       contactHandle: string;
       senderId: string | null;
@@ -991,22 +1098,50 @@ export function registerProductionExtraRoutes(
       for (const rawEntry of body.entry as Array<Record<string, unknown>>) {
         const entryAccountId = rawEntry.id ? String(rawEntry.id) : null;
 
-        // 1. Meta Messaging events (Instagram Direct & Facebook Messenger)
+        // 1. Meta Messaging events (Instagram Direct, Story reply/mention & Facebook Messenger)
         if (Array.isArray(rawEntry.messaging)) {
           for (const item of rawEntry.messaging as Array<Record<string, unknown>>) {
             const msgObj = (item.message ?? {}) as Record<string, unknown>;
             if (msgObj.is_echo === true) continue;
-            const text = typeof msgObj.text === 'string' ? msgObj.text.trim() : '';
+            const replyTo = (msgObj.reply_to ?? {}) as Record<string, unknown>;
+            const attachments = Array.isArray(msgObj.attachments)
+              ? (msgObj.attachments as Array<Record<string, unknown>>)
+              : [];
+            const isStoryMention = attachments.some((a) => String(a?.type || '') === 'story_mention');
+            const isStoryReply = Boolean(replyTo && replyTo.story && typeof replyTo.story === 'object');
+            const rawText = typeof msgObj.text === 'string' ? msgObj.text.trim() : '';
+            const text = rawText || (isStoryMention ? '[Story mention]' : '');
             if (!text) continue;
             const senderObj = (item.sender ?? {}) as Record<string, unknown>;
             const senderId = senderObj.id ? String(senderObj.id) : null;
             if (senderId && entryAccountId && senderId === entryAccountId) continue;
             const mid = msgObj.mid ? String(msgObj.mid) : null;
             const handle = senderId ? `@${senderId}` : '@visitor';
+            const eventKind: NormalizedWebhookEvent['eventKind'] = isStoryMention
+              ? 'story_mention'
+              : isStoryReply
+                ? 'story_reply'
+                : 'dm_keyword';
+            const channelSubtype: InboxChannelSubtype = isStoryMention
+              ? 'story_mention'
+              : isStoryReply
+                ? 'story_reply'
+                : network === 'facebook'
+                  ? 'messenger'
+                  : 'dm';
+            const isFollower =
+              typeof senderObj.is_user_follow_business === 'boolean'
+                ? senderObj.is_user_follow_business
+                : typeof item.is_follower === 'boolean'
+                  ? item.is_follower
+                  : null;
             normalizedEvents.push({
               externalEventId: mid,
               accountId: entryAccountId,
               channelType: 'DM',
+              channelSubtype,
+              eventKind,
+              isFollower,
               contactName: handle,
               contactHandle: handle,
               senderId,
@@ -1016,7 +1151,7 @@ export function registerProductionExtraRoutes(
           }
         }
 
-        // 2. Meta Changes events (Instagram comments & Facebook feed comments)
+        // 2. Meta Changes events (Instagram comments, mentions & Facebook feed comments)
         if (Array.isArray(rawEntry.changes)) {
           for (const change of rawEntry.changes as Array<Record<string, unknown>>) {
             const field = String(change.field || '');
@@ -1025,14 +1160,16 @@ export function registerProductionExtraRoutes(
               field === 'comments' ||
               field === 'live_comments' ||
               (field === 'feed' && String(val.item || '') === 'comment');
-            if (!isComment) continue;
+            const isMentionField = field === 'mentions';
+            if (!isComment && !isMentionField) continue;
             if (val.verb && String(val.verb) !== 'add') continue;
-            const text =
+            const rawText =
               typeof val.text === 'string'
                 ? val.text.trim()
                 : typeof val.message === 'string'
                   ? val.message.trim()
                   : '';
+            const text = rawText || (isMentionField ? '[Story mention]' : '');
             if (!text) continue;
 
             const fromObj = (val.from ?? {}) as Record<string, unknown>;
@@ -1053,15 +1190,27 @@ export function registerProductionExtraRoutes(
                 ? `@${senderId}`
                 : '@visitor';
             const contactName = rawName || rawUsername || contactHandle;
+            const treatAsStoryMention = isMentionField && (!commentId || Boolean(val.story_id));
+            const isFollower =
+              typeof fromObj.is_follower === 'boolean'
+                ? fromObj.is_follower
+                : typeof val.is_follower === 'boolean'
+                  ? val.is_follower
+                  : null;
 
             normalizedEvents.push({
-              externalEventId: commentId,
+              externalEventId:
+                commentId ||
+                (val.story_id ? `story:${String(val.story_id)}` : val.media_id ? `mention:${String(val.media_id)}` : null),
               accountId: entryAccountId,
-              channelType: 'COMMENT',
+              channelType: treatAsStoryMention ? 'DM' : 'COMMENT',
+              channelSubtype: treatAsStoryMention ? 'story_mention' : 'comment',
+              eventKind: treatAsStoryMention ? 'story_mention' : 'comment',
+              isFollower,
               contactName,
               contactHandle,
               senderId,
-              commentId,
+              commentId: treatAsStoryMention ? null : commentId,
               text
             });
           }
@@ -1079,12 +1228,45 @@ export function registerProductionExtraRoutes(
       const rawType = body.channelType;
       const channelType =
         rawType === 'DM' || rawType === 'COMMENT' || rawType === 'REVIEW' ? rawType : 'COMMENT';
+      const rawKind = body.eventKind;
+      const eventKind: NormalizedWebhookEvent['eventKind'] =
+        rawKind === 'comment' ||
+        rawKind === 'dm_keyword' ||
+        rawKind === 'story_reply' ||
+        rawKind === 'story_mention'
+          ? rawKind
+          : channelType === 'DM'
+            ? 'dm_keyword'
+            : 'comment';
+      const rawSub = body.channelSubtype;
+      const channelSubtype: InboxChannelSubtype =
+        rawSub === 'dm' ||
+        rawSub === 'messenger' ||
+        rawSub === 'comment' ||
+        rawSub === 'story_reply' ||
+        rawSub === 'story_mention' ||
+        rawSub === 'review'
+          ? rawSub
+          : eventKind === 'story_reply'
+            ? 'story_reply'
+            : eventKind === 'story_mention'
+              ? 'story_mention'
+              : channelType === 'REVIEW'
+                ? 'review'
+                : channelType === 'DM'
+                  ? network === 'facebook'
+                    ? 'messenger'
+                    : 'dm'
+                  : 'comment';
       normalizedEvents.push({
         externalEventId: typeof body.eventId === 'string' && body.eventId.trim() ? body.eventId.trim() : null,
         accountId: typeof body.accountId === 'string' && body.accountId.trim() ? body.accountId.trim() : null,
         blogId: body.blogId ? Number(body.blogId) : undefined,
         trackingKey: typeof body.trackingKey === 'string' ? body.trackingKey : undefined,
         channelType,
+        channelSubtype,
+        eventKind,
+        isFollower: typeof body.isFollower === 'boolean' ? body.isFollower : null,
         contactName,
         contactHandle,
         senderId: typeof body.senderId === 'string' ? body.senderId.trim() : null,
@@ -1094,13 +1276,25 @@ export function registerProductionExtraRoutes(
     }
 
     if (normalizedEvents.length === 0) {
-      return { ok: true, processedEvents: 0, deduplicatedEvents: 0, triggeredFlows: 0, deliveredFlows: 0 };
+      return {
+        ok: true,
+        processedEvents: 0,
+        deduplicatedEvents: 0,
+        triggeredFlows: 0,
+        deliveredFlows: 0,
+        delayedFlows: 0,
+        hiddenSpamCount: 0,
+        likedCommentsCount: 0
+      };
     }
 
     let processedEvents = 0;
     let deduplicatedEvents = 0;
     let triggeredFlows = 0;
     let deliveredFlows = 0;
+    let delayedFlows = 0;
+    let hiddenSpamCount = 0;
+    let likedCommentsCount = 0;
     let lastThreadId: string | undefined;
 
     for (const ev of normalizedEvents) {
@@ -1142,11 +1336,13 @@ export function registerProductionExtraRoutes(
         }
       }
 
-      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
       let inboundResult: {
         threadId: string;
         alreadyRecorded: boolean;
-        matchedFlows: Array<{ id: string; dmText: string; buttonUrl: string }>;
+        spamMatches: MatchedSpamFlow[];
+        dmMatches: MatchedAutomationFlow[];
       } | null = null;
 
       try {
@@ -1167,18 +1363,28 @@ export function registerProductionExtraRoutes(
               blogId: targetBlogId,
               network,
               channelType: ev.channelType,
+              channelSubtype: ev.channelSubtype,
               contactName: ev.contactName,
               contactHandle: ev.contactHandle,
               externalSenderId: ev.senderId,
               externalCommentId: ev.channelType === 'COMMENT' ? ev.commentId : null,
               externalTargetId: ev.channelType === 'COMMENT' ? ev.commentId : null,
               status: 'UNREAD',
+              handoffStatus: 'BOT_READY',
               updatedAt: nowIso,
               messages: []
             };
             fresh.workspace.inboxThreads.unshift(thread);
           } else {
             if (ev.senderId) thread.externalSenderId = ev.senderId;
+            if (
+              !thread.channelSubtype ||
+              ev.channelSubtype === 'messenger' ||
+              ev.channelSubtype === 'story_reply' ||
+              ev.channelSubtype === 'story_mention'
+            ) {
+              thread.channelSubtype = ev.channelSubtype;
+            }
             if (ev.channelType === 'COMMENT' && ev.commentId) {
               thread.externalCommentId = ev.commentId;
               thread.externalTargetId = ev.commentId;
@@ -1208,25 +1414,27 @@ export function registerProductionExtraRoutes(
           }
 
           const flowsAllowed = isFeatureEnabledForAccount(fresh, webhookGlobalMeta, 'ENABLE_FLOWS');
-          const matchedFlows =
-            ev.channelType === 'COMMENT' && flowsAllowed
-              ? fresh.workspace.flows
-                  .filter(
-                    (f) =>
-                      f.blogId === targetBlogId &&
-                      f.network === network &&
-                      f.status === 'ACTIVE' &&
-                      (f.commentTrigger === 'all' ||
-                        f.keywords.some((kw) =>
-                          ev.text.toUpperCase().includes(kw.trim().toUpperCase())
-                        ))
-                  )
-                  .map((f) => ({ id: f.id, dmText: f.dmText, buttonUrl: f.buttonUrl }))
-              : [];
+          const evaluated =
+            flowsAllowed && ev.channelType !== 'REVIEW'
+              ? evaluateInboundFlows({
+                  flows: fresh.workspace.flows,
+                  blogId: targetBlogId,
+                  network,
+                  eventKind: ev.eventKind,
+                  text: ev.text,
+                  isFollower: ev.isFollower,
+                  seed: eventKey || ev.commentId || ev.senderId || nowIso
+                })
+              : { spamMatches: [], dmMatches: [] };
 
           return {
             save: !alreadyRecorded,
-            value: { threadId: thread.id, alreadyRecorded, matchedFlows }
+            value: {
+              threadId: thread.id,
+              alreadyRecorded,
+              spamMatches: evaluated.spamMatches,
+              dmMatches: evaluated.dmMatches
+            }
           };
         });
 
@@ -1236,16 +1444,109 @@ export function registerProductionExtraRoutes(
           continue;
         }
 
-        // 2. Durable outbound flow outbox: enqueue BEFORE completing inbound webhook claim
-        //    so a crash between saveUser and dispatch recovers on webhook redelivery or scheduler run.
-        const queuedKeys: string[] = [];
-        if (inboundResult.matchedFlows.length > 0) {
+        // 2a. Spam keyword auto-hide guard (suppresses outbound DM queueing!)
+        if (inboundResult.spamMatches.length > 0 && !inboundResult.alreadyRecorded) {
+          const hideRes = ev.commentId
+            ? await hideProviderComment({
+                repo,
+                env: req.env,
+                blogId: targetBlogId,
+                network,
+                commentId: ev.commentId
+              })
+            : { ok: false, detail: 'No commentId supplied for spam auto-hide' };
+          if (hideRes.ok) hiddenSpamCount += 1;
+          await runAtomicUserMutation(repo, targetUserId, (fresh) => {
+            const thr = fresh.workspace.inboxThreads.find((t) => t.id === inboundResult!.threadId);
+            if (thr && hideRes.ok) {
+              thr.hiddenSpam = true;
+              thr.status = 'RESOLVED';
+              thr.updatedAt = nowIso;
+            }
+            for (const sp of inboundResult!.spamMatches) {
+              const fl = fresh.workspace.flows.find((item) => item.id === sp.id);
+              if (!fl) continue;
+              if (!Array.isArray(fl.executions)) fl.executions = [];
+              fl.executionsCount = (fl.executionsCount || 0) + 1;
+              fl.executions.unshift({
+                id: randomToken('fex', 4),
+                triggeredBy: `${ev.contactHandle}: "${ev.text.slice(0, 60)}"`,
+                actionTaken: hideRes.ok
+                  ? `Auto-hid spam comment matching "${sp.matchedKeyword}" (${hideRes.detail})`
+                  : `Spam matched "${sp.matchedKeyword}" but hide failed: ${hideRes.detail}`,
+                status: hideRes.ok ? 'SUCCESS' : 'FAILED',
+                timestamp: nowIso
+              });
+              fl.executions = fl.executions.slice(0, 50);
+            }
+            return { save: true, value: true };
+          });
+        }
+
+        // 2b. Optional auto-like comment (FB Graph API; honest unsupported log for TikTok) + public reply
+        const immediateKeys: string[] = [];
+        if (inboundResult.dmMatches.length > 0) {
+          if (!inboundResult.alreadyRecorded && ev.commentId) {
+            const likeFlows = inboundResult.dmMatches.filter((m) => m.autoLikeComment);
+            if (likeFlows.length > 0) {
+              const likeRes = await likeProviderComment({
+                repo,
+                env: req.env,
+                blogId: targetBlogId,
+                network,
+                commentId: ev.commentId
+              });
+              if (likeRes.ok) likedCommentsCount += 1;
+              await runAtomicUserMutation(repo, targetUserId, (fresh) => {
+                const thr = fresh.workspace.inboxThreads.find((t) => t.id === inboundResult!.threadId);
+                if (thr && likeRes.ok) thr.commentLiked = true;
+                if (!likeRes.ok) {
+                  for (const lf of likeFlows) {
+                    const fl = fresh.workspace.flows.find((item) => item.id === lf.id);
+                    if (!fl) continue;
+                    if (!Array.isArray(fl.executions)) fl.executions = [];
+                    fl.executions.unshift({
+                      id: randomToken('fex', 4),
+                      triggeredBy: `${ev.contactHandle}: "${ev.text.slice(0, 60)}"`,
+                      actionTaken: `Auto-like skipped (${likeRes.unsupported ? 'unsupported' : 'failed'}): ${likeRes.detail}`,
+                      status: likeRes.unsupported ? 'SKIPPED' : 'FAILED',
+                      timestamp: nowIso
+                    });
+                    fl.executions = fl.executions.slice(0, 50);
+                  }
+                }
+                return { save: true, value: true };
+              });
+            }
+            for (const fl of inboundResult.dmMatches) {
+              if (!fl.publicReplyText) continue;
+              await dispatchOutboundSocialReply({
+                repo,
+                env: req.env,
+                blogId: targetBlogId,
+                network,
+                channelType: 'COMMENT',
+                mode: 'comment_reply',
+                recipientId: ev.senderId,
+                commentId: ev.commentId,
+                text: fl.publicReplyText
+              }).catch(() => {});
+            }
+          }
+
+          // 2c. Durable outbound flow outbox: enqueue BEFORE completing inbound webhook claim
           const baseEventKey =
             eventKey ||
             `${network}:${targetBlogId}:${ev.externalEventId || ev.commentId || ev.senderId || nowIso}`;
-          const rowsToQueue = inboundResult.matchedFlows.map((fl) => {
+          const rowsToQueue = inboundResult.dmMatches.map((fl) => {
             const deliveryKey = `flow:${baseEventKey}:${fl.id}`;
-            queuedKeys.push(deliveryKey);
+            const scheduledIso =
+              fl.delaySeconds > 0 ? new Date(nowMs + fl.delaySeconds * 1000).toISOString() : nowIso;
+            if (fl.delaySeconds > 0) {
+              delayedFlows += 1;
+            } else {
+              immediateKeys.push(deliveryKey);
+            }
             return {
               deliveryKey,
               userId: targetUserId,
@@ -1257,11 +1558,11 @@ export function registerProductionExtraRoutes(
               commentId: ev.commentId,
               contactHandle: ev.contactHandle,
               triggerText: ev.text,
-              dmPayload: `${fl.dmText} ${fl.buttonUrl}`.trim(),
+              dmPayload: fl.dmPayload,
               status: 'PENDING' as const,
               attempts: 0,
               lastError: null,
-              nextRetryAt: nowIso,
+              nextRetryAt: scheduledIso,
               claimedAt: null,
               createdAt: nowIso,
               updatedAt: nowIso
@@ -1281,11 +1582,11 @@ export function registerProductionExtraRoutes(
         }
         lastThreadId = inboundResult.threadId;
 
-        if (queuedKeys.length > 0) {
+        if (immediateKeys.length > 0) {
           const flowRun = await processPendingFlowDeliveries({
             repo,
             env: req.env,
-            deliveryKeys: queuedKeys,
+            deliveryKeys: immediateKeys,
             onlyUserId: targetUserId
           });
           triggeredFlows += flowRun.attempted;
@@ -1305,7 +1606,10 @@ export function registerProductionExtraRoutes(
       deduplicatedEvents,
       threadId: lastThreadId,
       triggeredFlows,
-      deliveredFlows
+      deliveredFlows,
+      delayedFlows,
+      hiddenSpamCount,
+      likedCommentsCount
     };
   });
 
@@ -1951,7 +2255,13 @@ export function registerProductionExtraRoutes(
   app.get('/api/v2/flows/templates', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
-    return { data: user.workspace.flowTemplates };
+    const existing = Array.isArray(user.workspace.flowTemplates) ? user.workspace.flowTemplates : [];
+    const seen = new Set(existing.map((t) => t.id));
+    const merged = [
+      ...PHASE3_FLOW_TEMPLATES.filter((t) => !seen.has(t.id)),
+      ...existing
+    ];
+    return { data: merged };
   });
 
   app.post('/api/v2/flows', async (req, reply) => {
@@ -1963,7 +2273,10 @@ export function registerProductionExtraRoutes(
       return { error: 'Automation Flows are currently disabled by workspace administrator.', code: 'FEATURE_DISABLED' };
     }
     const body = (req.body ?? {}) as Partial<AutomationFlow>;
-    if (!body.name?.trim() || !body.dmText?.trim()) {
+    const triggerType = normalizeFlowTriggerType(body.triggerType);
+    const isSpamOnly = triggerType === 'spam_guard';
+    const dmText = body.dmText?.trim() || (isSpamOnly ? 'Spam guard (auto-hide only)' : '');
+    if (!body.name?.trim() || !dmText) {
       reply.code(400);
       return { error: 'Flow name and DM message are required.' };
     }
@@ -1983,18 +2296,36 @@ export function registerProductionExtraRoutes(
       return { error: 'Flow button URL must use a valid http:// or https:// address.' };
     }
 
+    const cleanKeywords = Array.isArray(body.keywords)
+      ? body.keywords.map((k) => String(k || '').trim()).filter(Boolean).slice(0, 40)
+      : [];
+    const cleanSpamKeywords = Array.isArray(body.spamKeywords)
+      ? body.spamKeywords.map((k) => String(k || '').trim()).filter(Boolean).slice(0, 50)
+      : [];
+    const cleanPublicReplies = Array.isArray(body.publicReplies)
+      ? body.publicReplies.map((r) => String(r || '').trim()).filter(Boolean).slice(0, 10)
+      : [];
+
     const flow: AutomationFlow = {
       id: randomToken('flw', 4),
       blogId,
       name: body.name.trim(),
       network: body.network || 'instagram',
+      triggerType,
       commentTrigger: body.commentTrigger || 'withKeywords',
-      keywords: body.keywords?.length ? body.keywords : ['INFO'],
-      publicReplies: body.publicReplies?.length ? body.publicReplies : ['Check your DM.'],
-      dmText: body.dmText.trim(),
+      keywords: cleanKeywords.length ? cleanKeywords : ['INFO'],
+      publicReplies: cleanPublicReplies.length ? cleanPublicReplies : ['Check your DM.'],
+      dmText,
       followUpText: body.followUpText?.trim() || '',
       buttonText: body.buttonText?.trim() || 'Open link',
       buttonUrl: safeButtonUrl,
+      requireFollow: Boolean(body.requireFollow),
+      followPromptText: body.followPromptText?.trim() || '',
+      delayPreset: normalizeFlowDelayPreset(body.delayPreset),
+      autoHideSpam: Boolean(body.autoHideSpam) || isSpamOnly,
+      spamKeywords: cleanSpamKeywords.length ? cleanSpamKeywords : isSpamOnly ? cleanKeywords : [],
+      autoLikeComment: Boolean(body.autoLikeComment),
+      sendPublicReply: Boolean(body.sendPublicReply),
       status: 'ACTIVE',
       executionsCount: 0,
       executions: []
@@ -2002,6 +2333,113 @@ export function registerProductionExtraRoutes(
     access.owner.workspace.flows.unshift(flow);
     await repo.saveUser(access.owner);
     return { data: flow };
+  });
+
+  app.patch('/api/v2/flows/:id', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as Partial<AutomationFlow>;
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = owner.workspace.flows.find((f) => f.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Flow not found.' : found.error };
+    }
+    if (body.buttonUrl !== undefined) {
+      const safeUrl = sanitizeExternalUrl(String(body.buttonUrl || '').trim());
+      if (!safeUrl) {
+        reply.code(400);
+        return { error: 'Flow button URL must use a valid http:// or https:// address.' };
+      }
+      body.buttonUrl = safeUrl;
+    }
+    const updated = await runAtomicUserMutation(
+      repo,
+      found.owner.userId,
+      (fresh) => {
+        const fl = fresh.workspace.flows.find((f) => f.id === id);
+        if (!fl) return { save: false, value: null };
+        if (typeof body.name === 'string' && body.name.trim()) fl.name = body.name.trim();
+        if (body.triggerType !== undefined) fl.triggerType = normalizeFlowTriggerType(body.triggerType);
+        if (body.commentTrigger === 'all' || body.commentTrigger === 'withKeywords') {
+          fl.commentTrigger = body.commentTrigger;
+        }
+        if (Array.isArray(body.keywords)) {
+          fl.keywords = body.keywords.map((k) => String(k || '').trim()).filter(Boolean).slice(0, 40);
+        }
+        if (Array.isArray(body.publicReplies)) {
+          fl.publicReplies = body.publicReplies.map((r) => String(r || '').trim()).filter(Boolean).slice(0, 10);
+        }
+        if (typeof body.dmText === 'string' && body.dmText.trim()) fl.dmText = body.dmText.trim();
+        if (typeof body.buttonText === 'string') fl.buttonText = body.buttonText.trim() || 'Open link';
+        if (typeof body.buttonUrl === 'string') fl.buttonUrl = body.buttonUrl;
+        if (typeof body.requireFollow === 'boolean') fl.requireFollow = body.requireFollow;
+        if (typeof body.followPromptText === 'string') fl.followPromptText = body.followPromptText.trim();
+        if (body.delayPreset !== undefined) fl.delayPreset = normalizeFlowDelayPreset(body.delayPreset);
+        if (typeof body.autoHideSpam === 'boolean') fl.autoHideSpam = body.autoHideSpam;
+        if (Array.isArray(body.spamKeywords)) {
+          fl.spamKeywords = body.spamKeywords.map((k) => String(k || '').trim()).filter(Boolean).slice(0, 50);
+        }
+        if (typeof body.autoLikeComment === 'boolean') fl.autoLikeComment = body.autoLikeComment;
+        if (typeof body.sendPublicReply === 'boolean') fl.sendPublicReply = body.sendPublicReply;
+        return { save: true, value: fl };
+      },
+      { initialUser: found.owner }
+    );
+    if (!updated?.value) {
+      reply.code(404);
+      return { error: 'Flow not found.' };
+    }
+    return { data: updated.value };
+  });
+
+  app.delete('/api/v2/flows/:id', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const { id } = req.params as { id: string };
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = owner.workspace.flows.find((f) => f.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Flow not found.' : found.error };
+    }
+    const deleted = await runAtomicUserMutation(
+      repo,
+      found.owner.userId,
+      (fresh) => {
+        const idx = fresh.workspace.flows.findIndex((f) => f.id === id);
+        if (idx < 0) return { save: false, value: null };
+        const [removed] = fresh.workspace.flows.splice(idx, 1);
+        return { save: true, value: removed };
+      },
+      { initialUser: found.owner }
+    );
+    if (!deleted?.value) {
+      reply.code(404);
+      return { error: 'Flow not found.' };
+    }
+    await repo.cancelPendingFlowDeliveries({
+      userId: found.owner.userId,
+      blogId: deleted.value.blogId,
+      flowId: deleted.value.id,
+      reason: 'Automation flow was deleted before queued DM delivery.'
+    });
+    return { ok: true, id: deleted.value.id };
   });
 
   app.patch('/api/v2/flows/:id/status', async (req, reply) => {
@@ -2069,6 +2507,446 @@ export function registerProductionExtraRoutes(
       return { error: found.status === 404 ? 'Flow not found.' : found.error };
     }
     return { data: found.item.executions };
+  });
+
+  // ==========================================
+  // Phase 3: Knowledge Base, AI Reply Agent & Inbox Moderation
+  // ==========================================
+  app.get('/api/v2/inbox/knowledge', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const q = (req.query ?? {}) as { blogId?: string };
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const blogId = access.brand.blogId;
+    const entries = (access.owner.workspace.knowledgeBase ?? []).filter((e) => e.blogId === blogId);
+    const config =
+      access.owner.workspace.aiReplyConfigs?.[String(blogId)] ?? defaultAiReplyConfig();
+    return { data: entries, config };
+  });
+
+  app.post('/api/v2/inbox/knowledge', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const body = (req.body ?? {}) as {
+      blogId?: number;
+      title?: string;
+      category?: KnowledgeBaseEntry['category'];
+      content?: string;
+      tags?: string[];
+      filename?: string;
+      dataBase64?: string;
+      sourceMediaUrl?: string;
+      enabled?: boolean;
+    };
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+
+    let extractedText = typeof body.content === 'string' ? body.content.trim() : '';
+    let extractionNote: string | undefined;
+    const safeFilename = body.filename
+      ? String(body.filename).replace(/[^a-zA-Z0-9._ -]/g, '_').slice(0, 100)
+      : null;
+
+    if (body.dataBase64 && typeof body.dataBase64 === 'string') {
+      const bytes = decodeBase64ToBytes(body.dataBase64);
+      if (!bytes || bytes.byteLength === 0) {
+        reply.code(400);
+        return { error: 'Invalid base64 document payload.' };
+      }
+      if (bytes.byteLength > 2 * 1024 * 1024) {
+        reply.code(413);
+        return { error: 'Knowledge document upload exceeds 2 MB limit.' };
+      }
+      const parsed = extractReadablePdfText(bytes);
+      extractionNote = parsed.note;
+      if (parsed.text) {
+        extractedText = extractedText ? `${extractedText}\n\n${parsed.text}` : parsed.text;
+      }
+    }
+
+    const title = (body.title || safeFilename || '').trim().slice(0, 140);
+    if (!title) {
+      reply.code(400);
+      return { error: 'Document title is required.' };
+    }
+    if (!extractedText) {
+      reply.code(400);
+      return {
+        error:
+          extractionNote ||
+          'Knowledge content is required (paste text or upload a plain-text / uncompressed PDF file).',
+        extractionNote
+      };
+    }
+
+    const category: KnowledgeBaseEntry['category'] =
+      body.category === 'FAQ' ||
+      body.category === 'CATALOG' ||
+      body.category === 'POLICY' ||
+      body.category === 'PDF' ||
+      body.category === 'GENERAL'
+        ? body.category
+        : safeFilename?.toLowerCase().endsWith('.pdf')
+          ? 'PDF'
+          : 'FAQ';
+    const tags = Array.isArray(body.tags)
+      ? body.tags.map((t) => String(t || '').trim().slice(0, 40)).filter(Boolean).slice(0, 20)
+      : [];
+    const safeSourceUrl = body.sourceMediaUrl?.trim()
+      ? sanitizeExternalUrl(body.sourceMediaUrl.trim()) || null
+      : null;
+    const nowIso = new Date().toISOString();
+
+    const entry: KnowledgeBaseEntry = {
+      id: randomToken('kbe', 5),
+      blogId: access.brand.blogId,
+      title,
+      category,
+      content: extractedText.slice(0, 16_000),
+      tags,
+      sourceFilename: safeFilename,
+      sourceMediaUrl: safeSourceUrl,
+      enabled: body.enabled !== false,
+      createdAt: nowIso,
+      updatedAt: nowIso
+    };
+
+    const saved = await runAtomicUserMutation(
+      repo,
+      access.owner.userId,
+      (fresh) => {
+        if (!Array.isArray(fresh.workspace.knowledgeBase)) fresh.workspace.knowledgeBase = [];
+        const brandCount = fresh.workspace.knowledgeBase.filter(
+          (e) => e.blogId === access.brand.blogId
+        ).length;
+        if (brandCount >= 100) {
+          return { save: false, value: null };
+        }
+        fresh.workspace.knowledgeBase.unshift(entry);
+        return { save: true, value: entry };
+      },
+      { initialUser: access.owner }
+    );
+    if (!saved?.value) {
+      reply.code(400);
+      return { error: 'Knowledge Base limit reached (max 100 documents per brand).' };
+    }
+    return { data: saved.value, extractionNote };
+  });
+
+  app.patch('/api/v2/inbox/knowledge/:id', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as Partial<KnowledgeBaseEntry>;
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = (owner.workspace.knowledgeBase ?? []).find((e) => e.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Knowledge document not found.' : found.error };
+    }
+    const updated = await runAtomicUserMutation(
+      repo,
+      found.owner.userId,
+      (fresh) => {
+        const entry = (fresh.workspace.knowledgeBase ?? []).find((e) => e.id === id);
+        if (!entry) return { save: false, value: null };
+        if (typeof body.title === 'string' && body.title.trim()) {
+          entry.title = body.title.trim().slice(0, 140);
+        }
+        if (
+          body.category === 'FAQ' ||
+          body.category === 'CATALOG' ||
+          body.category === 'POLICY' ||
+          body.category === 'PDF' ||
+          body.category === 'GENERAL'
+        ) {
+          entry.category = body.category;
+        }
+        if (typeof body.content === 'string' && body.content.trim()) {
+          entry.content = body.content.trim().slice(0, 16_000);
+        }
+        if (Array.isArray(body.tags)) {
+          entry.tags = body.tags.map((t) => String(t || '').trim().slice(0, 40)).filter(Boolean).slice(0, 20);
+        }
+        if (typeof body.enabled === 'boolean') entry.enabled = body.enabled;
+        entry.updatedAt = new Date().toISOString();
+        return { save: true, value: entry };
+      },
+      { initialUser: found.owner }
+    );
+    if (!updated?.value) {
+      reply.code(404);
+      return { error: 'Knowledge document not found.' };
+    }
+    return { data: updated.value };
+  });
+
+  app.delete('/api/v2/inbox/knowledge/:id', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const { id } = req.params as { id: string };
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = (owner.workspace.knowledgeBase ?? []).find((e) => e.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Knowledge document not found.' : found.error };
+    }
+    await runAtomicUserMutation(
+      repo,
+      found.owner.userId,
+      (fresh) => {
+        const list = fresh.workspace.knowledgeBase ?? [];
+        const idx = list.findIndex((e) => e.id === id);
+        if (idx < 0) return { save: false, value: false };
+        list.splice(idx, 1);
+        return { save: true, value: true };
+      },
+      { initialUser: found.owner }
+    );
+    return { ok: true, id };
+  });
+
+  app.put('/api/v2/inbox/ai-config', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const body = (req.body ?? {}) as { blogId?: number; config?: unknown } & Record<string, unknown>;
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const rawCfg = body.config && typeof body.config === 'object' ? body.config : body;
+    const saved = await runAtomicUserMutation(
+      repo,
+      access.owner.userId,
+      (fresh) => {
+        if (!fresh.workspace.aiReplyConfigs) fresh.workspace.aiReplyConfigs = {};
+        const key = String(access.brand.blogId);
+        const nextCfg = sanitizeAiReplyConfig(rawCfg, fresh.workspace.aiReplyConfigs[key]);
+        fresh.workspace.aiReplyConfigs[key] = nextCfg;
+        return { save: true, value: nextCfg };
+      },
+      { initialUser: access.owner }
+    );
+    return { data: saved?.value ?? defaultAiReplyConfig() };
+  });
+
+  app.post('/api/v2/inbox/threads/:id/draft-ai', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const meta = await repo.getGlobalMeta();
+    if (!isFeatureEnabledForAccount(user, meta, 'ENABLE_AI_TEXT')) {
+      reply.code(403);
+      return { error: 'AI reply drafting is disabled by workspace administrator.', code: 'FEATURE_DISABLED' };
+    }
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as { instruction?: string; autoFlagHandoff?: boolean };
+    const found = await findWorkspaceOwnerForItem(repo, user, (owner) => {
+      const hit = owner.workspace.inboxThreads.find((t) => t.id === id);
+      return hit ? { item: hit, blogId: hit.blogId } : null;
+    });
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Conversation thread not found.' : found.error };
+    }
+    const brand = found.owner.workspace.brands.find((b) => b.blogId === found.blogId);
+    const knowledge = (found.owner.workspace.knowledgeBase ?? []).filter(
+      (k) => k.blogId === found.blogId
+    );
+    const config =
+      found.owner.workspace.aiReplyConfigs?.[String(found.blogId)] ?? defaultAiReplyConfig();
+
+    const draft = await draftKnowledgeBackedReply(req.env, {
+      brandName: brand?.name || 'Brand',
+      thread: found.item,
+      knowledge,
+      config,
+      customInstruction: body.instruction
+    });
+
+    if (draft.suggestHandoff && body.autoFlagHandoff === true) {
+      const canWrite = canMutateBrandRole(found.role);
+      if (canWrite) {
+        const nowIso = new Date().toISOString();
+        await runAtomicUserMutation(
+          repo,
+          found.owner.userId,
+          (fresh) => {
+            const thr = fresh.workspace.inboxThreads.find((t) => t.id === id);
+            if (!thr || thr.handoffStatus === 'HUMAN_ACTIVE') return { save: false, value: false };
+            thr.handoffStatus = 'NEEDS_HUMAN';
+            thr.handoffReason = draft.handoffReason;
+            thr.handoffAt = nowIso;
+            return { save: true, value: true };
+          },
+          { initialUser: found.owner }
+        );
+      }
+    }
+
+    return { data: draft };
+  });
+
+  app.patch('/api/v2/inbox/threads/:id/handoff', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as { handoffStatus?: InboxHandoffStatus; reason?: string };
+    const status = body.handoffStatus;
+    if (status !== 'BOT_READY' && status !== 'NEEDS_HUMAN' && status !== 'HUMAN_ACTIVE') {
+      reply.code(400);
+      return { error: 'handoffStatus must be BOT_READY, NEEDS_HUMAN, or HUMAN_ACTIVE.' };
+    }
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = owner.workspace.inboxThreads.find((t) => t.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Conversation thread not found.' : found.error };
+    }
+    const nowIso = new Date().toISOString();
+    const updated = await runAtomicUserMutation(
+      repo,
+      found.owner.userId,
+      (fresh) => {
+        const thr = fresh.workspace.inboxThreads.find((t) => t.id === id);
+        if (!thr) return { save: false, value: null };
+        thr.handoffStatus = status;
+        thr.handoffReason =
+          status === 'BOT_READY'
+            ? null
+            : typeof body.reason === 'string' && body.reason.trim()
+              ? body.reason.trim().slice(0, 240)
+              : thr.handoffReason || (status === 'HUMAN_ACTIVE' ? `Taken over by ${user.name}` : 'Flagged for human follow-up');
+        thr.handoffAt = nowIso;
+        return { save: true, value: thr };
+      },
+      { initialUser: found.owner }
+    );
+    if (!updated?.value) {
+      reply.code(404);
+      return { error: 'Conversation thread not found.' };
+    }
+    return { data: updated.value };
+  });
+
+  app.post('/api/v2/inbox/threads/:id/hide-comment', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const { id } = req.params as { id: string };
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = owner.workspace.inboxThreads.find((t) => t.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Conversation thread not found.' : found.error };
+    }
+    const commentId = found.item.externalCommentId || found.item.externalTargetId;
+    if (found.item.channelType !== 'COMMENT' || !commentId) {
+      reply.code(400);
+      return { error: 'Thread does not reference a hideable external comment ID.' };
+    }
+    const res = await hideProviderComment({
+      repo,
+      env: req.env,
+      blogId: found.blogId,
+      network: found.item.network,
+      commentId
+    });
+    if (res.ok) {
+      await runAtomicUserMutation(
+        repo,
+        found.owner.userId,
+        (fresh) => {
+          const thr = fresh.workspace.inboxThreads.find((t) => t.id === id);
+          if (!thr) return { save: false, value: null };
+          thr.hiddenSpam = true;
+          thr.status = 'RESOLVED';
+          return { save: true, value: thr };
+        },
+        { initialUser: found.owner }
+      );
+    }
+    return { ok: res.ok, detail: res.detail };
+  });
+
+  app.post('/api/v2/inbox/threads/:id/like-comment', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const { id } = req.params as { id: string };
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = owner.workspace.inboxThreads.find((t) => t.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Conversation thread not found.' : found.error };
+    }
+    const commentId = found.item.externalCommentId || found.item.externalTargetId;
+    if (found.item.channelType !== 'COMMENT' || !commentId) {
+      reply.code(400);
+      return { error: 'Thread does not reference a likeable external comment ID.' };
+    }
+    const res = await likeProviderComment({
+      repo,
+      env: req.env,
+      blogId: found.blogId,
+      network: found.item.network,
+      commentId
+    });
+    if (res.ok) {
+      await runAtomicUserMutation(
+        repo,
+        found.owner.userId,
+        (fresh) => {
+          const thr = fresh.workspace.inboxThreads.find((t) => t.id === id);
+          if (!thr) return { save: false, value: null };
+          thr.commentLiked = true;
+          return { save: true, value: thr };
+        },
+        { initialUser: found.owner }
+      );
+    }
+    return { ok: res.ok, unsupported: Boolean(res.unsupported), detail: res.detail };
   });
 
   app.get('/api/v2/integrations/ai/languages', async () => ({

@@ -53,6 +53,46 @@ export function resolveVpsMediaConfig(
   }
 }
 
+export interface VpsMediaProbe {
+  durationSec?: number | null;
+  width?: number | null;
+  height?: number | null;
+  videoCodec?: string | null;
+  pixFmt?: string | null;
+  audioCodec?: string | null;
+  bitrate?: number | null;
+}
+
+export interface VpsMediaMetadata {
+  id: string;
+  blogId?: number | null;
+  userId?: number | null;
+  filename?: string;
+  mimeType?: string;
+  ext?: string;
+  sizeBytes?: number;
+  hasThumbnail?: boolean;
+  thumbnailPath?: string | null;
+  thumbnailUrl?: string | null;
+  transcoded?: boolean;
+  processingStatus?: string;
+  processingError?: string | null;
+  originalCodec?: string | null;
+  probe?: VpsMediaProbe | null;
+  createdAt?: string;
+  processedAt?: string | null;
+}
+
+export function extractVpsMediaIdFromUrl(url: string, env?: EdgeEnv): string | null {
+  const vps = resolveVpsMediaConfig(env);
+  if (!vps || !url) return null;
+  const prefix = `${vps.baseUrl}/m/`;
+  if (!url.startsWith(prefix)) return null;
+  const rest = url.slice(prefix.length);
+  const m = rest.match(/^(med_[a-zA-Z0-9_-]+)(?:\.[a-zA-Z0-9]+)?(?:\?.*)?$/);
+  return m ? m[1] : null;
+}
+
 export function resolvePublicMediaUrl(
   row: Pick<MediaAssetRow, 'id' | 'r2Key'>,
   origin: string,
@@ -65,6 +105,188 @@ export function resolvePublicMediaUrl(
     }
   }
   return `${origin.replace(/\/+$/, '')}/api/v2/media/${row.id}`;
+}
+
+export async function getVpsMediaMetadata(
+  env: EdgeEnv | undefined,
+  id: string
+): Promise<{ ok: true; data: VpsMediaMetadata } | { ok: false; status: number; error: string }> {
+  const vps = resolveVpsMediaConfig(env);
+  if (!vps) {
+    return { ok: false, status: 501, error: 'Voutio VPS media server is not configured.' };
+  }
+  try {
+    const res = await fetchVps(
+      `${vps.baseUrl}/internal/objects/${encodeURIComponent(id)}/meta`,
+      {
+        method: 'GET',
+        headers: { 'X-Voutio-Media-Secret': vps.secret }
+      },
+      15_000
+    );
+    const json = (await res.json().catch(() => ({}))) as {
+      data?: VpsMediaMetadata;
+      error?: string;
+    };
+    if (!res.ok || !json.data) {
+      return {
+        ok: false,
+        status: res.status >= 400 && res.status < 600 ? res.status : 502,
+        error: json.error || `Failed to read media metadata (HTTP ${res.status}).`
+      };
+    }
+    const meta = json.data;
+    return {
+      ok: true,
+      data: {
+        ...meta,
+        thumbnailUrl: meta.hasThumbnail ? `${vps.baseUrl}/m/${encodeURIComponent(id)}/thumb.jpg` : null
+      }
+    };
+  } catch {
+    return { ok: false, status: 502, error: 'Unable to reach Voutio VPS media server.' };
+  }
+}
+
+export async function triggerVpsMediaProcess(
+  env: EdgeEnv | undefined,
+  id: string,
+  opts?: { forceTranscode?: boolean; wait?: boolean }
+): Promise<{ ok: true; status: number; data: VpsMediaMetadata | { ok: boolean; id: string; status: string } } | { ok: false; status: number; error: string }> {
+  const vps = resolveVpsMediaConfig(env);
+  if (!vps) {
+    return { ok: false, status: 501, error: 'Voutio VPS media server is not configured.' };
+  }
+  const wait = Boolean(opts?.wait);
+  try {
+    const res = await fetchVps(
+      `${vps.baseUrl}/internal/objects/${encodeURIComponent(id)}/process`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Voutio-Media-Secret': vps.secret
+        },
+        body: JSON.stringify({
+          forceTranscode: Boolean(opts?.forceTranscode),
+          wait
+        })
+      },
+      wait ? 180_000 : 15_000
+    );
+    const json = (await res.json().catch(() => ({}))) as {
+      data?: VpsMediaMetadata;
+      ok?: boolean;
+      id?: string;
+      status?: string;
+      error?: string;
+    };
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status >= 400 && res.status < 600 ? res.status : 502,
+        error: json.error || `Media processing request failed (HTTP ${res.status}).`
+      };
+    }
+    if (json.data) {
+      return {
+        ok: true,
+        status: res.status,
+        data: {
+          ...json.data,
+          thumbnailUrl: json.data.hasThumbnail
+            ? `${vps.baseUrl}/m/${encodeURIComponent(id)}/thumb.jpg`
+            : null
+        }
+      };
+    }
+    return {
+      ok: true,
+      status: res.status,
+      data: { ok: true, id: json.id || id, status: json.status || 'queued' }
+    };
+  } catch {
+    return { ok: false, status: 502, error: 'Unable to reach Voutio VPS media server for processing.' };
+  }
+}
+
+export async function uploadVpsVideoToYoutube(
+  env: EdgeEnv | undefined,
+  params: {
+    mediaId: string;
+    accessToken: string;
+    title: string;
+    description: string;
+    privacyStatus: 'public' | 'unlisted' | 'private';
+    isShort?: boolean;
+    categoryId?: string;
+  }
+): Promise<
+  | {
+      ok: true;
+      data: {
+        id: string | null;
+        title: string;
+        privacyStatus: string;
+        isShort: boolean;
+        sizeBytes: number;
+        chunksUploaded: number;
+      };
+    }
+  | { ok: false; status: number; error: string }
+> {
+  const vps = resolveVpsMediaConfig(env);
+  if (!vps) {
+    return { ok: false, status: 501, error: 'Voutio VPS media server is not configured.' };
+  }
+  try {
+    const res = await fetchVps(
+      `${vps.baseUrl}/internal/youtube/upload`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Voutio-Media-Secret': vps.secret
+        },
+        body: JSON.stringify({
+          mediaId: params.mediaId,
+          accessToken: params.accessToken,
+          title: params.title,
+          description: params.description,
+          privacyStatus: params.privacyStatus,
+          isShort: Boolean(params.isShort),
+          categoryId: params.categoryId || '22'
+        })
+      },
+      300_000
+    );
+    const json = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      data?: {
+        id: string | null;
+        title: string;
+        privacyStatus: string;
+        isShort: boolean;
+        sizeBytes: number;
+        chunksUploaded: number;
+      };
+      error?: string;
+    };
+    if (!res.ok || !json.data) {
+      return {
+        ok: false,
+        status: res.status >= 400 && res.status < 600 ? res.status : 502,
+        error: json.error || `VPS YouTube streaming upload failed (HTTP ${res.status}).`
+      };
+    }
+    return { ok: true, data: json.data };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 502,
+      error: err instanceof Error ? `VPS YouTube upload failed: ${err.message}` : 'VPS YouTube upload failed.'
+    };
+  }
 }
 
 async function fetchVps(url: string, init: RequestInit, timeoutMs = VPS_REQUEST_TIMEOUT_MS): Promise<Response> {
@@ -628,6 +850,9 @@ export async function completeMultipartMediaUpload(params: {
       mediaType: 'IMAGE' | 'VIDEO' | 'DOCUMENT';
       sizeBytes: number;
       storage: 'r2' | 'vps';
+      thumbnailUrl?: string;
+      transcoded?: boolean;
+      processingStatus?: string;
     }
   | { status: number; error: string }
 > {
@@ -676,7 +901,13 @@ export async function completeMultipartMediaUpload(params: {
       return { status: 502, error: 'Failed to finalize multipart upload on Voutio media server.' };
     }
     const json = (await res.json().catch(() => ({}))) as {
-      data?: { sizeBytes?: number; ext?: string };
+      data?: {
+        sizeBytes?: number;
+        ext?: string;
+        hasThumbnail?: boolean;
+        transcoded?: boolean;
+        processingStatus?: string;
+      };
       error?: string;
     };
     if (!res.ok) {
@@ -707,7 +938,12 @@ export async function completeMultipartMediaUpload(params: {
       mimeType: params.claims.mimeType,
       mediaType: inferPlannerMediaType(params.claims.mimeType),
       sizeBytes: finalSize,
-      storage: 'vps'
+      storage: 'vps',
+      thumbnailUrl: json.data?.hasThumbnail
+        ? `${vps.baseUrl}/m/${encodeURIComponent(params.claims.id)}/thumb.jpg`
+        : undefined,
+      transcoded: Boolean(json.data?.transcoded),
+      processingStatus: json.data?.processingStatus
     };
   }
 
@@ -785,6 +1021,9 @@ export async function uploadMediaObject(params: {
       mediaType: 'IMAGE' | 'VIDEO' | 'DOCUMENT';
       sizeBytes: number;
       storage: 'r2' | 'vps' | 'database';
+      thumbnailUrl?: string;
+      transcoded?: boolean;
+      processingStatus?: string;
     }
   | { error: string }
 > {
@@ -853,6 +1092,9 @@ export async function uploadMediaObject(params: {
         30_000
       );
       if (putRes.ok) {
+        const putJson = (await putRes.json().catch(() => ({}))) as {
+          data?: { hasThumbnail?: boolean; transcoded?: boolean; processingStatus?: string };
+        };
         const r2Key = `vps:${id}.${ext}`;
         await params.repo.saveMediaAsset({
           id,
@@ -871,7 +1113,12 @@ export async function uploadMediaObject(params: {
           mimeType: mime,
           mediaType: inferPlannerMediaType(mime),
           sizeBytes: bytes.byteLength,
-          storage: 'vps'
+          storage: 'vps',
+          thumbnailUrl: putJson.data?.hasThumbnail
+            ? `${vps.baseUrl}/m/${encodeURIComponent(id)}/thumb.jpg`
+            : undefined,
+          transcoded: Boolean(putJson.data?.transcoded),
+          processingStatus: putJson.data?.processingStatus
         };
       }
       const errJson = (await putRes.json().catch(() => ({}))) as { error?: string };

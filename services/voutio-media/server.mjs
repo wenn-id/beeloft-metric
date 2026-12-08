@@ -1,8 +1,13 @@
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 export const ALLOWED_MIMES = new Map([
   ['image/png', 'png'],
@@ -25,6 +30,10 @@ const DEFAULT_MAX_STORAGE_BYTES = 85 * 1024 * 1024 * 1024; // 85 GB cap on 98 GB
 const DEFAULT_MIN_FREE_DISK_BYTES = 5 * 1024 * 1024 * 1024; // Keep at least 5 GB free headroom
 const DEFAULT_MAX_PARTS = 10_000;
 const DEFAULT_TMP_TTL_MS = 3 * 60 * 60 * 1000; // 3 hours for abandoned multipart uploads
+const YOUTUBE_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MiB (exact multiple of 256 KiB required by YouTube)
+const FFMPEG_TRANSCODE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
+const FFPROBE_TIMEOUT_MS = 15_000;
+const GOOGLE_UPLOAD_HOSTS = new Set(['www.googleapis.com', 'googleapis.com']);
 
 export function matchesMagicBytes(mime, buf) {
   if (!buf || buf.length < 4) return false;
@@ -127,6 +136,28 @@ export function parseByteRange(header, totalSize) {
   return { start, end, length: end - start + 1 };
 }
 
+export function needsSocialVideoTranscode(probe, mimeType, force = false) {
+  if (force) return true;
+  const mime = String(mimeType || '').toLowerCase();
+  if (mime === 'video/quicktime' || mime === 'video/webm') return true;
+  if (!probe) return false;
+  if (probe.videoCodec && probe.videoCodec !== 'h264') return true;
+  if (probe.pixFmt && probe.pixFmt !== 'yuv420p') return true;
+  if (probe.audioCodec && probe.audioCodec !== 'aac') return true;
+  if (probe.width && probe.width > 1920) return true;
+  return false;
+}
+
+function isAllowedYoutubeSessionUrl(rawUrl, customBaseOrigin) {
+  try {
+    const u = new URL(rawUrl);
+    if (customBaseOrigin && u.origin === customBaseOrigin) return true;
+    return u.protocol === 'https:' && GOOGLE_UPLOAD_HOSTS.has(u.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 function safeEqual(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
   const bufA = Buffer.from(a, 'utf8');
@@ -168,6 +199,27 @@ export function verifyUploadToken(token, expectedUploadId, secret) {
   }
 }
 
+async function detectFfmpegBinaries(ffmpegBin = 'ffmpeg', ffprobeBin = 'ffprobe') {
+  try {
+    await execFileAsync(ffmpegBin, ['-version'], { timeout: 5000 });
+    await execFileAsync(ffprobeBin, ['-version'], { timeout: 5000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function hashFileSha256(filePath) {
+  const hash = crypto.createHash('sha256');
+  let size = 0;
+  for await (const chunk of fs.createReadStream(filePath)) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    hash.update(buf);
+    size += buf.length;
+  }
+  return { sha256: hash.digest('hex'), size };
+}
+
 async function readStreamToFile(req, destPath, maxBytes) {
   const hash = crypto.createHash('sha256');
   const headerChunks = [];
@@ -176,6 +228,7 @@ async function readStreamToFile(req, destPath, maxBytes) {
   let exceeded = false;
 
   const ws = fs.createWriteStream(destPath, { flags: 'w', mode: 0o640 });
+  ws.on('error', () => {});
   try {
     for await (const chunk of req) {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -192,8 +245,16 @@ async function readStreamToFile(req, destPath, maxBytes) {
       }
       if (!ws.write(buf)) {
         await new Promise((resolve, reject) => {
-          ws.once('drain', resolve);
-          ws.once('error', reject);
+          const onDrain = () => {
+            ws.off('error', onErr);
+            resolve();
+          };
+          const onErr = (e) => {
+            ws.off('drain', onDrain);
+            reject(e);
+          };
+          ws.once('drain', onDrain);
+          ws.once('error', onErr);
         });
       }
     }
@@ -201,7 +262,12 @@ async function readStreamToFile(req, destPath, maxBytes) {
       ws.end((err) => (err ? reject(err) : resolve()));
     });
   } catch (err) {
-    ws.destroy();
+    if (!ws.destroyed) {
+      await new Promise((resolve) => {
+        ws.once('close', resolve);
+        ws.destroy();
+      });
+    }
     await fsp.rm(destPath, { force: true }).catch(() => {});
     throw err;
   }
@@ -251,6 +317,21 @@ export function createVoutioMediaServer(options) {
   const minFreeDiskBytes = Number(options.minFreeDiskBytes) || DEFAULT_MIN_FREE_DISK_BYTES;
   const tmpTtlMs = Number(options.tmpTtlMs) || DEFAULT_TMP_TTL_MS;
   const retentionDays = Math.max(0, Number(options.retentionDays) || 0);
+  const ffmpegBin = String(options.ffmpegBin || 'ffmpeg');
+  const ffprobeBin = String(options.ffprobeBin || 'ffprobe');
+  const ffmpegThreads = String(Math.max(1, Math.min(4, Number(options.ffmpegThreads) || 2)));
+  const autoProcessVideos = options.autoProcessVideos !== false;
+  const youtubeChunkBytes = Math.max(
+    256 * 1024,
+    Number(options.youtubeChunkBytes) || YOUTUBE_CHUNK_BYTES
+  );
+  const youtubeUploadBaseUrl = options.youtubeUploadBaseUrl
+    ? String(options.youtubeUploadBaseUrl).replace(/\/+$/, '')
+    : 'https://www.googleapis.com';
+  const customYoutubeOrigin = options.youtubeUploadBaseUrl
+    ? new URL(youtubeUploadBaseUrl).origin
+    : null;
+
   const allowedOrigins = new Set(
     String(
       options.allowedOrigins ||
@@ -268,6 +349,342 @@ export function createVoutioMediaServer(options) {
   let cachedUsedBytes = 0;
   let cachedObjectCount = 0;
   let lastUsageScan = 0;
+  let ffmpegAvailable = false;
+  const ffmpegReadyPromise =
+    options.disableFfmpeg === true
+      ? Promise.resolve(false)
+      : detectFfmpegBinaries(ffmpegBin, ffprobeBin).then((ok) => {
+          ffmpegAvailable = ok;
+          return ok;
+        });
+
+  // Serial FIFO queue so at most 1 ffmpeg transcode runs at once (keeps CPU/RAM polite for sibling services)
+  let activeFfmpegJobs = 0;
+  const ffmpegQueue = [];
+
+  function runQueuedFfmpeg(taskFn) {
+    return new Promise((resolve, reject) => {
+      ffmpegQueue.push({ taskFn, resolve, reject });
+      drainFfmpegQueue();
+    });
+  }
+
+  function drainFfmpegQueue() {
+    if (activeFfmpegJobs >= 1 || ffmpegQueue.length === 0) return;
+    const next = ffmpegQueue.shift();
+    activeFfmpegJobs += 1;
+    Promise.resolve()
+      .then(() => next.taskFn())
+      .then(
+        (val) => {
+          activeFfmpegJobs -= 1;
+          next.resolve(val);
+          drainFfmpegQueue();
+        },
+        (err) => {
+          activeFfmpegJobs -= 1;
+          next.reject(err);
+          drainFfmpegQueue();
+        }
+      );
+  }
+
+  async function probeVideo(binPath) {
+    const { stdout } = await execFileAsync(
+      ffprobeBin,
+      ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', binPath],
+      { timeout: FFPROBE_TIMEOUT_MS, maxBuffer: 2 * 1024 * 1024 }
+    );
+    const parsed = JSON.parse(stdout || '{}');
+    const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+    const vStream = streams.find((s) => s.codec_type === 'video');
+    const aStream = streams.find((s) => s.codec_type === 'audio');
+    const dur = Number(parsed.format?.duration || vStream?.duration || 0);
+    const bitrate = Number(parsed.format?.bit_rate || 0);
+    return {
+      durationSec: Number.isFinite(dur) && dur > 0 ? Math.round(dur * 100) / 100 : null,
+      width: vStream?.width ? Number(vStream.width) : null,
+      height: vStream?.height ? Number(vStream.height) : null,
+      videoCodec: vStream?.codec_name ? String(vStream.codec_name).toLowerCase() : null,
+      pixFmt: vStream?.pix_fmt ? String(vStream.pix_fmt).toLowerCase() : null,
+      audioCodec: aStream?.codec_name ? String(aStream.codec_name).toLowerCase() : null,
+      bitrate: Number.isFinite(bitrate) && bitrate > 0 ? Math.round(bitrate) : null
+    };
+  }
+
+  async function processVideoObject(id, opts = {}) {
+    const hasFf = await ffmpegReadyPromise;
+    const binPath = path.join(objectsDir, `${id}.bin`);
+    const metaPath = path.join(objectsDir, `${id}.json`);
+    const thumbPath = path.join(objectsDir, `${id}.thumb.jpg`);
+
+    const metaRaw = await fsp.readFile(metaPath, 'utf8').catch(() => null);
+    if (!metaRaw) {
+      throw Object.assign(new Error('Media object not found.'), { statusCode: 404 });
+    }
+    const meta = JSON.parse(metaRaw);
+    if (!String(meta.mimeType || '').startsWith('video/')) {
+      return { ...meta, processingStatus: 'skipped_non_video' };
+    }
+    if (!hasFf) {
+      meta.processingStatus = 'ffmpeg_unavailable';
+      await fsp.writeFile(metaPath, JSON.stringify(meta), { mode: 0o640 });
+      return meta;
+    }
+
+    meta.processingStatus = 'queued';
+    await fsp.writeFile(metaPath, JSON.stringify(meta), { mode: 0o640 });
+
+    return runQueuedFfmpeg(async () => {
+      const currentRaw = await fsp.readFile(metaPath, 'utf8').catch(() => null);
+      if (!currentRaw) return null;
+      const current = JSON.parse(currentRaw);
+      current.processingStatus = 'processing';
+      current.processingError = null;
+      await fsp.writeFile(metaPath, JSON.stringify(current), { mode: 0o640 });
+
+      try {
+        const initialProbe = await probeVideo(binPath);
+        current.probe = initialProbe;
+        current.originalCodec = current.originalCodec || initialProbe.videoCodec;
+
+        // 1. Transcode to Reels/TikTok/Shorts compatible H.264 + AAC +faststart MP4 when needed
+        const shouldTranscode = needsSocialVideoTranscode(
+          initialProbe,
+          current.mimeType,
+          Boolean(opts.forceTranscode)
+        );
+        if (shouldTranscode) {
+          const outTmp = path.join(tmpDir, `${id}-transcode-${Date.now()}.mp4`);
+          try {
+            await execFileAsync(
+              ffmpegBin,
+              [
+                '-y',
+                '-i',
+                binPath,
+                '-threads',
+                ffmpegThreads,
+                '-c:v',
+                'libx264',
+                '-preset',
+                'veryfast',
+                '-crf',
+                '23',
+                '-pix_fmt',
+                'yuv420p',
+                '-vf',
+                "scale='min(1080,iw)':-2",
+                '-c:a',
+                'aac',
+                '-b:a',
+                '128k',
+                '-ac',
+                '2',
+                '-movflags',
+                '+faststart',
+                '-max_muxing_queue_size',
+                '1024',
+                outTmp
+              ],
+              { timeout: FFMPEG_TRANSCODE_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 }
+            );
+            const { sha256, size } = await hashFileSha256(outTmp);
+            if (size > 0 && size <= maxFileBytes) {
+              await fsp.rename(outTmp, binPath);
+              current.mimeType = 'video/mp4';
+              current.ext = 'mp4';
+              current.sizeBytes = size;
+              current.sha256 = sha256;
+              current.etag = `"${sha256.slice(0, 32)}"`;
+              current.transcoded = true;
+              current.probe = await probeVideo(binPath).catch(() => initialProbe);
+              await scanUsage(true);
+            } else {
+              await fsp.rm(outTmp, { force: true }).catch(() => {});
+            }
+          } catch (txErr) {
+            await fsp.rm(outTmp, { force: true }).catch(() => {});
+            throw txErr;
+          }
+        } else {
+          current.transcoded = Boolean(current.transcoded);
+        }
+
+        // 2. Extract JPEG poster thumbnail (max width 720px)
+        const seekSec =
+          current.probe?.durationSec && current.probe.durationSec >= 1.5 ? '1.0' : '0.0';
+        const thumbTmp = path.join(tmpDir, `${id}-thumb-${Date.now()}.jpg`);
+        try {
+          await execFileAsync(
+            ffmpegBin,
+            [
+              '-y',
+              '-ss',
+              seekSec,
+              '-i',
+              binPath,
+              '-frames:v',
+              '1',
+              '-vf',
+              "scale='min(720,iw)':-2",
+              '-q:v',
+              '4',
+              thumbTmp
+            ],
+            { timeout: 20_000, maxBuffer: 1024 * 1024 }
+          );
+          const tst = await fsp.stat(thumbTmp).catch(() => null);
+          if (tst && tst.size > 0) {
+            await fsp.rename(thumbTmp, thumbPath);
+            current.hasThumbnail = true;
+            current.thumbnailPath = `/m/${id}/thumb.jpg`;
+          } else {
+            await fsp.rm(thumbTmp, { force: true }).catch(() => {});
+          }
+        } catch {
+          await fsp.rm(thumbTmp, { force: true }).catch(() => {});
+          // Thumbnail failure should not invalidate an already valid video
+        }
+
+        current.processingStatus = 'ready';
+        current.processedAt = new Date().toISOString();
+        await fsp.writeFile(metaPath, JSON.stringify(current), { mode: 0o640 });
+        return current;
+      } catch (err) {
+        current.processingStatus = 'error';
+        current.processingError = String(err?.message || 'ffmpeg processing failed').slice(0, 300);
+        await fsp.writeFile(metaPath, JSON.stringify(current), { mode: 0o640 }).catch(() => {});
+        return current;
+      }
+    });
+  }
+
+  async function streamUploadToYoutube(params) {
+    const mediaId = String(params.mediaId || '').trim();
+    const accessToken = String(params.accessToken || '').trim();
+    if (!MEDIA_ID_RE.test(mediaId)) {
+      throw Object.assign(new Error('Invalid mediaId.'), { statusCode: 400 });
+    }
+    if (!accessToken) {
+      throw Object.assign(new Error('YouTube OAuth accessToken is required.'), { statusCode: 400 });
+    }
+
+    const binPath = path.join(objectsDir, `${mediaId}.bin`);
+    const metaPath = path.join(objectsDir, `${mediaId}.json`);
+    const st = await fsp.stat(binPath).catch(() => null);
+    if (!st || !st.isFile() || st.size === 0) {
+      throw Object.assign(new Error('Video asset not found on media server.'), { statusCode: 404 });
+    }
+    const metaRaw = await fsp.readFile(metaPath, 'utf8').catch(() => '{}');
+    const meta = JSON.parse(metaRaw || '{}');
+    const contentType = String(meta.mimeType || '').startsWith('video/')
+      ? meta.mimeType
+      : 'video/mp4';
+
+    const rawTitle = String(params.title || 'Untitled Video').trim();
+    const isShort = Boolean(params.isShort);
+    const title =
+      isShort && !/#shorts\b/i.test(rawTitle)
+        ? `${rawTitle.slice(0, 92)} #Shorts`
+        : rawTitle.slice(0, 100);
+    const description = String(params.description || '').slice(0, 5000);
+    const privacyStatus =
+      params.privacyStatus === 'public' ||
+      params.privacyStatus === 'unlisted' ||
+      params.privacyStatus === 'private'
+        ? params.privacyStatus
+        : 'private';
+    const categoryId = String(params.categoryId || '22').replace(/[^0-9]/g, '') || '22';
+
+    const initUrl = `${youtubeUploadBaseUrl}/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status`;
+    const initRes = await fetch(initUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Upload-Content-Type': contentType,
+        'X-Upload-Content-Length': String(st.size)
+      },
+      body: JSON.stringify({
+        snippet: { title, description, categoryId },
+        status: { privacyStatus, selfDeclaredMadeForKids: false }
+      })
+    });
+    const sessionUrl = initRes.headers.get('location');
+    if (!initRes.ok || !sessionUrl) {
+      const errBody = await initRes.text().catch(() => '');
+      throw Object.assign(
+        new Error(`YouTube resumable init HTTP ${initRes.status}${errBody ? `: ${errBody.slice(0, 180)}` : ''}`),
+        { statusCode: 502 }
+      );
+    }
+    if (!isAllowedYoutubeSessionUrl(sessionUrl, customYoutubeOrigin)) {
+      throw Object.assign(new Error('Rejected unsafe YouTube resumable session redirect URL.'), {
+        statusCode: 502
+      });
+    }
+
+    // Stream directly from disk in 8 MiB chunks (zero full-file RAM buffering up to 1 GB!)
+    const totalSize = st.size;
+    const chunkBuf = Buffer.allocUnsafe(Math.min(youtubeChunkBytes, totalSize));
+    const fh = await fsp.open(binPath, 'r');
+    let offset = 0;
+    let chunksUploaded = 0;
+    let finalJson = {};
+    try {
+      while (offset < totalSize) {
+        const toRead = Math.min(chunkBuf.length, totalSize - offset);
+        const { bytesRead } = await fh.read(chunkBuf, 0, toRead, offset);
+        if (bytesRead <= 0) break;
+        const start = offset;
+        const end = offset + bytesRead - 1;
+        const slice = bytesRead === chunkBuf.length ? chunkBuf : chunkBuf.subarray(0, bytesRead);
+
+        const putRes = await fetch(sessionUrl, {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': contentType,
+            'Content-Length': String(bytesRead),
+            'Content-Range': `bytes ${start}-${end}/${totalSize}`
+          },
+          body: slice
+        });
+        chunksUploaded += 1;
+
+        if (putRes.status === 308) {
+          const rangeHdr = putRes.headers.get('range');
+          const m = rangeHdr ? rangeHdr.match(/bytes=0-(\d+)/i) : null;
+          offset = m ? Number(m[1]) + 1 : end + 1;
+          continue;
+        }
+        if (putRes.ok) {
+          finalJson = await putRes.json().catch(() => ({}));
+          offset = totalSize;
+          break;
+        }
+        const errText = await putRes.text().catch(() => '');
+        throw Object.assign(
+          new Error(
+            `YouTube chunk upload failed at byte ${start} (HTTP ${putRes.status})${errText ? `: ${errText.slice(0, 160)}` : ''}`
+          ),
+          { statusCode: 502 }
+        );
+      }
+    } finally {
+      await fh.close().catch(() => {});
+    }
+
+    return {
+      id: finalJson.id || null,
+      title,
+      privacyStatus,
+      isShort,
+      sizeBytes: totalSize,
+      chunksUploaded
+    };
+  }
 
   async function scanUsage(force = false) {
     const now = Date.now();
@@ -324,11 +741,14 @@ export function createVoutioMediaServer(options) {
 
     const tmpEntries = await fsp.readdir(tmpDir).catch(() => []);
     for (const name of tmpEntries) {
-      if (!UPLOAD_ID_RE.test(name)) continue;
-      const dirPath = path.join(tmpDir, name);
-      const st = await fsp.stat(dirPath).catch(() => null);
-      if (st && st.isDirectory() && now - st.mtimeMs > tmpTtlMs) {
-        await fsp.rm(dirPath, { recursive: true, force: true }).catch(() => {});
+      const entryPath = path.join(tmpDir, name);
+      const st = await fsp.stat(entryPath).catch(() => null);
+      if (!st || now - st.mtimeMs <= tmpTtlMs) continue;
+      if (UPLOAD_ID_RE.test(name) && st.isDirectory()) {
+        await fsp.rm(entryPath, { recursive: true, force: true }).catch(() => {});
+        removedTmpDirs += 1;
+      } else if (st.isFile() && name.startsWith('med_') && (name.includes('-transcode-') || name.includes('-thumb-'))) {
+        await fsp.rm(entryPath, { force: true }).catch(() => {});
         removedTmpDirs += 1;
       }
     }
@@ -344,6 +764,7 @@ export function createVoutioMediaServer(options) {
           const id = name.slice(0, -4);
           await fsp.rm(binPath, { force: true }).catch(() => {});
           await fsp.rm(path.join(objectsDir, `${id}.json`), { force: true }).catch(() => {});
+          await fsp.rm(path.join(objectsDir, `${id}.thumb.jpg`), { force: true }).catch(() => {});
           removedObjects += 1;
         }
       }
@@ -389,7 +810,7 @@ export function createVoutioMediaServer(options) {
 
     try {
       if (method === 'OPTIONS') {
-        const isPublicMedia = pathname.startsWith('/m/');
+        const isPublicMedia = pathname.startsWith('/m/') || pathname.startsWith('/thumb/');
         applyCommonHeaders(res, origin, isPublicMedia);
         res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, PUT, POST, DELETE, OPTIONS');
         res.setHeader(
@@ -404,6 +825,7 @@ export function createVoutioMediaServer(options) {
       }
 
       if (method === 'GET' && pathname === '/health') {
+        await ffmpegReadyPromise;
         const { usedBytes, objectCount } = await scanUsage();
         const freeDiskBytes = await checkFreeDiskBytes();
         const tmpList = await fsp.readdir(tmpDir).catch(() => []);
@@ -419,6 +841,10 @@ export function createVoutioMediaServer(options) {
             freeDiskBytes,
             objectCount,
             activeUploads,
+            ffmpegAvailable,
+            activeFfmpegJobs,
+            queuedFfmpegJobs: ffmpegQueue.length,
+            youtubeStreamingUploader: true,
             retentionDays,
             uptimeSec: Math.floor((Date.now() - startedAt) / 1000)
           },
@@ -427,7 +853,35 @@ export function createVoutioMediaServer(options) {
         return;
       }
 
-      // Public read-only streaming media endpoint: GET/HEAD /m/:id or /m/:id/:filename
+      // Public read-only video thumbnail: GET/HEAD /m/:id/thumb.jpg or /thumb/:id.jpg
+      const thumbMatch =
+        pathname.match(/^\/m\/([^/]+)\/thumb\.jpg$/) || pathname.match(/^\/thumb\/([^/]+)\.jpg$/);
+      if ((method === 'GET' || method === 'HEAD') && thumbMatch) {
+        const id = decodeURIComponent(thumbMatch[1]);
+        if (!MEDIA_ID_RE.test(id)) {
+          sendJson(res, 404, { error: 'Thumbnail not found.' }, origin);
+          return;
+        }
+        const thumbPath = path.join(objectsDir, `${id}.thumb.jpg`);
+        const tst = await fsp.stat(thumbPath).catch(() => null);
+        if (!tst || !tst.isFile()) {
+          sendJson(res, 404, { error: 'Thumbnail not found.' }, origin);
+          return;
+        }
+        applyCommonHeaders(res, origin, true);
+        res.setHeader('Content-Type', 'image/jpeg');
+        res.setHeader('Content-Length', String(tst.size));
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        res.writeHead(200);
+        if (method === 'HEAD') {
+          res.end();
+          return;
+        }
+        fs.createReadStream(thumbPath).pipe(res);
+        return;
+      }
+
+      // Public read-only streaming media endpoint: GET/HEAD /m/:id or /m/:id.ext or /m/:id/:filename
       if ((method === 'GET' || method === 'HEAD') && pathname.startsWith('/m/')) {
         const parts = pathname.slice(3).split('/').filter(Boolean);
         const rawId = parts[0] || '';
@@ -570,7 +1024,7 @@ export function createVoutioMediaServer(options) {
         return;
       }
 
-      // Abort multipart upload (HMAC token OR internal secret): DELETE /multipart/:uploadId
+      // Abort multipart upload (HMAC token OR internal secret)
       const abortMatch = pathname.match(/^\/(?:internal\/)?multipart\/([^/]+)$/);
       if (method === 'DELETE' && abortMatch) {
         const uploadId = decodeURIComponent(abortMatch[1]);
@@ -598,6 +1052,58 @@ export function createVoutioMediaServer(options) {
       }
       if (!isInternalAuthed(req)) {
         sendJson(res, 401, { error: 'Unauthorized internal request.' }, origin);
+        return;
+      }
+
+      // Object metadata: GET /internal/objects/:id/meta
+      const metaMatch = pathname.match(/^\/internal\/objects\/([^/]+)\/meta$/);
+      if (method === 'GET' && metaMatch) {
+        const id = decodeURIComponent(metaMatch[1]);
+        if (!MEDIA_ID_RE.test(id)) {
+          sendJson(res, 400, { error: 'Invalid media id.' }, origin);
+          return;
+        }
+        const raw = await fsp.readFile(path.join(objectsDir, `${id}.json`), 'utf8').catch(() => null);
+        if (!raw) {
+          sendJson(res, 404, { error: 'Media metadata not found.' }, origin);
+          return;
+        }
+        sendJson(res, 200, { data: JSON.parse(raw) }, origin);
+        return;
+      }
+
+      // Trigger video probe + thumbnail + H.264/AAC transcode: POST /internal/objects/:id/process
+      const procMatch = pathname.match(/^\/internal\/objects\/([^/]+)\/process$/);
+      if (method === 'POST' && procMatch) {
+        const id = decodeURIComponent(procMatch[1]);
+        if (!MEDIA_ID_RE.test(id)) {
+          sendJson(res, 400, { error: 'Invalid media id.' }, origin);
+          return;
+        }
+        const body = await readJsonBody(req);
+        const forceTranscode = Boolean(body.forceTranscode);
+        const wait = Boolean(body.wait);
+        if (wait) {
+          const updated = await processVideoObject(id, { forceTranscode });
+          sendJson(res, 200, { data: updated }, origin);
+        } else {
+          const metaPath = path.join(objectsDir, `${id}.json`);
+          const exists = await fsp.stat(metaPath).catch(() => null);
+          if (!exists) {
+            sendJson(res, 404, { error: 'Media object not found.' }, origin);
+            return;
+          }
+          void processVideoObject(id, { forceTranscode }).catch(() => {});
+          sendJson(res, 202, { ok: true, id, status: 'queued' }, origin);
+        }
+        return;
+      }
+
+      // Streaming YouTube Resumable Upload (supports > 64 MB up to 1 GB without RAM buffering)
+      if (method === 'POST' && pathname === '/internal/youtube/upload') {
+        const body = await readJsonBody(req);
+        const uploaded = await streamUploadToYoutube(body);
+        sendJson(res, 200, { ok: true, data: uploaded }, origin);
         return;
       }
 
@@ -650,6 +1156,8 @@ export function createVoutioMediaServer(options) {
         const safeName = String(req.headers['x-media-filename'] || `${id}.${ext}`)
           .replace(/[^a-zA-Z0-9._-]/g, '_')
           .slice(0, 80);
+        const isVideo = mime.startsWith('video/');
+        const skipAuto = req.headers['x-media-autoprocess'] === 'false';
         const meta = {
           id,
           blogId: Number(req.headers['x-media-blog-id'] || 0) || null,
@@ -660,11 +1168,17 @@ export function createVoutioMediaServer(options) {
           sizeBytes: written.totalBytes,
           sha256: written.sha256,
           etag: `"${written.sha256.slice(0, 32)}"`,
+          hasThumbnail: false,
+          transcoded: false,
+          processingStatus: isVideo && autoProcessVideos && !skipAuto ? 'queued' : 'idle',
           createdAt: new Date().toISOString()
         };
         await fsp.writeFile(metaPath, JSON.stringify(meta), { mode: 0o640 });
         cachedUsedBytes += written.totalBytes;
         cachedObjectCount += 1;
+        if (isVideo && autoProcessVideos && !skipAuto) {
+          void processVideoObject(id).catch(() => {});
+        }
         sendJson(res, 200, { data: meta }, origin);
         return;
       }
@@ -677,6 +1191,7 @@ export function createVoutioMediaServer(options) {
         }
         await fsp.rm(path.join(objectsDir, `${id}.bin`), { force: true }).catch(() => {});
         await fsp.rm(path.join(objectsDir, `${id}.json`), { force: true }).catch(() => {});
+        await fsp.rm(path.join(objectsDir, `${id}.thumb.jpg`), { force: true }).catch(() => {});
         await scanUsage(true);
         sendJson(res, 200, { ok: true }, origin);
         return;
@@ -771,6 +1286,7 @@ export function createVoutioMediaServer(options) {
         let writtenTotal = 0;
 
         const ws = fs.createWriteStream(outTmp, { flags: 'w', mode: 0o640 });
+        ws.on('error', () => {});
         try {
           for (const p of sorted) {
             const pf = path.join(upDir, `part-${String(p.partNumber).padStart(5, '0')}.bin`);
@@ -787,8 +1303,16 @@ export function createVoutioMediaServer(options) {
               }
               if (!ws.write(buf)) {
                 await new Promise((resolve, reject) => {
-                  ws.once('drain', resolve);
-                  ws.once('error', reject);
+                  const onDrain = () => {
+                    ws.off('error', onErr);
+                    resolve();
+                  };
+                  const onErr = (e) => {
+                    ws.off('drain', onDrain);
+                    reject(e);
+                  };
+                  ws.once('drain', onDrain);
+                  ws.once('error', onErr);
                 });
               }
             }
@@ -802,7 +1326,12 @@ export function createVoutioMediaServer(options) {
             ws.end((err) => (err ? reject(err) : resolve()));
           });
         } catch (err) {
-          ws.destroy();
+          if (!ws.destroyed) {
+            await new Promise((resolve) => {
+              ws.once('close', resolve);
+              ws.destroy();
+            });
+          }
           await fsp.rm(outTmp, { force: true }).catch(() => {});
           throw err;
         }
@@ -820,6 +1349,8 @@ export function createVoutioMediaServer(options) {
         const safeName = String(body.filename || `${id}.${ext}`)
           .replace(/[^a-zA-Z0-9._-]/g, '_')
           .slice(0, 80);
+        const isVideo = mime.startsWith('video/');
+        const wantAuto = body.autoProcess !== false && autoProcessVideos && isVideo;
         const meta = {
           id,
           blogId: Number(body.blogId || 0) || null,
@@ -830,6 +1361,9 @@ export function createVoutioMediaServer(options) {
           sizeBytes: writtenTotal,
           sha256: digest,
           etag: `"${digest.slice(0, 32)}"`,
+          hasThumbnail: false,
+          transcoded: false,
+          processingStatus: wantAuto ? 'queued' : 'idle',
           createdAt: new Date().toISOString()
         };
         await fsp.writeFile(metaPath, JSON.stringify(meta), { mode: 0o640 });
@@ -837,6 +1371,9 @@ export function createVoutioMediaServer(options) {
         cachedUsedBytes += writtenTotal;
         cachedObjectCount += 1;
 
+        if (wantAuto) {
+          void processVideoObject(id).catch(() => {});
+        }
         sendJson(res, 200, { data: meta }, origin);
         return;
       }
@@ -862,7 +1399,7 @@ export function createVoutioMediaServer(options) {
     }
   });
 
-  server.requestTimeout = 300_000;
+  server.requestTimeout = 600_000;
   server.headersTimeout = 30_000;
 
   const sweepTimer = setInterval(() => {
@@ -874,6 +1411,7 @@ export function createVoutioMediaServer(options) {
     server,
     sweepStale,
     scanUsage,
+    processVideoObject,
     stop() {
       clearInterval(sweepTimer);
       return new Promise((resolve) => server.close(() => resolve()));
@@ -881,11 +1419,10 @@ export function createVoutioMediaServer(options) {
   };
 }
 
-// Run directly as daemon when executed via `node server.mjs`
 const isMain =
   typeof process !== 'undefined' &&
   process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isMain) {
   const host = process.env.MEDIA_BIND_HOST || '127.0.0.1';
@@ -897,7 +1434,8 @@ if (isMain) {
       ? Number(process.env.MEDIA_MAX_STORAGE_BYTES)
       : DEFAULT_MAX_STORAGE_BYTES,
     retentionDays: process.env.MEDIA_RETENTION_DAYS ? Number(process.env.MEDIA_RETENTION_DAYS) : 0,
-    allowedOrigins: process.env.MEDIA_ALLOWED_ORIGINS
+    allowedOrigins: process.env.MEDIA_ALLOWED_ORIGINS,
+    ffmpegThreads: process.env.MEDIA_FFMPEG_THREADS ? Number(process.env.MEDIA_FFMPEG_THREADS) : 2
   });
 
   instance.server.listen(port, host, () => {

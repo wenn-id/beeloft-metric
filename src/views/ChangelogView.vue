@@ -34,6 +34,21 @@ import BrandHeaderPublic from '@/components/common/BrandHeaderPublic.vue';
 
 const releases = [
   {
+    version: '2026.12.08-phase3',
+    date: 'Dec 8, 2026',
+    tag: 'Automation & Media',
+    title: 'Phase 3: Flows v2, FB Messenger, AI Reply Agent & VPS ffmpeg pipeline',
+    summary:
+      'Upgraded Automation Flows with Story/DM triggers, mandatory-follow gates, natural delay presets, spam auto-hide, and auto-like; added Knowledge-backed Draft AI with human handoff and FB Messenger filters in Unified Inbox; upgraded self-hosted Oracle VPS media origin with ffmpeg auto-transcode, JPEG thumbnails, and chunked YouTube > 64 MB streaming upload.',
+    items: [
+      'Self-hosted Oracle VPS media server (media.beeloftmetric.biz.id, 97 GiB storage, Caddy TLS) now runs a serial ffmpeg/ffprobe worker to auto-transcode incompatible videos (.webm, .mov, non-H.264/yuv420p/AAC, >1080p) into social-ready H.264/AAC +faststart MP4 and extract JPEG poster thumbnails (/m/:id/thumb.jpg).',
+      'Added chunked 8 MiB disk-streaming YouTube Data API v3 resumable uploader (POST /internal/youtube/upload) with automatic delegation for VPS-hosted videos, unlocking uploads up to 1 GB with zero Worker RAM buffering.',
+      'Upgraded Flows to support IG Comment-to-DM, keyword DM (dm_keyword), Story reply, Story mention, spam_guard auto-hide (IG hide / FB is_hidden), mandatory-follow gate, natural human delay presets (instant / 15-45s / 1-3m / 5-10m) via durable outbox scheduling, optional public reply rotation, and FB comment auto-like (TikTok honestly logged as API-unsupported).',
+      'Surfaced Facebook Messenger subtype and Needs Human filters in Unified Inbox alongside manual Hide spam / Like comment moderation buttons.',
+      'Shipped Knowledge-backed AI Reply Agent (FAQ/catalog/policy/uncompressed PDF docs per brand), Draft AI button with lexical RAG citations, confidence badge, and BOT_READY / NEEDS_HUMAN / HUMAN_ACTIVE handoff controls (human approval always required before sending).'
+    ]
+  },
+  {
     version: '2026.12.08-phase2',
     date: 'Dec 8, 2026',
     tag: 'Publishing & R2',
