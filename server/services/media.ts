@@ -1,5 +1,5 @@
 import { hmacSha256Hex, randomToken, timingSafeEqualStr } from '../security/crypto.js';
-import type { EdgeEnv, PlatformRepository, R2UploadedPartLike } from '../types.js';
+import type { EdgeEnv, MediaAssetRow, PlatformRepository, R2UploadedPartLike } from '../types.js';
 
 export const ALLOWED_MEDIA_MIMES = [
   'image/png',
@@ -12,6 +12,17 @@ export const ALLOWED_MEDIA_MIMES = [
   'application/pdf'
 ] as const;
 
+const MIME_EXTENSIONS: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'video/mp4': 'mp4',
+  'video/webm': 'webm',
+  'video/quicktime': 'mov',
+  'application/pdf': 'pdf'
+};
+
 const ALLOWED_MIMES = new Set<string>(ALLOWED_MEDIA_MIMES);
 
 export const MAX_D1_RAW_BYTES = 1_000_000;
@@ -23,10 +34,57 @@ export const RECOMMENDED_MULTIPART_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MB
 export const MAX_MULTIPART_PART_BYTES = 16 * 1024 * 1024; // 16 MB per HTTP PUT chunk
 export const MAX_MULTIPART_PARTS = 10_000;
 const MULTIPART_TOKEN_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+const VPS_REQUEST_TIMEOUT_MS = 60_000;
 
 let ephemeralDevSecret: string | null = null;
 
-function resolveMultipartSigningSecret(env?: EdgeEnv): string | null {
+export function resolveVpsMediaConfig(
+  env?: EdgeEnv
+): { baseUrl: string; secret: string } | null {
+  const rawUrl = env?.MEDIA_SERVER_URL?.trim();
+  const secret = env?.MEDIA_SERVER_SECRET?.trim();
+  if (!rawUrl || !secret || secret.length < 24) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    return { baseUrl: rawUrl.replace(/\/+$/, ''), secret };
+  } catch {
+    return null;
+  }
+}
+
+export function resolvePublicMediaUrl(
+  row: Pick<MediaAssetRow, 'id' | 'r2Key'>,
+  origin: string,
+  env?: EdgeEnv
+): string {
+  if (row.r2Key.startsWith('vps:')) {
+    const vps = resolveVpsMediaConfig(env);
+    if (vps) {
+      return `${vps.baseUrl}/m/${row.r2Key.slice(4)}`;
+    }
+  }
+  return `${origin.replace(/\/+$/, '')}/api/v2/media/${row.id}`;
+}
+
+async function fetchVps(url: string, init: RequestInit, timeoutMs = VPS_REQUEST_TIMEOUT_MS): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function resolveMultipartSigningSecret(
+  env?: EdgeEnv,
+  backend: 'r2' | 'vps' = 'r2'
+): string | null {
+  if (backend === 'vps') {
+    const vps = resolveVpsMediaConfig(env);
+    return vps ? vps.secret : null;
+  }
   const configured = env?.APP_ENCRYPTION_KEY?.trim();
   if (configured && configured.length >= 16) return configured;
   if (env?.DB && env.ALLOW_EPHEMERAL_MEMORY_FALLBACK !== 'true') {
@@ -69,8 +127,11 @@ export interface BinaryHttpPayload {
 }
 
 export interface MediaCapabilitiesSummary {
+  backend: 'r2' | 'vps' | 'database';
   r2Bound: boolean;
+  vpsBound: boolean;
   multipartSupported: boolean;
+  directUploadBaseUrl: string | null;
   maxSingleUploadBytes: number;
   maxMultipartFileBytes: number;
   minMultipartPartBytes: number;
@@ -88,22 +149,29 @@ export interface MultipartSessionClaims {
   mimeType: string;
   totalBytes: number;
   exp: number;
+  backend?: 'r2' | 'vps';
 }
 
 export function getMediaCapabilities(env?: EdgeEnv): MediaCapabilitiesSummary {
   const bucket = env?.MEDIA_BUCKET;
   const r2Bound = Boolean(bucket);
-  const multipartSupported = Boolean(
+  const r2Multipart = Boolean(
     bucket &&
       typeof bucket.createMultipartUpload === 'function' &&
       typeof bucket.resumeMultipartUpload === 'function'
   );
+  const vps = resolveVpsMediaConfig(env);
+  const vpsBound = Boolean(vps);
+  const backend: 'r2' | 'vps' | 'database' = r2Bound ? 'r2' : vpsBound ? 'vps' : 'database';
   return {
+    backend,
     r2Bound,
-    multipartSupported,
-    maxSingleUploadBytes: r2Bound ? MAX_SINGLE_UPLOAD_BYTES : MAX_D1_RAW_BYTES,
+    vpsBound,
+    multipartSupported: r2Multipart || vpsBound,
+    directUploadBaseUrl: !r2Bound && vps ? vps.baseUrl : null,
+    maxSingleUploadBytes: r2Bound || vpsBound ? MAX_SINGLE_UPLOAD_BYTES : MAX_D1_RAW_BYTES,
     maxMultipartFileBytes: MAX_MULTIPART_FILE_BYTES,
-    minMultipartPartBytes: MIN_MULTIPART_PART_BYTES,
+    minMultipartPartBytes: r2Multipart ? MIN_MULTIPART_PART_BYTES : 1,
     recommendedChunkBytes: RECOMMENDED_MULTIPART_CHUNK_BYTES,
     allowedMimeTypes: [...ALLOWED_MEDIA_MIMES]
   };
@@ -192,11 +260,11 @@ export function matchesMediaMagicBytes(mime: string, bytes: Uint8Array): boolean
     case 'application/pdf':
       return (
         bytes.byteLength >= 5 &&
-        bytes[0] === 0x25 && // %
-        bytes[1] === 0x50 && // P
-        bytes[2] === 0x44 && // D
-        bytes[3] === 0x46 && // F
-        bytes[4] === 0x2d // -
+        bytes[0] === 0x25 &&
+        bytes[1] === 0x50 &&
+        bytes[2] === 0x44 &&
+        bytes[3] === 0x46 &&
+        bytes[4] === 0x2d
       );
     default:
       return false;
@@ -211,7 +279,6 @@ export function parseHttpByteRange(
   const trimmed = header.trim();
   if (!trimmed.toLowerCase().startsWith('bytes=')) return 'invalid';
   const spec = trimmed.slice(6).trim();
-  // Single byte range only (reject multi-range to keep edge memory bounded)
   if (!spec || spec.includes(',')) return 'invalid';
   const dash = spec.indexOf('-');
   if (dash < 0 || totalSize <= 0) return 'invalid';
@@ -245,7 +312,7 @@ export async function signMultipartUploadToken(
   claims: MultipartSessionClaims,
   env?: EdgeEnv
 ): Promise<string | null> {
-  const secret = resolveMultipartSigningSecret(env);
+  const secret = resolveMultipartSigningSecret(env, claims.backend === 'vps' ? 'vps' : 'r2');
   if (!secret) return null;
   const payloadB64 = bytesToBase64Url(JSON.stringify(claims));
   const sig = await hmacSha256Hex(secret, `voutio-r2-mp:${payloadB64}`);
@@ -262,30 +329,39 @@ export async function verifyMultipartUploadToken(
   if (dot <= 0 || dot >= token.length - 1) return null;
   const payloadB64 = token.slice(0, dot);
   const providedSig = token.slice(dot + 1);
-  const secret = resolveMultipartSigningSecret(env);
+
+  const decoded = base64UrlToString(payloadB64);
+  if (!decoded) return null;
+  let parsed: MultipartSessionClaims;
+  try {
+    parsed = JSON.parse(decoded) as MultipartSessionClaims;
+  } catch {
+    return null;
+  }
+
+  const targetBackend: 'r2' | 'vps' = parsed?.backend === 'vps' ? 'vps' : 'r2';
+  const secret = resolveMultipartSigningSecret(env, targetBackend);
   if (!secret) return null;
   const expectedSig = await hmacSha256Hex(secret, `voutio-r2-mp:${payloadB64}`);
   if (!timingSafeEqualStr(providedSig, expectedSig)) return null;
 
-  const decoded = base64UrlToString(payloadB64);
-  if (!decoded) return null;
-  try {
-    const parsed = JSON.parse(decoded) as MultipartSessionClaims;
-    if (
-      !parsed ||
-      typeof parsed.id !== 'string' ||
-      parsed.uploadId !== expectedUploadId ||
-      typeof parsed.r2Key !== 'string' ||
-      !parsed.r2Key.startsWith(`brands/${parsed.blogId}/`) ||
-      typeof parsed.exp !== 'number' ||
-      Date.now() > parsed.exp
-    ) {
-      return null;
-    }
-    return parsed;
-  } catch {
+  const validKey =
+    typeof parsed.r2Key === 'string' &&
+    (targetBackend === 'vps'
+      ? parsed.r2Key.startsWith('vps:med_')
+      : parsed.r2Key.startsWith(`brands/${parsed.blogId}/`));
+
+  if (
+    !parsed ||
+    typeof parsed.id !== 'string' ||
+    parsed.uploadId !== expectedUploadId ||
+    !validKey ||
+    typeof parsed.exp !== 'number' ||
+    Date.now() > parsed.exp
+  ) {
     return null;
   }
+  return parsed;
 }
 
 export async function initMultipartMediaUpload(params: {
@@ -300,6 +376,8 @@ export async function initMultipartMediaUpload(params: {
       id: string;
       uploadId: string;
       uploadToken: string;
+      backend: 'r2' | 'vps';
+      directUploadBaseUrl: string | null;
       mimeType: string;
       mediaType: 'IMAGE' | 'VIDEO' | 'DOCUMENT';
       totalBytes: number;
@@ -310,12 +388,15 @@ export async function initMultipartMediaUpload(params: {
   | { status: number; code: string; error: string }
 > {
   const bucket = params.env?.MEDIA_BUCKET;
-  if (!bucket || typeof bucket.createMultipartUpload !== 'function') {
+  const hasR2 = Boolean(bucket && typeof bucket.createMultipartUpload === 'function');
+  const vps = hasR2 ? null : resolveVpsMediaConfig(params.env);
+
+  if (!hasR2 && !vps) {
     return {
       status: 501,
       code: 'R2_NOT_CONFIGURED',
       error:
-        'Cloudflare R2 (MEDIA_BUCKET) is not enabled on this deployment yet. Enable R2 in Cloudflare Dashboard, create bucket "beeloft-metric-media", and uncomment [[r2_buckets]] in wrangler.toml for large multipart uploads (up to 1 GB). Assets <= 1 MB continue using single-shot upload.'
+        'Large multipart media storage is not configured yet. Bind Cloudflare R2 (MEDIA_BUCKET) or configure Voutio VPS media server (MEDIA_SERVER_URL + MEDIA_SERVER_SECRET) for uploads up to 1 GB. Assets <= 1 MB continue using single-shot D1 upload.'
     };
   }
 
@@ -336,16 +417,91 @@ export async function initMultipartMediaUpload(params: {
     return {
       status: 413,
       code: 'FILE_TOO_LARGE',
-      error: 'File exceeds the 1 GB R2 multipart upload limit.'
+      error: 'File exceeds the 1 GB multipart upload limit.'
     };
   }
 
   const id = randomToken('med', 10);
   const safeName = (params.filename || 'upload').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
-  const r2Key = `brands/${params.blogId}/${id}-${safeName}`;
+  const ext = MIME_EXTENSIONS[mime] || 'bin';
   const exp = Date.now() + MULTIPART_TOKEN_TTL_MS;
 
-  const mp = await bucket.createMultipartUpload(r2Key, {
+  if (vps) {
+    const uploadId = randomToken('vmp', 12);
+    let initResp: Response;
+    try {
+      initResp = await fetchVps(
+        `${vps.baseUrl}/internal/multipart/init`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Voutio-Media-Secret': vps.secret
+          },
+          body: JSON.stringify({
+            id,
+            uploadId,
+            blogId: params.blogId,
+            userId: params.userId,
+            filename: safeName,
+            mimeType: mime,
+            totalBytes: Math.floor(totalBytes)
+          })
+        },
+        15_000
+      );
+    } catch {
+      return {
+        status: 502,
+        code: 'MEDIA_SERVER_UNREACHABLE',
+        error: `Unable to reach Voutio media server (${vps.baseUrl}). Verify DNS and Caddy HTTPS status.`
+      };
+    }
+    if (!initResp.ok) {
+      const errJson = (await initResp.json().catch(() => ({}))) as { error?: string };
+      return {
+        status: initResp.status >= 400 && initResp.status < 600 ? initResp.status : 502,
+        code: initResp.status === 507 ? 'STORAGE_FULL' : 'MEDIA_INIT_FAILED',
+        error: errJson.error || `Media server rejected multipart init (HTTP ${initResp.status}).`
+      };
+    }
+
+    const r2Key = `vps:${id}.${ext}`;
+    const uploadToken = await signMultipartUploadToken(
+      {
+        id,
+        uploadId,
+        r2Key,
+        userId: params.userId,
+        blogId: params.blogId,
+        filename: safeName,
+        mimeType: mime,
+        totalBytes: Math.floor(totalBytes),
+        exp,
+        backend: 'vps'
+      },
+      params.env
+    );
+    if (!uploadToken) {
+      return { status: 503, code: 'MEDIA_SECRET_REQUIRED', error: 'MEDIA_SERVER_SECRET is invalid.' };
+    }
+    return {
+      id,
+      uploadId,
+      uploadToken,
+      backend: 'vps',
+      directUploadBaseUrl: vps.baseUrl,
+      mimeType: mime,
+      mediaType: inferPlannerMediaType(mime),
+      totalBytes: Math.floor(totalBytes),
+      chunkSizeBytes: RECOMMENDED_MULTIPART_CHUNK_BYTES,
+      minPartBytes: 1,
+      expiresAt: new Date(exp).toISOString()
+    };
+  }
+
+  const r2Key = `brands/${params.blogId}/${id}-${safeName}`;
+  const mp = await bucket!.createMultipartUpload!(r2Key, {
     httpMetadata: { contentType: mime }
   });
 
@@ -359,7 +515,8 @@ export async function initMultipartMediaUpload(params: {
       filename: safeName,
       mimeType: mime,
       totalBytes: Math.floor(totalBytes),
-      exp
+      exp,
+      backend: 'r2'
     },
     params.env
   );
@@ -376,6 +533,8 @@ export async function initMultipartMediaUpload(params: {
     id,
     uploadId: mp.uploadId,
     uploadToken,
+    backend: 'r2',
+    directUploadBaseUrl: null,
     mimeType: mime,
     mediaType: inferPlannerMediaType(mime),
     totalBytes: Math.floor(totalBytes),
@@ -388,13 +547,10 @@ export async function initMultipartMediaUpload(params: {
 export async function uploadMultipartMediaPart(params: {
   env?: EdgeEnv;
   claims: MultipartSessionClaims;
+  uploadToken?: string;
   partNumber: number;
   bytes: Uint8Array;
 }): Promise<{ partNumber: number; etag: string; sizeBytes: number } | { status: number; error: string }> {
-  const bucket = params.env?.MEDIA_BUCKET;
-  if (!bucket || typeof bucket.resumeMultipartUpload !== 'function') {
-    return { status: 501, error: 'Cloudflare R2 (MEDIA_BUCKET) is not configured.' };
-  }
   if (!Number.isInteger(params.partNumber) || params.partNumber < 1 || params.partNumber > MAX_MULTIPART_PARTS) {
     return { status: 400, error: `partNumber must be an integer between 1 and ${MAX_MULTIPART_PARTS}.` };
   }
@@ -411,6 +567,44 @@ export async function uploadMultipartMediaPart(params: {
     };
   }
 
+  if (params.claims.backend === 'vps') {
+    const vps = resolveVpsMediaConfig(params.env);
+    if (!vps) return { status: 501, error: 'Voutio VPS media server is not configured.' };
+    const token =
+      params.uploadToken || (await signMultipartUploadToken(params.claims, params.env)) || '';
+    let res: Response;
+    try {
+      res = await fetchVps(
+        `${vps.baseUrl}/multipart/${encodeURIComponent(params.claims.uploadId)}/part/${params.partNumber}`,
+        {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'X-Upload-Token': token
+          },
+          body: params.bytes as BodyInit
+        }
+      );
+    } catch {
+      return { status: 502, error: 'Failed to forward multipart chunk to Voutio media server.' };
+    }
+    const json = (await res.json().catch(() => ({}))) as {
+      data?: { partNumber: number; etag: string; sizeBytes: number };
+      error?: string;
+    };
+    if (!res.ok || !json.data?.etag) {
+      return {
+        status: res.status >= 400 && res.status < 600 ? res.status : 502,
+        error: json.error || `Media server rejected part ${params.partNumber} (HTTP ${res.status}).`
+      };
+    }
+    return json.data;
+  }
+
+  const bucket = params.env?.MEDIA_BUCKET;
+  if (!bucket || typeof bucket.resumeMultipartUpload !== 'function') {
+    return { status: 501, error: 'Cloudflare R2 (MEDIA_BUCKET) is not configured.' };
+  }
   const mp = bucket.resumeMultipartUpload(params.claims.r2Key, params.claims.uploadId);
   const uploaded = await mp.uploadPart(params.partNumber, params.bytes);
   return {
@@ -433,14 +627,10 @@ export async function completeMultipartMediaUpload(params: {
       mimeType: string;
       mediaType: 'IMAGE' | 'VIDEO' | 'DOCUMENT';
       sizeBytes: number;
-      storage: 'r2';
+      storage: 'r2' | 'vps';
     }
   | { status: number; error: string }
 > {
-  const bucket = params.env?.MEDIA_BUCKET;
-  if (!bucket || typeof bucket.resumeMultipartUpload !== 'function') {
-    return { status: 501, error: 'Cloudflare R2 (MEDIA_BUCKET) is not configured.' };
-  }
   if (!Array.isArray(params.parts) || params.parts.length === 0 || params.parts.length > MAX_MULTIPART_PARTS) {
     return { status: 400, error: 'At least one uploaded part is required to complete multipart upload.' };
   }
@@ -458,6 +648,73 @@ export async function completeMultipartMediaUpload(params: {
   }
   normalized.sort((a, b) => a.partNumber - b.partNumber);
 
+  if (params.claims.backend === 'vps') {
+    const vps = resolveVpsMediaConfig(params.env);
+    if (!vps) return { status: 501, error: 'Voutio VPS media server is not configured.' };
+    let res: Response;
+    try {
+      res = await fetchVps(
+        `${vps.baseUrl}/internal/multipart/${encodeURIComponent(params.claims.uploadId)}/complete`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Voutio-Media-Secret': vps.secret
+          },
+          body: JSON.stringify({
+            id: params.claims.id,
+            blogId: params.claims.blogId,
+            userId: params.claims.userId,
+            filename: params.claims.filename,
+            mimeType: params.claims.mimeType,
+            parts: normalized
+          })
+        },
+        120_000
+      );
+    } catch {
+      return { status: 502, error: 'Failed to finalize multipart upload on Voutio media server.' };
+    }
+    const json = (await res.json().catch(() => ({}))) as {
+      data?: { sizeBytes?: number; ext?: string };
+      error?: string;
+    };
+    if (!res.ok) {
+      return {
+        status: res.status >= 400 && res.status < 600 ? res.status : 502,
+        error: json.error || `Media server failed to assemble upload (HTTP ${res.status}).`
+      };
+    }
+    const finalSize = Number(json.data?.sizeBytes) || params.claims.totalBytes;
+    const ext = json.data?.ext || MIME_EXTENSIONS[params.claims.mimeType] || 'bin';
+    const r2Key = `vps:${params.claims.id}.${ext}`;
+
+    await params.repo.saveMediaAsset({
+      id: params.claims.id,
+      userId: params.claims.userId,
+      blogId: params.claims.blogId,
+      r2Key,
+      mimeType: params.claims.mimeType,
+      sizeBytes: finalSize,
+      filename: params.claims.filename,
+      dataBase64: null,
+      createdAt: new Date().toISOString()
+    });
+
+    return {
+      id: params.claims.id,
+      url: `${vps.baseUrl}/m/${params.claims.id}.${ext}`,
+      mimeType: params.claims.mimeType,
+      mediaType: inferPlannerMediaType(params.claims.mimeType),
+      sizeBytes: finalSize,
+      storage: 'vps'
+    };
+  }
+
+  const bucket = params.env?.MEDIA_BUCKET;
+  if (!bucket || typeof bucket.resumeMultipartUpload !== 'function') {
+    return { status: 501, error: 'Cloudflare R2 (MEDIA_BUCKET) is not configured.' };
+  }
   const mp = bucket.resumeMultipartUpload(params.claims.r2Key, params.claims.uploadId);
   await mp.complete(normalized);
 
@@ -488,6 +745,20 @@ export async function abortMultipartMediaUpload(params: {
   env?: EdgeEnv;
   claims: MultipartSessionClaims;
 }): Promise<{ ok: true } | { status: number; error: string }> {
+  if (params.claims.backend === 'vps') {
+    const vps = resolveVpsMediaConfig(params.env);
+    if (!vps) return { status: 501, error: 'Voutio VPS media server is not configured.' };
+    await fetchVps(
+      `${vps.baseUrl}/internal/multipart/${encodeURIComponent(params.claims.uploadId)}`,
+      {
+        method: 'DELETE',
+        headers: { 'X-Voutio-Media-Secret': vps.secret }
+      },
+      10_000
+    ).catch(() => {});
+    return { ok: true };
+  }
+
   const bucket = params.env?.MEDIA_BUCKET;
   if (!bucket || typeof bucket.resumeMultipartUpload !== 'function') {
     return { status: 501, error: 'Cloudflare R2 (MEDIA_BUCKET) is not configured.' };
@@ -513,7 +784,7 @@ export async function uploadMediaObject(params: {
       mimeType: string;
       mediaType: 'IMAGE' | 'VIDEO' | 'DOCUMENT';
       sizeBytes: number;
-      storage: 'r2' | 'database';
+      storage: 'r2' | 'vps' | 'database';
     }
   | { error: string }
 > {
@@ -541,7 +812,7 @@ export async function uploadMediaObject(params: {
   }
   if (bytes.byteLength > MAX_SINGLE_UPLOAD_BYTES) {
     return {
-      error: 'File exceeds 10 MB single-shot upload limit. Use R2 multipart upload for files up to 1 GB.'
+      error: 'File exceeds 10 MB single-shot upload limit. Use multipart upload for files up to 1 GB.'
     };
   }
 
@@ -550,17 +821,74 @@ export async function uploadMediaObject(params: {
     : params.dataBase64.trim();
 
   const hasR2 = Boolean(params.env?.MEDIA_BUCKET);
-  if (!hasR2 && (bytes.byteLength > MAX_D1_RAW_BYTES || cleanB64.length > MAX_D1_BASE64_CHARS)) {
+  const vps = hasR2 ? null : resolveVpsMediaConfig(params.env);
+  const fitsD1 = bytes.byteLength <= MAX_D1_RAW_BYTES && cleanB64.length <= MAX_D1_BASE64_CHARS;
+
+  if (!hasR2 && !vps && !fitsD1) {
     return {
       error:
-        'Files larger than 1 MB (1.4 MB base64-encoded) require Cloudflare R2 (MEDIA_BUCKET binding) to stay safely within D1 row size limits. Smaller images and PDFs work immediately.'
+        'Files larger than 1 MB (1.4 MB base64-encoded) require Cloudflare R2 (MEDIA_BUCKET) or the Voutio VPS media server to stay safely within D1 row size limits. Smaller images and PDFs work immediately.'
     };
   }
 
   const id = randomToken('med', 10);
   const safeName = (params.filename || 'upload').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
-  const r2Key = `brands/${params.blogId}/${id}-${safeName}`;
+  const ext = MIME_EXTENSIONS[mime] || 'bin';
 
+  if (vps) {
+    try {
+      const putRes = await fetchVps(
+        `${vps.baseUrl}/internal/objects/${encodeURIComponent(id)}`,
+        {
+          method: 'PUT',
+          headers: {
+            'Content-Type': mime,
+            'X-Voutio-Media-Secret': vps.secret,
+            'X-Media-Filename': safeName,
+            'X-Media-Blog-Id': String(params.blogId),
+            'X-Media-User-Id': String(params.userId)
+          },
+          body: bytes as BodyInit
+        },
+        30_000
+      );
+      if (putRes.ok) {
+        const r2Key = `vps:${id}.${ext}`;
+        await params.repo.saveMediaAsset({
+          id,
+          userId: params.userId,
+          blogId: params.blogId,
+          r2Key,
+          mimeType: mime,
+          sizeBytes: bytes.byteLength,
+          filename: safeName,
+          dataBase64: null,
+          createdAt: new Date().toISOString()
+        });
+        return {
+          id,
+          url: `${vps.baseUrl}/m/${id}.${ext}`,
+          mimeType: mime,
+          mediaType: inferPlannerMediaType(mime),
+          sizeBytes: bytes.byteLength,
+          storage: 'vps'
+        };
+      }
+      const errJson = (await putRes.json().catch(() => ({}))) as { error?: string };
+      return {
+        error: errJson.error || `Voutio media server rejected upload (HTTP ${putRes.status}).`
+      };
+    } catch {
+      if (!fitsD1) {
+        return {
+          error: `Unable to reach Voutio media server (${vps.baseUrl}) for file > 1 MB. Verify DNS A record and HTTPS.`
+        };
+      }
+      // Graceful fallback to D1 for <= 1 MB assets when media server DNS is not yet active
+    }
+  }
+
+  const r2Key = `brands/${params.blogId}/${id}-${safeName}`;
   if (params.env?.MEDIA_BUCKET) {
     await params.env.MEDIA_BUCKET.put(r2Key, bytes, {
       httpMetadata: { contentType: mime }
@@ -595,9 +923,20 @@ export async function readMediaObject(params: {
   env?: EdgeEnv;
   id: string;
   rangeHeader?: string;
-}): Promise<BinaryHttpPayload | { rangeInvalid: true; totalSize: number } | null> {
+}): Promise<
+  | BinaryHttpPayload
+  | { rangeInvalid: true; totalSize: number }
+  | { redirectUrl: string }
+  | null
+> {
   const row = await params.repo.getMediaAsset(params.id);
   if (!row) return null;
+
+  if (row.r2Key.startsWith('vps:')) {
+    const vps = resolveVpsMediaConfig(params.env);
+    if (!vps) return null;
+    return { redirectUrl: `${vps.baseUrl}/m/${row.r2Key.slice(4)}` };
+  }
 
   if (params.env?.MEDIA_BUCKET) {
     const knownTotal = row.sizeBytes;

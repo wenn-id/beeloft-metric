@@ -17,6 +17,7 @@ Current production domain remains `https://beeloftmetric.biz.id` until this chec
 Update the default origin string `https://beeloftmetric.biz.id` -> `https://voutio.app` in:
 - `wrangler.toml`:
   - `PUBLIC_APP_URL = "https://voutio.app"`
+  - `MEDIA_SERVER_URL = "https://media.voutio.app"` (plus add `A` record `media.voutio.app -> 129.225.10.54` DNS-only and a matching `media.voutio.app` block in `/etc/caddy/Caddyfile` on the Oracle VPS alongside `media.beeloftmetric.biz.id` so legacy links stay alive)
   - Add/update `routes` patterns for `voutio.app/*` and `www.voutio.app/*`
 - `server/config/brand.ts`: `DEFAULT_PUBLIC_URL`, `DEFAULT_FROM_EMAIL` (`no-reply@voutio.app`), `DEFAULT_SUPPORT_EMAIL` (`support@voutio.app`)
 - `server/security/authGuard.ts`: add/switch allowed production origins (`https://voutio.app`, `https://www.voutio.app`) and fallback origin

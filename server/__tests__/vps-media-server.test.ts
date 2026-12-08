@@ -1,0 +1,280 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import type { AddressInfo } from 'node:net';
+import { afterEach, describe, expect, it } from 'vitest';
+import { buildApp } from '../app.js';
+import { MemoryPlatformRepository } from '../storage/memoryRepository.js';
+// @ts-expect-error Zero-dependency standalone ESM daemon under services/voutio-media/
+import { createVoutioMediaServer } from '../../services/voutio-media/server.mjs';
+
+function extractCookie(raw: string | string[] | undefined): string {
+  const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  return list.map((c) => c.split(';')[0]).join('; ');
+}
+
+describe('Oracle VPS Self-Hosted Voutio Media Server (End-to-End HTTP + Worker Integration)', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop()!;
+      await fn().catch(() => {});
+    }
+  });
+
+  async function startTempMediaServer(overrides?: { maxStorageBytes?: number }) {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'voutio-media-test-'));
+    const secret = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    const inst = createVoutioMediaServer({
+      mediaRoot: tmpRoot,
+      secret,
+      maxStorageBytes: overrides?.maxStorageBytes ?? 50 * 1024 * 1024,
+      minFreeDiskBytes: 1024 // small threshold for CI temp disks
+    });
+    await new Promise<void>((resolve) => inst.server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = inst.server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    cleanups.push(async () => {
+      await inst.stop();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    });
+    return { baseUrl, secret, tmpRoot, inst };
+  }
+
+  it('completes hybrid direct + Worker-proxied multipart MP4 upload, 206 Range streaming, ETag 304, single-shot PDF, and 302 redirect', async () => {
+    const mediaSrv = await startTempMediaServer();
+    const repo = new MemoryPlatformRepository();
+    const app = await buildApp(repo, {
+      MEDIA_SERVER_URL: mediaSrv.baseUrl,
+      MEDIA_SERVER_SECRET: mediaSrv.secret,
+      APP_ENCRYPTION_KEY: 'different_key_for_d1_encryption_32chars_ok'
+    });
+    cleanups.push(() => app.close());
+
+    const reg = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/register',
+      payload: { name: 'VPS Owner', email: 'vps@voutio.app', password: 'StrongPassword99!' }
+    });
+    const cookie = extractCookie(reg.headers['set-cookie']);
+    const status = await app.inject({ method: 'GET', url: '/api/admin/userstatus', headers: { cookie } });
+    const blogId = status.json().brands[0].blogId as number;
+
+    const otherReg = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/register',
+      payload: { name: 'Other Tenant', email: 'other-vps@voutio.app', password: 'StrongPassword99!' }
+    });
+    const otherCookie = extractCookie(otherReg.headers['set-cookie']);
+
+    // 1. Capabilities advertise backend='vps' + directUploadBaseUrl
+    const caps = await app.inject({
+      method: 'GET',
+      url: '/api/v2/media/capabilities',
+      headers: { cookie }
+    });
+    expect(caps.statusCode).toBe(200);
+    expect(caps.json().data).toMatchObject({
+      backend: 'vps',
+      r2Bound: false,
+      vpsBound: true,
+      multipartSupported: true,
+      directUploadBaseUrl: mediaSrv.baseUrl
+    });
+
+    // 2. Unauthorized internal PUT rejected 401
+    const unauth = await fetch(`${mediaSrv.baseUrl}/internal/objects/med_bad001`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'image/png' },
+      body: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    });
+    expect(unauth.status).toBe(401);
+
+    // 3. Init multipart via Worker
+    const part1 = new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
+    const part2 = new Uint8Array([0x56, 0x4f, 0x55, 0x54, 0x49, 0x4f, 0x32, 0x36]); // VOUTIO26
+    const init = await app.inject({
+      method: 'POST',
+      url: '/api/v2/media/multipart/init',
+      headers: { cookie },
+      payload: {
+        blogId,
+        filename: 'reel-4k.mp4',
+        mimeType: 'video/mp4',
+        totalBytes: part1.byteLength + part2.byteLength
+      }
+    });
+    expect(init.statusCode).toBe(200);
+    const { id: mediaId, uploadId, uploadToken, directUploadBaseUrl, backend } = init.json().data;
+    expect(backend).toBe('vps');
+    expect(directUploadBaseUrl).toBe(mediaSrv.baseUrl);
+
+    // Tampered token rejected 401 on direct VPS endpoint
+    const badTok = await fetch(`${mediaSrv.baseUrl}/multipart/${uploadId}/part/1`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/octet-stream', 'X-Upload-Token': `${uploadToken}x` },
+      body: part1
+    });
+    expect(badTok.status).toBe(401);
+
+    // Spoofed magic bytes rejected 400 on direct Part 1
+    const badMagic = await fetch(`${mediaSrv.baseUrl}/multipart/${uploadId}/part/1`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/octet-stream', 'X-Upload-Token': uploadToken },
+      body: new TextEncoder().encode('<html>not-video</html>')
+    });
+    expect(badMagic.status).toBe(400);
+
+    // Upload Part 1 DIRECTLY to VPS (with browser Origin CORS verification)
+    const directP1 = await fetch(`${mediaSrv.baseUrl}/multipart/${uploadId}/part/1`, {
+      method: 'PUT',
+      headers: {
+        Origin: 'https://beeloftmetric.biz.id',
+        'Content-Type': 'application/octet-stream',
+        'X-Upload-Token': uploadToken
+      },
+      body: part1
+    });
+    expect(directP1.status).toBe(200);
+    expect(directP1.headers.get('access-control-allow-origin')).toBe('https://beeloftmetric.biz.id');
+    const p1Data = (await directP1.json()) as { data: { partNumber: number; etag: string } };
+
+    // Upload Part 2 via Worker proxy route
+    const proxiedP2 = await app.inject({
+      method: 'PUT',
+      url: `/api/v2/media/multipart/${uploadId}/part/2`,
+      headers: {
+        cookie,
+        'content-type': 'application/octet-stream',
+        'x-upload-token': uploadToken
+      },
+      payload: Buffer.from(part2)
+    });
+    expect(proxiedP2.statusCode).toBe(200);
+    const p2Etag = proxiedP2.json().data.etag as string;
+
+    // Cross-tenant complete MUST be rejected
+    const hijackComplete = await app.inject({
+      method: 'POST',
+      url: `/api/v2/media/multipart/${uploadId}/complete`,
+      headers: { cookie: otherCookie, 'x-upload-token': uploadToken },
+      payload: {
+        parts: [
+          { partNumber: 1, etag: p1Data.data.etag },
+          { partNumber: 2, etag: p2Etag }
+        ]
+      }
+    });
+    expect([403, 404]).toContain(hijackComplete.statusCode);
+
+    // ETag mismatch rejected 400
+    const badEtag = await app.inject({
+      method: 'POST',
+      url: `/api/v2/media/multipart/${uploadId}/complete`,
+      headers: { cookie, 'x-upload-token': uploadToken },
+      payload: {
+        parts: [
+          { partNumber: 1, etag: '"wrong-etag"' },
+          { partNumber: 2, etag: p2Etag }
+        ]
+      }
+    });
+    expect(badEtag.statusCode).toBe(400);
+
+    // Complete multipart cleanly
+    const done = await app.inject({
+      method: 'POST',
+      url: `/api/v2/media/multipart/${uploadId}/complete`,
+      headers: { cookie, 'x-upload-token': uploadToken },
+      payload: {
+        parts: [
+          { partNumber: 2, etag: p2Etag },
+          { partNumber: 1, etag: p1Data.data.etag }
+        ]
+      }
+    });
+    expect(done.statusCode).toBe(200);
+    expect(done.json().data.storage).toBe('vps');
+    expect(done.json().data.url).toBe(`${mediaSrv.baseUrl}/m/${mediaId}.mp4`);
+    expect(done.json().data.sizeBytes).toBe(20);
+
+    // Public Range 206 streaming + ETag 304 + 416 + path traversal 404
+    const rng = await fetch(`${mediaSrv.baseUrl}/m/${mediaId}.mp4`, {
+      headers: { Range: 'bytes=12-19' }
+    });
+    expect(rng.status).toBe(206);
+    expect(rng.headers.get('content-range')).toBe('bytes 12-19/20');
+    expect(rng.headers.get('accept-ranges')).toBe('bytes');
+    expect(await rng.text()).toBe('VOUTIO26');
+
+    const etag = rng.headers.get('etag')!;
+    const notMod = await fetch(`${mediaSrv.baseUrl}/m/${mediaId}.mp4`, {
+      headers: { 'If-None-Match': etag }
+    });
+    expect(notMod.status).toBe(304);
+
+    const oob = await fetch(`${mediaSrv.baseUrl}/m/${mediaId}.mp4`, {
+      headers: { Range: 'bytes=999-1200' }
+    });
+    expect(oob.status).toBe(416);
+
+    const trav = await fetch(`${mediaSrv.baseUrl}/m/..%2fetc%2fpasswd`);
+    expect(trav.status).toBe(404);
+
+    // Worker /api/v2/media/:id redirects (302) directly to VPS public URL
+    const redir = await app.inject({ method: 'GET', url: `/api/v2/media/${mediaId}` });
+    expect(redir.statusCode).toBe(302);
+    expect(redir.headers.location).toBe(`${mediaSrv.baseUrl}/m/${mediaId}.mp4`);
+
+    // 4. Single-shot PDF upload routes to VPS
+    const pdfB64 = Buffer.from('%PDF-1.7 Voutio Carousel').toString('base64');
+    const upPdf = await app.inject({
+      method: 'POST',
+      url: '/api/v2/media/upload',
+      headers: { cookie },
+      payload: { blogId, filename: 'deck.pdf', mimeType: 'application/pdf', dataBase64: pdfB64 }
+    });
+    expect(upPdf.statusCode).toBe(200);
+    expect(upPdf.json().data.storage).toBe('vps');
+    expect(upPdf.json().data.mediaType).toBe('DOCUMENT');
+    const pdfGet = await fetch(upPdf.json().data.url);
+    expect(pdfGet.status).toBe(200);
+    expect(pdfGet.headers.get('content-type')).toBe('application/pdf');
+    expect(pdfGet.headers.get('content-security-policy')).toContain('sandbox');
+
+    // 5. Health endpoint exposes numeric telemetry without secrets
+    const health = await (await fetch(`${mediaSrv.baseUrl}/health`)).json() as Record<string, unknown>;
+    expect(health.ok).toBe(true);
+    expect(health.objectCount).toBe(2);
+    expect(JSON.stringify(health)).not.toContain(mediaSrv.secret);
+  });
+
+  it('enforces 507 Insufficient Storage hard quota before filling the volume', async () => {
+    const mediaSrv = await startTempMediaServer({ maxStorageBytes: 16 });
+    const repo = new MemoryPlatformRepository();
+    const app = await buildApp(repo, {
+      MEDIA_SERVER_URL: mediaSrv.baseUrl,
+      MEDIA_SERVER_SECRET: mediaSrv.secret
+    });
+    cleanups.push(() => app.close());
+
+    const reg = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/register',
+      payload: { name: 'Quota User', email: 'quota@voutio.app', password: 'StrongPassword99!' }
+    });
+    const cookie = extractCookie(reg.headers['set-cookie']);
+    const status = await app.inject({ method: 'GET', url: '/api/admin/userstatus', headers: { cookie } });
+    const blogId = status.json().brands[0].blogId as number;
+
+    const initOver = await app.inject({
+      method: 'POST',
+      url: '/api/v2/media/multipart/init',
+      headers: { cookie },
+      payload: { blogId, filename: 'big.mp4', mimeType: 'video/mp4', totalBytes: 1024 }
+    });
+    expect(initOver.statusCode).toBe(507);
+    expect(initOver.json().code).toBe('STORAGE_FULL');
+  });
+});

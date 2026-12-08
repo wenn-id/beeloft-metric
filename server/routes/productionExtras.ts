@@ -37,6 +37,7 @@ import {
   getMediaCapabilities,
   initMultipartMediaUpload,
   readMediaObject,
+  resolvePublicMediaUrl,
   uploadMediaObject,
   uploadMultipartMediaPart,
   verifyMultipartUploadToken
@@ -655,6 +656,7 @@ export function registerProductionExtraRoutes(
     const partRes = await uploadMultipartMediaPart({
       env: req.env,
       claims,
+      uploadToken: token,
       partNumber,
       bytes
     });
@@ -772,7 +774,7 @@ export function registerProductionExtraRoutes(
     return {
       data: items.map((m) => ({
         ...m,
-        url: `${origin}/api/v2/media/${m.id}`
+        url: resolvePublicMediaUrl(m, origin, req.env)
       }))
     };
   });
@@ -793,6 +795,9 @@ export function registerProductionExtraRoutes(
       reply.code(416);
       reply.header('Content-Range', `bytes */${payload.totalSize}`);
       return { error: 'Requested byte range is not satisfiable.' };
+    }
+    if ('redirectUrl' in payload) {
+      return { __redirectResponse: true as const, __redirectUrl: payload.redirectUrl };
     }
     reply.header('Content-Type', payload.contentType);
     reply.header('Cache-Control', payload.cacheControl);

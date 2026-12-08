@@ -20,6 +20,8 @@ function envFromNodeProcess(overrides?: EdgeEnv): EdgeEnv {
   const p = (process.env ?? {}) as Record<string, string | undefined>;
   return {
     PUBLIC_APP_URL: p.PUBLIC_APP_URL,
+    MEDIA_SERVER_URL: p.MEDIA_SERVER_URL,
+    MEDIA_SERVER_SECRET: p.MEDIA_SERVER_SECRET,
     ADMIN_BOOTSTRAP_TOKEN: p.ADMIN_BOOTSTRAP_TOKEN,
     APP_ENCRYPTION_KEY: p.APP_ENCRYPTION_KEY,
     META_APP_ID: p.META_APP_ID,

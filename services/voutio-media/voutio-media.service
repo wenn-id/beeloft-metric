@@ -1,0 +1,25 @@
+[Unit]
+Description=Voutio Media Storage & Multipart Streaming Server
+After=network-online.target local-fs.target mnt-voutio\x2dmedia.mount
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/voutio-media
+EnvironmentFile=/etc/voutio-media.env
+ExecStart=/usr/bin/node /opt/voutio-media/server.mjs
+Restart=on-failure
+RestartSec=3
+
+# Hardening & resource isolation (keeps OS, Waydroid, hermes, and 9router safe)
+MemoryMax=512M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/mnt/voutio-media
+
+[Install]
+WantedBy=multi-user.target

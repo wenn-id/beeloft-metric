@@ -1538,6 +1538,8 @@ export interface WorkersAiLike {
 export interface EdgeEnv {
   DB?: D1DatabaseLike;
   MEDIA_BUCKET?: R2BucketLike;
+  MEDIA_SERVER_URL?: string;
+  MEDIA_SERVER_SECRET?: string;
   AI?: WorkersAiLike;
   ALLOW_EPHEMERAL_MEMORY_FALLBACK?: string;
   PUBLIC_APP_URL?: string;

@@ -603,12 +603,14 @@
 
           <div>
             <div class="bm-copy-head">
-              <label for="post-media" class="bm-label">Attach image, video, or PDF (R2 Multipart / Edge Media)</label>
+              <label for="post-media" class="bm-label">Attach image, video, or PDF (Multipart up to 1 GB)</label>
               <span class="bm-char-count">
                 {{
-                  mediaCaps?.multipartSupported
-                    ? 'R2 active: up to 1 GB'
-                    : 'D1 fallback: up to 1 MB'
+                  mediaCaps?.backend === 'vps'
+                    ? 'VPS media active: up to 1 GB'
+                    : mediaCaps?.multipartSupported
+                      ? 'R2 active: up to 1 GB'
+                      : 'D1 fallback: up to 1 MB'
                 }}
               </span>
             </div>
@@ -1959,6 +1961,8 @@ async function handleMediaFileChange(ev: Event): Promise<void> {
           id: string;
           uploadId: string;
           uploadToken: string;
+          backend?: 'r2' | 'vps';
+          directUploadBaseUrl?: string | null;
           mimeType: string;
           mediaType: 'IMAGE' | 'VIDEO' | 'DOCUMENT';
           chunkSizeBytes: number;
@@ -1972,13 +1976,17 @@ async function handleMediaFileChange(ev: Event): Promise<void> {
           totalBytes: file.size
         })
       });
-      const { uploadId, uploadToken, chunkSizeBytes } = initRes.data;
+      const { uploadId, uploadToken, chunkSizeBytes, directUploadBaseUrl } = initRes.data;
+      const directBase = directUploadBaseUrl ? directUploadBaseUrl.replace(/\/+$/, '') : '';
       let cancelled = false;
       activeMultipartAbort.value = async () => {
         cancelled = true;
-        await fetch(`/api/v2/media/multipart/${encodeURIComponent(uploadId)}`, {
+        const abortUrl = directBase
+          ? `${directBase}/multipart/${encodeURIComponent(uploadId)}`
+          : `/api/v2/media/multipart/${encodeURIComponent(uploadId)}`;
+        await fetch(abortUrl, {
           method: 'DELETE',
-          credentials: 'include',
+          credentials: directBase ? 'omit' : 'include',
           headers: { 'X-Upload-Token': uploadToken }
         });
       };
@@ -1991,18 +1999,18 @@ async function handleMediaFileChange(ev: Event): Promise<void> {
         const end = Math.min(file.size, start + chunkSizeBytes);
         const chunk = file.slice(start, end);
         uploadStatusText.value = `Uploading chunk ${partNumber}/${totalParts}...`;
-        const partResp = await fetch(
-          `/api/v2/media/multipart/${encodeURIComponent(uploadId)}/part/${partNumber}`,
-          {
-            method: 'PUT',
-            credentials: 'include',
-            headers: {
-              'Content-Type': 'application/octet-stream',
-              'X-Upload-Token': uploadToken
-            },
-            body: chunk
-          }
-        );
+        const partUrl = directBase
+          ? `${directBase}/multipart/${encodeURIComponent(uploadId)}/part/${partNumber}`
+          : `/api/v2/media/multipart/${encodeURIComponent(uploadId)}/part/${partNumber}`;
+        const partResp = await fetch(partUrl, {
+          method: 'PUT',
+          credentials: directBase ? 'omit' : 'include',
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'X-Upload-Token': uploadToken
+          },
+          body: chunk
+        });
         const partJson = (await partResp.json().catch(() => ({}))) as {
           data?: { partNumber: number; etag: string };
           error?: string;
@@ -2015,7 +2023,7 @@ async function handleMediaFileChange(ev: Event): Promise<void> {
         uploadProgressPct.value = Math.min(95, Math.round((partNumber / totalParts) * 95));
       }
 
-      uploadStatusText.value = 'Finalizing upload in Cloudflare R2...';
+      uploadStatusText.value = 'Finalizing media upload...';
       const doneRes = await apiRequest<{
         data: { id: string; url: string; mimeType: string; mediaType: 'IMAGE' | 'VIDEO' | 'DOCUMENT' };
       }>(`/api/v2/media/multipart/${encodeURIComponent(uploadId)}/complete`, {

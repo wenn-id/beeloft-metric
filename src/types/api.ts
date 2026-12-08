@@ -778,8 +778,11 @@ export interface PlannerIdea {
 }
 
 export interface MediaCapabilities {
+  backend?: 'r2' | 'vps' | 'database';
   r2Bound: boolean;
+  vpsBound?: boolean;
   multipartSupported: boolean;
+  directUploadBaseUrl?: string | null;
   maxSingleUploadBytes: number;
   maxMultipartFileBytes: number;
   minMultipartPartBytes: number;

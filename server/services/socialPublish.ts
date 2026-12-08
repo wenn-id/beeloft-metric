@@ -176,10 +176,14 @@ async function loadMediaBytesForUpload(
   if (internalMatch) {
     const obj = await readMediaObject({ repo, env, id: internalMatch[1] });
     if (obj && !('rangeInvalid' in obj)) {
-      if (obj.bytes.byteLength > maxBytes) {
-        return { error: `Media asset exceeds ${Math.round(maxBytes / (1024 * 1024))} MB direct transfer cap` };
+      if ('redirectUrl' in obj) {
+        url = obj.redirectUrl;
+      } else {
+        if (obj.bytes.byteLength > maxBytes) {
+          return { error: `Media asset exceeds ${Math.round(maxBytes / (1024 * 1024))} MB direct transfer cap` };
+        }
+        return { bytes: obj.bytes, contentType: obj.contentType };
       }
-      return { bytes: obj.bytes, contentType: obj.contentType };
     }
   }
   const safeUrl = sanitizePublicHttpsUrl(url);

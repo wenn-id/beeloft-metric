@@ -23,6 +23,7 @@ run_worker_first = [
 
 [vars]
 PUBLIC_APP_URL = "https://beeloftmetric.biz.id"
+MEDIA_SERVER_URL = "https://media.beeloftmetric.biz.id"
 
 [triggers]
 crons = ["*/5 * * * *"]
