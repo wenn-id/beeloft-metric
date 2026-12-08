@@ -1182,7 +1182,7 @@ async function syncLiveNow(): Promise<void> {
   try {
     const syncQuery =
       activeSection.value !== 'brandSummary' && isConnected(activeSection.value as NetworkKey)
-        ? `?network=${encodeURIComponent(activeSection.value)}`
+        ? `?network=${encodeURIComponent(activeSection.value)}&rebackfill=1`
         : '';
     const res = await apiRequest<{
       data: { syncedNetworks: string[]; skippedNetworks: string[]; details?: Record<string, string> };

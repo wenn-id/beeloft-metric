@@ -255,6 +255,7 @@ export interface EvolutionContentGroup {
   typeBreakdown: Array<{ label: string; count: number; pct: number }>;
   dailySeries: EvolutionContentDailyPoint[];
   items: EvolutionPostRow[];
+  archivedSince?: string | null;
 }
 
 export interface EvolutionAutoHashtagRow {

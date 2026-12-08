@@ -21,7 +21,7 @@ import type {
 } from '../types.js';
 import { computeCanonicalBrandMetrics } from './analyticsMetrics.js';
 import { connectedAccountKey } from './metricAccounts.js';
-import { describePostInventoryCoverage, selectPostsPublishedInWindow } from './postInventory.js';
+import { describePostInventoryCoverage, postLocalDate, selectPostsPublishedInWindow } from './postInventory.js';
 import { presentPostRows } from './postMetrics.js';
 import { resolveSafeTimeZone } from './timezone.js';
 
@@ -601,10 +601,35 @@ export async function buildEvolutionDeepDive(params: {
   const supportsReels = network === 'instagram' || network === 'facebook';
   const supportsStories = network === 'instagram' || network === 'facebook';
 
+  let archivedStoriesSince: string | null = null;
+  if (supportsStories || storyRows.length > 0) {
+    const storyCandidates = [
+      ...(postInventory ?? []),
+      ...workspace.topPosts.filter((r) => r.blogId === brand.blogId && r.network === network)
+    ];
+    for (const r of storyCandidates) {
+      if (r.blogId !== brand.blogId || r.network !== network) continue;
+      if (activeAccountId && r.accountId && r.accountId !== activeAccountId) continue;
+      if (inferContentKind(r) !== 'story') continue;
+      const day = postLocalDate(r, brand.timezone);
+      if (day && (archivedStoriesSince === null || day < archivedStoriesSince)) {
+        archivedStoriesSince = day;
+      }
+    }
+  }
+
+  const storiesGroup =
+    supportsStories || storyRows.length > 0
+      ? {
+          ...buildContentGroup('stories', 'Stories', storyRows, dates),
+          archivedSince: archivedStoriesSince
+        }
+      : null;
+
   const contentGroups: EvolutionDeepDiveData['contentGroups'] = {
     posts: buildContentGroup('posts', network === 'tiktok' ? 'Videos' : 'Posts', postRows, dates),
     reels: supportsReels || reelRows.length > 0 ? buildContentGroup('reels', 'Reels', reelRows, dates) : null,
-    stories: supportsStories || storyRows.length > 0 ? buildContentGroup('stories', 'Stories', storyRows, dates) : null,
+    stories: storiesGroup,
     collabs: collabRows.length > 0 ? buildContentGroup('collabs', 'Collabs', collabRows, dates) : null
   };
 

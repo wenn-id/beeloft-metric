@@ -109,6 +109,7 @@ export async function syncSingleChannel(params: {
   network: NetworkKey;
   cred: OAuthCredentialRow;
   skipHistoricalBackfill?: boolean;
+  rebackfill?: boolean;
 }): Promise<string | null> {
   const { workspace, brand, network } = params;
   const currentAccountId = connectedAccountKey(brand, network);
@@ -410,7 +411,7 @@ export async function syncSingleChannel(params: {
         // to the 15 newest posts.
         const igFirstPage = mj.data ?? [];
         const igFirstPageIds = new Set(igFirstPage.map((m) => m.id));
-        const igTablePosts = await params.repo.listPostInventory(brand.blogId, { network: 'instagram', limit: 500 });
+        const igTablePosts = await params.repo.listPostInventory(brand.blogId, { network: 'instagram', limit: 1500 });
         const igMediaBackfillUrl = igMediaUrl.replace('&limit=15&', '&limit=50&');
         const igOlder = await continuePostInventory({
           workspace,
@@ -426,7 +427,9 @@ export async function syncSingleChannel(params: {
           },
           timeOf: (m) => m.timestamp,
           idOf: (m) => m.id,
-          extraPosts: igTablePosts
+          extraPosts: igTablePosts,
+          forceRestart: Boolean(params.rebackfill),
+          ...(params.rebackfill ? { maxBackfillPages: 6 } : {})
         });
         const mediaItems = [...igFirstPage, ...igOlder].map((m) => ({ ...m, rowId: `ext-ig-${m.id}` }));
         const IG_MEDIA_INSIGHT_SOURCE = 'instagram:/{media-id}/insights';
@@ -500,7 +503,7 @@ export async function syncSingleChannel(params: {
           const likes = Number(m.like_count || 0);
           const comments = Number(m.comments_count || 0);
           const fresh = mediaInsights.get(m.rowId);
-          const prev = findStoredPost(workspace, brand.blogId, 'instagram', m.rowId);
+          const prev = findStoredPost(workspace, brand.blogId, 'instagram', m.rowId) ?? igTableById.get(m.rowId);
           const carried = !fresh && prev?.metricsSource === IG_MEDIA_INSIGHT_SOURCE ? prev : null;
           const saved = fresh ? fresh.saved : (carried?.saved ?? null);
           const shares = fresh ? fresh.shares : (carried?.shares ?? null);
@@ -590,7 +593,7 @@ export async function syncSingleChannel(params: {
         }
         // Best-effort Instagram Stories capture (persisted permanently into D1 post_inventory before 24h expiry).
         const storiesRes = await fetchWithTimeout(
-          `${graphBase}/${targetNode}/stories?fields=id,caption,media_type,thumbnail_url,media_url,permalink,timestamp&limit=25&access_token=${encodeURIComponent(rawToken)}`
+          `${graphBase}/${targetNode}/stories?fields=id,caption,media_type,thumbnail_url,media_url,permalink,timestamp&limit=50&access_token=${encodeURIComponent(rawToken)}`
         ).catch(() => null);
         if (storiesRes?.ok) {
           const sj = (await storiesRes.json().catch(() => ({}))) as {
@@ -604,8 +607,10 @@ export async function syncSingleChannel(params: {
               timestamp?: string;
             }>;
           };
-          const activeStories = (sj.data ?? []).slice(0, 15);
+          const activeStories = sj.data ?? [];
           if (activeStories.length > 0) {
+            const IG_STORY_INSIGHT_SOURCE = 'instagram:/stories/insights';
+            const IG_STORY_INSIGHT_BUDGET = 12;
             const storyInsightMap = new Map<
               string,
               {
@@ -617,8 +622,17 @@ export async function syncSingleChannel(params: {
                 exits: number | null;
               }
             >();
+            // Prioritize active stories that have not had insights measured yet, then refresh oldest observations.
+            const prioritizedStories = [...activeStories].sort((a, b) => {
+              const prevA = findStoredPost(workspace, brand.blogId, 'instagram', `ext-ig-${a.id}`) ?? igTableById.get(`ext-ig-${a.id}`);
+              const prevB = findStoredPost(workspace, brand.blogId, 'instagram', `ext-ig-${b.id}`) ?? igTableById.get(`ext-ig-${b.id}`);
+              const measuredA = prevA?.metricsSource === IG_STORY_INSIGHT_SOURCE ? 1 : 0;
+              const measuredB = prevB?.metricsSource === IG_STORY_INSIGHT_SOURCE ? 1 : 0;
+              if (measuredA !== measuredB) return measuredA - measuredB;
+              return String(prevA?.observedAt || '').localeCompare(String(prevB?.observedAt || ''));
+            });
             await Promise.all(
-              activeStories.slice(0, 8).map(async (st) => {
+              prioritizedStories.slice(0, IG_STORY_INSIGHT_BUDGET).map(async (st) => {
                 const callSt = (metrics: string) =>
                   fetchWithTimeout(
                     `${graphBase}/${encodeURIComponent(st.id)}/insights?metric=${metrics}&access_token=${encodeURIComponent(rawToken)}`
@@ -645,10 +659,14 @@ export async function syncSingleChannel(params: {
               })
             );
             const storyRows: EvolutionPostRow[] = activeStories.map((st) => {
+              const rowId = `ext-ig-${st.id}`;
               const si = storyInsightMap.get(st.id);
+              const prevSt = findStoredPost(workspace, brand.blogId, 'instagram', rowId) ?? igTableById.get(rowId);
+              const carriedSt = !si && prevSt?.metricsSource === IG_STORY_INSIGHT_SOURCE ? prevSt : null;
+              const repliesVal = si ? si.replies : (carriedSt?.replies ?? null);
               return buildPostRow(
                 {
-                  id: `ext-ig-${st.id}`,
+                  id: rowId,
                   blogId: brand.blogId,
                   network: 'instagram',
                   title: (st.caption || `Instagram Story (${st.media_type || 'Media'})`).slice(0, 140),
@@ -658,21 +676,21 @@ export async function syncSingleChannel(params: {
                 },
                 {
                   contentKind: 'story',
-                  thumbnailUrl: st.thumbnail_url || st.media_url || null,
-                  permalink: st.permalink || null,
-                  reach: si?.reach ?? null,
-                  impressions: si?.views ?? null,
+                  thumbnailUrl: st.thumbnail_url || st.media_url || prevSt?.thumbnailUrl || null,
+                  permalink: st.permalink || prevSt?.permalink || null,
+                  reach: si ? si.reach : (carriedSt?.reach ?? null),
+                  impressions: si ? si.views : (carriedSt?.impressions ?? null),
                   impressionsUnit: 'views',
                   clicks: null,
-                  interactions: si?.replies ?? null,
-                  replies: si?.replies ?? null,
-                  tapsBack: si?.tapsBack ?? null,
-                  tapsForward: si?.tapsForward ?? null,
-                  exits: si?.exits ?? null,
-                  interactionKinds: si?.replies !== null && si?.replies !== undefined ? ['replies'] : [],
+                  interactions: repliesVal,
+                  replies: repliesVal,
+                  tapsBack: si ? si.tapsBack : (carriedSt?.tapsBack ?? null),
+                  tapsForward: si ? si.tapsForward : (carriedSt?.tapsForward ?? null),
+                  exits: si ? si.exits : (carriedSt?.exits ?? null),
+                  interactionKinds: repliesVal !== null && repliesVal !== undefined ? ['replies'] : [],
                   followersAtSync: followers ?? null,
-                  source: si ? 'instagram:/stories/insights' : 'instagram:/stories',
-                  observedAt: nowIso
+                  source: si || carriedSt ? IG_STORY_INSIGHT_SOURCE : 'instagram:/stories',
+                  observedAt: si ? nowIso : (carriedSt?.observedAt ?? nowIso)
                 }
               );
             });
@@ -1090,7 +1108,7 @@ export async function syncSingleChannel(params: {
         };
         const poJson = (await postsRes.json()) as FbPostsPage;
         const fbFirstPage = poJson.data ?? [];
-        const fbTablePosts = await params.repo.listPostInventory(brand.blogId, { network: 'facebook', limit: 500 });
+        const fbTablePosts = await params.repo.listPostInventory(brand.blogId, { network: 'facebook', limit: 1500 });
         const fbBackfillBase = buildFbPostsUrl(activeFbFields, 50);
         const fbOlder = await continuePostInventory({
           workspace,
@@ -1106,7 +1124,9 @@ export async function syncSingleChannel(params: {
           },
           timeOf: (p) => p.created_time,
           idOf: (p) => p.id,
-          extraPosts: fbTablePosts
+          extraPosts: fbTablePosts,
+          forceRestart: Boolean(params.rebackfill),
+          ...(params.rebackfill ? { maxBackfillPages: 6 } : {})
         });
         const rows: EvolutionPostRow[] = [...fbFirstPage, ...fbOlder].map((p) => {
           const likes = returnedNumber(p.reactions?.summary?.total_count) ?? null;
@@ -3522,6 +3542,7 @@ export async function syncBrandChannelMetrics(params: {
   workspace: BeeloftDatabase;
   brand: Brand;
   onlyNetwork?: NetworkKey;
+  rebackfill?: boolean;
 }): Promise<ChannelSyncSummary> {
   const syncedNetworks: string[] = [];
   const skippedNetworks: string[] = [];
@@ -3576,7 +3597,8 @@ export async function syncBrandChannelMetrics(params: {
       brand: params.brand,
       network: conn.network,
       cred: stored,
-      skipHistoricalBackfill
+      skipHistoricalBackfill,
+      rebackfill: params.rebackfill
     });
 
     if (resultDetail) {

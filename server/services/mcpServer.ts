@@ -315,7 +315,8 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
       type: 'object',
       properties: {
         blogId: { type: 'number', description: 'Brand blogId (optional).' },
-        network: { type: 'string', description: 'Recommended single channel key (e.g. instagram, tiktok, facebook).' }
+        network: { type: 'string', description: 'Recommended single channel key (e.g. instagram, tiktok, facebook).' },
+        rebackfill: { type: 'boolean', description: 'When true, re-walks up to 90 days of feed history from page 1 to heal any missing post gaps.' }
       }
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
@@ -1472,7 +1473,8 @@ export async function handleMcpJsonRpc(params: {
         env,
         workspace: scratch,
         brand: scratchBrand,
-        onlyNetwork
+        onlyNetwork,
+        rebackfill: args.rebackfill === true
       });
       const touchedNetworks = Array.from(new Set([...result.syncedNetworks, ...result.skippedNetworks])).filter(
         (n): n is NetworkKey => n in scratchBrand.connections

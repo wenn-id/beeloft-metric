@@ -1527,10 +1527,14 @@ export function registerProductionCoreRoutes(
     });
     if (rl) return rl;
 
-    const q = (req.query ?? {}) as { network?: string };
-    const body = (req.body ?? {}) as { network?: string };
+    const q = (req.query ?? {}) as { network?: string; rebackfill?: string };
+    const body = (req.body ?? {}) as { network?: string; rebackfill?: boolean };
     const rawNet = (q.network || body.network || '').trim();
     const onlyNetwork = rawNet && rawNet in access.brand.connections ? (rawNet as NetworkKey) : undefined;
+    const rebackfill =
+      q.rebackfill === '1' ||
+      q.rebackfill === 'true' ||
+      body.rebackfill === true;
 
     // Run all provider HTTP calls against an isolated workspace copy, then commit ONLY synced
     // channel fields atomically so concurrent Planner/Inbox/Settings edits are never overwritten.
@@ -1546,7 +1550,8 @@ export function registerProductionCoreRoutes(
       env: req.env,
       workspace: scratch,
       brand: scratchBrand,
-      onlyNetwork
+      onlyNetwork,
+      rebackfill
     });
     const touchedNetworks = Array.from(
       new Set([...result.syncedNetworks, ...result.skippedNetworks])
@@ -2413,7 +2418,7 @@ export function registerProductionCoreRoutes(
       compareRange = { dateFrom: interval.prevDateFrom, dateTo: interval.prevDateTo };
     }
 
-    const postInventory = await repo.listPostInventory(brand.blogId, { network, limit: 1000 });
+    const postInventory = await repo.listPostInventory(brand.blogId, { network, limit: 2000 });
     const data = await buildEvolutionDeepDive({
       repo,
       workspace,

@@ -344,6 +344,13 @@ function maxIso(values: Array<string | undefined>): string | null {
   return out;
 }
 
+/** Ephemeral 24h Stories come from a separate endpoint and must never consume the feed post cap. */
+export function isEphemeralStoryRow(row: Pick<EvolutionPostRow, 'contentKind' | 'format'>): boolean {
+  if (row.contentKind === 'story') return true;
+  const fmt = String(row.format || '').trim().toLowerCase();
+  return fmt === 'story' || fmt === 'stories';
+}
+
 /**
  * Continues a provider's post list beyond its newest page, in bounded steps across syncs.
  *
@@ -364,6 +371,10 @@ export async function continuePostInventory<T>(params: {
   idOf: (item: T) => string | undefined;
   extraPosts?: EvolutionPostRow[];
   maxRows?: number;
+  /** When true, restarts walking from firstPage.next to heal mid-history gaps and upgrade legacy rows. */
+  forceRestart?: boolean;
+  /** Overrides default POST_INVENTORY_BACKFILL_PAGES continuation page budget for this sync. */
+  maxBackfillPages?: number;
 }): Promise<T[]> {
   const { workspace, blogId, network, nowIso, firstPage } = params;
   const state = getPostInventoryState(workspace, blogId, network, true)!;
@@ -373,6 +384,7 @@ export async function continuePostInventory<T>(params: {
 
   const hadCoverage = state.complete || state.coveredFrom !== null;
   const contiguous =
+    !params.forceRestart &&
     hadCoverage &&
     (firstPage.next === null ||
       oldestFirst === null ||
@@ -399,13 +411,18 @@ export async function continuePostInventory<T>(params: {
 
   const boundary = new Date(Date.parse(nowIso) - POST_INVENTORY_LOOKBACK_DAYS * 86400000).toISOString();
   const maxRows = params.maxRows ?? POST_INVENTORY_TABLE_CAP;
-  // Distinct posts already known for this channel (workspace mirror, dedicated table, and newest page).
+  const pageLimit = Math.max(1, params.maxBackfillPages ?? POST_INVENTORY_BACKFILL_PAGES);
+  // Distinct non-story posts already known for this channel (workspace mirror, dedicated table, and newest page).
   const known = new Set<string>();
   for (const row of workspace.topPosts) {
-    if (row.blogId === blogId && row.network === network) known.add(providerPostIdOf(row) ?? row.id);
+    if (row.blogId === blogId && row.network === network && !isEphemeralStoryRow(row)) {
+      known.add(providerPostIdOf(row) ?? row.id);
+    }
   }
   for (const row of params.extraPosts ?? []) {
-    if (row.blogId === blogId && row.network === network) known.add(providerPostIdOf(row) ?? row.id);
+    if (row.blogId === blogId && row.network === network && !isEphemeralStoryRow(row)) {
+      known.add(providerPostIdOf(row) ?? row.id);
+    }
   }
   for (const item of firstPage.items) {
     const id = params.idOf(item);
@@ -414,11 +431,11 @@ export async function continuePostInventory<T>(params: {
   const older: T[] = [];
   let pages = 0;
   while (
-    pages < POST_INVENTORY_BACKFILL_PAGES &&
+    pages < pageLimit &&
     !state.complete &&
     state.cursor &&
     (state.coveredFrom === null || state.coveredFrom > boundary) &&
-    known.size + older.length < maxRows
+    (params.forceRestart ? true : known.size < maxRows)
   ) {
     pages += 1;
     const cursorUsed = state.cursor;
@@ -430,6 +447,10 @@ export async function continuePostInventory<T>(params: {
       break;
     }
     older.push(...page.items);
+    for (const item of page.items) {
+      const id = params.idOf(item);
+      if (id) known.add(id);
+    }
     const oldest = minIso(page.items.map(params.timeOf));
     if (oldest && (state.coveredFrom === null || oldest < state.coveredFrom)) state.coveredFrom = oldest;
     state.cursor = page.next;

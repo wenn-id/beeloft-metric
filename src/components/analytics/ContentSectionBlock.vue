@@ -5,6 +5,20 @@
       <p v-if="group" class="dd-muted">Publication dates{{ timeZone ? ' in ' + timeZone : '' }} · Lifetime metrics</p>
     </div>
 
+    <div v-if="group && kind === 'stories'" class="dd-card dd-content__empty-charts" role="note">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <circle cx="12" cy="12" r="10" /><line x1="12" y1="16" x2="12" y2="12" /><line x1="12" y1="8" x2="12.01" y2="8" />
+      </svg>
+      <span>
+        <template v-if="archivedSinceLabel">
+          Stories archived since <strong>{{ archivedSinceLabel }}</strong>. Meta API only returns active stories (&lt;24h), so expired stories before that date cannot be backfilled.
+        </template>
+        <template v-else>
+          Meta API only returns active stories (&lt;24h). New stories are archived automatically during each sync from now on.
+        </template>
+      </span>
+    </div>
+
     <template v-if="group">
       <!-- 1. Compact KPI Summary Strip right at top -->
       <dl class="dd-content__kpis" :aria-label="labels[kind] + ' summary metrics'">
@@ -158,6 +172,19 @@ import {
 
 const props = defineProps<{ kind: EvolutionContentGroup['kind']; group?: EvolutionContentGroup | null; timeZone?: string }>();
 const labels = { posts: 'Posts', reels: 'Reels', stories: 'Stories', collabs: 'Collabs' };
+
+const archivedSinceLabel = computed(() => {
+  const raw = props.group?.archivedSince;
+  if (!raw || !/^\d{4}-\d{2}-\d{2}$/.test(raw)) return '';
+  const dt = new Date(`${raw}T00:00:00Z`);
+  if (Number.isNaN(dt.getTime())) return raw;
+  return dt.toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    timeZone: 'UTC'
+  });
+});
 
 const summaryTiles = computed(() => {
   const s = props.group?.summary;

@@ -646,6 +646,8 @@ export interface EvolutionContentGroup {
   typeBreakdown: Array<{ label: string; count: number; pct: number }>;
   dailySeries: EvolutionContentDailyPoint[];
   items: EvolutionPostRow[];
+  /** Earliest brand-local YYYY-MM-DD captured in D1 archive (used on ephemeral Stories). */
+  archivedSince?: string | null;
 }
 
 export interface EvolutionAutoHashtagRow {
