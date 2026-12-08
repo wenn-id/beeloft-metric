@@ -212,6 +212,67 @@ export function buildOpenApiSpec(baseUrl = 'https://beeloftmetric.biz.id'): Reco
           responses: { '200': { description: 'Notifications list' } }
         }
       },
+      '/api/v2/planner/capabilities': {
+        get: {
+          operationId: 'getPlannerCapabilities',
+          summary: 'List live publishing capabilities across all 11 supported networks',
+          responses: { '200': { description: 'Per-network publishing capability matrix' } }
+        }
+      },
+      '/api/v2/planner/bulk-import': {
+        post: {
+          operationId: 'bulkImportPlannerCsv',
+          summary: 'Validate (dryRun) or import up to 100 DRAFT/SCHEDULED posts from RFC 4180 CSV',
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['csv'],
+                  properties: {
+                    blogId: { type: 'integer' },
+                    csv: { type: 'string' },
+                    dryRun: { type: 'boolean', default: false },
+                    defaultStatus: { type: 'string', enum: ['DRAFT', 'SCHEDULED'], default: 'DRAFT' }
+                  }
+                }
+              }
+            }
+          },
+          responses: { '200': { description: 'Validation summary and imported posts' } }
+        }
+      },
+      '/api/v2/planner/ideas': {
+        get: {
+          operationId: 'listPlannerIdeas',
+          summary: 'List Idea Board items for a brand',
+          parameters: [{ name: 'blogId', in: 'query', required: false, schema: { type: 'integer' } }],
+          responses: { '200': { description: 'Idea board items' } }
+        },
+        post: {
+          operationId: 'createPlannerIdea',
+          summary: 'Create a new Idea Board card (BACKLOG, WRITING, READY, SCHEDULED)',
+          responses: { '200': { description: 'Created idea card' } }
+        }
+      },
+      '/api/v2/media/capabilities': {
+        get: {
+          operationId: 'getMediaCapabilities',
+          summary: 'Check whether Cloudflare R2 multipart uploads (up to 1 GB) are active',
+          responses: { '200': { description: 'Media storage and multipart upload limits' } }
+        }
+      },
+      '/api/v2/media/multipart/init': {
+        post: {
+          operationId: 'initMultipartMediaUpload',
+          summary: 'Start a Cloudflare R2 multipart upload (videos up to 1 GB, MOV, PDF)',
+          responses: {
+            '200': { description: 'Signed HMAC uploadToken and R2 uploadId' },
+            '501': { description: 'R2 MEDIA_BUCKET binding not yet configured' }
+          }
+        }
+      },
       '/api/v2/inbox/threads': {
         get: {
           operationId: 'listInboxThreads',

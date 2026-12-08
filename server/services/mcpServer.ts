@@ -15,7 +15,7 @@ import type {
   ReviewTask,
   RouteReply
 } from '../types.js';
-import { SYSTEM_REPORT_TEMPLATES } from '../workspaceTemplate.js';
+import { ensureBrandConnectionMap, SYSTEM_REPORT_TEMPLATES } from '../workspaceTemplate.js';
 import { comparePeriodsLikeForLike, computeCanonicalBrandMetrics } from './analyticsMetrics.js';
 import { buildBrandCommandCenter, validateMonthlyGoalsInput } from './commandCenter.js';
 import { buildEvolutionDeepDive } from './contentInsights.js';
@@ -33,7 +33,11 @@ import {
   type McpScopeId
 } from './mcpScopes.js';
 import { checkMonthlyPostQuota } from './plannerQuota.js';
-import { computePlannerPostRevision, postToRevisionInput } from './plannerRevision.js';
+import {
+  computePlannerPostRevision,
+  postToRevisionInput,
+  sanitizeNetworkOverrides
+} from './plannerRevision.js';
 import { recordPublishedDeliveries, selectPostsPublishedInWindow } from './postInventory.js';
 import { presentPostRows } from './postMetrics.js';
 import {
@@ -273,9 +277,19 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
             required: ['url', 'type'],
             properties: {
               url: { type: 'string' },
-              type: { type: 'string', enum: ['IMAGE', 'VIDEO'] }
+              type: { type: 'string', enum: ['IMAGE', 'VIDEO', 'DOCUMENT'] },
+              title: { type: 'string' }
             }
           }
+        },
+        networkOverrides: {
+          type: 'object',
+          description:
+            'Optional per-network overrides (text, firstComment, title, igPlacement, collaborators, mode, privacyLevel, boardId, link, isShort, threadParts, threadDelaySeconds, chatId, parseMode, embedTitle).'
+        },
+        idempotencyKey: {
+          type: 'string',
+          description: 'Optional deduplication key so retries never create duplicate posts.'
         },
         dstGapPolicy: { type: 'string', enum: ['reject', 'shift-forward'] }
       }
@@ -553,16 +567,26 @@ function parseBlogIdArg(raw: unknown): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
-function parseMediaArg(raw: unknown): Array<{ id: string; url: string; type: 'IMAGE' | 'VIDEO' }> {
+function parseMediaArg(
+  raw: unknown
+): Array<{ id: string; url: string; type: 'IMAGE' | 'VIDEO' | 'DOCUMENT'; title?: string }> {
   if (!Array.isArray(raw)) return [];
-  const out: Array<{ id: string; url: string; type: 'IMAGE' | 'VIDEO' }> = [];
-  for (const item of raw.slice(0, 12)) {
+  const out: Array<{ id: string; url: string; type: 'IMAGE' | 'VIDEO' | 'DOCUMENT'; title?: string }> = [];
+  for (const item of raw.slice(0, 35)) {
     if (!item || typeof item !== 'object') continue;
     const obj = item as Record<string, unknown>;
     const url = typeof obj.url === 'string' ? obj.url.trim() : '';
-    const type = obj.type === 'VIDEO' ? 'VIDEO' : obj.type === 'IMAGE' ? 'IMAGE' : null;
+    const type =
+      obj.type === 'VIDEO'
+        ? 'VIDEO'
+        : obj.type === 'DOCUMENT'
+          ? 'DOCUMENT'
+          : obj.type === 'IMAGE'
+            ? 'IMAGE'
+            : null;
+    const title = typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim().slice(0, 200) : undefined;
     if (url && type) {
-      out.push({ id: randomToken('med', 4), url, type });
+      out.push({ id: randomToken('med', 4), url, type, ...(title ? { title } : {}) });
     }
   }
   return out;
@@ -1266,7 +1290,8 @@ export async function handleMcpJsonRpc(params: {
         await recordAudit({ repo, userId: user.userId, tool: toolName, scope: 'mcp:planner:write', blogId: argBlogId, status: 'denied', authMethod: auth.authMethod, detail: access.error });
         return rpcResult(req.id, toolErr('ACCESS_DENIED', access.error), negotiatedProto);
       }
-      const validNetworks = rawNetworks.filter((n): n is NetworkKey => n in access.brand.connections);
+      const connMap = ensureBrandConnectionMap(access.brand);
+      const validNetworks = rawNetworks.filter((n): n is NetworkKey => n in connMap);
       if (validNetworks.length === 0) {
         return rpcResult(req.id, toolErr('INVALID_NETWORK', 'No recognized target network specified.'), negotiatedProto);
       }
@@ -1275,6 +1300,14 @@ export async function handleMcpJsonRpc(params: {
       if (validNetworks.includes('instagram') && imageCount > 10) {
         return rpcResult(req.id, toolErr('INVALID_MEDIA', `Instagram supports at most 10 images per carousel (${imageCount} attached).`), negotiatedProto);
       }
+      if (validNetworks.includes('tiktok') && imageCount > 35) {
+        return rpcResult(req.id, toolErr('INVALID_MEDIA', `TikTok supports at most 35 images per photo carousel (${imageCount} attached).`), negotiatedProto);
+      }
+      const cleanOverrides = sanitizeNetworkOverrides(args.networkOverrides);
+      const idempotencyKey =
+        typeof args.idempotencyKey === 'string' && args.idempotencyKey.trim()
+          ? args.idempotencyKey.trim().slice(0, 128)
+          : undefined;
       const policy: DstGapPolicy = args.dstGapPolicy === 'shift-forward' ? 'shift-forward' : 'reject';
       const resolvedSchedule = resolveZonedLocalDateTime(scheduledAtRaw, access.brand.timezone || 'UTC', { dstGapPolicy: policy });
       if (!resolvedSchedule.ok) {
@@ -1285,6 +1318,14 @@ export async function handleMcpJsonRpc(params: {
         repo,
         access.owner.userId,
         (fresh) => {
+          if (idempotencyKey) {
+            const existing = fresh.workspace.plannerPosts.find(
+              (p) => p.blogId === access.brand.blogId && p.idempotencyKey === idempotencyKey
+            );
+            if (existing) {
+              return { save: false, value: { allowed: true as const, post: existing, replayed: true } };
+            }
+          }
           if (rawStatus === 'SCHEDULED') {
             const quota = checkMonthlyPostQuota({
               owner: fresh,
@@ -1305,7 +1346,9 @@ export async function handleMcpJsonRpc(params: {
             networks: validNetworks,
             media,
             firstComment,
-            notes: 'Created via Voutio MCP connector.'
+            notes: 'Created via Voutio MCP connector.',
+            ...(cleanOverrides ? { networkOverrides: cleanOverrides } : {}),
+            ...(idempotencyKey ? { idempotencyKey } : {})
           };
           fresh.workspace.plannerPosts.unshift(post);
           if (fresh.userId === user.userId) {

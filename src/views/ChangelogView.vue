@@ -34,6 +34,20 @@ import BrandHeaderPublic from '@/components/common/BrandHeaderPublic.vue';
 
 const releases = [
   {
+    version: '2026.12.08-phase2',
+    date: 'Dec 8, 2026',
+    tag: 'Publishing & R2',
+    title: 'Phase 2: 11-platform live publishing, R2 multipart & Pro Planner',
+    summary:
+      'Expanded direct publishing from 6 to 11 destinations, shipped chunked Cloudflare R2 multipart uploads (up to 1 GB) with HTTP Range streaming, and upgraded the Planner with per-network overrides, side-by-side preview, CSV bulk import, and Idea Board.',
+    items: [
+      'Added live publishers for TikTok (direct video, Creator Inbox draft export, 35-photo carousel), YouTube/Shorts resumable upload, Pinterest API v5 pins, Telegram Bot API, and SSRF-safe Discord webhooks.',
+      'Upgraded Instagram (Reels video, 24h Stories, collaborator handles, first comment), Facebook (photo/carousel/video + first comment), Threads (media + up to 11-part chained threads with delay), and LinkedIn (PDF document carousel).',
+      'Added Cloudflare R2 chunked multipart media endpoints (/api/v2/media/multipart/*) with signed HMAC upload tokens, Part 1 magic-byte checks, .mov/.pdf support, and 206 Partial Content Range streaming (gated on MEDIA_BUCKET).',
+      'Shipped Idempotency-Key deduplication on POST /api/v2/planner/posts, SHA-256 hashed per-network overrides, side-by-side multi-network preview, RFC 4180 CSV bulk import (up to 100 rows), and 4-stage Idea Board.'
+    ]
+  },
+  {
     version: '2026.12.08-voutio',
     date: 'Dec 8, 2026',
     tag: 'Rebrand & Pricing',

@@ -189,8 +189,9 @@ export async function handleEdgeApiRequest(
     const preflightHeaders = new Headers({
       'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
       'Access-Control-Allow-Headers':
-        'Content-Type, X-Mc-Auth, Authorization, Stripe-Signature, X-Hub-Signature-256, Mcp-Session-Id, MCP-Protocol-Version',
-      'Access-Control-Expose-Headers': 'Mcp-Session-Id, MCP-Protocol-Version'
+        'Content-Type, X-Mc-Auth, Authorization, Stripe-Signature, X-Hub-Signature-256, Mcp-Session-Id, MCP-Protocol-Version, Idempotency-Key, X-Upload-Token',
+      'Access-Control-Expose-Headers':
+        'Mcp-Session-Id, MCP-Protocol-Version, X-Idempotent-Replay, Accept-Ranges, Content-Range'
     });
     if (isPublicBeacon) {
       preflightHeaders.set('Access-Control-Allow-Origin', '*');
@@ -203,8 +204,17 @@ export async function handleEdgeApiRequest(
     return new Response(null, { status: 204, headers: preflightHeaders });
   }
 
+  const isMultipartChunkRoute =
+    request.method === 'PUT' &&
+    url.pathname.startsWith('/api/v2/media/multipart/') &&
+    url.pathname.includes('/part/');
+
   if (request.method !== 'GET' && request.method !== 'HEAD') {
-    const maxBytes = url.pathname === '/api/v2/media/upload' ? 15 * 1024 * 1024 : 1 * 1024 * 1024;
+    const maxBytes = isMultipartChunkRoute
+      ? 16 * 1024 * 1024
+      : url.pathname === '/api/v2/media/upload'
+        ? 15 * 1024 * 1024
+        : 1 * 1024 * 1024;
     const declaredLen = Number(request.headers.get('content-length') || '0');
     if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
       const tooLargeHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
@@ -297,9 +307,14 @@ export async function handleEdgeApiRequest(
   });
 
   let rawBody = '';
+  let rawBytes: Uint8Array | undefined = undefined;
   let parsedBody: unknown = undefined;
   if (request.method !== 'GET' && request.method !== 'HEAD') {
-    const maxBytes = url.pathname === '/api/v2/media/upload' ? 15 * 1024 * 1024 : 1 * 1024 * 1024;
+    const maxBytes = isMultipartChunkRoute
+      ? 16 * 1024 * 1024
+      : url.pathname === '/api/v2/media/upload'
+        ? 15 * 1024 * 1024
+        : 1 * 1024 * 1024;
     const declaredLen = Number(request.headers.get('content-length') || '0');
     if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
       const tooLargeHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
@@ -309,20 +324,34 @@ export async function handleEdgeApiRequest(
         { status: 413, headers: tooLargeHeaders }
       );
     }
-    rawBody = await request.text();
-    if (rawBody.length > maxBytes) {
-      const tooLargeHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
-      applySecurityHeaders(tooLargeHeaders, isHttps);
-      return new Response(
-        JSON.stringify({ error: `Request payload exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB limit.` }),
-        { status: 413, headers: tooLargeHeaders }
-      );
-    }
-    if (rawBody.length > 0) {
-      try {
-        parsedBody = JSON.parse(rawBody);
-      } catch {
-        parsedBody = rawBody;
+    if (isMultipartChunkRoute) {
+      const ab = await request.arrayBuffer();
+      if (ab.byteLength > maxBytes) {
+        const tooLargeHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
+        applySecurityHeaders(tooLargeHeaders, isHttps);
+        return new Response(
+          JSON.stringify({ error: `Request payload exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB limit.` }),
+          { status: 413, headers: tooLargeHeaders }
+        );
+      }
+      rawBytes = new Uint8Array(ab);
+      parsedBody = rawBytes;
+    } else {
+      rawBody = await request.text();
+      if (rawBody.length > maxBytes) {
+        const tooLargeHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
+        applySecurityHeaders(tooLargeHeaders, isHttps);
+        return new Response(
+          JSON.stringify({ error: `Request payload exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB limit.` }),
+          { status: 413, headers: tooLargeHeaders }
+        );
+      }
+      if (rawBody.length > 0) {
+        try {
+          parsedBody = JSON.parse(rawBody);
+        } catch {
+          parsedBody = rawBody;
+        }
       }
     }
   }
@@ -361,6 +390,7 @@ export async function handleEdgeApiRequest(
       {
         body: parsedBody,
         rawBody,
+        rawBytes,
         query: queryObj,
         params: hit.params,
         headers: headersObj,

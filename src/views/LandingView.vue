@@ -482,22 +482,22 @@
         <div class="bm-roadmap-grid">
           <article class="bm-roadmap-card">
             <span class="bm-rm-badge bm-rm-badge--live">Live now</span>
-            <h3>Verified Analytics, Ads &amp; Safe MCP</h3>
+            <h3>11-Channel Publishing, Analytics &amp; Safe MCP</h3>
             <ul>
-              <li>Live publish to 6 networks (Instagram, Facebook, Threads, LinkedIn, X, Bluesky)</li>
-              <li>90-day Instagram post &amp; 24h Stories archive, Content Pillars, and Mirror comparison</li>
-              <li>Meta, Google &amp; TikTok Ads ROAS + 3D real-time web tracker + PDF/Studio reports</li>
+              <li>Live publish to 11 channels (IG Feed/Reels/Stories/Collab, FB, Threads 11-part, TikTok + drafts, YouTube/Shorts, LinkedIn PDF carousel, X, Bluesky, Pinterest, Telegram, Discord)</li>
+              <li>Pro Planner: per-network overrides, side-by-side preview, CSV bulk import, Idea Board, and <code>Idempotency-Key</code></li>
+              <li>R2 multipart upload API (up to 1 GB video/PDF when enabled), 90-day IG + Stories archive, Ads ROAS &amp; 3D tracker</li>
               <li>Remote MCP (<code>/mcp</code>, 18 tools) + OpenAPI 3.1 + 6-gate human approval</li>
             </ul>
           </article>
           <article class="bm-roadmap-card">
             <span class="bm-rm-badge">In progress · Roadmap</span>
-            <h3>Expanded Publishing &amp; Automation</h3>
+            <h3>Automation, OAuth 2.1 &amp; App Reviews</h3>
             <ul>
-              <li>Direct video/Shorts publishing for TikTok, YouTube, Pinterest, Telegram, and Discord</li>
-              <li>Cloudflare R2 multipart video uploads (up to 1 GB) &amp; Threads multi-part delays</li>
-              <li>Mandatory-follow Comment-to-DM gates, spam auto-hide, and Knowledge AI reply agents</li>
-              <li>OAuth 2.1 one-click connector listing for Claude &amp; ChatGPT directories</li>
+              <li>Mandatory-follow Comment-to-DM gates, keyword DM triggers &amp; spam keyword auto-hide (Phase 3)</li>
+              <li>Knowledge-backed AI Reply Agent (FAQ/catalog/PDF) with Draft AI &amp; human handoff (Phase 3)</li>
+              <li>OAuth 2.1 PKCE one-click connector listing for Claude &amp; ChatGPT directories (Phase 4)</li>
+              <li>Public Meta, Threads, TikTok &amp; Google OAuth App Reviews on <code>voutio.app</code> (Phase 5)</li>
             </ul>
           </article>
         </div>

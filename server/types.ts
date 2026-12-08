@@ -10,6 +10,8 @@ export type NetworkKey =
   | 'threads'
   | 'bluesky'
   | 'twitch'
+  | 'telegram'
+  | 'discord'
   | 'gmb'
   | 'metaAds'
   | 'googleAds'
@@ -989,16 +991,73 @@ export interface PostDeliveryResult {
   unsupportedParts?: string[];
 }
 
+export interface PlannerMediaItem {
+  id?: string;
+  url: string;
+  type: 'IMAGE' | 'VIDEO' | 'DOCUMENT';
+  title?: string;
+  mimeType?: string;
+}
+
+export interface NetworkPostOverride {
+  text?: string;
+  firstComment?: string;
+  title?: string;
+  description?: string;
+  boardId?: string;
+  link?: string;
+  privacyLevel?:
+    | 'PUBLIC_TO_EVERYONE'
+    | 'MUTUAL_FOLLOW_FRIENDS'
+    | 'FOLLOWER_OF_CREATOR'
+    | 'SELF_ONLY'
+    | 'public'
+    | 'unlisted'
+    | 'private';
+  mode?: 'DIRECT_POST' | 'DRAFT_INBOX';
+  igPlacement?: 'FEED' | 'REELS' | 'STORY';
+  collaborators?: string[];
+  isShort?: boolean;
+  threadParts?: string[];
+  threadDelaySeconds?: number;
+  disableComment?: boolean;
+  disableDuet?: boolean;
+  disableStitch?: boolean;
+  chatId?: string;
+  parseMode?: 'HTML' | 'MarkdownV2';
+  username?: string;
+  embedTitle?: string;
+  embedColor?: number;
+}
+
+export type PlannerIdeaStage = 'BACKLOG' | 'WRITING' | 'READY' | 'SCHEDULED';
+
+export interface PlannerIdea {
+  id: string;
+  blogId: number;
+  title: string;
+  notes: string;
+  pillar: string;
+  stage: PlannerIdeaStage;
+  targetNetworks: NetworkKey[];
+  tags: string[];
+  linkedPostId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface PlannerPost {
   id: string;
   blogId: number;
   scheduledAt: string;
   text: string;
   firstComment: string;
-  media: Array<{ id?: string; url: string; type: 'IMAGE' | 'VIDEO' }>;
+  media: PlannerMediaItem[];
   networks: NetworkKey[];
   status: 'DRAFT' | 'SCHEDULED' | 'PUBLISHED' | 'FAILED';
   notes: string;
+  networkOverrides?: Partial<Record<NetworkKey, NetworkPostOverride>>;
+  idempotencyKey?: string;
   deliveryResults?: PostDeliveryResult[];
   heldByBrandDelete?: boolean;
   approvedRevision?: string;
@@ -1063,7 +1122,7 @@ export interface ReviewTask {
   network: NetworkKey;
   networks?: NetworkKey[];
   firstComment?: string;
-  media?: Array<{ id?: string; url: string; type: 'IMAGE' | 'VIDEO' }>;
+  media?: PlannerMediaItem[];
   scheduledAt: string;
   requesterEmail: string;
   assigneeEmail: string;
@@ -1118,7 +1177,7 @@ export interface AutoListEntry {
   id: string;
   text: string;
   firstComment?: string;
-  media?: Array<{ url: string; type: 'IMAGE' | 'VIDEO' }>;
+  media?: Array<{ url: string; type: 'IMAGE' | 'VIDEO' | 'DOCUMENT'; title?: string }>;
 }
 
 export interface AutoList {
@@ -1382,6 +1441,7 @@ export interface BeeloftDatabase {
   plannerPosts: PlannerPost[];
   deletedPosts: DeletedPlannerPost[];
   libraryPosts: LibraryPostTemplate[];
+  plannerIdeas?: PlannerIdea[];
   flows: AutomationFlow[];
   flowTemplates: FlowTemplate[];
   reviewTasks: ReviewTask[];
@@ -1429,11 +1489,28 @@ export interface D1DatabaseLike {
   exec(query: string): Promise<unknown>;
 }
 
+export interface R2UploadedPartLike {
+  partNumber: number;
+  etag: string;
+}
+
+export interface R2MultipartUploadLike {
+  readonly key: string;
+  readonly uploadId: string;
+  uploadPart(
+    partNumber: number,
+    value: ArrayBuffer | ArrayBufferView | Uint8Array | ReadableStream<Uint8Array> | string
+  ): Promise<R2UploadedPartLike>;
+  abort(): Promise<void>;
+  complete(uploadedParts: R2UploadedPartLike[]): Promise<unknown>;
+}
+
 export interface R2ObjectBodyLike {
   body: ReadableStream<Uint8Array> | null;
   arrayBuffer(): Promise<ArrayBuffer>;
   httpMetadata?: { contentType?: string };
   size: number;
+  range?: { offset: number; length: number };
 }
 
 export interface R2BucketLike {
@@ -1442,8 +1519,16 @@ export interface R2BucketLike {
     value: ArrayBuffer | Uint8Array | string,
     options?: { httpMetadata?: { contentType?: string } }
   ): Promise<unknown>;
-  get(key: string): Promise<R2ObjectBodyLike | null>;
+  get(
+    key: string,
+    options?: { range?: { offset: number; length?: number } }
+  ): Promise<R2ObjectBodyLike | null>;
   delete(key: string): Promise<void>;
+  createMultipartUpload?(
+    key: string,
+    options?: { httpMetadata?: { contentType?: string } }
+  ): Promise<R2MultipartUploadLike>;
+  resumeMultipartUpload?(key: string, uploadId: string): R2MultipartUploadLike;
 }
 
 export interface WorkersAiLike {
@@ -2050,6 +2135,7 @@ export interface PlatformRepository {
 export interface RouteRequest {
   body?: unknown;
   rawBody?: string;
+  rawBytes?: Uint8Array;
   query?: unknown;
   params?: unknown;
   headers?: Record<string, string | undefined>;

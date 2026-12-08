@@ -52,6 +52,7 @@ import { verifyAndConnectRealChannel } from '../services/oauthFlow.js';
 import {
   dispatchOutboundSocialReply,
   mergeDeliveryResults,
+  NETWORK_PUBLISH_CAPABILITIES,
   publishPostToConnectedNetworks
 } from '../services/socialPublish.js';
 import {
@@ -100,7 +101,8 @@ import { checkMonthlyPostQuota } from '../services/plannerQuota.js';
 import {
   computePlannerContentRevision,
   computePlannerPostRevision,
-  postToRevisionInput
+  postToRevisionInput,
+  sanitizeNetworkOverrides
 } from '../services/plannerRevision.js';
 import { buildMetricsCsv, buildReportPdfBytes, snapshotReportDailyRows } from '../services/reportExport.js';
 import {
@@ -124,6 +126,7 @@ import {
   applyAdminEntitlements,
   createBrandRecord,
   createCleanUserWorkspace,
+  ensureBrandConnectionMap,
   NEW_USER_TRIAL_PLAN,
   PLAN_QUOTAS,
   UNLIMITED_BRAND_LIMIT,
@@ -1710,12 +1713,13 @@ export function registerProductionCoreRoutes(
       return { error: access.error };
     }
     const brand = access.brand;
+    const brandConnections = ensureBrandConnectionMap(brand);
     const [hasLiveWebEvents, storedCredentials] = await Promise.all([
-      !brand.connections.web?.connected ? repo.hasBrandWebEvents(brand.blogId) : Promise.resolve(false),
+      !brandConnections.web?.connected ? repo.hasBrandWebEvents(brand.blogId) : Promise.resolve(false),
       repo.listOAuthCredentialsByBlog(brand.blogId)
     ]);
     const credByNetwork = new Map(storedCredentials.map((c) => [c.network, c]));
-    const enriched = Object.values(brand.connections).map((conn) => {
+    const enriched = Object.values(brandConnections).map((conn) => {
       if (conn.network === 'web' && (conn.connected || hasLiveWebEvents)) {
         return {
           ...conn,
@@ -1758,7 +1762,7 @@ export function registerProductionCoreRoutes(
       reply.code(access.status);
       return { error: access.error };
     }
-    const conn = access.brand.connections[network];
+    const conn = ensureBrandConnectionMap(access.brand)[network];
     if (!conn || !conn.connected) return { data: {} };
     return {
       data: {
@@ -1792,12 +1796,13 @@ export function registerProductionCoreRoutes(
       return { error: access.error };
     }
     const brand = access.brand;
-    if (!brand.connections[network]) {
+    const connections = ensureBrandConnectionMap(brand);
+    if (!connections[network]) {
       reply.code(404);
       return { error: 'Brand or network not found.' };
     }
 
-    const target = brand.connections[network];
+    const target = connections[network];
     const shouldConnect = typeof body.connect === 'boolean' ? body.connect : !target.connected;
     const nowIso = new Date().toISOString();
 
@@ -2920,6 +2925,12 @@ export function registerProductionCoreRoutes(
   // ==========================================
   // Planner, Publishing, AutoLists & Best Times
   // ==========================================
+  app.get('/api/v2/planner/capabilities', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    return { data: NETWORK_PUBLISH_CAPABILITIES };
+  });
+
   app.get('/api/v2/planner/posts', async (req, reply) => {
     const user = await requireUser(req, reply, repo, { chunks: ['plannerPosts'] });
     if (!user) return { error: 'Authentication required.' };
@@ -2967,6 +2978,16 @@ export function registerProductionCoreRoutes(
         error: `Instagram supports at most 10 images per carousel post (${imageCount} attached).`
       };
     }
+    if (body.networks.includes('tiktok') && imageCount > 35) {
+      reply.code(400);
+      return {
+        error: `TikTok supports at most 35 images per photo carousel (${imageCount} attached).`
+      };
+    }
+    const cleanOverrides = sanitizeNetworkOverrides(body.networkOverrides);
+    const rawIdem = req.headers?.['idempotency-key'] || body.idempotencyKey;
+    const idempotencyKey =
+      typeof rawIdem === 'string' && rawIdem.trim() ? rawIdem.trim().slice(0, 128) : undefined;
 
     const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
     if (!access.ok) {
@@ -2997,6 +3018,14 @@ export function registerProductionCoreRoutes(
       repo,
       access.owner.userId,
       (fresh) => {
+        if (idempotencyKey) {
+          const existing = fresh.workspace.plannerPosts.find(
+            (p) => p.blogId === access.brand.blogId && p.idempotencyKey === idempotencyKey
+          );
+          if (existing) {
+            return { save: false, value: { status: 200 as const, post: existing, replayed: true } };
+          }
+        }
         const quotaCheck = checkMonthlyPostQuota({
           owner: fresh,
           blogId: access.brand.blogId,
@@ -3022,10 +3051,12 @@ export function registerProductionCoreRoutes(
           media: Array.isArray(body.media) ? body.media : [],
           networks: body.networks!,
           status: initialStatus,
-          notes: body.notes?.trim() || ''
+          notes: body.notes?.trim() || '',
+          ...(cleanOverrides ? { networkOverrides: cleanOverrides } : {}),
+          ...(idempotencyKey ? { idempotencyKey } : {})
         };
         fresh.workspace.plannerPosts.push(post);
-        return { save: true, value: { status: 200 as const, post } };
+        return { save: true, value: { status: 200 as const, post, replayed: false } };
       },
       { initialUser: access.owner }
     );
@@ -3038,7 +3069,10 @@ export function registerProductionCoreRoutes(
       reply.code(403);
       return { error: result.value.error };
     }
-    return { data: result.value.post };
+    if (result.value.replayed) {
+      reply.header('X-Idempotent-Replay', 'true');
+    }
+    return { data: result.value.post, ...(result.value.replayed ? { replayed: true } : {}) };
   });
 
   app.patch('/api/v2/planner/posts/:id', async (req, reply) => {
@@ -3121,6 +3155,11 @@ export function registerProductionCoreRoutes(
       };
     }
 
+    const hasOverridesPatch = Object.prototype.hasOwnProperty.call(body, 'networkOverrides');
+    const nextOverridesPatch = hasOverridesPatch
+      ? sanitizeNetworkOverrides(body.networkOverrides)
+      : existingPost.networkOverrides;
+
     if (body.status === 'PUBLISHED' && existingPost.status !== 'PUBLISHED') {
       const targetBrand = found.owner.workspace.brands.find(
         (b) => b.blogId === existingPost.blogId && !b.deleted
@@ -3136,7 +3175,8 @@ export function registerProductionCoreRoutes(
           scheduledAt: normalizedScheduledAt ?? existingPost.scheduledAt,
           firstComment: typeof body.firstComment === 'string' ? body.firstComment : existingPost.firstComment,
           networks: [...effectiveNetworks],
-          media: effectiveMedia.map((m) => ({ ...m }))
+          media: effectiveMedia.map((m) => ({ ...m })),
+          ...(nextOverridesPatch ? { networkOverrides: nextOverridesPatch } : { networkOverrides: undefined })
         };
         const candidateRevision = await computePlannerPostRevision(postToRevisionInput(candidatePost));
         const matchedTask = found.owner.workspace.reviewTasks.find(
@@ -3191,7 +3231,8 @@ export function registerProductionCoreRoutes(
         dispatchedContentRevision = await computePlannerContentRevision({
           text: nextDraftText,
           firstComment: nextDraftFirstComment,
-          media: nextDraftMedia
+          media: nextDraftMedia,
+          ...(nextOverridesPatch ? { networkOverrides: nextOverridesPatch } : {})
         });
         const editedOnPublish = dispatchedContentRevision !== prePublishContentRevision;
         // Never inherit prior PUBLISHED receipts onto newly edited copy! Preserve earlier
@@ -3222,6 +3263,7 @@ export function registerProductionCoreRoutes(
           firstComment: nextDraftFirstComment,
           networks: [...effectiveNetworks],
           media: nextDraftMedia,
+          ...(nextOverridesPatch ? { networkOverrides: nextOverridesPatch } : { networkOverrides: undefined }),
           deliveryResults: editedOnPublish
             ? undefined
             : existingPost.deliveryResults
@@ -3449,6 +3491,10 @@ export function registerProductionCoreRoutes(
           if (typeof body.firstComment === 'string') post.firstComment = body.firstComment;
           if (Array.isArray(body.networks) && body.networks.length) post.networks = body.networks;
           if (Array.isArray(body.media)) post.media = body.media;
+          if (hasOverridesPatch) {
+            if (nextOverridesPatch) post.networkOverrides = nextOverridesPatch;
+            else delete post.networkOverrides;
+          }
           const nextRevision = await computePlannerPostRevision(postToRevisionInput(post));
           const nextContentRevision = await computePlannerContentRevision(post);
           const contentChanged = nextRevision !== prevRevision;

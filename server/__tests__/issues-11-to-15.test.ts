@@ -181,10 +181,10 @@ describe('Audit Remediation Issues #11 through #15 (Real SQLite D1 + API + Worke
       id: 'pln-unsup-1',
       blogId,
       scheduledAt: new Date().toISOString(),
-      text: 'Post targeting unsupported TikTok direct publish',
+      text: 'Post targeting unsupported Twitch direct publish',
       firstComment: '',
       media: [],
-      networks: ['tiktok' as const],
+      networks: ['twitch' as const],
       status: 'SCHEDULED' as const,
       notes: ''
     };

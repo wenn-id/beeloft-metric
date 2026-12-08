@@ -9,7 +9,10 @@
             Schedule posts, automate DM flows, manage reusable templates, and review peak hours.
           </p>
         </div>
-        <BmButton variant="primary" @click="openComposer">+ Create post</BmButton>
+        <div class="bm-head-actions">
+          <BmButton variant="secondary" @click="openBulkModal">Bulk CSV</BmButton>
+          <BmButton variant="primary" @click="openComposer">+ Create post</BmButton>
+        </div>
       </header>
 
       <BmTabs v-model="activeTab" :tabs="tabs" label="Planner views" />
@@ -327,6 +330,96 @@
         </div>
       </template>
 
+      <!-- Idea Board (4-Stage Content Kanban) -->
+      <template v-else-if="activeTab === 'ideas'">
+        <div class="bm-card bm-idea-toolbar">
+          <form class="bm-idea-form" @submit.prevent="createIdea">
+            <input
+              v-model="ideaDraft.title"
+              type="text"
+              class="bm-input"
+              placeholder="New content idea or hook..."
+              required
+            />
+            <input
+              v-model="ideaDraft.pillar"
+              type="text"
+              class="bm-input"
+              placeholder="Pillar (e.g. Education, Promo)"
+            />
+            <select v-model="ideaDraft.stage" class="bm-select" aria-label="Initial stage">
+              <option value="BACKLOG">Backlog</option>
+              <option value="WRITING">Writing</option>
+              <option value="READY">Ready</option>
+              <option value="SCHEDULED">Scheduled</option>
+            </select>
+            <BmButton type="submit" variant="primary" size="sm" :loading="savingIdea">+ Add idea</BmButton>
+            <textarea
+              v-model="ideaDraft.notes"
+              class="bm-textarea bm-idea-form__notes"
+              placeholder="Optional draft angles, CTA, reference notes..."
+            ></textarea>
+          </form>
+        </div>
+
+        <div class="bm-idea-board">
+          <section v-for="col in ideaColumns" :key="col.stage" class="bm-idea-col bm-card">
+            <header class="bm-idea-col__head">
+              <strong>{{ col.label }}</strong>
+              <BmBadge tone="neutral">{{ ideasByStage(col.stage).length }}</BmBadge>
+            </header>
+            <p v-if="ideasByStage(col.stage).length === 0" class="bm-page-sub bm-idea-empty">
+              No ideas in {{ col.label.toLowerCase() }}.
+            </p>
+            <article v-for="idea in ideasByStage(col.stage)" :key="idea.id" class="bm-idea-card">
+              <div class="bm-idea-card__top">
+                <strong>{{ idea.title }}</strong>
+                <BmBadge v-if="idea.pillar" tone="accent">{{ idea.pillar }}</BmBadge>
+              </div>
+              <p v-if="idea.notes" class="bm-idea-card__notes">{{ idea.notes }}</p>
+              <div class="bm-idea-card__nets">
+                <NetworkBadge v-for="n in idea.targetNetworks" :key="n" :network="n" />
+              </div>
+              <div class="bm-idea-card__foot">
+                <select
+                  :value="idea.stage"
+                  class="bm-select bm-select--xs"
+                  :aria-label="`Move ${idea.title} stage`"
+                  @change="moveIdeaStage(idea, ($event.target as HTMLSelectElement).value as PlannerIdeaStage)"
+                >
+                  <option value="BACKLOG">Backlog</option>
+                  <option value="WRITING">Writing</option>
+                  <option value="READY">Ready</option>
+                  <option value="SCHEDULED">Scheduled</option>
+                </select>
+                <BmButton
+                  variant="secondary"
+                  size="sm"
+                  @click="openIdeaInComposer(idea)"
+                >
+                  Compose
+                </BmButton>
+                <BmButton
+                  v-if="!idea.linkedPostId"
+                  variant="primary"
+                  size="sm"
+                  @click="promoteIdeaToDraft(idea)"
+                >
+                  To draft
+                </BmButton>
+                <BmButton
+                  variant="danger"
+                  size="sm"
+                  @click="deleteIdea(idea.id)"
+                >
+                  Del
+                </BmButton>
+              </div>
+            </article>
+          </section>
+        </div>
+      </template>
+
       <!-- Deleted Posts Trash -->
       <template v-else-if="activeTab === 'deleted'">
         <BmStateView
@@ -509,26 +602,317 @@
           </div>
 
           <div>
-            <label for="post-media" class="bm-label">Attach image or video (Cloudflare R2 / Edge Media)</label>
+            <div class="bm-copy-head">
+              <label for="post-media" class="bm-label">Attach image, video, or PDF (R2 Multipart / Edge Media)</label>
+              <span class="bm-char-count">
+                {{
+                  mediaCaps?.multipartSupported
+                    ? 'R2 active: up to 1 GB'
+                    : 'D1 fallback: up to 1 MB'
+                }}
+              </span>
+            </div>
             <input
               id="post-media"
               type="file"
-              accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm"
+              accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm,video/quicktime,application/pdf"
               class="bm-input"
               @change="handleMediaFileChange"
             />
-            <p v-if="uploadingMedia" class="bm-page-sub">Uploading media asset...</p>
+            <div v-if="uploadingMedia" class="bm-upload-progress" role="status">
+              <span>{{ uploadStatusText || 'Uploading media asset...' }} ({{ uploadProgressPct }}%)</span>
+              <div class="bm-upload-bar">
+                <div class="bm-upload-bar__fill" :style="{ width: `${uploadProgressPct}%` }"></div>
+              </div>
+              <button
+                v-if="activeMultipartAbort"
+                type="button"
+                class="bm-slot-del"
+                @click="cancelMultipartUpload"
+              >
+                Cancel
+              </button>
+            </div>
             <div v-if="postForm.media.length > 0" class="bm-net-list">
-              <span v-for="(m, mIdx) in postForm.media" :key="m.url" class="bm-check-pill">
-                <span>{{ m.type }} attached</span>
+              <span v-for="(m, mIdx) in postForm.media" :key="`${m.url}-${mIdx}`" class="bm-check-pill">
+                <span>{{ m.type }}{{ m.title ? `: ${m.title}` : '' }}</span>
                 <button type="button" class="bm-slot-del" @click="postForm.media.splice(mIdx, 1)">x</button>
               </span>
             </div>
           </div>
 
           <div>
-            <label for="post-comment" class="bm-label">First comment (optional)</label>
+            <label for="post-comment" class="bm-label">First comment (optional, IG &amp; Facebook)</label>
             <input id="post-comment" v-model="postForm.firstComment" type="text" class="bm-input" placeholder="Include link or hashtags" />
+          </div>
+
+          <!-- Per-Network Overrides Accordion / Tabs -->
+          <div v-if="postForm.networks.length > 0" class="bm-overrides-box">
+            <div class="bm-overrides-box__head">
+              <strong>Per-network overrides &amp; format options</strong>
+              <span class="bm-char-count">Locked in SHA-256 approval hash</span>
+            </div>
+            <div class="bm-override-tabs" role="tablist" aria-label="Network override tabs">
+              <button
+                v-for="net in postForm.networks"
+                :key="`ov-${net}`"
+                type="button"
+                role="tab"
+                class="bm-override-tab"
+                :class="{ 'bm-override-tab--active': activeOverrideNet === net }"
+                :aria-selected="activeOverrideNet === net"
+                @click="activeOverrideNet = activeOverrideNet === net ? null : net"
+              >
+                <NetworkBadge :network="net" />
+                <span>{{ net }}</span>
+                <span v-if="hasOverrideFor(net)" class="bm-ov-dot" title="Customized"></span>
+              </button>
+            </div>
+
+            <div v-if="activeOverrideNet && postForm.networks.includes(activeOverrideNet)" class="bm-override-panel">
+              <div>
+                <label class="bm-label">Custom caption for {{ activeOverrideNet }} (blank = shared caption)</label>
+                <textarea
+                  :value="getOverride(activeOverrideNet).text || ''"
+                  class="bm-textarea bm-textarea--sm"
+                  :placeholder="`Override caption only for ${activeOverrideNet}...`"
+                  @input="setOverrideField(activeOverrideNet, 'text', ($event.target as HTMLTextAreaElement).value)"
+                ></textarea>
+              </div>
+
+              <div v-if="activeOverrideNet === 'instagram'" class="bm-ov-grid">
+                <div>
+                  <label class="bm-label">IG placement</label>
+                  <select
+                    :value="getOverride('instagram').igPlacement || ''"
+                    class="bm-select"
+                    @change="setOverrideField('instagram', 'igPlacement', ($event.target as HTMLSelectElement).value || undefined)"
+                  >
+                    <option value="">Auto (Feed / Reels)</option>
+                    <option value="FEED">Feed Post / Carousel</option>
+                    <option value="REELS">Reels (video)</option>
+                    <option value="STORY">Story (24h)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="bm-label">Collaborators (comma-separated, max 3)</label>
+                  <input
+                    type="text"
+                    class="bm-input"
+                    :value="(getOverride('instagram').collaborators || []).join(', ')"
+                    placeholder="partner1, partner2"
+                    @input="setInstagramCollaborators(($event.target as HTMLInputElement).value)"
+                  />
+                </div>
+              </div>
+
+              <div v-if="activeOverrideNet === 'tiktok'" class="bm-ov-grid">
+                <div>
+                  <label class="bm-label">Publish mode</label>
+                  <select
+                    :value="getOverride('tiktok').mode || 'DIRECT_POST'"
+                    class="bm-select"
+                    @change="setOverrideField('tiktok', 'mode', ($event.target as HTMLSelectElement).value)"
+                  >
+                    <option value="DIRECT_POST">Direct publish</option>
+                    <option value="DRAFT_INBOX">Export draft to Creator Inbox</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="bm-label">Privacy level</label>
+                  <select
+                    :value="getOverride('tiktok').privacyLevel || 'SELF_ONLY'"
+                    class="bm-select"
+                    @change="setOverrideField('tiktok', 'privacyLevel', ($event.target as HTMLSelectElement).value)"
+                  >
+                    <option value="PUBLIC_TO_EVERYONE">Public</option>
+                    <option value="MUTUAL_FOLLOW_FRIENDS">Friends</option>
+                    <option value="FOLLOWER_OF_CREATOR">Followers</option>
+                    <option value="SELF_ONLY">Self only (sandbox safe)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div v-if="activeOverrideNet === 'youtube'" class="bm-ov-grid">
+                <div>
+                  <label class="bm-label">Video title (max 100 chars)</label>
+                  <input
+                    type="text"
+                    class="bm-input"
+                    :value="getOverride('youtube').title || ''"
+                    placeholder="Leave blank to use first line of caption"
+                    @input="setOverrideField('youtube', 'title', ($event.target as HTMLInputElement).value)"
+                  />
+                </div>
+                <div>
+                  <label class="bm-label">Visibility</label>
+                  <select
+                    :value="getOverride('youtube').privacyLevel || 'private'"
+                    class="bm-select"
+                    @change="setOverrideField('youtube', 'privacyLevel', ($event.target as HTMLSelectElement).value)"
+                  >
+                    <option value="public">Public</option>
+                    <option value="unlisted">Unlisted</option>
+                    <option value="private">Private</option>
+                  </select>
+                </div>
+                <label class="bm-check-pill">
+                  <input
+                    type="checkbox"
+                    :checked="Boolean(getOverride('youtube').isShort)"
+                    @change="setOverrideField('youtube', 'isShort', ($event.target as HTMLInputElement).checked || undefined)"
+                  />
+                  <span>Tag as YouTube Short (#Shorts)</span>
+                </label>
+              </div>
+
+              <div v-if="activeOverrideNet === 'threads'" class="bm-threads-builder">
+                <div class="bm-copy-head">
+                  <label class="bm-label">Multi-part thread (up to 11 posts)</label>
+                  <div class="bm-threads-controls">
+                    <label class="bm-char-count">
+                      Delay (s):
+                      <input
+                        type="number"
+                        min="0"
+                        max="30"
+                        class="bm-input bm-input--tiny"
+                        :value="getOverride('threads').threadDelaySeconds ?? 0"
+                        @input="setOverrideField('threads', 'threadDelaySeconds', Number(($event.target as HTMLInputElement).value) || 0)"
+                      />
+                    </label>
+                    <BmButton
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      :disabled="(getOverride('threads').threadParts?.length || 0) >= 11"
+                      @click="addThreadPart"
+                    >
+                      + Add part
+                    </BmButton>
+                  </div>
+                </div>
+                <div
+                  v-for="(part, pIdx) in getOverride('threads').threadParts || []"
+                  :key="`tp-${pIdx}`"
+                  class="bm-thread-part"
+                >
+                  <span class="bm-char-count tabular-nums">{{ pIdx + 1 }}/11</span>
+                  <input
+                    type="text"
+                    class="bm-input"
+                    :value="part"
+                    maxlength="500"
+                    :placeholder="`Thread reply part ${pIdx + 1}...`"
+                    @input="updateThreadPart(pIdx, ($event.target as HTMLInputElement).value)"
+                  />
+                  <button type="button" class="bm-slot-del" @click="removeThreadPart(pIdx)">x</button>
+                </div>
+              </div>
+
+              <div v-if="activeOverrideNet === 'pinterest'" class="bm-ov-grid">
+                <div>
+                  <label class="bm-label">Pin board ID</label>
+                  <input
+                    type="text"
+                    class="bm-input"
+                    :value="getOverride('pinterest').boardId || ''"
+                    placeholder="Pinterest board ID"
+                    @input="setOverrideField('pinterest', 'boardId', ($event.target as HTMLInputElement).value)"
+                  />
+                </div>
+                <div>
+                  <label class="bm-label">Pin title</label>
+                  <input
+                    type="text"
+                    class="bm-input"
+                    :value="getOverride('pinterest').title || ''"
+                    placeholder="Optional pin headline"
+                    @input="setOverrideField('pinterest', 'title', ($event.target as HTMLInputElement).value)"
+                  />
+                </div>
+                <div>
+                  <label class="bm-label">Destination link (https://)</label>
+                  <input
+                    type="url"
+                    class="bm-input"
+                    :value="getOverride('pinterest').link || ''"
+                    placeholder="https://yoursite.com/offer"
+                    @input="setOverrideField('pinterest', 'link', ($event.target as HTMLInputElement).value)"
+                  />
+                </div>
+              </div>
+
+              <div v-if="activeOverrideNet === 'linkedin'">
+                <label class="bm-label">Document / PDF carousel title</label>
+                <input
+                  type="text"
+                  class="bm-input"
+                  :value="getOverride('linkedin').title || ''"
+                  placeholder="e.g. Q4 Growth Playbook (PDF)"
+                  @input="setOverrideField('linkedin', 'title', ($event.target as HTMLInputElement).value)"
+                />
+              </div>
+
+              <div v-if="activeOverrideNet === 'telegram'" class="bm-ov-grid">
+                <div>
+                  <label class="bm-label">Target Chat ID override (optional)</label>
+                  <input
+                    type="text"
+                    class="bm-input"
+                    :value="getOverride('telegram').chatId || ''"
+                    placeholder="@mychannel or -100..."
+                    @input="setOverrideField('telegram', 'chatId', ($event.target as HTMLInputElement).value)"
+                  />
+                </div>
+                <div>
+                  <label class="bm-label">Parse mode</label>
+                  <select
+                    :value="getOverride('telegram').parseMode || ''"
+                    class="bm-select"
+                    @change="setOverrideField('telegram', 'parseMode', ($event.target as HTMLSelectElement).value || undefined)"
+                  >
+                    <option value="">Plain text</option>
+                    <option value="HTML">HTML</option>
+                    <option value="MarkdownV2">MarkdownV2</option>
+                  </select>
+                </div>
+              </div>
+
+              <div v-if="activeOverrideNet === 'discord'" class="bm-ov-grid">
+                <div>
+                  <label class="bm-label">Embed title (optional rich card)</label>
+                  <input
+                    type="text"
+                    class="bm-input"
+                    :value="getOverride('discord').embedTitle || ''"
+                    placeholder="Release announcement"
+                    @input="setOverrideField('discord', 'embedTitle', ($event.target as HTMLInputElement).value)"
+                  />
+                </div>
+                <div>
+                  <label class="bm-label">Webhook display username</label>
+                  <input
+                    type="text"
+                    class="bm-input"
+                    :value="getOverride('discord').username || ''"
+                    placeholder="Voutio Updates"
+                    @input="setOverrideField('discord', 'username', ($event.target as HTMLInputElement).value)"
+                  />
+                </div>
+              </div>
+
+              <div v-if="activeOverrideNet === 'instagram' || activeOverrideNet === 'facebook'">
+                <label class="bm-label">Custom first comment for {{ activeOverrideNet }}</label>
+                <input
+                  type="text"
+                  class="bm-input"
+                  :value="getOverride(activeOverrideNet).firstComment || ''"
+                  placeholder="Blank = shared first comment"
+                  @input="setOverrideField(activeOverrideNet, 'firstComment', ($event.target as HTMLInputElement).value)"
+                />
+              </div>
+            </div>
           </div>
 
           <label for="post-review" class="bm-check-pill">
@@ -575,13 +959,89 @@
           </div>
           </form>
 
-          <!-- Live 3D Device Preview -->
+          <!-- Live Preview: 3D Device or Side-by-Side Multi-Platform -->
           <aside class="bm-composer-preview" aria-label="Live post preview">
-            <DeviceStage3D label="Live 3D Post Preview" screen-bg="#fcfaf7">
+            <div class="bm-preview-mode-bar">
+              <button
+                type="button"
+                class="bm-override-tab"
+                :class="{ 'bm-override-tab--active': previewMode === 'side-by-side' }"
+                @click="previewMode = 'side-by-side'"
+              >
+                Side-by-side ({{ postForm.networks.length }})
+              </button>
+              <button
+                type="button"
+                class="bm-override-tab"
+                :class="{ 'bm-override-tab--active': previewMode === 'device' }"
+                @click="previewMode = 'device'"
+              >
+                3D Phone
+              </button>
+            </div>
+
+            <div v-if="previewMode === 'side-by-side'" class="bm-sbs-grid">
+              <article v-for="net in postForm.networks" :key="`prev-${net}`" class="bm-sbs-card">
+                <header class="bm-sbs-card__head">
+                  <div class="bm-sbs-card__brand">
+                    <NetworkBadge :network="net" />
+                    <strong>{{ net }}</strong>
+                    <span v-if="previewBadgeFor(net)" class="bm-sbs-pill">{{ previewBadgeFor(net) }}</span>
+                  </div>
+                  <span
+                    class="bm-char-count tabular-nums"
+                    :class="{ 'bm-char-count--over': isOverLimit(net) }"
+                  >
+                    {{ effectivePreviewText(net).length }}{{ maxCharsFor(net) ? `/${maxCharsFor(net)}` : '' }}
+                  </span>
+                </header>
+                <div v-if="postForm.media.length > 0" class="bm-sbs-media">
+                  <img
+                    v-if="postForm.media[0].type === 'IMAGE'"
+                    :src="postForm.media[0].url"
+                    :alt="`${net} attachment preview`"
+                  />
+                  <div v-else class="bm-post-preview__video">
+                    {{ postForm.media[0].type === 'DOCUMENT' ? 'PDF Carousel Deck' : 'Video attachment' }}
+                    <span v-if="postForm.media.length > 1"> (+{{ postForm.media.length - 1 }})</span>
+                  </div>
+                </div>
+                <p v-if="net === 'youtube' && getOverride('youtube').title" class="bm-sbs-title">
+                  {{ getOverride('youtube').title }}{{ getOverride('youtube').isShort ? ' #Shorts' : '' }}
+                </p>
+                <p v-if="net === 'discord' && getOverride('discord').embedTitle" class="bm-sbs-title">
+                  {{ getOverride('discord').embedTitle }}
+                </p>
+                <p class="bm-sbs-copy">
+                  {{ effectivePreviewText(net) || 'Write caption to preview...' }}
+                </p>
+                <div
+                  v-if="net === 'threads' && (getOverride('threads').threadParts?.length || 0) > 1"
+                  class="bm-sbs-thread-list"
+                >
+                  <div
+                    v-for="(tp, tIdx) in getOverride('threads').threadParts || []"
+                    :key="`ptp-${tIdx}`"
+                    class="bm-sbs-thread-item"
+                  >
+                    <strong>{{ tIdx + 1 }}/{{ getOverride('threads').threadParts?.length }}</strong>
+                    {{ tp || '(empty)' }}
+                  </div>
+                </div>
+                <p
+                  v-if="(net === 'instagram' || net === 'facebook') && effectivePreviewFirstComment(net)"
+                  class="bm-post-preview__comment"
+                >
+                  <strong>1st comment:</strong> {{ effectivePreviewFirstComment(net) }}
+                </p>
+              </article>
+            </div>
+
+            <DeviceStage3D v-else label="Live 3D Post Preview" screen-bg="#fcfaf7">
               <div class="bm-post-preview">
                 <div class="bm-post-preview__head">
                   <div class="bm-post-preview__avatar" aria-hidden="true">
-                    {{ (store.activeBrand?.name || 'BM').slice(0, 2).toUpperCase() }}
+                    {{ (store.activeBrand?.name || 'VO').slice(0, 2).toUpperCase() }}
                   </div>
                   <div>
                     <strong>{{ store.activeBrand?.name || 'Workspace Brand' }}</strong>
@@ -599,7 +1059,9 @@
                     width="240"
                     height="240"
                   />
-                  <div v-else class="bm-post-preview__video">Video asset attached</div>
+                  <div v-else class="bm-post-preview__video">
+                    {{ postForm.media[0].type === 'DOCUMENT' ? 'PDF document attached' : 'Video asset attached' }}
+                  </div>
                 </div>
 
                 <p class="bm-post-preview__copy">
@@ -616,6 +1078,89 @@
               </div>
             </DeviceStage3D>
           </aside>
+        </div>
+      </BmModal>
+
+      <!-- CSV Bulk Import Modal -->
+      <BmModal :open="bulkModalOpen" :wide="true" title="Bulk CSV Import (up to 100 rows)" @close="bulkModalOpen = false">
+        <div class="bm-form-stack">
+          <div class="bm-copy-head">
+            <p class="bm-page-sub">
+              Required columns: <code>text</code>, <code>scheduledAt</code>, <code>networks</code>. Optional: <code>status</code>, <code>firstComment</code>, <code>mediaUrls</code>, <code>igPlacement</code>, <code>collaborators</code>, <code>title</code>, <code>boardId</code>, <code>link</code>, <code>threadParts</code> (separated by <code>||</code>).
+            </p>
+            <BmButton type="button" variant="secondary" size="sm" @click="downloadCsvTemplate">
+              Download template
+            </BmButton>
+          </div>
+          <div class="bm-ov-grid">
+            <div>
+              <label for="bulk-csv-file" class="bm-label">Upload .csv file</label>
+              <input id="bulk-csv-file" type="file" accept=".csv,text/csv" class="bm-input" @change="handleBulkFileSelect" />
+            </div>
+            <div>
+              <label for="bulk-csv-status" class="bm-label">Default row status</label>
+              <select id="bulk-csv-status" v-model="bulkDefaultStatus" class="bm-select">
+                <option value="DRAFT">DRAFT (recommended for review)</option>
+                <option value="SCHEDULED">SCHEDULED (counts toward monthly quota)</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <label for="bulk-csv-text" class="bm-label">Or paste CSV directly</label>
+            <textarea
+              id="bulk-csv-text"
+              v-model="bulkCsvText"
+              class="bm-textarea"
+              placeholder="text,scheduledAt,networks,status,mediaUrls&#10;&quot;Hello Voutio!&quot;,2026-12-15T10:00,&quot;instagram,telegram&quot;,DRAFT,https://example.com/banner.jpg"
+            ></textarea>
+          </div>
+          <p v-if="bulkError" class="bm-error-text" role="alert">{{ bulkError }}</p>
+          <div v-if="bulkPreview" class="bm-bulk-preview">
+            <p class="bm-page-sub">
+              Parsed <strong>{{ bulkPreview.totalRows }}</strong> rows:
+              <strong>{{ bulkPreview.validCount }}</strong> valid,
+              <strong>{{ bulkPreview.errorCount }}</strong> with errors
+              <span v-if="bulkPreview.truncated">(capped at 100 rows)</span>.
+            </p>
+            <div class="bm-table-scroll">
+              <table class="bm-bulk-table">
+                <thead>
+                  <tr>
+                    <th>Row</th>
+                    <th>Status</th>
+                    <th>Networks</th>
+                    <th>Notes / Errors</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="row in bulkPreview.rows.slice(0, 30)" :key="row.rowNumber">
+                    <td class="tabular-nums">{{ row.rowNumber }}</td>
+                    <td>
+                      <BmBadge :tone="row.ok ? 'success' : 'danger'">{{ row.ok ? 'Valid' : 'Error' }}</BmBadge>
+                    </td>
+                    <td>{{ row.post?.networks.join(', ') || '-' }}</td>
+                    <td>
+                      {{ row.ok ? (row.warnings.join('; ') || row.post?.text.slice(0, 70)) : row.errors.join('; ') }}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div class="bm-modal-actions">
+            <BmButton variant="secondary" @click="bulkModalOpen = false">Cancel</BmButton>
+            <BmButton variant="secondary" :loading="bulkRunning" @click="runBulkImport(true)">
+              Preview &amp; validate
+            </BmButton>
+            <BmButton
+              variant="primary"
+              :loading="bulkRunning"
+              :disabled="!bulkCsvText.trim()"
+              @click="runBulkImport(false)"
+            >
+              Import valid rows
+            </BmButton>
+          </div>
         </div>
       </BmModal>
 
@@ -678,7 +1223,12 @@ import type {
   DeletedPlannerPost,
   FlowTemplate,
   LibraryPostTemplate,
+  MediaCapabilities,
   NetworkKey,
+  NetworkPostOverride,
+  PlannerIdea,
+  PlannerIdeaStage,
+  PlannerMediaItem,
   PlannerPost
 } from '@/types/api';
 import { createLatestRequestGuard } from '@/utils/latestRequest';
@@ -692,6 +1242,7 @@ const pageError = ref('');
 const tabs = [
   { id: 'calendar', label: 'Calendar' },
   { id: 'list', label: 'List' },
+  { id: 'ideas', label: 'Idea Board' },
   { id: 'autolists', label: 'AutoLists' },
   { id: 'flows', label: 'Flows' },
   { id: 'library', label: 'Posts Library' },
@@ -702,7 +1253,16 @@ const tabs = [
 
 function resolveTabFromPath(path: string): string {
   const seg = path.split('/')[2] || '';
-  if (seg === 'list' || seg === 'autolists' || seg === 'flows' || seg === 'library' || seg === 'deleted' || seg === 'history' || seg === 'best-times') {
+  if (
+    seg === 'list' ||
+    seg === 'ideas' ||
+    seg === 'autolists' ||
+    seg === 'flows' ||
+    seg === 'library' ||
+    seg === 'deleted' ||
+    seg === 'history' ||
+    seg === 'best-times'
+  ) {
     return seg;
   }
   return 'calendar';
@@ -759,49 +1319,263 @@ function formatScheduleForDisplay(iso: string): string {
   return `${utcIsoToZonedLocal(iso, brandTimeZone.value).replace('T', ' ')} (${brandTimeZone.value})`;
 }
 
-const composerNetworks: NetworkKey[] = ['instagram', 'tiktok', 'youtube', 'linkedin', 'twitter', 'facebook'];
+const composerNetworks: NetworkKey[] = [
+  'instagram',
+  'facebook',
+  'threads',
+  'tiktok',
+  'youtube',
+  'linkedin',
+  'twitter',
+  'bluesky',
+  'pinterest',
+  'telegram',
+  'discord'
+];
+const MAX_TEXT_BY_NETWORK: Partial<Record<NetworkKey, number>> = {
+  twitter: 280,
+  bluesky: 300,
+  threads: 500,
+  pinterest: 800,
+  discord: 2000,
+  instagram: 2200,
+  tiktok: 2200,
+  linkedin: 3000,
+  telegram: 4096,
+  youtube: 5000
+};
 const availableReviewers = ref<Array<{ email: string; name: string; role: string; isDefault: boolean }>>([]);
+const mediaCaps = ref<MediaCapabilities | null>(null);
+const previewMode = ref<'side-by-side' | 'device'>('side-by-side');
+const activeOverrideNet = ref<NetworkKey | null>(null);
+const composerIdempotencyKey = ref('');
+
+function nextIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `voutio-${crypto.randomUUID()}`;
+  }
+  return `voutio-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
 const postForm = ref({
   scheduledAt: computeDefaultLocalSchedule(),
   text: '',
   firstComment: '',
-  media: [] as Array<{ id?: string; url: string; type: 'IMAGE' | 'VIDEO' }>,
+  media: [] as PlannerMediaItem[],
   networks: ['instagram', 'linkedin'] as NetworkKey[],
+  networkOverrides: {} as Partial<Record<NetworkKey, NetworkPostOverride>>,
   requestReview: false,
   assigneeEmail: '',
   customAssigneeEmail: ''
 });
 
+function getOverride(net: NetworkKey): NetworkPostOverride {
+  return postForm.value.networkOverrides[net] ?? {};
+}
+
+function setOverrideField<K extends keyof NetworkPostOverride>(
+  net: NetworkKey,
+  field: K,
+  val: unknown
+): void {
+  const curr = { ...(postForm.value.networkOverrides[net] ?? {}) };
+  if (val === undefined || val === '' || val === false) {
+    delete curr[field];
+  } else {
+    (curr as Record<string, unknown>)[field] = val;
+  }
+  if (Object.keys(curr).length === 0) {
+    const next = { ...postForm.value.networkOverrides };
+    delete next[net];
+    postForm.value.networkOverrides = next;
+  } else {
+    postForm.value.networkOverrides = {
+      ...postForm.value.networkOverrides,
+      [net]: curr
+    };
+  }
+}
+
+function hasOverrideFor(net: NetworkKey): boolean {
+  const ov = postForm.value.networkOverrides[net];
+  return Boolean(ov && Object.keys(ov).length > 0);
+}
+
+function setInstagramCollaborators(raw: string): void {
+  const list = raw
+    .split(/[,;\s]+/)
+    .map((s) => s.replace(/^@+/, '').trim())
+    .filter(Boolean)
+    .slice(0, 3);
+  setOverrideField('instagram', 'collaborators', list.length ? list : undefined);
+}
+
+function addThreadPart(): void {
+  const parts = [...(getOverride('threads').threadParts ?? [])];
+  if (parts.length === 0) {
+    parts.push(postForm.value.text || '');
+  }
+  if (parts.length < 11) {
+    parts.push('');
+    setOverrideField('threads', 'threadParts', parts);
+  }
+}
+
+function updateThreadPart(idx: number, value: string): void {
+  const parts = [...(getOverride('threads').threadParts ?? [])];
+  parts[idx] = value;
+  setOverrideField('threads', 'threadParts', parts);
+}
+
+function removeThreadPart(idx: number): void {
+  const parts = [...(getOverride('threads').threadParts ?? [])];
+  parts.splice(idx, 1);
+  setOverrideField('threads', 'threadParts', parts.length ? parts : undefined);
+}
+
+function effectivePreviewText(net: NetworkKey): string {
+  const ov = getOverride(net);
+  return ov.text?.trim() ? ov.text : postForm.value.text;
+}
+
+function effectivePreviewFirstComment(net: NetworkKey): string {
+  const ov = getOverride(net);
+  return ov.firstComment !== undefined ? ov.firstComment : postForm.value.firstComment;
+}
+
+function maxCharsFor(net: NetworkKey): number | undefined {
+  return MAX_TEXT_BY_NETWORK[net];
+}
+
+function isOverLimit(net: NetworkKey): boolean {
+  const max = maxCharsFor(net);
+  return Boolean(max && effectivePreviewText(net).length > max);
+}
+
+function previewBadgeFor(net: NetworkKey): string {
+  const ov = getOverride(net);
+  if (net === 'instagram') {
+    if (ov.igPlacement === 'STORY') return 'Story 9:16';
+    if (ov.igPlacement === 'REELS') return 'Reels';
+    if (ov.collaborators?.length) return `Collab (${ov.collaborators.length})`;
+  }
+  if (net === 'tiktok' && ov.mode === 'DRAFT_INBOX') return 'Draft Inbox';
+  if (net === 'youtube' && ov.isShort) return 'Shorts';
+  if (net === 'threads' && (ov.threadParts?.length || 0) > 1) return `${ov.threadParts?.length} parts`;
+  if (net === 'linkedin' && postForm.value.media.some((m) => m.type === 'DOCUMENT')) return 'PDF Carousel';
+  return '';
+}
+
+function buildCompactOverrides(): Partial<Record<NetworkKey, NetworkPostOverride>> | undefined {
+  const out: Partial<Record<NetworkKey, NetworkPostOverride>> = {};
+  for (const net of postForm.value.networks) {
+    const ov = postForm.value.networkOverrides[net];
+    if (!ov) continue;
+    const cleaned = { ...ov };
+    if (cleaned.threadParts) {
+      cleaned.threadParts = cleaned.threadParts.map((p) => p.trim()).filter(Boolean).slice(0, 11);
+      if (cleaned.threadParts.length === 0) delete cleaned.threadParts;
+    }
+    if (Object.keys(cleaned).length > 0) out[net] = cleaned;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 const composerCapabilityWarnings = computed(() => {
   const warnings: string[] = [];
   const nets = postForm.value.networks;
-  const hasImage = postForm.value.media.some((m) => m.type === 'IMAGE');
+  const imgCount = postForm.value.media.filter((m) => m.type === 'IMAGE').length;
+  const hasImage = imgCount > 0;
   const hasVideo = postForm.value.media.some((m) => m.type === 'VIDEO');
+  const hasDoc = postForm.value.media.some((m) => m.type === 'DOCUMENT');
   const hasFirstComment = Boolean(postForm.value.firstComment.trim());
-  const textOnlySelected = nets.filter((n) =>
-    ['twitter', 'bluesky', 'threads', 'facebook', 'linkedin'].includes(n)
-  );
-  const unsupportedDirect = nets.filter((n) => ['tiktok', 'youtube'].includes(n));
 
-  if (unsupportedDirect.length > 0) {
-    warnings.push(`Direct API publishing is not yet supported for: ${unsupportedDirect.join(', ')}.`);
+  if (nets.includes('instagram') && !hasImage && !hasVideo) {
+    warnings.push('Instagram requires an attached image or video (Feed, Reels, or Story).');
   }
-  if (nets.includes('instagram') && !hasImage) {
-    warnings.push('Instagram requires an attached image for Graph API publishing.');
+  if (nets.includes('instagram') && imgCount > 10) {
+    warnings.push(`Instagram supports up to 10 images per carousel (${imgCount} attached).`);
   }
-  if (hasVideo) {
-    warnings.push('Video direct publishing is not currently supported by connected publishers.');
+  if (nets.includes('tiktok') && !hasImage && !hasVideo) {
+    warnings.push('TikTok requires at least 1 video or image attachment.');
   }
-  if (hasImage && textOnlySelected.length > 0) {
-    warnings.push(`Image attachments are not supported on: ${textOnlySelected.join(', ')} (text-only publishers).`);
+  if (nets.includes('tiktok') && imgCount > 35) {
+    warnings.push(`TikTok supports up to 35 photos per carousel (${imgCount} attached).`);
   }
-  if (hasFirstComment && nets.length > 0) {
-    warnings.push('First-comment auto-posting is not supported on the selected destinations and will block dispatch.');
+  if (nets.includes('youtube') && !hasVideo) {
+    warnings.push('YouTube / Shorts requires a video attachment.');
+  }
+  if (nets.includes('pinterest') && !hasImage) {
+    warnings.push('Pinterest requires at least 1 image (max 5).');
+  }
+  const noImageNets = nets.filter((n) => n === 'twitter' || n === 'bluesky' || n === 'youtube');
+  if (hasImage && noImageNets.length > 0) {
+    warnings.push(`Image attachments are not supported on: ${noImageNets.join(', ')}.`);
+  }
+  const noVideoNets = nets.filter(
+    (n) => n === 'twitter' || n === 'bluesky' || n === 'linkedin' || n === 'pinterest'
+  );
+  if (hasVideo && noVideoNets.length > 0) {
+    warnings.push(`Video attachments are not supported on: ${noVideoNets.join(', ')}.`);
+  }
+  const noDocNets = nets.filter(
+    (n) => n !== 'linkedin' && n !== 'telegram' && n !== 'discord'
+  );
+  if (hasDoc && noDocNets.length > 0) {
+    warnings.push(`PDF documents are only supported on LinkedIn, Telegram, and Discord (blocked on: ${noDocNets.join(', ')}).`);
+  }
+  const noFcNets = nets.filter((n) => n !== 'instagram' && n !== 'facebook');
+  if (hasFirstComment && noFcNets.length > 0) {
+    warnings.push(`First comment auto-posting applies to Instagram & Facebook only (blocked on: ${noFcNets.join(', ')}).`);
+  }
+  const overNets = nets.filter((n) => isOverLimit(n));
+  if (overNets.length > 0) {
+    warnings.push(`Caption exceeds character limit for: ${overNets.join(', ')}.`);
   }
   return warnings;
 });
 
 const uploadingMedia = ref(false);
+const uploadProgressPct = ref(0);
+const uploadStatusText = ref('');
+const activeMultipartAbort = ref<(() => Promise<void>) | null>(null);
+const ideas = ref<PlannerIdea[]>([]);
+const savingIdea = ref(false);
+const ideaColumns: Array<{ stage: PlannerIdeaStage; label: string }> = [
+  { stage: 'BACKLOG', label: 'Backlog' },
+  { stage: 'WRITING', label: 'Writing' },
+  { stage: 'READY', label: 'Ready' },
+  { stage: 'SCHEDULED', label: 'Scheduled' }
+];
+const ideaDraft = ref({
+  title: '',
+  pillar: '',
+  stage: 'BACKLOG' as PlannerIdeaStage,
+  notes: ''
+});
+
+function ideasByStage(stage: PlannerIdeaStage): PlannerIdea[] {
+  return ideas.value.filter((i) => i.stage === stage);
+}
+
+const bulkModalOpen = ref(false);
+const bulkCsvText = ref('');
+const bulkDefaultStatus = ref<'DRAFT' | 'SCHEDULED'>('DRAFT');
+const bulkRunning = ref(false);
+const bulkError = ref('');
+const bulkPreview = ref<{
+  totalRows: number;
+  validCount: number;
+  errorCount: number;
+  truncated: boolean;
+  rows: Array<{
+    rowNumber: number;
+    ok: boolean;
+    errors: string[];
+    warnings: string[];
+    post?: { text: string; networks: NetworkKey[] };
+  }>;
+} | null>(null);
 const weekOffset = ref(0);
 
 const aiPrompt = ref('');
@@ -900,7 +1674,7 @@ async function loadPlanner(): Promise<void> {
   loading.value = true;
   pageError.value = '';
   try {
-    const [postsRes, delRes, libRes, alRes, flRes, ftRes, revRes] = await Promise.all([
+    const [postsRes, delRes, libRes, alRes, flRes, ftRes, revRes, ideasRes, capsRes] = await Promise.all([
       apiRequest<{ data: PlannerPost[] }>(`/api/v2/planner/posts?blogId=${blogId}`),
       apiRequest<{ data: DeletedPlannerPost[]; total?: number; hasMore?: boolean }>(
         `/api/v2/planner/deleted?blogId=${blogId}&limit=${deletedLimit}&offset=0`
@@ -911,7 +1685,9 @@ async function loadPlanner(): Promise<void> {
       apiRequest<{ data: FlowTemplate[] }>('/api/v2/flows/templates'),
       apiRequest<{ data: Array<{ email: string; name: string; role: string; isDefault: boolean }> }>(
         `/api/v2/tasks/reviewers?blogId=${blogId}`
-      ).catch(() => ({ data: [] }))
+      ).catch(() => ({ data: [] })),
+      apiRequest<{ data: PlannerIdea[] }>(`/api/v2/planner/ideas?blogId=${blogId}`).catch(() => ({ data: [] })),
+      apiRequest<{ data: MediaCapabilities }>('/api/v2/media/capabilities').catch(() => ({ data: null }))
     ]);
     if (!ticket.accept()) return;
     posts.value = postsRes.data;
@@ -923,6 +1699,8 @@ async function loadPlanner(): Promise<void> {
     autolists.value = alRes.data;
     flows.value = flRes.data;
     flowTemplates.value = ftRes.data;
+    ideas.value = ideasRes.data;
+    if (capsRes.data) mediaCaps.value = capsRes.data;
     resetBrandScopedReviewer(revRes.data);
     loading.value = false;
     await loadBestTimes().catch(() => undefined);
@@ -946,6 +1724,8 @@ function openComposer(): void {
   remixHint.value = '';
   dstSuggestion.value = null;
   pendingReviewDraft.value = null;
+  activeOverrideNet.value = null;
+  composerIdempotencyKey.value = nextIdempotencyKey();
   postForm.value.scheduledAt = computeDefaultLocalSchedule();
   // Ensure reviewer selection ALWAYS belongs to the active brand roster on open
   const validEmails = new Set(availableReviewers.value.map((r) => r.email));
@@ -1007,6 +1787,7 @@ async function submitPost(dstGapPolicy?: 'reject' | 'shift-forward' | Event): Pr
       pendingReviewDraft.value &&
       pendingReviewDraft.value.blogId === store.activeBlogId;
 
+    const compactOverrides = buildCompactOverrides();
     if (reusePending) {
       // Previous draft save succeeded while task creation failed: reuse/update existing draft
       // instead of creating duplicate drafts on retry.
@@ -1021,14 +1802,18 @@ async function submitPost(dstGapPolicy?: 'reject' | 'shift-forward' | Event): Pr
             firstComment: postForm.value.firstComment,
             media: postForm.value.media,
             networks: postForm.value.networks,
+            networkOverrides: compactOverrides ?? null,
             status: 'DRAFT'
           })
         }
       );
       createdPost = patched.data;
     } else {
+      const idemKey = composerIdempotencyKey.value || nextIdempotencyKey();
+      composerIdempotencyKey.value = idemKey;
       const created = await apiRequest<{ data: PlannerPost }>('/api/v2/planner/posts', {
         method: 'POST',
+        headers: { 'Idempotency-Key': idemKey },
         body: JSON.stringify({
           blogId: store.activeBlogId,
           scheduledAt: rawLocalSchedule,
@@ -1037,6 +1822,7 @@ async function submitPost(dstGapPolicy?: 'reject' | 'shift-forward' | Event): Pr
           firstComment: postForm.value.firstComment,
           media: postForm.value.media,
           networks: postForm.value.networks,
+          ...(compactOverrides ? { networkOverrides: compactOverrides } : {}),
           status: postForm.value.requestReview ? 'DRAFT' : 'SCHEDULED'
         })
       });
@@ -1085,6 +1871,9 @@ async function submitPost(dstGapPolicy?: 'reject' | 'shift-forward' | Event): Pr
     postForm.value.text = '';
     postForm.value.firstComment = '';
     postForm.value.media = [];
+    postForm.value.networkOverrides = {};
+    activeOverrideNet.value = null;
+    composerIdempotencyKey.value = nextIdempotencyKey();
     postForm.value.requestReview = false;
     postForm.value.customAssigneeEmail = '';
     dstSuggestion.value = null;
@@ -1130,38 +1919,302 @@ async function runDueQueueNow(): Promise<void> {
   }
 }
 
+async function cancelMultipartUpload(): Promise<void> {
+  const fn = activeMultipartAbort.value;
+  if (fn) {
+    activeMultipartAbort.value = null;
+    await fn().catch(() => undefined);
+  }
+}
+
 async function handleMediaFileChange(ev: Event): Promise<void> {
   const input = ev.target as HTMLInputElement;
   const file = input.files?.[0];
   if (!file) return;
   uploadingMedia.value = true;
+  uploadProgressPct.value = 0;
+  uploadStatusText.value = `Preparing ${file.name}...`;
+  activeMultipartAbort.value = null;
   formError.value = '';
+  const resolvedMime =
+    file.type ||
+    (file.name.toLowerCase().endsWith('.pdf')
+      ? 'application/pdf'
+      : file.name.toLowerCase().endsWith('.mov')
+        ? 'video/quicktime'
+        : '');
   try {
-    const dataBase64 = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result || ''));
-      reader.onerror = () => reject(new Error('Failed to read file.'));
-      reader.readAsDataURL(file);
-    });
-    const res = await apiRequest<{ data: { id?: string; url: string; mimeType: string } }>('/api/v2/media/upload', {
-      method: 'POST',
-      body: JSON.stringify({
-        blogId: store.activeBlogId,
-        filename: file.name,
-        mimeType: file.type,
-        dataBase64
-      })
-    });
-    postForm.value.media.push({
-      ...(res.data.id ? { id: res.data.id } : {}),
-      url: res.data.url,
-      type: res.data.mimeType.startsWith('video/') ? 'VIDEO' : 'IMAGE'
-    });
+    const caps = mediaCaps.value;
+    const singleCap = caps?.maxSingleUploadBytes ?? 1_000_000;
+    const shouldUseMultipart = file.size > singleCap;
+
+    if (shouldUseMultipart) {
+      if (!caps?.multipartSupported) {
+        throw new Error(
+          `File is ${(file.size / (1024 * 1024)).toFixed(1)} MB. Enable Cloudflare R2 (MEDIA_BUCKET) in Cloudflare Dashboard to unlock multipart uploads up to 1 GB; assets <= 1 MB work immediately.`
+        );
+      }
+      const initRes = await apiRequest<{
+        data: {
+          id: string;
+          uploadId: string;
+          uploadToken: string;
+          mimeType: string;
+          mediaType: 'IMAGE' | 'VIDEO' | 'DOCUMENT';
+          chunkSizeBytes: number;
+        };
+      }>('/api/v2/media/multipart/init', {
+        method: 'POST',
+        body: JSON.stringify({
+          blogId: store.activeBlogId,
+          filename: file.name,
+          mimeType: resolvedMime,
+          totalBytes: file.size
+        })
+      });
+      const { uploadId, uploadToken, chunkSizeBytes } = initRes.data;
+      let cancelled = false;
+      activeMultipartAbort.value = async () => {
+        cancelled = true;
+        await fetch(`/api/v2/media/multipart/${encodeURIComponent(uploadId)}`, {
+          method: 'DELETE',
+          credentials: 'include',
+          headers: { 'X-Upload-Token': uploadToken }
+        });
+      };
+
+      const totalParts = Math.ceil(file.size / chunkSizeBytes);
+      const uploadedParts: Array<{ partNumber: number; etag: string }> = [];
+      for (let partNumber = 1; partNumber <= totalParts; partNumber += 1) {
+        if (cancelled) throw new Error('Multipart upload cancelled.');
+        const start = (partNumber - 1) * chunkSizeBytes;
+        const end = Math.min(file.size, start + chunkSizeBytes);
+        const chunk = file.slice(start, end);
+        uploadStatusText.value = `Uploading chunk ${partNumber}/${totalParts}...`;
+        const partResp = await fetch(
+          `/api/v2/media/multipart/${encodeURIComponent(uploadId)}/part/${partNumber}`,
+          {
+            method: 'PUT',
+            credentials: 'include',
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'X-Upload-Token': uploadToken
+            },
+            body: chunk
+          }
+        );
+        const partJson = (await partResp.json().catch(() => ({}))) as {
+          data?: { partNumber: number; etag: string };
+          error?: string;
+        };
+        if (!partResp.ok || !partJson.data?.etag) {
+          await activeMultipartAbort.value?.().catch(() => undefined);
+          throw new Error(partJson.error || `Chunk ${partNumber} failed (HTTP ${partResp.status}).`);
+        }
+        uploadedParts.push({ partNumber: partJson.data.partNumber, etag: partJson.data.etag });
+        uploadProgressPct.value = Math.min(95, Math.round((partNumber / totalParts) * 95));
+      }
+
+      uploadStatusText.value = 'Finalizing upload in Cloudflare R2...';
+      const doneRes = await apiRequest<{
+        data: { id: string; url: string; mimeType: string; mediaType: 'IMAGE' | 'VIDEO' | 'DOCUMENT' };
+      }>(`/api/v2/media/multipart/${encodeURIComponent(uploadId)}/complete`, {
+        method: 'POST',
+        headers: { 'X-Upload-Token': uploadToken },
+        body: JSON.stringify({ parts: uploadedParts })
+      });
+      uploadProgressPct.value = 100;
+      postForm.value.media.push({
+        id: doneRes.data.id,
+        url: doneRes.data.url,
+        type: doneRes.data.mediaType,
+        title: file.name,
+        mimeType: doneRes.data.mimeType
+      });
+    } else {
+      uploadStatusText.value = `Uploading ${file.name}...`;
+      uploadProgressPct.value = 40;
+      const dataBase64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Failed to read file.'));
+        reader.readAsDataURL(file);
+      });
+      const res = await apiRequest<{
+        data: { id?: string; url: string; mimeType: string; mediaType?: 'IMAGE' | 'VIDEO' | 'DOCUMENT' };
+      }>('/api/v2/media/upload', {
+        method: 'POST',
+        body: JSON.stringify({
+          blogId: store.activeBlogId,
+          filename: file.name,
+          mimeType: resolvedMime,
+          dataBase64
+        })
+      });
+      uploadProgressPct.value = 100;
+      const inferredType =
+        res.data.mediaType ||
+        (res.data.mimeType.startsWith('video/')
+          ? 'VIDEO'
+          : res.data.mimeType === 'application/pdf'
+            ? 'DOCUMENT'
+            : 'IMAGE');
+      postForm.value.media.push({
+        ...(res.data.id ? { id: res.data.id } : {}),
+        url: res.data.url,
+        type: inferredType,
+        title: file.name,
+        mimeType: res.data.mimeType
+      });
+    }
   } catch (err) {
     formError.value = err instanceof Error ? err.message : 'Media upload failed.';
   } finally {
+    activeMultipartAbort.value = null;
     uploadingMedia.value = false;
+    uploadStatusText.value = '';
     input.value = '';
+  }
+}
+
+async function createIdea(): Promise<void> {
+  if (!ideaDraft.value.title.trim()) return;
+  savingIdea.value = true;
+  pageError.value = '';
+  try {
+    const res = await apiRequest<{ data: PlannerIdea }>('/api/v2/planner/ideas', {
+      method: 'POST',
+      body: JSON.stringify({
+        blogId: store.activeBlogId,
+        title: ideaDraft.value.title,
+        pillar: ideaDraft.value.pillar,
+        stage: ideaDraft.value.stage,
+        notes: ideaDraft.value.notes,
+        targetNetworks: ['instagram']
+      })
+    });
+    ideas.value.unshift(res.data);
+    ideaDraft.value = { title: '', pillar: '', stage: 'BACKLOG', notes: '' };
+  } catch (err) {
+    pageError.value = err instanceof Error ? err.message : 'Unable to save idea.';
+  } finally {
+    savingIdea.value = false;
+  }
+}
+
+async function moveIdeaStage(idea: PlannerIdea, stage: PlannerIdeaStage): Promise<void> {
+  try {
+    const res = await apiRequest<{ data: PlannerIdea }>(`/api/v2/planner/ideas/${idea.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ stage })
+    });
+    const idx = ideas.value.findIndex((i) => i.id === idea.id);
+    if (idx >= 0) ideas.value[idx] = res.data;
+  } catch (err) {
+    pageError.value = err instanceof Error ? err.message : 'Unable to move idea.';
+  }
+}
+
+async function promoteIdeaToDraft(idea: PlannerIdea): Promise<void> {
+  try {
+    await apiRequest(`/api/v2/planner/ideas/${idea.id}/promote`, {
+      method: 'POST',
+      body: JSON.stringify({})
+    });
+    await loadPlanner();
+  } catch (err) {
+    pageError.value = err instanceof Error ? err.message : 'Unable to promote idea.';
+  }
+}
+
+function openIdeaInComposer(idea: PlannerIdea): void {
+  openComposer();
+  postForm.value.text = idea.notes ? `${idea.title}\n\n${idea.notes}` : idea.title;
+  if (idea.targetNetworks.length > 0) {
+    postForm.value.networks = [...idea.targetNetworks];
+  }
+}
+
+async function deleteIdea(id: string): Promise<void> {
+  try {
+    await apiRequest(`/api/v2/planner/ideas/${id}`, { method: 'DELETE' });
+    ideas.value = ideas.value.filter((i) => i.id !== id);
+  } catch (err) {
+    pageError.value = err instanceof Error ? err.message : 'Unable to delete idea.';
+  }
+}
+
+function openBulkModal(): void {
+  bulkError.value = '';
+  bulkPreview.value = null;
+  bulkModalOpen.value = true;
+}
+
+function downloadCsvTemplate(): void {
+  const sample = [
+    'text,scheduledAt,networks,status,firstComment,mediaUrls,igPlacement,collaborators,title,threadParts',
+    '"Launch teaser with our new workflow",2026-12-20T09:00,"instagram,facebook,telegram",DRAFT,"Link in bio!",https://example.com/launch.jpg,FEED,"partner1",,',
+    '"3 quick tips for better retention",2026-12-21T14:00,"threads,linkedin",DRAFT,,,,,Growth Tips,"Part 1: Start with the outcome||Part 2: Cut fluff||Part 3: End with one question"'
+  ].join('\n');
+  const blob = new Blob([sample], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'voutio-bulk-import-template.csv';
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+async function handleBulkFileSelect(ev: Event): Promise<void> {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+  bulkCsvText.value = await file.text();
+  input.value = '';
+}
+
+async function runBulkImport(dryRun: boolean): Promise<void> {
+  if (!bulkCsvText.value.trim()) {
+    bulkError.value = 'Paste CSV text or select a .csv file first.';
+    return;
+  }
+  bulkRunning.value = true;
+  bulkError.value = '';
+  try {
+    const res = await apiRequest<{
+      data: {
+        totalRows: number;
+        validCount: number;
+        errorCount: number;
+        truncated: boolean;
+        importedCount: number;
+        rows: Array<{
+          rowNumber: number;
+          ok: boolean;
+          errors: string[];
+          warnings: string[];
+          post?: { text: string; networks: NetworkKey[] };
+        }>;
+      };
+    }>('/api/v2/planner/bulk-import', {
+      method: 'POST',
+      body: JSON.stringify({
+        blogId: store.activeBlogId,
+        csv: bulkCsvText.value,
+        dryRun,
+        defaultStatus: bulkDefaultStatus.value
+      })
+    });
+    bulkPreview.value = res.data;
+    if (!dryRun && res.data.importedCount > 0) {
+      bulkModalOpen.value = false;
+      bulkCsvText.value = '';
+      await loadPlanner();
+    }
+  } catch (err) {
+    bulkError.value = err instanceof Error ? err.message : 'Bulk CSV import failed.';
+  } finally {
+    bulkRunning.value = false;
   }
 }
 
@@ -1908,6 +2961,324 @@ onMounted(async () => {
   align-items: center;
 }
 
+.bm-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.bm-upload-progress {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 0.78rem;
+  color: var(--bm-muted);
+}
+
+.bm-upload-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bm-subtle);
+  overflow: hidden;
+}
+
+.bm-upload-bar__fill {
+  height: 100%;
+  background: var(--bm-accent);
+  transition: width 160ms ease;
+}
+
+.bm-overrides-box {
+  border: 1px solid var(--bm-border-soft);
+  border-radius: var(--bm-radius-md);
+  padding: 12px;
+  background: var(--bm-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.bm-overrides-box__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.82rem;
+}
+
+.bm-override-tabs,
+.bm-preview-mode-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.bm-preview-mode-bar {
+  margin-bottom: 10px;
+}
+
+.bm-override-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--bm-border-soft);
+  background: var(--bm-surface);
+  color: var(--bm-text);
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.bm-override-tab--active {
+  border-color: var(--bm-accent);
+  background: var(--bm-elevated);
+}
+
+.bm-ov-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bm-accent);
+}
+
+.bm-override-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--bm-border-soft);
+}
+
+.bm-ov-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px;
+}
+
+.bm-textarea--sm {
+  min-height: 62px;
+}
+
+.bm-input--tiny {
+  width: 64px;
+  padding: 4px 6px;
+  display: inline-block;
+  margin-left: 4px;
+}
+
+.bm-threads-builder {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bm-threads-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bm-thread-part {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.bm-sbs-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 520px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.bm-sbs-card {
+  border: 1px solid var(--bm-border-soft);
+  border-radius: var(--bm-radius-md);
+  background: var(--bm-surface);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bm-sbs-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.bm-sbs-card__brand {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.82rem;
+  text-transform: capitalize;
+}
+
+.bm-sbs-pill {
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--bm-subtle);
+  border: 1px solid var(--bm-border-soft);
+  color: var(--bm-text);
+}
+
+.bm-char-count--over {
+  color: var(--bm-danger-text);
+  font-weight: 700;
+}
+
+.bm-sbs-media img {
+  width: 100%;
+  max-height: 140px;
+  object-fit: cover;
+  border-radius: var(--bm-radius-sm);
+}
+
+.bm-sbs-title {
+  margin: 0;
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--bm-text);
+}
+
+.bm-sbs-copy {
+  margin: 0;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  color: var(--bm-text);
+}
+
+.bm-sbs-thread-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border-left: 2px solid var(--bm-border-soft);
+  padding-left: 8px;
+  font-size: 0.76rem;
+  color: var(--bm-muted);
+}
+
+.bm-idea-toolbar {
+  margin-bottom: 14px;
+  padding: 14px;
+}
+
+.bm-idea-form {
+  display: grid;
+  grid-template-columns: 2fr 1.2fr 140px auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.bm-idea-form__notes {
+  grid-column: 1 / -1;
+  min-height: 54px;
+}
+
+.bm-idea-board {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(220px, 1fr));
+  gap: 12px;
+  overflow-x: auto;
+}
+
+.bm-idea-col {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 220px;
+}
+
+.bm-idea-col__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.88rem;
+}
+
+.bm-idea-empty {
+  font-size: 0.78rem;
+  margin: 4px 0;
+}
+
+.bm-idea-card {
+  border: 1px solid var(--bm-border-soft);
+  border-radius: var(--bm-radius-sm);
+  background: var(--bm-subtle);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bm-idea-card__top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 0.84rem;
+}
+
+.bm-idea-card__notes {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--bm-muted);
+  white-space: pre-wrap;
+}
+
+.bm-idea-card__nets {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.bm-idea-card__foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.bm-select--xs {
+  padding: 4px 6px;
+  font-size: 0.75rem;
+  width: auto;
+}
+
+.bm-bulk-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.78rem;
+}
+
+.bm-bulk-table th,
+.bm-bulk-table td {
+  padding: 6px 8px;
+  text-align: left;
+  border-bottom: 1px solid var(--bm-border-soft);
+}
+
+@media (max-width: 1024px) {
+  .bm-idea-board {
+    grid-template-columns: repeat(2, minmax(220px, 1fr));
+  }
+  .bm-idea-form {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
 @media (max-width: 820px) {
   .bm-composer-split {
     grid-template-columns: 1fr;
@@ -1915,6 +3286,10 @@ onMounted(async () => {
 }
 
 @media (max-width: 760px) {
+  .bm-idea-board,
+  .bm-idea-form {
+    grid-template-columns: 1fr;
+  }
   .bm-calendar-grid {
     grid-auto-columns: minmax(min(235px, 80vw), 1fr);
   }

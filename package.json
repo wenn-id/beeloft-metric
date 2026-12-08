@@ -1,7 +1,14 @@
 {
-  "name": "beeloft-metric",
+  "name": "voutio",
   "private": true,
   "version": "1.0.0",
+  "description": "AI-ready multi-platform social analytics, 11-channel publishing, and 6-gate human-approved Remote MCP on Cloudflare Edge",
+  "homepage": "https://beeloftmetric.biz.id",
+  "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wenn-id/voutio.git"
+  },
   "type": "module",
   "scripts": {
     "dev": "concurrently -n API,WEB -c yellow,teal \"npm run dev:api\" \"npm run dev:web\"",

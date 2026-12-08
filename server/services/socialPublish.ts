@@ -1,8 +1,10 @@
 import { recordPublishedDeliveries } from './postInventory.js';
-import { fetchWithTimeout } from '../security/authGuard.js';
+import { fetchWithTimeout, sanitizePublicHttpsUrl } from '../security/authGuard.js';
 import { hmacSha256Hex, randomToken, sha256Hex, timingSafeEqualStr } from '../security/crypto.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { isFeatureEnabledForAccount } from './featureFlags.js';
+import { readMediaObject } from './media.js';
+import { parseDiscordWebhookUrl } from './oauthFlow.js';
 import { computePlannerContentRevision } from './plannerRevision.js';
 import {
   ensureFreshOAuthCredential,
@@ -13,8 +15,10 @@ import type {
   BeeloftDatabase,
   EdgeEnv,
   NetworkKey,
+  NetworkPostOverride,
   OAuthCredentialRow,
   PendingFlowDeliveryRow,
+  PlannerMediaItem,
   PlannerPost,
   PlatformRepository,
   PostDeliveryResult
@@ -24,8 +28,14 @@ export interface NetworkPublishCapability {
   supportsImage: boolean;
   maxImages?: number;
   supportsVideo: boolean;
+  supportsDocument?: boolean;
   requiresMedia: boolean;
   supportsFirstComment: boolean;
+  supportsStories?: boolean;
+  supportsReels?: boolean;
+  supportsCollaborators?: boolean;
+  supportsDraftExport?: boolean;
+  maxThreadParts?: number;
   maxTextLength?: number;
 }
 
@@ -34,7 +44,8 @@ export const NETWORK_PUBLISH_CAPABILITIES: Partial<Record<NetworkKey, NetworkPub
     supportsImage: false,
     supportsVideo: false,
     requiresMedia: false,
-    supportsFirstComment: false
+    supportsFirstComment: false,
+    maxTextLength: 280
   },
   bluesky: {
     supportsImage: false,
@@ -44,31 +55,186 @@ export const NETWORK_PUBLISH_CAPABILITIES: Partial<Record<NetworkKey, NetworkPub
     maxTextLength: 300
   },
   threads: {
-    supportsImage: false,
-    supportsVideo: false,
+    supportsImage: true,
+    maxImages: 1,
+    supportsVideo: true,
     requiresMedia: false,
-    supportsFirstComment: false
+    supportsFirstComment: false,
+    maxThreadParts: 11,
+    maxTextLength: 500
   },
   facebook: {
-    supportsImage: false,
-    supportsVideo: false,
+    supportsImage: true,
+    maxImages: 10,
+    supportsVideo: true,
     requiresMedia: false,
-    supportsFirstComment: false
+    supportsFirstComment: true
   },
   instagram: {
     supportsImage: true,
     maxImages: 10,
-    supportsVideo: false,
+    supportsVideo: true,
     requiresMedia: true,
-    supportsFirstComment: false
+    supportsFirstComment: true,
+    supportsStories: true,
+    supportsReels: true,
+    supportsCollaborators: true,
+    maxTextLength: 2200
   },
   linkedin: {
-    supportsImage: false,
+    supportsImage: true,
+    maxImages: 1,
     supportsVideo: false,
+    supportsDocument: true,
     requiresMedia: false,
-    supportsFirstComment: false
+    supportsFirstComment: false,
+    maxTextLength: 3000
+  },
+  tiktok: {
+    supportsImage: true,
+    maxImages: 35,
+    supportsVideo: true,
+    requiresMedia: true,
+    supportsFirstComment: false,
+    supportsDraftExport: true,
+    maxTextLength: 2200
+  },
+  youtube: {
+    supportsImage: false,
+    supportsVideo: true,
+    requiresMedia: true,
+    supportsFirstComment: false,
+    maxTextLength: 5000
+  },
+  pinterest: {
+    supportsImage: true,
+    maxImages: 5,
+    supportsVideo: false,
+    requiresMedia: true,
+    supportsFirstComment: false,
+    maxTextLength: 800
+  },
+  telegram: {
+    supportsImage: true,
+    maxImages: 10,
+    supportsVideo: true,
+    supportsDocument: true,
+    requiresMedia: false,
+    supportsFirstComment: false,
+    maxTextLength: 4096
+  },
+  discord: {
+    supportsImage: true,
+    maxImages: 10,
+    supportsVideo: true,
+    supportsDocument: true,
+    requiresMedia: false,
+    supportsFirstComment: false,
+    maxTextLength: 2000
   }
 };
+
+export function resolveEffectiveNetworkPayload(
+  post: Pick<PlannerPost, 'text' | 'firstComment' | 'media' | 'networkOverrides'>,
+  net: NetworkKey
+): {
+  text: string;
+  firstComment: string;
+  override: NetworkPostOverride;
+  media: PlannerMediaItem[];
+  threadParts: string[];
+} {
+  const override: NetworkPostOverride = post.networkOverrides?.[net] ?? {};
+  const text = (override.text?.trim() ? override.text : post.text) ?? '';
+  const firstComment = (
+    override.firstComment !== undefined ? override.firstComment : post.firstComment
+  ) ?? '';
+  const rawParts = Array.isArray(override.threadParts)
+    ? override.threadParts.map((p) => String(p ?? '').trim()).filter(Boolean)
+    : [];
+  return {
+    text,
+    firstComment,
+    override,
+    media: Array.isArray(post.media) ? post.media : [],
+    threadParts: rawParts
+  };
+}
+
+function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function loadMediaBytesForUpload(
+  url: string,
+  repo: PlatformRepository,
+  env: EdgeEnv | undefined,
+  maxBytes = 25 * 1024 * 1024
+): Promise<{ bytes: Uint8Array; contentType: string } | { error: string }> {
+  const internalMatch = url.match(/\/api\/v2\/media\/(med_[a-zA-Z0-9_-]+)(?:\?.*)?$/);
+  if (internalMatch) {
+    const obj = await readMediaObject({ repo, env, id: internalMatch[1] });
+    if (obj && !('rangeInvalid' in obj)) {
+      if (obj.bytes.byteLength > maxBytes) {
+        return { error: `Media asset exceeds ${Math.round(maxBytes / (1024 * 1024))} MB direct transfer cap` };
+      }
+      return { bytes: obj.bytes, contentType: obj.contentType };
+    }
+  }
+  const safeUrl = sanitizePublicHttpsUrl(url);
+  if (!safeUrl) {
+    return { error: 'Media URL must be a valid public https:// URL or internal Voutio media asset' };
+  }
+  const res = await fetchWithTimeout(safeUrl, { method: 'GET' });
+  if (!res.ok) {
+    return { error: `Failed to fetch media attachment (HTTP ${res.status})` };
+  }
+  const ab = await res.arrayBuffer();
+  if (ab.byteLength === 0) {
+    return { error: 'Fetched media attachment is empty' };
+  }
+  if (ab.byteLength > maxBytes) {
+    return { error: `Media asset exceeds ${Math.round(maxBytes / (1024 * 1024))} MB direct transfer cap` };
+  }
+  return {
+    bytes: new Uint8Array(ab),
+    contentType: res.headers.get('content-type') || 'application/octet-stream'
+  };
+}
+
+function toLinkedInAuthorUrn(accountId: string): string {
+  const clean = accountId.trim();
+  if (clean.startsWith('urn:li:')) return clean;
+  return `urn:li:person:${clean}`;
+}
+
+async function pollInstagramVideoContainer(params: {
+  graphBase: string;
+  creationId: string;
+  rawToken: string;
+}): Promise<{ ok: true } | { ok: false; detail: string }> {
+  const maxAttempts = 4;
+  for (let i = 0; i < maxAttempts; i += 1) {
+    const stRes = await fetchWithTimeout(
+      `${params.graphBase}/${encodeURIComponent(params.creationId)}?fields=status_code&access_token=${encodeURIComponent(params.rawToken)}`
+    );
+    if (!stRes.ok) {
+      // If provider does not return status_code cleanly, fall through to media_publish attempt
+      return { ok: true };
+    }
+    const stJson = (await stRes.json().catch(() => ({}))) as { status_code?: string };
+    const code = (stJson.status_code || '').toUpperCase();
+    if (!code || code === 'FINISHED' || code === 'PUBLISHED') return { ok: true };
+    if (code === 'ERROR' || code === 'EXPIRED') {
+      return { ok: false, detail: `Instagram video container status ${code}` };
+    }
+    if (i < maxAttempts - 1) {
+      await sleepMs(1000);
+    }
+  }
+  return { ok: true };
+}
 
 export function mergeDeliveryResults(
   existing: PostDeliveryResult[] | undefined,
@@ -90,7 +256,7 @@ export function mergeDeliveryResults(
 }
 
 export function validatePostDestinationCapabilities(
-  post: Pick<PlannerPost, 'text' | 'firstComment' | 'media'>,
+  post: Pick<PlannerPost, 'text' | 'firstComment' | 'media' | 'networkOverrides'>,
   net: NetworkKey
 ):
   | { ok: true; acceptedParts: string[]; acceptedAttachmentIds: string[] }
@@ -105,23 +271,36 @@ export function validatePostDestinationCapabilities(
     };
   }
 
+  const effective = resolveEffectiveNetworkPayload(post, net);
   const unsupportedParts: string[] = [];
-  const imageItems = post.media.filter((m) => m.type === 'IMAGE');
+  const imageItems = effective.media.filter((m) => m.type === 'IMAGE');
+  const videoItems = effective.media.filter((m) => m.type === 'VIDEO');
+  const docItems = effective.media.filter((m) => m.type === 'DOCUMENT');
   const hasImage = imageItems.length > 0;
-  const hasVideo = post.media.some((m) => m.type === 'VIDEO');
-  const hasFirstComment = Boolean(post.firstComment?.trim());
+  const hasVideo = videoItems.length > 0;
+  const hasDoc = docItems.length > 0;
+  const hasFirstComment = Boolean(effective.firstComment.trim());
 
   if (hasImage && !cap.supportsImage) unsupportedParts.push('image');
   if (hasImage && cap.supportsImage && cap.maxImages && imageItems.length > cap.maxImages) {
     unsupportedParts.push('image_count');
   }
   if (hasVideo && !cap.supportsVideo) unsupportedParts.push('video');
+  if (hasDoc && !cap.supportsDocument) unsupportedParts.push('document');
   if (hasFirstComment && !cap.supportsFirstComment) unsupportedParts.push('firstComment');
+  if (
+    effective.threadParts.length > 0 &&
+    (!cap.maxThreadParts || effective.threadParts.length > cap.maxThreadParts)
+  ) {
+    unsupportedParts.push('thread_parts');
+  }
 
   if (unsupportedParts.length > 0) {
     const detail = unsupportedParts.includes('image_count')
       ? `Destination ${net} supports at most ${cap.maxImages} images per post (${imageItems.length} attached)`
-      : `Destination ${net} does not support: ${unsupportedParts.join(', ')}`;
+      : unsupportedParts.includes('thread_parts')
+        ? `Destination ${net} supports at most ${cap.maxThreadParts ?? 1} thread parts (${effective.threadParts.length} provided)`
+        : `Destination ${net} does not support: ${unsupportedParts.join(', ')}`;
     return {
       ok: false,
       status: 'UNSUPPORTED',
@@ -130,13 +309,24 @@ export function validatePostDestinationCapabilities(
     };
   }
 
-  if (cap.maxTextLength && post.text.length > cap.maxTextLength) {
+  if (cap.maxTextLength && effective.text.length > cap.maxTextLength) {
     return {
       ok: false,
       status: 'FAILED',
       detail: `Post text exceeds ${cap.maxTextLength} character limit for ${net}`,
       unsupportedParts: []
     };
+  }
+  if (net === 'threads' && effective.threadParts.length > 0) {
+    const overPart = effective.threadParts.findIndex((p) => p.length > (cap.maxTextLength ?? 500));
+    if (overPart >= 0) {
+      return {
+        ok: false,
+        status: 'FAILED',
+        detail: `Threads part ${overPart + 1} exceeds ${cap.maxTextLength ?? 500} character limit`,
+        unsupportedParts: []
+      };
+    }
   }
 
   const acceptedParts: string[] = ['text'];
@@ -148,7 +338,32 @@ export function validatePostDestinationCapabilities(
       acceptedAttachmentIds.push(imageItems[idx].id || imageItems[idx].url || `image-${idx}`);
     }
   }
-  if (hasVideo && cap.supportsVideo) acceptedParts.push('video');
+  if (hasVideo && cap.supportsVideo) {
+    acceptedParts.push('video');
+    for (let idx = 0; idx < videoItems.length; idx += 1) {
+      acceptedAttachmentIds.push(videoItems[idx].id || videoItems[idx].url || `video-${idx}`);
+    }
+  }
+  if (hasDoc && cap.supportsDocument) {
+    acceptedParts.push('document');
+    for (let idx = 0; idx < docItems.length; idx += 1) {
+      acceptedAttachmentIds.push(docItems[idx].id || docItems[idx].url || `document-${idx}`);
+    }
+  }
+  if (net === 'instagram' && effective.override.igPlacement === 'STORY') {
+    acceptedParts.push('story');
+  } else if (net === 'instagram' && (effective.override.igPlacement === 'REELS' || hasVideo)) {
+    acceptedParts.push('reels');
+  }
+  if (net === 'instagram' && effective.override.collaborators?.length) {
+    acceptedParts.push('collaborators');
+  }
+  if (net === 'threads' && effective.threadParts.length > 1) {
+    acceptedParts.push('thread');
+  }
+  if (net === 'tiktok' && effective.override.mode === 'DRAFT_INBOX') {
+    acceptedParts.push('draft');
+  }
   if (hasFirstComment && cap.supportsFirstComment) acceptedParts.push('firstComment');
   return { ok: true, acceptedParts, acceptedAttachmentIds };
 }
@@ -166,7 +381,8 @@ export async function publishPostToConnectedNetworks(params: {
   const currentContentRevision = await computePlannerContentRevision({
     text: params.post.text,
     firstComment: params.post.firstComment,
-    media: params.post.media
+    media: params.post.media,
+    ...(params.post.networkOverrides ? { networkOverrides: params.post.networkOverrides } : {})
   });
 
   // Seed durable receipt map ONLY with prior receipts that match this exact outbound content revision
@@ -274,6 +490,26 @@ export async function publishPostToConnectedNetworks(params: {
     });
 
     const attemptIso = new Date().toISOString();
+    const effective = resolveEffectiveNetworkPayload(params.post, net);
+    const effectiveText = effective.text;
+    const effectiveFirstComment = effective.firstComment.trim();
+    const override = effective.override;
+    const imageItems = effective.media.filter((m) => m.type === 'IMAGE' && Boolean(m.url));
+    const videoItems = effective.media.filter((m) => m.type === 'VIDEO' && Boolean(m.url));
+    const docItems = effective.media.filter((m) => m.type === 'DOCUMENT' && Boolean(m.url));
+
+    const recordFail = (detail: string) => {
+      anyFailure = true;
+      recordReceipt({
+        network: net,
+        status: 'FAILED',
+        detail,
+        attemptedAt: attemptIso,
+        acceptedParts: []
+      });
+      results.push(`${net}: ${detail}`);
+    };
+
     try {
       if (net === 'twitter') {
         const res = await fetchWithTimeout('https://api.twitter.com/2/tweets', {
@@ -282,20 +518,11 @@ export async function publishPostToConnectedNetworks(params: {
             Authorization: `Bearer ${cred.accessToken}`,
             'Content-Type': 'application/json'
           },
-          body: JSON.stringify({ text: params.post.text })
+          body: JSON.stringify({ text: effectiveText })
         });
         const body = (await res.json().catch(() => ({}))) as { data?: { id?: string } };
         if (!res.ok) {
-          anyFailure = true;
-          const detail = `HTTP ${res.status}`;
-          recordReceipt({
-            network: net,
-            status: 'FAILED',
-            detail,
-            attemptedAt: attemptIso,
-            acceptedParts: []
-          });
-          results.push(`twitter: ${detail}`);
+          recordFail(`HTTP ${res.status}`);
         } else {
           recordReceipt({
             network: net,
@@ -309,16 +536,7 @@ export async function publishPostToConnectedNetworks(params: {
         }
       } else if (net === 'bluesky') {
         if (!cred.accountId) {
-          anyFailure = true;
-          const detail = 'Connected Bluesky credential is missing account DID';
-          recordReceipt({
-            network: net,
-            status: 'FAILED',
-            detail,
-            attemptedAt: attemptIso,
-            acceptedParts: []
-          });
-          results.push(`bluesky: ${detail}`);
+          recordFail('Connected Bluesky credential is missing account DID');
         } else {
           const res = await fetchWithTimeout('https://bsky.social/xrpc/com.atproto.repo.createRecord', {
             method: 'POST',
@@ -331,23 +549,14 @@ export async function publishPostToConnectedNetworks(params: {
               collection: 'app.bsky.feed.post',
               record: {
                 $type: 'app.bsky.feed.post',
-                text: params.post.text,
+                text: effectiveText,
                 createdAt: attemptIso
               }
             })
           });
           const body = (await res.json().catch(() => ({}))) as { uri?: string; cid?: string };
           if (!res.ok) {
-            anyFailure = true;
-            const detail = `HTTP ${res.status}`;
-            recordReceipt({
-              network: net,
-              status: 'FAILED',
-              detail,
-              attemptedAt: attemptIso,
-              acceptedParts: []
-            });
-            results.push(`bluesky: ${detail}`);
+            recordFail(`HTTP ${res.status}`);
           } else {
             recordReceipt({
               network: net,
@@ -361,135 +570,275 @@ export async function publishPostToConnectedNetworks(params: {
           }
         }
       } else if (net === 'threads') {
-        const cRes = await fetchWithTimeout(
-          `https://graph.threads.net/v1.0/me/threads?media_type=TEXT&text=${encodeURIComponent(params.post.text)}&access_token=${encodeURIComponent(cred.accessToken)}`,
-          { method: 'POST' }
-        );
-        const cj = (await cRes.json().catch(() => ({}))) as { id?: string };
-        if (!cRes.ok || !cj.id) {
-          anyFailure = true;
-          const detail = `container HTTP ${cRes.status}`;
-          recordReceipt({
-            network: net,
-            status: 'FAILED',
-            detail,
-            attemptedAt: attemptIso,
-            acceptedParts: []
-          });
-          results.push(`threads: ${detail}`);
-        } else {
+        const parts = effective.threadParts.length > 0 ? effective.threadParts.slice(0, 11) : [effectiveText];
+        const delayMs =
+          Math.max(0, Math.min(5, Number(override.threadDelaySeconds) || 0)) * 1000;
+        let prevPublishedId: string | null = null;
+        let rootPublishedId: string | null = null;
+        let thErr: string | null = null;
+
+        for (let idx = 0; idx < parts.length; idx += 1) {
+          if (idx > 0 && delayMs > 0) {
+            await sleepMs(delayMs);
+          }
+          const partText = parts[idx];
+          const qs = new URLSearchParams();
+          if (idx === 0 && videoItems.length > 0) {
+            qs.set('media_type', 'VIDEO');
+            qs.set('video_url', videoItems[0].url);
+          } else if (idx === 0 && imageItems.length > 0) {
+            qs.set('media_type', 'IMAGE');
+            qs.set('image_url', imageItems[0].url);
+          } else {
+            qs.set('media_type', 'TEXT');
+          }
+          qs.set('text', partText);
+          if (prevPublishedId) {
+            qs.set('reply_to_id', prevPublishedId);
+          }
+          qs.set('access_token', cred.accessToken);
+
+          const cRes = await fetchWithTimeout(
+            `https://graph.threads.net/v1.0/me/threads?${qs.toString()}`,
+            { method: 'POST' }
+          );
+          const cj = (await cRes.json().catch(() => ({}))) as { id?: string };
+          if (!cRes.ok || !cj.id) {
+            thErr = parts.length > 1
+              ? `part ${idx + 1}/${parts.length} container HTTP ${cRes.status}`
+              : `container HTTP ${cRes.status}`;
+            break;
+          }
           const pRes = await fetchWithTimeout(
             `https://graph.threads.net/v1.0/me/threads_publish?creation_id=${encodeURIComponent(cj.id)}&access_token=${encodeURIComponent(cred.accessToken)}`,
             { method: 'POST' }
           );
           const pj = (await pRes.json().catch(() => ({}))) as { id?: string };
           if (!pRes.ok) {
-            anyFailure = true;
-            const detail = `publish HTTP ${pRes.status}`;
-            recordReceipt({
-              network: net,
-              status: 'FAILED',
-              detail,
-              attemptedAt: attemptIso,
-              acceptedParts: []
-            });
-            results.push(`threads: ${detail}`);
-          } else {
-            recordReceipt({
-              network: net,
-              status: 'PUBLISHED',
-              detail: 'Posted live',
-              attemptedAt: attemptIso,
-              providerPostId: pj.id || cj.id,
-              acceptedParts: capCheck.acceptedParts
-            });
-            results.push('threads: posted live');
+            thErr = parts.length > 1
+              ? `part ${idx + 1}/${parts.length} publish HTTP ${pRes.status}`
+              : `publish HTTP ${pRes.status}`;
+            break;
           }
+          prevPublishedId = pj.id || cj.id;
+          if (!rootPublishedId) rootPublishedId = prevPublishedId;
+        }
+
+        if (thErr) {
+          recordFail(thErr);
+        } else {
+          const detail =
+            parts.length > 1 ? `Posted live (${parts.length}-part thread)` : 'Posted live';
+          recordReceipt({
+            network: net,
+            status: 'PUBLISHED',
+            detail,
+            attemptedAt: attemptIso,
+            providerPostId: rootPublishedId || undefined,
+            acceptedParts: capCheck.acceptedParts,
+            ...(capCheck.acceptedAttachmentIds.length
+              ? { acceptedAttachmentIds: capCheck.acceptedAttachmentIds }
+              : {})
+          });
+          results.push(parts.length > 1 ? `threads: posted ${parts.length}-part thread` : 'threads: posted live');
         }
       } else if (net === 'facebook') {
         if (!cred.accountId) {
-          anyFailure = true;
-          const detail = 'Connected Facebook credential is missing Page ID';
-          recordReceipt({
-            network: net,
-            status: 'FAILED',
-            detail,
-            attemptedAt: attemptIso,
-            acceptedParts: []
-          });
-          results.push(`facebook: ${detail}`);
+          recordFail('Connected Facebook credential is missing Page ID');
         } else {
-          const res = await fetchWithTimeout(
-            metaGraphUrl(`${encodeURIComponent(cred.accountId)}/feed`, params.env),
-            {
+          let fbPostId: string | undefined;
+          let fbErr: string | null = null;
+          let fbDetail = 'Posted live';
+          const pageNode = encodeURIComponent(cred.accountId);
+
+          if (videoItems.length > 0) {
+            const res = await fetchWithTimeout(metaGraphUrl(`${pageNode}/videos`, params.env), {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
-                message: params.post.text,
+                file_url: videoItems[0].url,
+                description: effectiveText,
                 access_token: cred.accessToken
               })
-            }
-          );
-          const body = (await res.json().catch(() => ({}))) as { id?: string; post_id?: string };
-          if (!res.ok) {
-            anyFailure = true;
-            const detail = `HTTP ${res.status}`;
-            recordReceipt({
-              network: net,
-              status: 'FAILED',
-              detail,
-              attemptedAt: attemptIso,
-              acceptedParts: []
             });
-            results.push(`facebook: ${detail}`);
+            const body = (await res.json().catch(() => ({}))) as { id?: string };
+            if (!res.ok) fbErr = `video HTTP ${res.status}`;
+            else {
+              fbPostId = body.id;
+              fbDetail = 'Posted live (video)';
+            }
+          } else if (imageItems.length === 1) {
+            const res = await fetchWithTimeout(metaGraphUrl(`${pageNode}/photos`, params.env), {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                url: imageItems[0].url,
+                caption: effectiveText,
+                published: true,
+                access_token: cred.accessToken
+              })
+            });
+            const body = (await res.json().catch(() => ({}))) as { id?: string; post_id?: string };
+            if (!res.ok) fbErr = `photo HTTP ${res.status}`;
+            else {
+              fbPostId = body.post_id || body.id;
+              fbDetail = 'Posted live (photo)';
+            }
+          } else if (imageItems.length > 1) {
+            const attachedMedia: Array<{ media_fbid: string }> = [];
+            for (let idx = 0; idx < imageItems.length; idx += 1) {
+              const pRes = await fetchWithTimeout(metaGraphUrl(`${pageNode}/photos`, params.env), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  url: imageItems[idx].url,
+                  published: false,
+                  access_token: cred.accessToken
+                })
+              });
+              const pBody = (await pRes.json().catch(() => ({}))) as { id?: string };
+              if (!pRes.ok || !pBody.id) {
+                fbErr = `photo ${idx + 1} HTTP ${pRes.status}`;
+                break;
+              }
+              attachedMedia.push({ media_fbid: pBody.id });
+            }
+            if (!fbErr) {
+              const res = await fetchWithTimeout(metaGraphUrl(`${pageNode}/feed`, params.env), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  message: effectiveText,
+                  attached_media: attachedMedia,
+                  access_token: cred.accessToken
+                })
+              });
+              const body = (await res.json().catch(() => ({}))) as { id?: string; post_id?: string };
+              if (!res.ok) fbErr = `HTTP ${res.status}`;
+              else {
+                fbPostId = body.id || body.post_id;
+                fbDetail = `Posted live (${imageItems.length}-photo post)`;
+              }
+            }
           } else {
+            const res = await fetchWithTimeout(metaGraphUrl(`${pageNode}/feed`, params.env), {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                message: effectiveText,
+                access_token: cred.accessToken
+              })
+            });
+            const body = (await res.json().catch(() => ({}))) as { id?: string; post_id?: string };
+            if (!res.ok) fbErr = `HTTP ${res.status}`;
+            else fbPostId = body.id || body.post_id;
+          }
+
+          if (fbErr) {
+            recordFail(fbErr);
+          } else {
+            if (effectiveFirstComment && fbPostId) {
+              const cRes = await fetchWithTimeout(
+                metaGraphUrl(`${encodeURIComponent(fbPostId)}/comments`, params.env),
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    message: effectiveFirstComment,
+                    access_token: cred.accessToken
+                  })
+                }
+              );
+              if (!cRes.ok) {
+                fbDetail += ` (first comment HTTP ${cRes.status})`;
+              }
+            }
             recordReceipt({
               network: net,
               status: 'PUBLISHED',
-              detail: 'Posted live',
+              detail: fbDetail,
               attemptedAt: attemptIso,
-              providerPostId: body.id || body.post_id,
-              acceptedParts: capCheck.acceptedParts
+              providerPostId: fbPostId,
+              acceptedParts: capCheck.acceptedParts,
+              ...(capCheck.acceptedAttachmentIds.length
+                ? { acceptedAttachmentIds: capCheck.acceptedAttachmentIds }
+                : {})
             });
             results.push('facebook: posted live');
           }
         }
       } else if (net === 'instagram') {
-        const imageItems = params.post.media.filter((m) => m.type === 'IMAGE' && Boolean(m.url));
+        const placement = override.igPlacement || (videoItems.length > 0 ? 'REELS' : 'FEED');
+        const collaborators = override.collaborators?.slice(0, 3);
+        const totalMedia = imageItems.length + videoItems.length;
+
         if (!cred.accessToken.startsWith('igdirect:') && !cred.accountId) {
-          anyFailure = true;
-          const detail = 'Connected Instagram credential is missing Business Account ID';
-          recordReceipt({
-            network: net,
-            status: 'FAILED',
-            detail,
-            attemptedAt: attemptIso,
-            acceptedParts: []
-          });
-          results.push(`instagram: ${detail}`);
-        } else if (imageItems.length === 0) {
-          anyFailure = true;
-          const detail = 'media attachment required by Instagram Graph API';
-          recordReceipt({
-            network: net,
-            status: 'FAILED',
-            detail,
-            attemptedAt: attemptIso,
-            acceptedParts: []
-          });
-          results.push(`instagram: ${detail}`);
+          recordFail('Connected Instagram credential is missing Business Account ID');
+        } else if (totalMedia === 0) {
+          recordFail('media attachment required by Instagram Graph API');
         } else {
           const { rawToken, graphBase, targetNode } = resolveInstagramGraphContext(cred, params.env);
           let creationId: string | null = null;
           let igError: string | null = null;
+          let needsVideoPoll = false;
+          let successDetail = 'Posted live';
 
-          if (imageItems.length === 1) {
+          if (placement === 'STORY') {
+            const firstVideo = videoItems[0];
+            const firstImage = imageItems[0];
+            const storyBody: Record<string, unknown> = {
+              media_type: 'STORIES',
+              access_token: rawToken
+            };
+            if (firstVideo) {
+              storyBody.video_url = firstVideo.url;
+              needsVideoPoll = true;
+            } else if (firstImage) {
+              storyBody.image_url = firstImage.url;
+            }
+            const containerRes = await fetchWithTimeout(`${graphBase}/${targetNode}/media`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(storyBody)
+            });
+            const containerJson = (await containerRes.json().catch(() => ({}))) as { id?: string };
+            if (!containerRes.ok || !containerJson.id) {
+              igError = `story container error HTTP ${containerRes.status}`;
+            } else {
+              creationId = containerJson.id;
+              successDetail = 'Posted live (Story)';
+            }
+          } else if (videoItems.length > 0) {
+            const reelBody: Record<string, unknown> = {
+              media_type: 'REELS',
+              video_url: videoItems[0].url,
+              caption: effectiveText,
+              access_token: rawToken,
+              ...(collaborators?.length ? { collaborators } : {})
+            };
+            const containerRes = await fetchWithTimeout(`${graphBase}/${targetNode}/media`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(reelBody)
+            });
+            const containerJson = (await containerRes.json().catch(() => ({}))) as { id?: string };
+            if (!containerRes.ok || !containerJson.id) {
+              igError = `reels container error HTTP ${containerRes.status}`;
+            } else {
+              creationId = containerJson.id;
+              needsVideoPoll = true;
+              successDetail = collaborators?.length
+                ? `Posted live (Reel, ${collaborators.length} collaborator${collaborators.length > 1 ? 's' : ''})`
+                : 'Posted live (Reel)';
+            }
+          } else if (imageItems.length === 1) {
             const containerRes = await fetchWithTimeout(`${graphBase}/${targetNode}/media`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 image_url: imageItems[0].url,
-                caption: params.post.text,
+                caption: effectiveText,
+                ...(collaborators?.length ? { collaborators } : {}),
                 access_token: rawToken
               })
             });
@@ -498,9 +847,12 @@ export async function publishPostToConnectedNetworks(params: {
               igError = `container error HTTP ${containerRes.status}`;
             } else {
               creationId = containerJson.id;
+              if (collaborators?.length) {
+                successDetail = `Posted live (${collaborators.length} collaborator${collaborators.length > 1 ? 's' : ''})`;
+              }
             }
           } else {
-            // Real Instagram Carousel flow (2-10 images): create child containers -> CAROUSEL parent -> media_publish
+            // Real Instagram Carousel flow (2-10 images): child containers -> CAROUSEL parent -> media_publish
             const childIds: string[] = [];
             for (let idx = 0; idx < imageItems.length; idx += 1) {
               const childRes = await fetchWithTimeout(`${graphBase}/${targetNode}/media`, {
@@ -527,7 +879,8 @@ export async function publishPostToConnectedNetworks(params: {
                 body: JSON.stringify({
                   media_type: 'CAROUSEL',
                   children: childIds.join(','),
-                  caption: params.post.text,
+                  caption: effectiveText,
+                  ...(collaborators?.length ? { collaborators } : {}),
                   access_token: rawToken
                 })
               });
@@ -536,21 +889,18 @@ export async function publishPostToConnectedNetworks(params: {
                 igError = `carousel container error HTTP ${parentRes.status}`;
               } else {
                 creationId = parentJson.id;
+                successDetail = `Posted live (${imageItems.length}-image carousel)`;
               }
             }
           }
 
+          if (!igError && creationId && needsVideoPoll) {
+            const poll = await pollInstagramVideoContainer({ graphBase, creationId, rawToken });
+            if (!poll.ok) igError = poll.detail;
+          }
+
           if (igError || !creationId) {
-            anyFailure = true;
-            const detail = igError || 'Instagram container creation failed';
-            recordReceipt({
-              network: net,
-              status: 'FAILED',
-              detail,
-              attemptedAt: attemptIso,
-              acceptedParts: []
-            });
-            results.push(`instagram: ${detail}`);
+            recordFail(igError || 'Instagram container creation failed');
           } else {
             const pubRes = await fetchWithTimeout(`${graphBase}/${targetNode}/media_publish`, {
               method: 'POST',
@@ -562,44 +912,132 @@ export async function publishPostToConnectedNetworks(params: {
             });
             const pubJson = (await pubRes.json().catch(() => ({}))) as { id?: string };
             if (!pubRes.ok) {
-              anyFailure = true;
-              const detail = `publish HTTP ${pubRes.status}`;
-              recordReceipt({
-                network: net,
-                status: 'FAILED',
-                detail,
-                attemptedAt: attemptIso,
-                acceptedParts: []
-              });
-              results.push(`instagram: ${detail}`);
+              recordFail(`publish HTTP ${pubRes.status}`);
             } else {
+              const publishedId = pubJson.id || creationId;
+              if (effectiveFirstComment && placement !== 'STORY' && publishedId) {
+                const fcRes = await fetchWithTimeout(
+                  `${graphBase}/${encodeURIComponent(publishedId)}/comments`,
+                  {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      message: effectiveFirstComment,
+                      access_token: rawToken
+                    })
+                  }
+                );
+                if (!fcRes.ok) {
+                  successDetail += ` (first comment HTTP ${fcRes.status})`;
+                }
+              }
               recordReceipt({
                 network: net,
                 status: 'PUBLISHED',
-                detail: imageItems.length > 1 ? `Posted live (${imageItems.length}-image carousel)` : 'Posted live',
+                detail: successDetail,
                 attemptedAt: attemptIso,
-                providerPostId: pubJson.id || creationId,
+                providerPostId: publishedId,
                 acceptedParts: capCheck.acceptedParts,
                 acceptedAttachmentIds: capCheck.acceptedAttachmentIds
               });
               results.push(
-                imageItems.length > 1 ? `instagram: posted ${imageItems.length}-image carousel` : 'instagram: posted live'
+                imageItems.length > 1 && placement === 'FEED'
+                  ? `instagram: posted ${imageItems.length}-image carousel`
+                  : `instagram: ${successDetail.toLowerCase()}`
               );
             }
           }
         }
       } else if (net === 'linkedin') {
         if (!cred.accountId) {
-          anyFailure = true;
-          const detail = 'Connected LinkedIn credential is missing member URN ID';
-          recordReceipt({
-            network: net,
-            status: 'FAILED',
-            detail,
-            attemptedAt: attemptIso,
-            acceptedParts: []
-          });
-          results.push(`linkedin: ${detail}`);
+          recordFail('Connected LinkedIn credential is missing member URN ID');
+        } else if (docItems.length > 0 || imageItems.length > 0) {
+          const isPdf = docItems.length > 0;
+          const mediaItem = isPdf ? docItems[0] : imageItems[0];
+          const loaded = await loadMediaBytesForUpload(mediaItem.url, params.repo, params.env);
+          if ('error' in loaded) {
+            recordFail(loaded.error);
+          } else {
+            const authorUrn = toLinkedInAuthorUrn(cred.accountId);
+            const liVersion = params.env?.LINKEDIN_API_VERSION || '202504';
+            const restHeaders = {
+              Authorization: `Bearer ${cred.accessToken}`,
+              'Content-Type': 'application/json',
+              'X-Restli-Protocol-Version': '2.0.0',
+              'LinkedIn-Version': liVersion
+            };
+            const initUrl = isPdf
+              ? 'https://api.linkedin.com/rest/documents?action=initializeUpload'
+              : 'https://api.linkedin.com/rest/images?action=initializeUpload';
+            const initRes = await fetchWithTimeout(initUrl, {
+              method: 'POST',
+              headers: restHeaders,
+              body: JSON.stringify({ initializeUploadRequest: { owner: authorUrn } })
+            });
+            const initJson = (await initRes.json().catch(() => ({}))) as {
+              value?: { uploadUrl?: string; document?: string; image?: string };
+            };
+            const uploadUrl = initJson.value?.uploadUrl;
+            const mediaUrn = isPdf ? initJson.value?.document : initJson.value?.image;
+            if (!initRes.ok || !uploadUrl || !mediaUrn) {
+              recordFail(`${isPdf ? 'document' : 'image'} init HTTP ${initRes.status}`);
+            } else {
+              const putRes = await fetchWithTimeout(uploadUrl, {
+                method: 'PUT',
+                headers: {
+                  Authorization: `Bearer ${cred.accessToken}`,
+                  'Content-Type': isPdf ? 'application/pdf' : loaded.contentType
+                },
+                body: loaded.bytes as BodyInit
+              });
+              if (!putRes.ok) {
+                recordFail(`${isPdf ? 'document' : 'image'} upload HTTP ${putRes.status}`);
+              } else {
+                const postBody = {
+                  author: authorUrn,
+                  commentary: effectiveText,
+                  visibility: 'PUBLIC',
+                  distribution: {
+                    feedDistribution: 'MAIN_FEED',
+                    targetEntities: [],
+                    thirdPartyDistributionChannels: []
+                  },
+                  content: {
+                    media: {
+                      id: mediaUrn,
+                      title:
+                        override.title ||
+                        mediaItem.title ||
+                        (isPdf ? 'Carousel Document' : 'Image Attachment')
+                    }
+                  },
+                  lifecycleState: 'PUBLISHED',
+                  isReshareDisabledByAuthor: false
+                };
+                const postRes = await fetchWithTimeout('https://api.linkedin.com/rest/posts', {
+                  method: 'POST',
+                  headers: restHeaders,
+                  body: JSON.stringify(postBody)
+                });
+                const postJson = (await postRes.json().catch(() => ({}))) as { id?: string };
+                if (!postRes.ok) {
+                  recordFail(`HTTP ${postRes.status}`);
+                } else {
+                  const detail = isPdf ? 'Posted live (PDF carousel)' : 'Posted live (image)';
+                  recordReceipt({
+                    network: net,
+                    status: 'PUBLISHED',
+                    detail,
+                    attemptedAt: attemptIso,
+                    providerPostId: postRes.headers.get('x-restli-id') || postJson.id || mediaUrn,
+                    acceptedParts: capCheck.acceptedParts,
+                    acceptedAttachmentIds: capCheck.acceptedAttachmentIds
+                  });
+                  results.push(`linkedin: ${detail.toLowerCase()}`);
+                }
+              }
+            }
+          }
         } else {
           const res = await fetchWithTimeout('https://api.linkedin.com/v2/ugcPosts', {
             method: 'POST',
@@ -609,11 +1047,11 @@ export async function publishPostToConnectedNetworks(params: {
               'X-Restli-Protocol-Version': '2.0.0'
             },
             body: JSON.stringify({
-              author: `urn:li:person:${cred.accountId}`,
+              author: toLinkedInAuthorUrn(cred.accountId),
               lifecycleState: 'PUBLISHED',
               specificContent: {
                 'com.linkedin.ugc.ShareContent': {
-                  shareCommentary: { text: params.post.text },
+                  shareCommentary: { text: effectiveText },
                   shareMediaCategory: 'NONE'
                 }
               },
@@ -622,16 +1060,7 @@ export async function publishPostToConnectedNetworks(params: {
           });
           const body = (await res.json().catch(() => ({}))) as { id?: string };
           if (!res.ok) {
-            anyFailure = true;
-            const detail = `HTTP ${res.status}`;
-            recordReceipt({
-              network: net,
-              status: 'FAILED',
-              detail,
-              attemptedAt: attemptIso,
-              acceptedParts: []
-            });
-            results.push(`linkedin: ${detail}`);
+            recordFail(`HTTP ${res.status}`);
           } else {
             recordReceipt({
               network: net,
@@ -642,6 +1071,409 @@ export async function publishPostToConnectedNetworks(params: {
               acceptedParts: capCheck.acceptedParts
             });
             results.push('linkedin: posted live');
+          }
+        }
+      } else if (net === 'tiktok') {
+        const mode = override.mode || 'DIRECT_POST';
+        const privacy =
+          override.privacyLevel === 'PUBLIC_TO_EVERYONE' ||
+          override.privacyLevel === 'MUTUAL_FOLLOW_FRIENDS' ||
+          override.privacyLevel === 'FOLLOWER_OF_CREATOR' ||
+          override.privacyLevel === 'SELF_ONLY'
+            ? override.privacyLevel
+            : 'SELF_ONLY';
+
+        if (videoItems.length === 0 && imageItems.length === 0) {
+          recordFail('TikTok requires at least 1 video or image attachment');
+        } else if (videoItems.length > 0) {
+          const isDraft = mode === 'DRAFT_INBOX';
+          const endpoint = isDraft
+            ? 'https://open.tiktokapis.com/v2/post/publish/inbox/video/init/'
+            : 'https://open.tiktokapis.com/v2/post/publish/video/init/';
+          const payload = isDraft
+            ? {
+                source_info: {
+                  source: 'PULL_FROM_URL',
+                  video_url: videoItems[0].url
+                }
+              }
+            : {
+                post_info: {
+                  title: effectiveText.slice(0, 2200),
+                  privacy_level: privacy,
+                  disable_comment: Boolean(override.disableComment),
+                  disable_duet: Boolean(override.disableDuet),
+                  disable_stitch: Boolean(override.disableStitch)
+                },
+                source_info: {
+                  source: 'PULL_FROM_URL',
+                  video_url: videoItems[0].url
+                }
+              };
+          const res = await fetchWithTimeout(endpoint, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${cred.accessToken}`,
+              'Content-Type': 'application/json; charset=UTF-8'
+            },
+            body: JSON.stringify(payload)
+          });
+          const body = (await res.json().catch(() => ({}))) as {
+            data?: { publish_id?: string };
+            error?: { code?: string; message?: string };
+          };
+          const apiErr = body.error?.code && body.error.code !== 'ok';
+          if (!res.ok || apiErr) {
+            recordFail(body.error?.message || body.error?.code || `HTTP ${res.status}`);
+          } else {
+            const detail = isDraft ? 'Exported draft to TikTok Inbox' : 'Posted live (video)';
+            recordReceipt({
+              network: net,
+              status: 'PUBLISHED',
+              detail,
+              attemptedAt: attemptIso,
+              providerPostId: body.data?.publish_id,
+              acceptedParts: capCheck.acceptedParts,
+              acceptedAttachmentIds: capCheck.acceptedAttachmentIds
+            });
+            results.push(`tiktok: ${detail.toLowerCase()}`);
+          }
+        } else {
+          const isDraft = mode === 'DRAFT_INBOX';
+          const res = await fetchWithTimeout(
+            'https://open.tiktokapis.com/v2/post/publish/content/init/',
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${cred.accessToken}`,
+                'Content-Type': 'application/json; charset=UTF-8'
+              },
+              body: JSON.stringify({
+                post_info: {
+                  title: (override.title || effectiveText.split(/\r?\n/)[0] || '').slice(0, 90),
+                  description: effectiveText.slice(0, 4000),
+                  privacy_level: privacy,
+                  disable_comment: Boolean(override.disableComment),
+                  auto_add_music: true
+                },
+                source_info: {
+                  source: 'PULL_FROM_URL',
+                  photo_cover_index: 0,
+                  photo_images: imageItems.slice(0, 35).map((img) => img.url)
+                },
+                post_mode: isDraft ? 'MEDIA_UPLOAD' : 'DIRECT_POST',
+                media_type: 'PHOTO'
+              })
+            }
+          );
+          const body = (await res.json().catch(() => ({}))) as {
+            data?: { publish_id?: string };
+            error?: { code?: string; message?: string };
+          };
+          const apiErr = body.error?.code && body.error.code !== 'ok';
+          if (!res.ok || apiErr) {
+            recordFail(body.error?.message || body.error?.code || `HTTP ${res.status}`);
+          } else {
+            const detail = isDraft
+              ? `Exported ${imageItems.length}-photo draft to TikTok Inbox`
+              : `Posted live (${imageItems.length}-photo carousel)`;
+            recordReceipt({
+              network: net,
+              status: 'PUBLISHED',
+              detail,
+              attemptedAt: attemptIso,
+              providerPostId: body.data?.publish_id,
+              acceptedParts: capCheck.acceptedParts,
+              acceptedAttachmentIds: capCheck.acceptedAttachmentIds
+            });
+            results.push(`tiktok: ${detail.toLowerCase()}`);
+          }
+        }
+      } else if (net === 'youtube') {
+        if (videoItems.length === 0) {
+          recordFail('YouTube publishing requires a video attachment');
+        } else {
+          const loaded = await loadMediaBytesForUpload(
+            videoItems[0].url,
+            params.repo,
+            params.env,
+            64 * 1024 * 1024
+          );
+          if ('error' in loaded) {
+            recordFail(loaded.error);
+          } else {
+            const rawTitle = (
+              override.title ||
+              effectiveText.split(/\r?\n/)[0] ||
+              'Untitled Video'
+            ).trim();
+            const withShortTag =
+              override.isShort && !/#shorts\b/i.test(rawTitle)
+                ? `${rawTitle.slice(0, 92)} #Shorts`
+                : rawTitle.slice(0, 100);
+            const rawDesc = (override.description || effectiveText).trim();
+            const privacyStatus =
+              override.privacyLevel === 'public' ||
+              override.privacyLevel === 'unlisted' ||
+              override.privacyLevel === 'private'
+                ? override.privacyLevel
+                : 'private';
+
+            const initRes = await fetchWithTimeout(
+              'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',
+              {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${cred.accessToken}`,
+                  'Content-Type': 'application/json; charset=UTF-8',
+                  'X-Upload-Content-Type': loaded.contentType.startsWith('video/')
+                    ? loaded.contentType
+                    : 'video/mp4',
+                  'X-Upload-Content-Length': String(loaded.bytes.byteLength)
+                },
+                body: JSON.stringify({
+                  snippet: {
+                    title: withShortTag,
+                    description: rawDesc.slice(0, 5000),
+                    categoryId: '22'
+                  },
+                  status: {
+                    privacyStatus,
+                    selfDeclaredMadeForKids: false
+                  }
+                })
+              }
+            );
+            const uploadSessionUrl = initRes.headers.get('location');
+            if (!initRes.ok || !uploadSessionUrl) {
+              recordFail(`resumable init HTTP ${initRes.status}`);
+            } else {
+              const putRes = await fetchWithTimeout(uploadSessionUrl, {
+                method: 'PUT',
+                headers: {
+                  Authorization: `Bearer ${cred.accessToken}`,
+                  'Content-Type': loaded.contentType.startsWith('video/')
+                    ? loaded.contentType
+                    : 'video/mp4',
+                  'Content-Length': String(loaded.bytes.byteLength)
+                },
+                body: loaded.bytes as BodyInit
+              });
+              const putJson = (await putRes.json().catch(() => ({}))) as { id?: string };
+              if (!putRes.ok) {
+                recordFail(`video upload HTTP ${putRes.status}`);
+              } else {
+                const detail = override.isShort
+                  ? `Uploaded YouTube Short (${privacyStatus})`
+                  : `Uploaded YouTube video (${privacyStatus})`;
+                recordReceipt({
+                  network: net,
+                  status: 'PUBLISHED',
+                  detail,
+                  attemptedAt: attemptIso,
+                  providerPostId: putJson.id,
+                  acceptedParts: capCheck.acceptedParts,
+                  acceptedAttachmentIds: capCheck.acceptedAttachmentIds
+                });
+                results.push(`youtube: ${detail.toLowerCase()}`);
+              }
+            }
+          }
+        }
+      } else if (net === 'pinterest') {
+        const boardId = (override.boardId || cred.accountId || '').trim();
+        if (!boardId) {
+          recordFail('Pinterest publishing requires a boardId override or connected board ID');
+        } else if (imageItems.length === 0) {
+          recordFail('Pinterest publishing requires at least 1 image attachment');
+        } else {
+          const pinTitle = (override.title || effectiveText.split(/\r?\n/)[0] || '').slice(0, 100);
+          const pinDesc = effectiveText.slice(0, 800);
+          const mediaSource =
+            imageItems.length === 1
+              ? { source_type: 'image_url', url: imageItems[0].url }
+              : {
+                  source_type: 'multiple_image_urls',
+                  index: 0,
+                  items: imageItems.slice(0, 5).map((img) => ({
+                    url: img.url,
+                    title: pinTitle,
+                    description: pinDesc,
+                    ...(override.link ? { link: override.link } : {})
+                  }))
+                };
+          const res = await fetchWithTimeout('https://api.pinterest.com/v5/pins', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${cred.accessToken}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+              board_id: boardId,
+              title: pinTitle,
+              description: pinDesc,
+              ...(override.link ? { link: override.link } : {}),
+              media_source: mediaSource
+            })
+          });
+          const body = (await res.json().catch(() => ({}))) as { id?: string; message?: string };
+          if (!res.ok) {
+            recordFail(body.message || `HTTP ${res.status}`);
+          } else {
+            const detail =
+              imageItems.length > 1
+                ? `Posted live (${imageItems.length}-image pin carousel)`
+                : 'Posted live (Pin)';
+            recordReceipt({
+              network: net,
+              status: 'PUBLISHED',
+              detail,
+              attemptedAt: attemptIso,
+              providerPostId: body.id,
+              acceptedParts: capCheck.acceptedParts,
+              acceptedAttachmentIds: capCheck.acceptedAttachmentIds
+            });
+            results.push(`pinterest: ${detail.toLowerCase()}`);
+          }
+        }
+      } else if (net === 'telegram') {
+        const botToken = cred.accessToken.startsWith('tgbot:')
+          ? cred.accessToken.slice('tgbot:'.length)
+          : cred.accessToken;
+        const chatId = (override.chatId || cred.accountId || '').trim();
+        if (!botToken || !chatId) {
+          recordFail('Connected Telegram credential is missing bot token or chat ID');
+        } else {
+          const apiBase = `https://api.telegram.org/bot${encodeURIComponent(botToken)}`;
+          const parseField = override.parseMode ? { parse_mode: override.parseMode } : {};
+          const groupMedia = [...imageItems, ...videoItems].slice(0, 10);
+          let tgMethod = 'sendMessage';
+          let tgPayload: Record<string, unknown>;
+
+          if (docItems.length > 0 && groupMedia.length === 0) {
+            tgMethod = 'sendDocument';
+            tgPayload = {
+              chat_id: chatId,
+              document: docItems[0].url,
+              caption: effectiveText.slice(0, 1024),
+              ...parseField
+            };
+          } else if (groupMedia.length > 1) {
+            tgMethod = 'sendMediaGroup';
+            tgPayload = {
+              chat_id: chatId,
+              media: groupMedia.map((m, idx) => ({
+                type: m.type === 'VIDEO' ? 'video' : 'photo',
+                media: m.url,
+                ...(idx === 0 && effectiveText
+                  ? { caption: effectiveText.slice(0, 1024), ...parseField }
+                  : {})
+              }))
+            };
+          } else if (videoItems.length === 1) {
+            tgMethod = 'sendVideo';
+            tgPayload = {
+              chat_id: chatId,
+              video: videoItems[0].url,
+              caption: effectiveText.slice(0, 1024),
+              ...parseField
+            };
+          } else if (imageItems.length === 1) {
+            tgMethod = 'sendPhoto';
+            tgPayload = {
+              chat_id: chatId,
+              photo: imageItems[0].url,
+              caption: effectiveText.slice(0, 1024),
+              ...parseField
+            };
+          } else {
+            tgMethod = 'sendMessage';
+            tgPayload = {
+              chat_id: chatId,
+              text: effectiveText.slice(0, 4096),
+              ...parseField
+            };
+          }
+
+          const res = await fetchWithTimeout(`${apiBase}/${tgMethod}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(tgPayload)
+          });
+          const body = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            description?: string;
+            result?: { message_id?: number } | Array<{ message_id?: number }>;
+          };
+          if (!res.ok || body.ok === false) {
+            recordFail(body.description || `HTTP ${res.status}`);
+          } else {
+            const msgId = Array.isArray(body.result)
+              ? body.result[0]?.message_id
+              : body.result?.message_id;
+            recordReceipt({
+              network: net,
+              status: 'PUBLISHED',
+              detail: `Posted live (${tgMethod})`,
+              attemptedAt: attemptIso,
+              providerPostId: msgId !== undefined ? String(msgId) : undefined,
+              acceptedParts: capCheck.acceptedParts,
+              ...(capCheck.acceptedAttachmentIds.length
+                ? { acceptedAttachmentIds: capCheck.acceptedAttachmentIds }
+                : {})
+            });
+            results.push(`telegram: posted live (${tgMethod})`);
+          }
+        }
+      } else if (net === 'discord') {
+        const rawWebhook = cred.accessToken.startsWith('dcwh:')
+          ? cred.accessToken.slice('dcwh:'.length)
+          : cred.accessToken;
+        const parsedWh = parseDiscordWebhookUrl(rawWebhook);
+        if (!parsedWh) {
+          recordFail('Connected Discord credential is not a valid official webhook URL');
+        } else {
+          const embeds: Array<Record<string, unknown>> = [];
+          if (override.embedTitle || imageItems.length > 0) {
+            embeds.push({
+              ...(override.embedTitle ? { title: override.embedTitle } : {}),
+              ...(override.embedTitle ? { description: effectiveText.slice(0, 4096) } : {}),
+              ...(override.embedColor !== undefined ? { color: override.embedColor } : { color: 0x10b981 }),
+              ...(imageItems[0] ? { image: { url: imageItems[0].url } } : {})
+            });
+            for (const extraImg of imageItems.slice(1, 10)) {
+              embeds.push({ image: { url: extraImg.url } });
+            }
+          }
+          const extraLinks = [...videoItems, ...docItems].map((m) => m.url);
+          const baseContent = override.embedTitle ? '' : effectiveText;
+          const content = [baseContent, ...extraLinks].filter(Boolean).join('\n').slice(0, 2000);
+
+          const res = await fetchWithTimeout(`${parsedWh.cleanUrl}?wait=true`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ...(content ? { content } : {}),
+              ...(override.username ? { username: override.username } : {}),
+              ...(embeds.length > 0 ? { embeds } : {})
+            })
+          });
+          const body = (await res.json().catch(() => ({}))) as { id?: string; message?: string };
+          if (!res.ok) {
+            recordFail(body.message || `HTTP ${res.status}`);
+          } else {
+            recordReceipt({
+              network: net,
+              status: 'PUBLISHED',
+              detail: 'Posted live (Discord webhook)',
+              attemptedAt: attemptIso,
+              providerPostId: body.id,
+              acceptedParts: capCheck.acceptedParts,
+              ...(capCheck.acceptedAttachmentIds.length
+                ? { acceptedAttachmentIds: capCheck.acceptedAttachmentIds }
+                : {})
+            });
+            results.push('discord: posted live');
           }
         }
       }

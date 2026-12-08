@@ -67,7 +67,7 @@ export async function buildApp(
 
   const app = Fastify({
     logger: false,
-    bodyLimit: 15 * 1024 * 1024
+    bodyLimit: 17 * 1024 * 1024
   });
 
   await app.register(cors, () => (req, cb) => {
@@ -123,6 +123,18 @@ export async function buildApp(
     }
     return payload;
   });
+
+  // Preserve raw binary chunks for Cloudflare R2 multipart part uploads
+  app.addContentTypeParser(
+    ['application/octet-stream', 'video/mp4', 'video/webm', 'video/quicktime', 'application/pdf'],
+    { parseAs: 'buffer' },
+    (req, body, done) => {
+      const buf = Buffer.isBuffer(body) ? body : Buffer.from(body);
+      const view = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+      (req as unknown as { rawBytes?: Uint8Array }).rawBytes = view;
+      done(null, view);
+    }
+  );
 
   // Preserve raw JSON body string for Stripe / Meta HMAC webhook verification
   app.addContentTypeParser('application/json', { parseAs: 'string' }, (req, body, done) => {
@@ -186,6 +198,7 @@ export async function buildApp(
         {
           body: fReq.body,
           rawBody: (fReq as unknown as { rawBody?: string }).rawBody,
+          rawBytes: (fReq as unknown as { rawBytes?: Uint8Array }).rawBytes,
           query: fReq.query,
           params: fReq.params,
           headers: headersObj,

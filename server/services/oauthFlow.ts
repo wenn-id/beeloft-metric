@@ -4,6 +4,39 @@ import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { syncSingleChannel } from './socialSync.js';
 import { importsMetric } from './metricCoverage.js';
 import { beginMetricAccount } from './metricAccounts.js';
+import { ensureBrandConnectionMap } from '../workspaceTemplate.js';
+
+const DISCORD_WEBHOOK_HOSTS = new Set([
+  'discord.com',
+  'discordapp.com',
+  'canary.discord.com',
+  'ptb.discord.com'
+]);
+
+export function parseDiscordWebhookUrl(
+  raw: string
+): { cleanUrl: string; webhookId: string } | null {
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol !== 'https:') return null;
+    if (u.username || u.password || u.port) return null;
+    if (!DISCORD_WEBHOOK_HOSTS.has(u.hostname.toLowerCase())) return null;
+    const match = u.pathname.match(
+      /^\/api(?:\/v\d{1,2})?\/webhooks\/(\d{15,25})\/([A-Za-z0-9_-]{20,128})\/?$/
+    );
+    if (!match) return null;
+    return {
+      cleanUrl: `https://${u.hostname.toLowerCase()}/api/webhooks/${match[1]}/${match[2]}`,
+      webhookId: match[1]
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function isValidTelegramBotToken(raw: string): boolean {
+  return /^\d{6,15}:[A-Za-z0-9_-]{20,100}$/.test(raw.trim());
+}
 import {
   discoverGoogleAdsCustomer,
   discoverGoogleBusinessLocation,
@@ -1072,6 +1105,82 @@ export async function verifyAndConnectRealChannel(params: {
         authMode = 'public_handle';
         initialFollowers = returnedNumber(profJson.followersCount) ?? null;
       }
+    } else if (network === 'telegram') {
+      if (!isValidTelegramBotToken(rawToken)) {
+        return {
+          ok: false,
+          error: 'Enter a valid Telegram Bot Token from @BotFather (format: 123456789:ABCdef...).'
+        };
+      }
+      const chatId = rawAccountId || rawHandle;
+      if (!chatId || !/^(@[a-zA-Z0-9_]{4,64}|-?\d{5,20})$/.test(chatId)) {
+        return {
+          ok: false,
+          error: 'Enter a valid Telegram channel username (@mychannel) or numeric chat ID (-100...).'
+        };
+      }
+      const meRes = await fetchWithTimeout(
+        `https://api.telegram.org/bot${encodeURIComponent(rawToken)}/getMe`
+      );
+      const meJson = (await meRes.json().catch(() => ({}))) as {
+        ok?: boolean;
+        result?: { username?: string; first_name?: string };
+        description?: string;
+      };
+      if (!meRes.ok || !meJson.ok || !meJson.result) {
+        return {
+          ok: false,
+          error: meJson.description || `Telegram Bot API rejected the token (HTTP ${meRes.status}).`
+        };
+      }
+      const chatRes = await fetchWithTimeout(
+        `https://api.telegram.org/bot${encodeURIComponent(rawToken)}/getChat?chat_id=${encodeURIComponent(chatId)}`
+      );
+      const chatJson = (await chatRes.json().catch(() => ({}))) as {
+        ok?: boolean;
+        result?: { id?: number; title?: string; username?: string };
+        description?: string;
+      };
+      if (!chatRes.ok || !chatJson.ok || !chatJson.result) {
+        return {
+          ok: false,
+          error:
+            chatJson.description ||
+            `Telegram bot @${meJson.result.username || 'bot'} cannot access chat "${chatId}". Add the bot as a channel admin first.`
+        };
+      }
+      verifiedAccountId = String(chatJson.result.id ?? chatId);
+      verifiedHandle = chatJson.result.username
+        ? `@${chatJson.result.username}`
+        : chatJson.result.title || chatId;
+      storedToken = `tgbot:${rawToken}`;
+      authMode = 'token';
+    } else if (network === 'discord') {
+      const parsedWh = parseDiscordWebhookUrl(rawToken);
+      if (!parsedWh) {
+        return {
+          ok: false,
+          error:
+            'Enter an official HTTPS Discord webhook URL (https://discord.com/api/webhooks/<id>/<token>).'
+        };
+      }
+      const whRes = await fetchWithTimeout(parsedWh.cleanUrl);
+      const whJson = (await whRes.json().catch(() => ({}))) as {
+        id?: string;
+        name?: string;
+        channel_id?: string;
+        message?: string;
+      };
+      if (!whRes.ok || !whJson.id) {
+        return {
+          ok: false,
+          error: whJson.message || `Discord rejected the webhook URL (HTTP ${whRes.status}).`
+        };
+      }
+      verifiedAccountId = whJson.id;
+      verifiedHandle = rawHandle || whJson.name || `Discord #${whJson.channel_id || whJson.id}`;
+      storedToken = `dcwh:${parsedWh.cleanUrl}`;
+      authMode = 'token';
     } else if (network === 'youtube') {
       const apiKey = rawToken.startsWith('AIza') ? rawToken : (!rawToken && env?.YOUTUBE_API_KEY ? env.YOUTUBE_API_KEY : '');
       if (apiKey) {
@@ -1444,7 +1553,8 @@ export async function verifyAndConnectRealChannel(params: {
   };
   await repo.saveOAuthCredential(cred);
 
-  const conn = brand.connections[network];
+  const connections = ensureBrandConnectionMap(brand);
+  const conn = connections[network];
   beginMetricAccount(workspace, brand, network, verifiedAccountId, verifiedHandle, nowIso);
   conn.connected = true;
   conn.verified = true;
@@ -1452,6 +1562,15 @@ export async function verifyAndConnectRealChannel(params: {
   conn.accountId = verifiedAccountId;
   conn.accountHandle = verifiedHandle;
   conn.lastSync = nowIso;
+
+  if (network === 'telegram' || network === 'discord') {
+    return {
+      ok: true,
+      accountId: verifiedAccountId,
+      accountHandle: verifiedHandle,
+      detail: `Verified ${network === 'telegram' ? 'Telegram bot' : 'Discord webhook'} (${verifiedHandle})`
+    };
+  }
 
   if (importsMetric(network, 'followers', verifiedAccountId)) {
     recordInitialMetricSnapshot(workspace, brand, network, initialFollowers);

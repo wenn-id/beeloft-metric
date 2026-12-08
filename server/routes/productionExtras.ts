@@ -31,7 +31,16 @@ import {
 } from '../services/billing.js';
 import { isFeatureEnabledForAccount } from '../services/featureFlags.js';
 import { sendTransactionalEmail } from '../services/mailer.js';
-import { readMediaObject, uploadMediaObject } from '../services/media.js';
+import {
+  abortMultipartMediaUpload,
+  completeMultipartMediaUpload,
+  getMediaCapabilities,
+  initMultipartMediaUpload,
+  readMediaObject,
+  uploadMediaObject,
+  uploadMultipartMediaPart,
+  verifyMultipartUploadToken
+} from '../services/media.js';
 import {
   buildOAuthAuthorizeUrl,
   buildOAuthPopupBridgeHtml,
@@ -40,8 +49,10 @@ import {
 import {
   dispatchOutboundSocialReply,
   processPendingFlowDeliveries,
+  validatePostDestinationCapabilities,
   verifyWebhookSignature
 } from '../services/socialPublish.js';
+import { parsePlannerBulkCsv } from '../services/csvBulkImport.js';
 import {
   listOAuthProviderStatuses,
   resolveMetaInstagramUnifiedConfigId,
@@ -59,7 +70,7 @@ import {
   computePlannerPostRevision,
   postToRevisionInput
 } from '../services/plannerRevision.js';
-import { zonedLocalToUtcIso } from '../services/timezone.js';
+import { resolveZonedLocalDateTime, zonedLocalToUtcIso, type DstGapPolicy } from '../services/timezone.js';
 import { computeRealtimeAnalytics } from '../services/trackerScript.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { applyAdminEntitlements, createBrandRecord, PLAN_QUOTAS, UNLIMITED_BRAND_LIMIT } from '../workspaceTemplate.js';
@@ -72,6 +83,9 @@ import type {
   CompetitorProfile,
   LibraryPostTemplate,
   NetworkKey,
+  PlannerIdea,
+  PlannerIdeaStage,
+  PlannerPost,
   PlatformRepository,
   PostDeliveryResult,
   ReviewTask,
@@ -569,8 +583,146 @@ export function registerProductionExtraRoutes(
   });
 
   // ==========================================
-  // 3. Media Upload & Serving (Cloudflare R2 + Fallback)
+  // 3. Media Upload, R2 Multipart (up to 1 GB) & Range Serving
   // ==========================================
+  app.get('/api/v2/media/capabilities', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    return { data: getMediaCapabilities(req.env) };
+  });
+
+  app.post('/api/v2/media/multipart/init', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const body = (req.body ?? {}) as {
+      blogId?: number;
+      filename?: string;
+      mimeType?: string;
+      totalBytes?: number;
+    };
+    if (!body.mimeType || !body.totalBytes) {
+      reply.code(400);
+      return { error: 'mimeType and totalBytes are required.' };
+    }
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const initialized = await initMultipartMediaUpload({
+      env: req.env,
+      userId: access.owner.userId,
+      blogId: access.brand.blogId,
+      filename: body.filename || 'media',
+      mimeType: body.mimeType,
+      totalBytes: body.totalBytes
+    });
+    if ('error' in initialized) {
+      reply.code(initialized.status);
+      return { error: initialized.error, code: initialized.code };
+    }
+    return { data: initialized };
+  });
+
+  app.put('/api/v2/media/multipart/:uploadId/part/:partNumber', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const { uploadId, partNumber: partStr } = req.params as { uploadId: string; partNumber: string };
+    const q = (req.query ?? {}) as { uploadToken?: string };
+    const token = req.headers?.['x-upload-token'] || q.uploadToken;
+    const claims = await verifyMultipartUploadToken(token, uploadId, req.env);
+    if (!claims) {
+      reply.code(401);
+      return { error: 'Invalid or expired multipart upload token.' };
+    }
+    const access = await resolveBrandAccess(repo, user, claims.blogId, { requireWrite: true });
+    if (!access.ok || access.owner.userId !== claims.userId) {
+      reply.code(access.ok ? 403 : access.status);
+      return { error: access.ok ? 'Multipart upload does not belong to this workspace.' : access.error };
+    }
+    const partNumber = Number(partStr);
+    const bytes =
+      req.rawBytes instanceof Uint8Array
+        ? req.rawBytes
+        : req.body instanceof Uint8Array
+          ? req.body
+          : ArrayBuffer.isView(req.body)
+            ? new Uint8Array(req.body.buffer, req.body.byteOffset, req.body.byteLength)
+            : typeof req.rawBody === 'string' && req.rawBody.length > 0
+              ? new TextEncoder().encode(req.rawBody)
+              : new Uint8Array(0);
+
+    const partRes = await uploadMultipartMediaPart({
+      env: req.env,
+      claims,
+      partNumber,
+      bytes
+    });
+    if ('error' in partRes) {
+      reply.code(partRes.status);
+      return { error: partRes.error };
+    }
+    return { data: partRes };
+  });
+
+  app.post('/api/v2/media/multipart/:uploadId/complete', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const { uploadId } = req.params as { uploadId: string };
+    const body = (req.body ?? {}) as {
+      uploadToken?: string;
+      parts?: Array<{ partNumber: number; etag: string }>;
+    };
+    const token = req.headers?.['x-upload-token'] || body.uploadToken;
+    const claims = await verifyMultipartUploadToken(token, uploadId, req.env);
+    if (!claims) {
+      reply.code(401);
+      return { error: 'Invalid or expired multipart upload token.' };
+    }
+    const access = await resolveBrandAccess(repo, user, claims.blogId, { requireWrite: true });
+    if (!access.ok || access.owner.userId !== claims.userId) {
+      reply.code(access.ok ? 403 : access.status);
+      return { error: access.ok ? 'Multipart upload does not belong to this workspace.' : access.error };
+    }
+    const completed = await completeMultipartMediaUpload({
+      repo,
+      env: req.env,
+      claims,
+      parts: body.parts ?? [],
+      origin: getRequestOrigin(req)
+    });
+    if ('error' in completed) {
+      reply.code(completed.status);
+      return { error: completed.error };
+    }
+    return { data: completed };
+  });
+
+  app.delete('/api/v2/media/multipart/:uploadId', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const { uploadId } = req.params as { uploadId: string };
+    const q = (req.query ?? {}) as { uploadToken?: string };
+    const body = (req.body ?? {}) as { uploadToken?: string };
+    const token = req.headers?.['x-upload-token'] || q.uploadToken || body.uploadToken;
+    const claims = await verifyMultipartUploadToken(token, uploadId, req.env);
+    if (!claims) {
+      reply.code(401);
+      return { error: 'Invalid or expired multipart upload token.' };
+    }
+    const access = await resolveBrandAccess(repo, user, claims.blogId, { requireWrite: true });
+    if (!access.ok || access.owner.userId !== claims.userId) {
+      reply.code(access.ok ? 403 : access.status);
+      return { error: access.ok ? 'Multipart upload does not belong to this workspace.' : access.error };
+    }
+    const aborted = await abortMultipartMediaUpload({ env: req.env, claims });
+    if ('error' in aborted) {
+      reply.code(aborted.status);
+      return { error: aborted.error };
+    }
+    return aborted;
+  });
+
   app.post('/api/v2/media/upload', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
@@ -627,15 +779,31 @@ export function registerProductionExtraRoutes(
 
   app.get('/api/v2/media/:id', async (req, reply) => {
     const { id } = req.params as { id: string };
-    const payload = await readMediaObject({ repo, env: req.env, id });
+    const payload = await readMediaObject({
+      repo,
+      env: req.env,
+      id,
+      rangeHeader: req.headers?.range
+    });
     if (!payload) {
       reply.code(404);
       return { error: 'Media asset not found.' };
     }
+    if ('rangeInvalid' in payload) {
+      reply.code(416);
+      reply.header('Content-Range', `bytes */${payload.totalSize}`);
+      return { error: 'Requested byte range is not satisfiable.' };
+    }
     reply.header('Content-Type', payload.contentType);
     reply.header('Cache-Control', payload.cacheControl);
+    reply.header('Accept-Ranges', 'bytes');
+    reply.header('Content-Length', String(payload.bytes.byteLength));
     reply.header('Content-Security-Policy', "default-src 'none'; sandbox");
     reply.header('Cross-Origin-Resource-Policy', 'cross-origin');
+    if (payload.isPartial && payload.totalSize !== undefined && payload.rangeStart !== undefined && payload.rangeEnd !== undefined) {
+      reply.code(206);
+      reply.header('Content-Range', `bytes ${payload.rangeStart}-${payload.rangeEnd}/${payload.totalSize}`);
+    }
     return payload;
   });
 
@@ -1209,6 +1377,388 @@ export function registerProductionExtraRoutes(
     found.owner.workspace.libraryPosts = found.owner.workspace.libraryPosts.filter((l) => l.id !== id);
     await repo.saveUser(found.owner);
     return { ok: true };
+  });
+
+  // ==========================================
+  // 5b. CSV Bulk Import (RFC 4180, up to 100 rows, dryRun preview)
+  // ==========================================
+  app.post('/api/v2/planner/bulk-import', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const body = (req.body ?? {}) as {
+      blogId?: number;
+      csv?: string;
+      dryRun?: boolean;
+      defaultStatus?: 'DRAFT' | 'SCHEDULED';
+      dstGapPolicy?: DstGapPolicy;
+    };
+    if (typeof body.csv !== 'string' || !body.csv.trim()) {
+      reply.code(400);
+      return { error: 'Non-empty csv string is required.' };
+    }
+    if (body.csv.length > 512 * 1024) {
+      reply.code(413);
+      return { error: 'CSV payload exceeds 512 KB limit.' };
+    }
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+
+    const parsed = parsePlannerBulkCsv(body.csv, {
+      defaultStatus: body.defaultStatus === 'SCHEDULED' ? 'SCHEDULED' : 'DRAFT'
+    });
+    const brandTz = access.brand.timezone || 'UTC';
+    const dstPolicy: DstGapPolicy = body.dstGapPolicy === 'shift-forward' ? 'shift-forward' : 'reject';
+
+    const validatedRows = parsed.rows.map((row) => {
+      if (!row.ok || !row.post) {
+        return {
+          rowNumber: row.rowNumber,
+          ok: false,
+          errors: row.errors,
+          warnings: [] as string[]
+        };
+      }
+      const tzRes = resolveZonedLocalDateTime(row.post.scheduledAt, brandTz, {
+        dstGapPolicy: dstPolicy
+      });
+      if (!tzRes.ok) {
+        return {
+          rowNumber: row.rowNumber,
+          ok: false,
+          errors: [tzRes.error],
+          warnings: [] as string[]
+        };
+      }
+      const warnings: string[] = [];
+      for (const net of row.post.networks) {
+        const cap = validatePostDestinationCapabilities(row.post, net);
+        if (!cap.ok) {
+          warnings.push(`${net}: ${cap.detail}`);
+        }
+      }
+      return {
+        rowNumber: row.rowNumber,
+        ok: true,
+        errors: [] as string[],
+        warnings,
+        post: {
+          ...row.post,
+          scheduledAt: tzRes.utcIso
+        }
+      };
+    });
+
+    const validRows = validatedRows.filter((r) => r.ok && r.post);
+    const errorRows = validatedRows.filter((r) => !r.ok);
+
+    if (body.dryRun) {
+      return {
+        data: {
+          dryRun: true,
+          delimiter: parsed.delimiter,
+          headers: parsed.headers,
+          totalRows: validatedRows.length,
+          validCount: validRows.length,
+          errorCount: errorRows.length,
+          truncated: parsed.truncated,
+          importedCount: 0,
+          rows: validatedRows
+        }
+      };
+    }
+
+    if (validRows.length === 0) {
+      reply.code(400);
+      return {
+        error: 'No valid rows found in CSV.',
+        data: {
+          dryRun: false,
+          totalRows: validatedRows.length,
+          validCount: 0,
+          errorCount: errorRows.length,
+          truncated: parsed.truncated,
+          importedCount: 0,
+          rows: validatedRows
+        }
+      };
+    }
+
+    const inserted = await runAtomicUserMutation(
+      repo,
+      access.owner.userId,
+      (fresh) => {
+        const created: PlannerPost[] = [];
+        for (const r of validRows) {
+          const item = r.post!;
+          const quotaCheck = checkMonthlyPostQuota({
+            owner: fresh,
+            blogId: access.brand.blogId,
+            scheduledAt: item.scheduledAt,
+            targetStatus: item.status
+          });
+          if (!quotaCheck.allowed) {
+            return {
+              save: false,
+              value: { status: 403 as const, error: `Row ${r.rowNumber}: ${quotaCheck.error}` }
+            };
+          }
+          const post: PlannerPost = {
+            id: randomToken('pln', 4),
+            blogId: access.brand.blogId,
+            scheduledAt: item.scheduledAt,
+            text: item.text,
+            firstComment: item.firstComment,
+            media: item.media,
+            networks: item.networks,
+            status: item.status,
+            notes: item.notes || 'Imported via CSV bulk upload',
+            ...(item.networkOverrides ? { networkOverrides: item.networkOverrides } : {})
+          };
+          fresh.workspace.plannerPosts.push(post);
+          created.push(post);
+        }
+        return { save: true, value: { status: 200 as const, created } };
+      },
+      { initialUser: access.owner }
+    );
+
+    if (!inserted) {
+      reply.code(404);
+      return { error: 'Account not found.' };
+    }
+    if (inserted.value.status === 403) {
+      reply.code(403);
+      return { error: inserted.value.error };
+    }
+
+    return {
+      data: {
+        dryRun: false,
+        delimiter: parsed.delimiter,
+        totalRows: validatedRows.length,
+        validCount: validRows.length,
+        errorCount: errorRows.length,
+        truncated: parsed.truncated,
+        importedCount: inserted.value.created.length,
+        posts: inserted.value.created,
+        rows: validatedRows
+      }
+    };
+  });
+
+  // ==========================================
+  // 5c. Planner Idea Board (BACKLOG / WRITING / READY / SCHEDULED)
+  // ==========================================
+  const VALID_IDEA_STAGES = new Set<PlannerIdeaStage>(['BACKLOG', 'WRITING', 'READY', 'SCHEDULED']);
+
+  app.get('/api/v2/planner/ideas', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const q = (req.query ?? {}) as { blogId?: string };
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const list = (access.owner.workspace.plannerIdeas ?? []).filter(
+      (idea) => idea.blogId === access.brand.blogId
+    );
+    return { data: list };
+  });
+
+  app.post('/api/v2/planner/ideas', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const body = (req.body ?? {}) as Partial<PlannerIdea>;
+    if (!body.title?.trim()) {
+      reply.code(400);
+      return { error: 'Idea title is required.' };
+    }
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const stage: PlannerIdeaStage =
+      body.stage && VALID_IDEA_STAGES.has(body.stage) ? body.stage : 'BACKLOG';
+    const nowIso = new Date().toISOString();
+    const idea: PlannerIdea = {
+      id: randomToken('idea', 4),
+      blogId: access.brand.blogId,
+      title: body.title.trim().slice(0, 180),
+      notes: typeof body.notes === 'string' ? body.notes.trim().slice(0, 4000) : '',
+      pillar: typeof body.pillar === 'string' ? body.pillar.trim().slice(0, 60) : '',
+      stage,
+      targetNetworks: Array.isArray(body.targetNetworks) && body.targetNetworks.length
+        ? body.targetNetworks.slice(0, 11)
+        : ['instagram'],
+      tags: Array.isArray(body.tags)
+        ? body.tags.map((t) => String(t).trim().slice(0, 32)).filter(Boolean).slice(0, 10)
+        : [],
+      linkedPostId: null,
+      createdAt: nowIso,
+      updatedAt: nowIso
+    };
+    const res = await runAtomicUserMutation(
+      repo,
+      access.owner.userId,
+      (fresh) => {
+        if (!Array.isArray(fresh.workspace.plannerIdeas)) fresh.workspace.plannerIdeas = [];
+        fresh.workspace.plannerIdeas.unshift(idea);
+        fresh.workspace.plannerIdeas = fresh.workspace.plannerIdeas.slice(0, 300);
+        return { save: true, value: idea };
+      },
+      { initialUser: access.owner }
+    );
+    return { data: res?.value ?? idea };
+  });
+
+  app.patch('/api/v2/planner/ideas/:id', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as Partial<PlannerIdea>;
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = (owner.workspace.plannerIdeas ?? []).find((i) => i.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Idea not found.' : found.error };
+    }
+    const updated = await runAtomicUserMutation(
+      repo,
+      found.owner.userId,
+      (fresh) => {
+        const hit = (fresh.workspace.plannerIdeas ?? []).find((i) => i.id === id);
+        if (!hit) return { save: false, value: null };
+        if (typeof body.title === 'string' && body.title.trim()) {
+          hit.title = body.title.trim().slice(0, 180);
+        }
+        if (typeof body.notes === 'string') hit.notes = body.notes.trim().slice(0, 4000);
+        if (typeof body.pillar === 'string') hit.pillar = body.pillar.trim().slice(0, 60);
+        if (body.stage && VALID_IDEA_STAGES.has(body.stage)) hit.stage = body.stage;
+        if (Array.isArray(body.targetNetworks) && body.targetNetworks.length) {
+          hit.targetNetworks = body.targetNetworks.slice(0, 11);
+        }
+        if (Array.isArray(body.tags)) {
+          hit.tags = body.tags.map((t) => String(t).trim().slice(0, 32)).filter(Boolean).slice(0, 10);
+        }
+        hit.updatedAt = new Date().toISOString();
+        return { save: true, value: hit };
+      },
+      { initialUser: found.owner }
+    );
+    if (!updated?.value) {
+      reply.code(404);
+      return { error: 'Idea not found.' };
+    }
+    return { data: updated.value };
+  });
+
+  app.delete('/api/v2/planner/ideas/:id', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const { id } = req.params as { id: string };
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = (owner.workspace.plannerIdeas ?? []).find((i) => i.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Idea not found.' : found.error };
+    }
+    await runAtomicUserMutation(
+      repo,
+      found.owner.userId,
+      (fresh) => {
+        fresh.workspace.plannerIdeas = (fresh.workspace.plannerIdeas ?? []).filter((i) => i.id !== id);
+        return { save: true, value: true };
+      },
+      { initialUser: found.owner }
+    );
+    return { ok: true };
+  });
+
+  app.post('/api/v2/planner/ideas/:id/promote', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as { scheduledAt?: string; networks?: NetworkKey[] };
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = (owner.workspace.plannerIdeas ?? []).find((i) => i.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Idea not found.' : found.error };
+    }
+    const brand = found.owner.workspace.brands.find((b) => b.blogId === found.item.blogId);
+    const defaultIso = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    let scheduledAtIso = defaultIso;
+    if (body.scheduledAt) {
+      const parsed = resolveZonedLocalDateTime(body.scheduledAt, brand?.timezone || 'UTC');
+      if (!parsed.ok) {
+        reply.code(400);
+        return { error: parsed.error };
+      }
+      scheduledAtIso = parsed.utcIso;
+    }
+
+    const promoted = await runAtomicUserMutation(
+      repo,
+      found.owner.userId,
+      (fresh) => {
+        const idea = (fresh.workspace.plannerIdeas ?? []).find((i) => i.id === id);
+        if (!idea) return { save: false, value: null };
+        const text = idea.notes ? `${idea.title}\n\n${idea.notes}` : idea.title;
+        const post: PlannerPost = {
+          id: randomToken('pln', 4),
+          blogId: idea.blogId,
+          scheduledAt: scheduledAtIso,
+          text,
+          firstComment: '',
+          media: [],
+          networks:
+            Array.isArray(body.networks) && body.networks.length
+              ? body.networks
+              : idea.targetNetworks.length
+                ? [...idea.targetNetworks]
+                : ['instagram'],
+          status: 'DRAFT',
+          notes: idea.pillar ? `Promoted from Idea Board (${idea.pillar})` : 'Promoted from Idea Board'
+        };
+        fresh.workspace.plannerPosts.push(post);
+        idea.stage = 'SCHEDULED';
+        idea.linkedPostId = post.id;
+        idea.updatedAt = new Date().toISOString();
+        return { save: true, value: { idea, post } };
+      },
+      { initialUser: found.owner }
+    );
+    if (!promoted?.value) {
+      reply.code(404);
+      return { error: 'Idea not found.' };
+    }
+    return { data: promoted.value };
   });
 
   app.get('/api/v2/planner/deleted', async (req, reply) => {

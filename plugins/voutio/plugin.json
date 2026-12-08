@@ -5,7 +5,7 @@
   "description": "Connect AI Agents to Voutio for verified multi-channel social analytics, Command Center goal pace, Content Pillar & Cross-Channel Mirror Intelligence, Planner drafts, and strict 6-gate human-approved live publishing.",
   "logo": "assets/logo.svg",
   "homepage": "https://beeloftmetric.biz.id",
-  "repository": "https://github.com/wenn-id/beeloft-metric",
+  "repository": "https://github.com/wenn-id/voutio",
   "suggestedPrompts": [
     "Run a weekly review for my primary brand with verified KPIs, goal pace, and top 3 actions.",
     "Audit my cross-channel mirrored posts across Instagram, Facebook, and TikTok and show winning content pillars.",

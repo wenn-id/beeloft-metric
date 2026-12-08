@@ -183,14 +183,30 @@
           </div>
         </div>
 
-        <!-- MODE 5: Website Domain or Bluesky friendly Sign-In -->
+        <!-- MODE 5: Website Domain, Bluesky, Telegram Bot, or Discord Webhook -->
         <div v-else-if="viewMode === 'web-or-bluesky'" class="bm-oa-setup">
           <div class="bm-oa-hero-badge">
             <NetworkBadge :network="activeNetwork" />
           </div>
-          <h2>{{ activeNetwork === 'web' ? 'Connect your website' : 'Sign in with Bluesky' }}</h2>
+          <h2>
+            {{
+              activeNetwork === 'web'
+                ? 'Connect your website'
+                : activeNetwork === 'telegram'
+                  ? 'Connect Telegram Bot'
+                  : activeNetwork === 'discord'
+                    ? 'Connect Discord Webhook'
+                    : 'Sign in with Bluesky'
+            }}
+          </h2>
           <p v-if="activeNetwork === 'web'" class="bm-oa-sub">
             Enter your real website domain to enable live first-party visitor tracking and geolocation.
+          </p>
+          <p v-else-if="activeNetwork === 'telegram'" class="bm-oa-sub">
+            Create a bot with <strong>@BotFather</strong>, add it as admin to your channel or group, then enter the channel handle and Bot Token.
+          </p>
+          <p v-else-if="activeNetwork === 'discord'" class="bm-oa-sub">
+            In Discord open <strong>Channel Settings -> Integrations -> Webhooks -> Copy Webhook URL</strong>. Only official HTTPS Discord webhook hosts are accepted.
           </p>
           <p v-else class="bm-oa-sub">
             Enter your Bluesky handle to sync followers and posts immediately.
@@ -204,31 +220,72 @@
           <form class="bm-oa-form" @submit.prevent="submitDirectForm">
             <div>
               <label for="oa-direct-handle" class="bm-oa-label">
-                {{ activeNetwork === 'web' ? 'Website domain' : 'Bluesky handle' }}
+                {{
+                  activeNetwork === 'web'
+                    ? 'Website domain'
+                    : activeNetwork === 'telegram'
+                      ? 'Channel username or numeric Chat ID'
+                      : activeNetwork === 'discord'
+                        ? 'Channel label (optional display name)'
+                        : 'Bluesky handle'
+                }}
               </label>
               <input
                 id="oa-direct-handle"
                 v-model="directHandle"
                 type="text"
                 class="bm-oa-input"
-                :placeholder="activeNetwork === 'web' ? 'yoursite.com' : 'yourname.bsky.social'"
-                required
+                :placeholder="
+                  activeNetwork === 'web'
+                    ? 'yoursite.com'
+                    : activeNetwork === 'telegram'
+                      ? '@yourchannel or -1001234567890'
+                      : activeNetwork === 'discord'
+                        ? '#announcements'
+                        : 'yourname.bsky.social'
+                "
+                :required="activeNetwork !== 'discord'"
               />
             </div>
-            <div v-if="activeNetwork === 'bluesky'">
-              <label for="oa-direct-pass" class="bm-oa-label">App Password (optional for read-only stats)</label>
+            <div v-if="activeNetwork === 'bluesky' || activeNetwork === 'telegram' || activeNetwork === 'discord'">
+              <label for="oa-direct-pass" class="bm-oa-label">
+                {{
+                  activeNetwork === 'telegram'
+                    ? 'Telegram Bot Token (encrypted at rest)'
+                    : activeNetwork === 'discord'
+                      ? 'Discord Webhook URL (encrypted at rest)'
+                      : 'App Password (optional for read-only stats)'
+                }}
+              </label>
               <input
                 id="oa-direct-pass"
                 v-model="directPassword"
                 type="password"
                 class="bm-oa-input"
-                placeholder="xxxx-xxxx-xxxx-xxxx"
+                :placeholder="
+                  activeNetwork === 'telegram'
+                    ? '123456789:ABCdefGHIjklMNOpqrsTUVwxyz'
+                    : activeNetwork === 'discord'
+                      ? 'https://discord.com/api/webhooks/...'
+                      : 'xxxx-xxxx-xxxx-xxxx'
+                "
+                :required="activeNetwork === 'telegram' || activeNetwork === 'discord'"
               />
             </div>
             <div class="bm-oa-actions">
               <button type="button" class="bm-oa-btn" @click="close">Cancel</button>
               <button type="submit" class="bm-oa-btn bm-oa-btn--primary" :disabled="busy">
-                {{ busy ? 'Connecting...' : activeNetwork === 'web' ? 'Connect website' : 'Sign in with Bluesky' }}
+                {{
+                  busy
+                    ? 'Connecting...'
+                    : activeNetwork === 'web'
+                      ? 'Connect website'
+                      : activeNetwork === 'telegram'
+                        ? 'Verify & connect bot'
+                        : activeNetwork === 'discord'
+                          ? 'Verify & connect webhook'
+                          : 'Sign in with Bluesky'
+                }}
               </button>
             </div>
           </form>
@@ -391,7 +448,7 @@ async function openChannel(net: NetworkKey, label?: string): Promise<void> {
   errorMsg.value = '';
   busy.value = false;
 
-  if (net === 'web' || net === 'bluesky') {
+  if (net === 'web' || net === 'bluesky' || net === 'telegram' || net === 'discord') {
     const existing = store.connections.find((c) => c.network === net);
     directHandle.value = existing?.accountHandle || '';
     directPassword.value = '';

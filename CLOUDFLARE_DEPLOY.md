@@ -1,4 +1,4 @@
-# Panduan Deploy Produksi ke `beeloftmetric.biz.id` (Cloudflare)
+# Panduan Deploy Produksi Voutio ke `beeloftmetric.biz.id` (Cloudflare)
 
 Zona domain `beeloftmetric.biz.id` sudah aktif di Cloudflare DNS. Seluruh infrastruktur aplikasi ini telah dikonfigurasi agar langsung berjalan secara real-time di Cloudflare Workers + D1 + R2 + Cron Triggers.
 
@@ -14,11 +14,11 @@ npm run cf:deploy
 Apa yang dilakukan `npm run cf:deploy` secara otomatis:
 1. Memastikan sesi login Cloudflare Wrangler aktif.
 2. Membuat database **Cloudflare D1** bernama `beeloft-metric-db` dan menuliskan `database_id` ke `wrangler.toml`.
-3. Menjalankan skema tabel produksi (`migrations/0001_production_schema.sql` hingga `migrations/0008_audit4_hardening.sql`) ke D1 remote.
-4. Membuat bucket **Cloudflare R2** `beeloft-metric-media` (jika R2 sudah diaktifkan di akun Cloudflare Anda; jika belum, upload gambar ukuran `<= 1 MB` / `<= 1.4 MB` base64 tetap berjalan otomatis memakai tabel D1 agar aman di bawah batas baris 2 MB D1).
+3. Menjalankan skema tabel produksi (`migrations/0001_production_schema.sql` hingga `migrations/0010_post_inventory.sql`) ke D1 remote.
+4. Membuat bucket **Cloudflare R2** `beeloft-metric-media` (jika R2 sudah diaktifkan di akun Cloudflare Anda via Dashboard -> R2 -> Enable R2; lalu uncomment `[[r2_buckets]]` di `wrangler.toml` untuk mengaktifkan upload multipart video hingga 1 GB & PDF carousel. Jika belum, upload media `<= 1 MB` / `<= 1.4 MB` base64 tetap berjalan otomatis memakai tabel D1 agar aman di bawah batas baris 2 MB D1).
 5. Mem-build bundle produksi frontend ke `dist/` dan men-deploy Worker beserta custom domain `beeloftmetric.biz.id` serta `www.beeloftmetric.biz.id` dan jadwal Cron tiap 5 menit (`*/5 * * * *`).
 
-> **Catatan Provisioning Admin Awal & Free Trial 7 Hari**: Pendaftaran publik di `https://beeloftmetric.biz.id/register` **selalu** membuat akun standar (`USER`, belum terverifikasi email) dengan **Free Trial 7 hari** pada paket `STARTER` (hingga 5 brand, 2.000 jadwal post/bulan, dan ekspor laporan), lalu otomatis beralih ke paket `FREE` saat masa 7 hari berakhir jika belum upgrade berbayar. Untuk mempromosikan akun admin pertama pada deployment baru secara aman: (1) daftar akun operator lalu verifikasi emailnya lewat `/activate-user`, (2) set secret sementara minimal 24 karakter `npx wrangler secret put ADMIN_BOOTSTRAP_TOKEN`, (3) panggil `POST https://beeloftmetric.biz.id/api/v2/auth/bootstrap-admin` dengan header `X-Bootstrap-Token` dan body `{"email":"admin@domain.com"}`, lalu (4) hapus secret sementara dengan `npx wrangler secret delete ADMIN_BOOTSTRAP_TOKEN`.
+> **Catatan Provisioning Admin Awal & Free Trial 14 Hari**: Pendaftaran publik di `https://beeloftmetric.biz.id/register` **selalu** membuat akun standar (`USER`, belum terverifikasi email) dengan **Free Trial 14 hari** pada paket Growth (`ADVANCED`, hingga 8 brand, unlimited jadwal post, dan ekspor laporan), lalu otomatis beralih ke paket `FREE` (1 brand, 20 post/bulan) saat masa 14 hari berakhir jika belum upgrade berbayar. Untuk mempromosikan akun admin pertama pada deployment baru secara aman: (1) daftar akun operator lalu verifikasi emailnya lewat `/activate-user`, (2) set secret sementara minimal 24 karakter `npx wrangler secret put ADMIN_BOOTSTRAP_TOKEN`, (3) panggil `POST https://beeloftmetric.biz.id/api/v2/auth/bootstrap-admin` dengan header `X-Bootstrap-Token` dan body `{"email":"admin@domain.com"}`, lalu (4) hapus secret sementara dengan `npx wrangler secret delete ADMIN_BOOTSTRAP_TOKEN`.
 
 ---
 

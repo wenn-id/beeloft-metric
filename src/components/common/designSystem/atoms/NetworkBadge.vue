@@ -190,6 +190,24 @@
       <circle cx="19" cy="5.2" r="2.3" fill="#fbbc04" />
     </svg>
 
+    <!-- Telegram -->
+    <svg v-else-if="networkKey === 'telegram'" class="bm-net-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect width="24" height="24" rx="6" fill="#229ed9" />
+      <path
+        d="M17.9 6.7L5.6 11.4c-.8.3-.8.8-.1 1l3.1 1 1.2 3.8c.2.5.4.6.8.3l1.7-1.4 3.4 2.5c.6.4 1.1.2 1.2-.6l2.1-10.3c.2-.9-.3-1.3-1.1-1zM9.8 13.1l6.1-3.8c.3-.2.6-.1.3.2l-5 4.5-.2 2-.9-2.7-.3-.2z"
+        fill="#ffffff"
+      />
+    </svg>
+
+    <!-- Discord -->
+    <svg v-else-if="networkKey === 'discord'" class="bm-net-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect width="24" height="24" rx="6" fill="#5865f2" />
+      <path
+        d="M16.9 7.6a12.3 12.3 0 0 0-3-.9l-.4.8a11.3 11.3 0 0 0-3 0l-.4-.8a12.3 12.3 0 0 0-3 .9C5.2 10.5 4.7 13.3 5 16a12.4 12.4 0 0 0 3.7 1.9l.8-1.3a8 8 0 0 1-1.3-.6l.3-.2a8.7 8.7 0 0 0 7 0l.3.2a8 8 0 0 1-1.3.6l.8 1.3A12.4 12.4 0 0 0 19 16c.3-3.1-.5-5.9-2.1-8.4zM9.7 14.3c-.7 0-1.3-.7-1.3-1.5s.6-1.5 1.3-1.5 1.3.7 1.3 1.5-.6 1.5-1.3 1.5zm4.6 0c-.7 0-1.3-.7-1.3-1.5s.6-1.5 1.3-1.5 1.3.7 1.3 1.5-.6 1.5-1.3 1.5z"
+        fill="#ffffff"
+      />
+    </svg>
+
     <!-- Fallback generic channel icon -->
     <svg v-else class="bm-net-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
       <rect width="24" height="24" rx="6" fill="#475569" />
@@ -234,6 +252,8 @@ const LABELS: Record<string, string> = {
   threads: 'Threads',
   bluesky: 'Bluesky',
   twitch: 'Twitch',
+  telegram: 'Telegram',
+  discord: 'Discord',
   gmb: 'Google Business Profile',
   metaAds: 'Meta Ads',
   googleAds: 'Google Ads',
@@ -253,6 +273,8 @@ const CODES: Record<string, string> = {
   threads: 'TH',
   bluesky: 'BS',
   twitch: 'TW',
+  telegram: 'TG',
+  discord: 'DC',
   gmb: 'GBP',
   metaAds: 'Meta',
   googleAds: 'Google Ads',

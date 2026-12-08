@@ -1,61 +1,99 @@
-# BeeloftMetric
+# Voutio
 
-Production multi-tenant social analytics, publishing calendar, 3D real-time web telemetry, Comment-to-DM automation, Unified Inbox, SmartLinks (`/bio/:slug`), and first-party web attribution platform engineered for Cloudflare Edge (`https://beeloftmetric.biz.id`).
+> **Run social media with AI. Publish only what you approve.**
+
+Multi-tenant social media analytics, **11-platform live publishing**, Cloudflare R2 chunked multipart media, 3D real-time web telemetry, Unified Inbox, SmartLinks (`/bio/:slug`), binary PDF/CSV reporting, and a **Remote MCP + OpenAPI 3.1 AI Agent Connector** protected by **6-gate SHA-256 human-in-the-loop approval** on Cloudflare Edge.
+
+- **Live Production App:** [beeloftmetric.biz.id](https://beeloftmetric.biz.id) *(transitioning to `voutio.app` via [docs/VOUTIO_DOMAIN_CUTOVER.md](./docs/VOUTIO_DOMAIN_CUTOVER.md))*
+- **Public API & MCP Docs:** [beeloftmetric.biz.id/docs](https://beeloftmetric.biz.id/docs)
+- **Public Changelog:** [beeloftmetric.biz.id/changelog](https://beeloftmetric.biz.id/changelog)
+- **Remote MCP Endpoint:** `https://beeloftmetric.biz.id/mcp`
+- **OpenAPI 3.1 Schema:** `https://beeloftmetric.biz.id/api/v2/openapi.json`
+
+---
+
+## Key Capabilities
+
+### 1. Multi-Platform Publishing (11 Live Destinations)
+- **Instagram:** Single image, 2-10 image carousel, **Reels video**, **Stories (`STORIES`)**, collaborator handles (up to 3), and optional first comment.
+- **Facebook Page:** Text feed, single/multi-photo, video, and optional first comment.
+- **Threads:** Text, single image, video, and **multi-part threads (up to 11 chained posts)** with configurable delay.
+- **TikTok:** Content Posting API v2 direct video post, **Creator Inbox draft export**, and multi-photo carousel (up to 35 photos).
+- **YouTube / Shorts:** Data API v3 resumable video upload with `#Shorts` tag toggle and privacy status (`public` / `unlisted` / `private`).
+- **LinkedIn:** Text posts and **PDF document carousel** upload (`Documents API` -> `rest/posts`).
+- **Pinterest:** API v5 single-image and multi-image pins with `board_id`, title, description, and destination link.
+- **Telegram:** Verified Bot API publishing (`sendMessage`, `sendPhoto`, `sendVideo`, `sendDocument`, `sendMediaGroup`).
+- **Discord:** SSRF-safe official Discord Webhook publishing with optional rich embeds.
+- **X (Twitter) & Bluesky:** Direct live text posting with character-limit validation.
+
+### 2. Pro Planner & Cloudflare R2 Media
+- **Cloudflare R2 Multipart Uploads:** Chunked binary uploads (`PUT /api/v2/media/multipart/:uploadId/part/:partNumber`, up to 1 GB videos, `.mov`, and `.pdf` documents) bound to HMAC-SHA256 stateless `uploadToken`s, Part 1 magic-byte checks, and HTTP `Range` (`206 Partial Content`) streaming. Falls back cleanly to D1 for assets `<= 1 MB` when `MEDIA_BUCKET` is not yet enabled.
+- **Per-Network Overrides:** Tailor caption, first comment, placement, privacy, title, board ID, collaborators, or thread parts per platform. Every override is hashed into the SHA-256 `contentRevision` approval lock.
+- **Side-by-Side Live Preview:** Compare how each selected network renders your post in real time inside the composer.
+- **CSV Bulk Import:** RFC 4180 parser (`POST /api/v2/planner/bulk-import`) with `dryRun` validation preview (up to 100 rows per batch).
+- **Idea Board:** 4-stage Kanban (`BACKLOG`, `WRITING`, `READY`, `SCHEDULED`) with 1-click promote to Planner draft.
+- **`Idempotency-Key` Deduplication:** Safe retries on `POST /api/v2/planner/posts` without duplicate posts or double quota charges.
+
+### 3. Verified Analytics & Command Center
+- Cross-channel KPI aggregation, 90-day Instagram `rebackfill=1`, ephemeral Instagram Stories archiving, organic vs paid separation, Content Pillar & Cross-Channel Mirror comparison, monthly goal pacing, proactive viral/drop alerts, 3D real-time web telemetry (`/tracker.js`), and binary PDF 1.4 / RFC 4180 CSV exports.
+- Strict data honesty: `null` / unavailable provider metrics are never coerced to `0`.
+
+### 4. Universal AI Agent Connector (Remote MCP + OpenAPI 3.1)
+- Works with **Antigravity**, **Cursor**, **Claude Code / Desktop**, **ChatGPT Custom GPT Actions**, **n8n**, and any JSON-RPC 2.0 MCP client.
+- Installable local plugin bundle at [`plugins/voutio/`](./plugins/voutio/README.md) (zero committed secrets; uses `${VOUTIO_API_TOKEN}`).
+- **18 tools** + **3 prompts** (`weekly-umkm-review`, `mirror-audit`, `draft-week-content`).
+- **6-Gate Human-in-the-Loop Approval:** API tokens can never self-approve or publish live without a signed-in browser human approval matching the exact SHA-256 revision hash (single-use `consumedAt` lock).
+
+---
+
+## Pricing Tiers (Dual Currency USD / IDR)
+
+| Internal Plan Key | Display Tier | USD / mo (Stripe) | IDR / mo (Midtrans) | Brand Limit | Monthly Posts |
+|---|---|---|---|---|---|
+| `FREE` | **Free** *(14-day Growth trial)* | `$0` | `Rp0` | `1` | `20` |
+| `STARTER` | **Creator** | `$5` | `Rp49,000` | `2` | Unlimited |
+| `ADVANCED` | **Growth** | `$19` | `Rp199,000` | `8` | Unlimited |
+| `ENTERPRISE_CUSTOM` | **Agency** | `$59` | `Rp649,000` | `30` | Unlimited |
+
+---
 
 ## Production Stack
 
-- **Frontend (`src/`)**: Vue 3 + Vite (lazy-loaded route chunks) + Pinia + Vue Router + Three.js (`Warm Tactile Studio + 3D Precision Objects` visual system with Light Alabaster & Dark Obsidian themes, `OrbitalHeroScene`, `RealtimeGlobe3D`, `DeviceStage3D`, magnetic SVG charts, and `Ctrl+K` Command Palette).
-- **Cloudflare Edge Runtime (`worker/index.ts`)**:
-  - **Cloudflare Workers + Static Assets** (`wrangler.toml`) sharing a cached universal route matcher (`server/cloudflare/edgeRouter.ts`) with HTTP security headers (`HSTS`, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, `X-Frame-Options`) and allowlisted CORS.
-  - **Cloudflare D1 (`DB`)**: Relational SQLite schema (`migrations/0001_production_schema.sql` through `migrations/0008_audit4_hardening.sql`) with atomic ID sequences, edge rate-limit buckets, multi-user workspace isolation, chunked collections & ordered thread message pages, global `/bio/:slug` SmartLink index, and real-time `web_events` SQL aggregation.
-  - **Cloudflare R2 (`MEDIA_BUCKET`)**: Binary image and video uploads (`POST /api/v2/media/upload`, `GET /api/v2/media/:id`) with D1 fallback for assets `<= 1 MB` (`<= 1.4 MB` base64) to stay safely below D1's 2 MB row limit.
-  - **Cloudflare Cron Triggers (`*/5 * * * *`)**: Background scheduler (`server/jobs/scheduler.ts`) publishing due `SCHEDULED` posts, expiring 7-day trials, and pruning expired sessions/tokens and aged `web_events`.
-  - **Cloudflare Workers AI / Gemini / OpenAI**: Rate-limited natural language post drafting (`POST /api/v2/integrations/ai/natural-language-scheduling`).
-- **Security, Reports, OAuth2, Email & Billing**:
-  - `PBKDF2-SHA256` (100,000 iterations) salted password hashing, `HttpOnly; Secure; SameSite=Lax` session cookies (`_bm_session`), `X-Mc-Auth` API tokens, RFC 6238 `TOTP` 2FA, IP/user rate limits, URL scheme sanitization, and `ROLE_ADMIN` Backoffice controls.
-  - Automatic 7-day `STARTER` free trial for new non-admin signups, unlimited lifetime entitlements for `ROLE_ADMIN`, pure-TypeScript binary PDF 1.4 exports (`GET /api/v2/reports/:id/download`), and RFC 4180 CSV analytics exports (`GET /api/v2/evolution/export.csv`).
-  - OAuth2 authorization, token auto-refresh, live metric sync (`POST /api/v2/brands/:blogId/sync`), and fail-closed HMAC webhook ingestion (`/api/v2/webhooks/:network`).
-  - Transactional email via Resend, MailChannels, or webhook relay (`server/services/mailer.ts`) + Midtrans Snap (IDR) and Stripe Checkout (USD) billing (`server/services/billing.ts`).
+- **Frontend (`src/`):** Vue 3 + TypeScript + Vite (lazy-loaded chunks) + Pinia + Vue Router + Three.js (`--bm-*` light/dark semantic token system).
+- **Edge Worker (`worker/index.ts`, `server/`):** Cloudflare Workers + Static Assets (`wrangler.toml`) + cached universal route matcher (`server/cloudflare/edgeRouter.ts`) with security headers and allowlisted CORS.
+- **Database (`DB`):** Cloudflare D1 SQLite (`migrations/0001_production_schema.sql` through `migrations/0010_post_inventory.sql`) with AES-256-GCM (`enc:v1:`) credential encryption.
+- **Media (`MEDIA_BUCKET`, optional):** Cloudflare R2 multipart + Range streaming (requires enabling R2 in Cloudflare Dashboard).
+- **Scheduler:** Cloudflare Cron Trigger `*/5 * * * *` (`server/jobs/scheduler.ts`).
+- **AI:** Cloudflare Workers AI (`env.AI`), Gemini, or OpenAI fallback.
 
-## Deploy to `beeloftmetric.biz.id` (Cloudflare)
+---
 
-### Required Production Secret (`APP_ENCRYPTION_KEY`)
-
-Before storing OAuth tokens, TOTP 2FA secrets, or admin OAuth client secrets in production Cloudflare D1, you **must** configure `APP_ENCRYPTION_KEY` (at least 32 random characters). Production D1 secret writes fail closed if this secret is absent.
+## Local Development & Verification
 
 ```bash
-npx wrangler secret put APP_ENCRYPTION_KEY
+npm ci
+npm run dev          # Fastify API + Vite dev server
+npx vue-tsc --noEmit # TypeScript check
+npx vite build       # Production SPA build
+npm test             # Full Vitest suite (D1 SQLite, OAuth, billing, MCP, publishing, R2)
 ```
 
-To rotate `APP_ENCRYPTION_KEY` with zero downtime (dual-key rotation) or migrate legacy plaintext credentials to `enc:v1:` AES-256-GCM ciphertext, follow the authoritative sequence:
-1. Set `APP_ENCRYPTION_KEY_PREVIOUS` to the current/old key(s) (comma-separated if multiple) and update `APP_ENCRYPTION_KEY` to the new key:
-   ```bash
-   npx wrangler secret put APP_ENCRYPTION_KEY_PREVIOUS
-   npx wrangler secret put APP_ENCRYPTION_KEY
-   ```
-2. While `APP_ENCRYPTION_KEY_PREVIOUS` is active, reads transparently decrypt both old and new rows while all new writes encrypt with the new `APP_ENCRYPTION_KEY`.
-3. Run resumable compare-and-swap `D1PlatformRepository.reencryptStoredCredentials(newKey)` until all `oauth_credentials`, `users.totp_secret`, and `platform_meta` rows are encrypted under the new key.
-4. Remove `APP_ENCRYPTION_KEY_PREVIOUS` once rotation finishes:
-   ```bash
-   npx wrangler secret delete APP_ENCRYPTION_KEY_PREVIOUS
-   ```
-
-### Build, Migrate & Deploy
+## Deploy to Cloudflare Edge
 
 ```bash
 npx wrangler login
+npx wrangler secret put APP_ENCRYPTION_KEY   # Required (min 32 chars)
 npm run cf:deploy
 ```
 
-`npm run cf:deploy` automatically applies all idempotent SQL migrations (`migrations/0001` through `migrations/0008`) to remote D1, builds `dist/`, and deploys the Worker.
+- Deployment & R2 setup details: [CLOUDFLARE_DEPLOY.md](./CLOUDFLARE_DEPLOY.md)
+- Custom domain (`voutio.app`) & Stripe/Midtrans secrets cutover: [docs/VOUTIO_DOMAIN_CUTOVER.md](./docs/VOUTIO_DOMAIN_CUTOVER.md)
+- 5-Phase product roadmap spec: [docs/superpowers/specs/2026-12-08-voutio-rebrand-and-roadmap-design.md](./docs/superpowers/specs/2026-12-08-voutio-rebrand-and-roadmap-design.md)
+- Security policy & vulnerability disclosure: [SECURITY.md](./SECURITY.md)
+- Release history: [CHANGELOG.md](./CHANGELOG.md)
 
-See [CLOUDFLARE_DEPLOY.md](./CLOUDFLARE_DEPLOY.md) for required `APP_ENCRYPTION_KEY` setup, key rotation, and optional OAuth2, Resend/HTTPS relay, AI, and Midtrans/Stripe secret setup via `npx wrangler secret put`.
+> Zero-downtime note: Internal Cloudflare Worker (`beeloft-metric`), D1 binding (`beeloft-metric-db`), and token prefixes (`bm_live_`, `bm_trk_`) remain intentionally stable across the Voutio rebrand.
 
-## Local Development & Testing
+## License
 
-```bash
-npm install
-npm run dev
-npm test
-npm run build
-```
+Copyright (c) 2026 Voutio (`wenn-id`). All Rights Reserved. See [LICENSE](./LICENSE).

@@ -26,6 +26,8 @@ export const NETWORK_CATALOG: Array<{
   { network: 'threads', label: 'Threads', category: 'social' },
   { network: 'bluesky', label: 'Bluesky', category: 'social' },
   { network: 'twitch', label: 'Twitch', category: 'social' },
+  { network: 'telegram', label: 'Telegram', category: 'social' },
+  { network: 'discord', label: 'Discord', category: 'social' },
   { network: 'gmb', label: 'Google Business Profile', category: 'business' },
   { network: 'metaAds', label: 'Meta Ads', category: 'advertising' },
   { network: 'googleAds', label: 'Google Ads', category: 'advertising' },
@@ -50,6 +52,28 @@ export function buildConnectionMap(
     };
   }
   return map;
+}
+
+/** Backfills newly added NETWORK_CATALOG keys (e.g. telegram, discord) onto legacy D1 brand rows. */
+export function ensureBrandConnectionMap(brand: Brand): Record<NetworkKey, BrandConnection> {
+  if (!brand.connections) {
+    brand.connections = buildConnectionMap({});
+    return brand.connections;
+  }
+  for (const item of NETWORK_CATALOG) {
+    if (!brand.connections[item.network]) {
+      brand.connections[item.network] = {
+        network: item.network,
+        label: item.label,
+        category: item.category,
+        connected: false,
+        accountId: null,
+        accountHandle: null,
+        lastSync: null
+      };
+    }
+  }
+  return brand.connections;
 }
 
 export const NEW_USER_TRIAL_DAYS = 14;
