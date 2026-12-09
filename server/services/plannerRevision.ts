@@ -6,7 +6,14 @@ export interface PlannerRevisionInput {
   firstComment?: string;
   scheduledAt: string;
   networks: NetworkKey[];
-  media?: Array<{ id?: string; url: string; type: string; title?: string }>;
+  media?: Array<{
+    id?: string;
+    url: string;
+    type: string;
+    title?: string;
+    thumbnailUrl?: string;
+    coverOffsetMs?: number;
+  }>;
   networkOverrides?: Partial<Record<NetworkKey, NetworkPostOverride>>;
 }
 
@@ -21,6 +28,18 @@ const VALID_PRIVACY = new Set([
 ]);
 
 const VALID_IG_PLACEMENT = new Set(['FEED', 'REELS', 'STORY']);
+const VALID_FB_PLACEMENT = new Set(['FEED', 'REELS', 'STORY']);
+const VALID_POST_FORMAT = new Set([
+  'FEED',
+  'REELS',
+  'STORY',
+  'CAROUSEL',
+  'SHORT',
+  'VIDEO',
+  'PIN',
+  'DOCUMENT',
+  'THREAD'
+]);
 const VALID_TIKTOK_MODE = new Set(['DIRECT_POST', 'DRAFT_INBOX']);
 const VALID_PARSE_MODE = new Set(['HTML', 'MarkdownV2']);
 
@@ -71,6 +90,12 @@ export function sanitizeNetworkOverrides(
     }
     if (typeof src.igPlacement === 'string' && VALID_IG_PLACEMENT.has(src.igPlacement)) {
       clean.igPlacement = src.igPlacement as NetworkPostOverride['igPlacement'];
+    }
+    if (typeof src.fbPlacement === 'string' && VALID_FB_PLACEMENT.has(src.fbPlacement)) {
+      clean.fbPlacement = src.fbPlacement as NetworkPostOverride['fbPlacement'];
+    }
+    if (typeof src.postFormat === 'string' && VALID_POST_FORMAT.has(src.postFormat)) {
+      clean.postFormat = src.postFormat as NetworkPostOverride['postFormat'];
     }
     if (Array.isArray(src.collaborators)) {
       const collabs = src.collaborators

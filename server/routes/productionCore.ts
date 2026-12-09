@@ -3011,7 +3011,19 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const body = (req.body ?? {}) as Partial<PlannerPost> & { dstGapPolicy?: DstGapPolicy };
-    if (!body.text?.trim() || !body.scheduledAt || !body.networks?.length) {
+    const mediaList = Array.isArray(body.media) ? body.media : [];
+    const cleanOverrides = sanitizeNetworkOverrides(body.networkOverrides);
+    const allDestinationsAreStories =
+      Array.isArray(body.networks) &&
+      body.networks.length > 0 &&
+      mediaList.length > 0 &&
+      body.networks.every((net) => {
+        const ov = cleanOverrides?.[net];
+        if (net === 'instagram') return ov?.igPlacement === 'STORY' || ov?.postFormat === 'STORY';
+        if (net === 'facebook') return ov?.fbPlacement === 'STORY' || ov?.postFormat === 'STORY';
+        return false;
+      });
+    if ((!body.text?.trim() && !allDestinationsAreStories) || !body.scheduledAt || !body.networks?.length) {
       reply.code(400);
       return { error: 'Post copy, schedule date/time, and at least one network are required.' };
     }
@@ -3024,7 +3036,6 @@ export function registerProductionCoreRoutes(
       };
     }
     const initialStatus: 'DRAFT' | 'SCHEDULED' = body.status === 'DRAFT' ? 'DRAFT' : 'SCHEDULED';
-    const mediaList = Array.isArray(body.media) ? body.media : [];
     const imageCount = mediaList.filter((m) => m.type === 'IMAGE').length;
     if (body.networks.includes('instagram') && imageCount > 10) {
       reply.code(400);
@@ -3038,7 +3049,6 @@ export function registerProductionCoreRoutes(
         error: `TikTok supports at most 35 images per photo carousel (${imageCount} attached).`
       };
     }
-    const cleanOverrides = sanitizeNetworkOverrides(body.networkOverrides);
     const rawIdem = req.headers?.['idempotency-key'] || body.idempotencyKey;
     const idempotencyKey =
       typeof rawIdem === 'string' && rawIdem.trim() ? rawIdem.trim().slice(0, 128) : undefined;
@@ -3100,9 +3110,9 @@ export function registerProductionCoreRoutes(
           id: randomToken('pln', 4),
           blogId: access.brand.blogId,
           scheduledAt: normalizedScheduledAt,
-          text: body.text!.trim(),
+          text: (body.text ?? '').trim(),
           firstComment: body.firstComment?.trim() || '',
-          media: Array.isArray(body.media) ? body.media : [],
+          media: mediaList,
           networks: body.networks!,
           status: initialStatus,
           notes: body.notes?.trim() || '',

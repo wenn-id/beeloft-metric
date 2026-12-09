@@ -583,6 +583,65 @@
             </div>
           </fieldset>
 
+          <!-- Visible Post Format Selector (applies across all selected platforms) -->
+          <div v-if="postForm.networks.length > 0" class="bm-format-box">
+            <div class="bm-copy-head">
+              <span class="bm-label">Post format &amp; placement</span>
+              <div class="bm-format-quick">
+                <button
+                  type="button"
+                  class="bm-format-chip"
+                  :class="{ 'bm-format-chip--active': activeQuickFormat === 'FEED' }"
+                  @click="applyQuickFormat('FEED')"
+                >
+                  Feed / Carousel
+                </button>
+                <button
+                  v-if="hasVerticalVideoChannel"
+                  type="button"
+                  class="bm-format-chip"
+                  :class="{ 'bm-format-chip--active': activeQuickFormat === 'REELS' }"
+                  @click="applyQuickFormat('REELS')"
+                >
+                  Reels / Shorts (9:16)
+                </button>
+                <button
+                  v-if="hasStoryChannel"
+                  type="button"
+                  class="bm-format-chip"
+                  :class="{ 'bm-format-chip--active': activeQuickFormat === 'STORY' }"
+                  @click="applyQuickFormat('STORY')"
+                >
+                  Story (9:16)
+                </button>
+              </div>
+            </div>
+            <div class="bm-format-rows">
+              <div
+                v-for="net in postForm.networks"
+                :key="`fmt-${net}`"
+                class="bm-format-row"
+              >
+                <span class="bm-format-row__net">
+                  <NetworkBadge :network="net" />
+                  <span>{{ net }}</span>
+                </span>
+                <div class="bm-format-row__opts">
+                  <button
+                    v-for="opt in formatOptionsFor(net)"
+                    :key="`${net}-${opt.value}`"
+                    type="button"
+                    class="bm-format-chip"
+                    :class="{ 'bm-format-chip--active': effectiveFormatFor(net) === opt.value }"
+                    @click="setNetworkFormat(net, opt.value)"
+                  >
+                    {{ opt.label }}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <div class="bm-ai-box">
             <div class="bm-ai-box__head">
               <strong>AI Natural Language Assistant</strong>
@@ -619,21 +678,23 @@
 
           <div>
             <div class="bm-copy-head">
-              <label for="post-text" class="bm-label">Post caption</label>
+              <label for="post-text" class="bm-label">
+                Post caption{{ allDestinationsAreStories ? ' (optional for Story)' : '' }}
+              </label>
               <span class="bm-char-count tabular-nums">{{ postForm.text.length }} chars</span>
             </div>
             <textarea
               id="post-text"
               v-model="postForm.text"
               class="bm-textarea"
-              placeholder="Write your scheduled post copy..."
-              required
+              :placeholder="allDestinationsAreStories ? 'Optional internal note (Stories do not show feed captions)...' : 'Write your scheduled post copy...'"
+              :required="!allDestinationsAreStories"
             ></textarea>
           </div>
 
           <div>
             <div class="bm-copy-head">
-              <label for="post-media" class="bm-label">Attach image, video, or PDF (Multipart up to 1 GB)</label>
+              <label for="post-media" class="bm-label">Attach photos (multi-select carousel), video, or PDF</label>
               <span class="bm-char-count">
                 {{
                   mediaCaps?.backend === 'vps'
@@ -644,13 +705,25 @@
                 }}
               </span>
             </div>
-            <input
-              id="post-media"
-              type="file"
-              accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm,video/quicktime,application/pdf"
-              class="bm-input"
-              @change="handleMediaFileChange"
-            />
+            <div
+              class="bm-dropzone"
+              :class="{ 'bm-dropzone--over': draggingMedia }"
+              @dragover.prevent="draggingMedia = true"
+              @dragleave.prevent="draggingMedia = false"
+              @drop.prevent="handleMediaDrop"
+            >
+              <input
+                id="post-media"
+                type="file"
+                multiple
+                accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm,video/quicktime,application/pdf"
+                class="bm-input"
+                @change="handleMediaFileChange"
+              />
+              <span class="bm-dropzone__hint">
+                Select multiple photos/videos at once or drag &amp; drop here (up to 10 IG carousel, 35 TikTok, 5 Pinterest). Video thumbnails load automatically.
+              </span>
+            </div>
             <div v-if="uploadingMedia" class="bm-upload-progress" role="status">
               <span>{{ uploadStatusText || 'Uploading media asset...' }} ({{ uploadProgressPct }}%)</span>
               <div class="bm-upload-bar">
@@ -665,30 +738,166 @@
                 Cancel
               </button>
             </div>
-            <div v-if="postForm.media.length > 0" class="bm-net-list">
-              <span v-for="(m, mIdx) in postForm.media" :key="`${m.url}-${mIdx}`" class="bm-check-pill bm-media-pill">
-                <img
-                  v-if="m.thumbnailUrl"
-                  :src="m.thumbnailUrl"
-                  :alt="`${m.title || 'Video'} thumbnail`"
-                  class="bm-media-pill__thumb"
-                />
-                <span>{{ m.type }}{{ m.title ? `: ${m.title}` : '' }}</span>
-                <span v-if="m.transcoded" class="bm-media-pill__tag">H.264 ready</span>
-                <span v-else-if="m.processingStatus && m.processingStatus !== 'idle' && m.processingStatus !== 'unsupported'" class="bm-media-pill__tag">
-                  {{ m.processingStatus }}
-                </span>
+            <div v-if="postForm.media.length > 0" class="bm-media-grid">
+              <article
+                v-for="(m, mIdx) in postForm.media"
+                :key="`${m.id || m.url}-${mIdx}`"
+                class="bm-media-card"
+              >
+                <div class="bm-media-card__thumb-wrap">
+                  <img
+                    v-if="mediaThumbSrc(m)"
+                    :src="mediaThumbSrc(m)"
+                    :alt="`${m.title || m.type} thumbnail`"
+                    class="bm-media-card__thumb"
+                  />
+                  <div v-else class="bm-media-card__placeholder">
+                    {{ m.type === 'DOCUMENT' ? 'PDF' : m.type === 'VIDEO' ? 'VIDEO' : 'IMG' }}
+                  </div>
+                  <span v-if="postForm.media.length > 1" class="bm-media-card__idx">#{{ mIdx + 1 }}</span>
+                  <span v-if="m.type === 'VIDEO'" class="bm-media-card__badge">VIDEO</span>
+                </div>
+                <div class="bm-media-card__meta">
+                  <span class="bm-media-card__name" :title="m.title || m.url">{{ m.title || m.type }}</span>
+                  <div class="bm-media-card__tags">
+                    <span v-if="m.customThumbnail" class="bm-media-pill__tag bm-media-pill__tag--accent">
+                      Custom cover
+                    </span>
+                    <span v-if="m.transcoded" class="bm-media-pill__tag">H.264 ready</span>
+                    <span
+                      v-else-if="m.type === 'VIDEO' && (m.processingStatus === 'queued' || m.processingStatus === 'processing')"
+                      class="bm-media-pill__tag"
+                    >
+                      Optimizing...
+                    </span>
+                    <span
+                      v-else-if="m.processingStatus === 'error'"
+                      class="bm-media-pill__tag bm-media-pill__tag--err"
+                    >
+                      Error
+                    </span>
+                  </div>
+                  <div class="bm-media-card__actions">
+                    <button
+                      v-if="postForm.media.length > 1"
+                      type="button"
+                      class="bm-media-pill__proc"
+                      :disabled="mIdx === 0"
+                      title="Move earlier in carousel"
+                      @click="moveMediaItem(mIdx, -1)"
+                    >
+                      &lsaquo;
+                    </button>
+                    <button
+                      v-if="postForm.media.length > 1"
+                      type="button"
+                      class="bm-media-pill__proc"
+                      :disabled="mIdx === postForm.media.length - 1"
+                      title="Move later in carousel"
+                      @click="moveMediaItem(mIdx, 1)"
+                    >
+                      &rsaquo;
+                    </button>
+                    <button
+                      v-if="m.type === 'VIDEO'"
+                      type="button"
+                      class="bm-media-pill__proc"
+                      @click="openCoverPicker(mIdx)"
+                    >
+                      {{ coverPickerIndex === mIdx ? 'Close cover' : 'Choose cover' }}
+                    </button>
+                    <button
+                      v-if="m.type === 'VIDEO' && m.id && m.processingStatus === 'error'"
+                      type="button"
+                      class="bm-media-pill__proc"
+                      :disabled="processingMediaId === m.id"
+                      @click="processAttachedVideo(m)"
+                    >
+                      Retry
+                    </button>
+                    <button type="button" class="bm-slot-del" aria-label="Remove media" @click="removeMediaItem(mIdx)">
+                      x
+                    </button>
+                  </div>
+                </div>
+              </article>
+            </div>
+
+            <!-- Video Cover / Thumbnail Picker (Pick frame from video OR Upload custom image) -->
+            <div
+              v-if="coverPickerIndex !== null && postForm.media[coverPickerIndex]?.type === 'VIDEO'"
+              class="bm-cover-picker"
+            >
+              <div class="bm-copy-head">
+                <strong>Video thumbnail &amp; cover (all platforms)</strong>
+                <button type="button" class="bm-slot-del" @click="closeCoverPicker">Done</button>
+              </div>
+              <p class="bm-dropzone__hint">
+                Pick a frame directly from your video or upload a custom cover image (used on Instagram Reels, YouTube, TikTok, Facebook, and previews).
+              </p>
+
+              <div v-if="coverPickerLoading" class="bm-char-count">Extracting video frames...</div>
+              <p v-if="coverPickerNote" class="bm-char-count">{{ coverPickerNote }}</p>
+
+              <div v-if="coverFilmstrip.length > 0" class="bm-filmstrip">
                 <button
-                  v-if="m.type === 'VIDEO' && m.id && m.processingStatus !== 'unsupported'"
+                  v-for="(frame, fIdx) in coverFilmstrip"
+                  :key="`cf-${fIdx}`"
+                  type="button"
+                  class="bm-filmstrip__btn"
+                  :class="{ 'bm-filmstrip__btn--active': Math.abs(coverSelectedTimeSec - frame.timeSec) < 0.08 }"
+                  @click="selectCoverFrame(frame.timeSec, frame.dataUrl)"
+                >
+                  <img :src="frame.dataUrl" :alt="`Frame at ${frame.timeSec}s`" />
+                  <span class="tabular-nums">{{ frame.timeSec.toFixed(1) }}s</span>
+                </button>
+              </div>
+
+              <div v-if="coverDurationSec > 0.2" class="bm-scrubber-row">
+                <label for="cover-scrub" class="bm-char-count tabular-nums">
+                  Frame time: {{ coverSelectedTimeSec.toFixed(1) }}s / {{ coverDurationSec.toFixed(1) }}s
+                </label>
+                <input
+                  id="cover-scrub"
+                  type="range"
+                  min="0"
+                  :max="Math.max(0.1, coverDurationSec - 0.1)"
+                  step="0.1"
+                  :value="coverSelectedTimeSec"
+                  @change="handleCoverScrubChange"
+                />
+              </div>
+
+              <div class="bm-cover-picker__actions">
+                <BmButton
+                  v-if="coverPreviewDataUrl"
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  :loading="savingCustomCover"
+                  @click="applySelectedVideoFrameCover"
+                >
+                  Use frame ({{ coverSelectedTimeSec.toFixed(1) }}s) as cover
+                </BmButton>
+                <label class="bm-cover-upload-btn">
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    class="sr-only"
+                    :disabled="savingCustomCover"
+                    @change="handleCustomCoverUpload"
+                  />
+                  <span>{{ savingCustomCover ? 'Uploading cover...' : 'Upload custom cover image' }}</span>
+                </label>
+                <button
+                  v-if="coverFilmstrip.length === 0 && !coverPickerLoading"
                   type="button"
                   class="bm-media-pill__proc"
-                  :disabled="processingMediaId === m.id"
-                  @click="processAttachedVideo(m)"
+                  @click="loadCoverFilmstripForActive"
                 >
-                  {{ processingMediaId === m.id ? 'Processing...' : m.thumbnailUrl ? 'Refresh meta' : 'Optimize / Thumb' }}
+                  Load video frames
                 </button>
-                <button type="button" class="bm-slot-del" @click="postForm.media.splice(mIdx, 1)">x</button>
-              </span>
+              </div>
             </div>
           </div>
 
@@ -729,6 +938,22 @@
                   :placeholder="`Override caption only for ${activeOverrideNet}...`"
                   @input="setOverrideField(activeOverrideNet, 'text', ($event.target as HTMLTextAreaElement).value)"
                 ></textarea>
+              </div>
+
+              <div v-if="activeOverrideNet === 'facebook'" class="bm-ov-grid">
+                <div>
+                  <label class="bm-label">Facebook placement</label>
+                  <select
+                    :value="getOverride('facebook').fbPlacement || ''"
+                    class="bm-select"
+                    @change="setOverrideField('facebook', 'fbPlacement', ($event.target as HTMLSelectElement).value || undefined)"
+                  >
+                    <option value="">Auto (Feed / Album)</option>
+                    <option value="FEED">Feed Post / Multi-photo</option>
+                    <option value="REELS">Facebook Reels (9:16 video)</option>
+                    <option value="STORY">Facebook Story (9:16 24h)</option>
+                  </select>
+                </div>
               </div>
 
               <div v-if="activeOverrideNet === 'instagram'" class="bm-ov-grid">
@@ -1037,7 +1262,7 @@
                   <div class="bm-sbs-card__brand">
                     <NetworkBadge :network="net" />
                     <strong>{{ net }}</strong>
-                    <span v-if="previewBadgeFor(net)" class="bm-sbs-pill">{{ previewBadgeFor(net) }}</span>
+                    <span v-if="previewSpecFor(net).badge" class="bm-sbs-pill">{{ previewSpecFor(net).badge }}</span>
                   </div>
                   <span
                     class="bm-char-count tabular-nums"
@@ -1046,88 +1271,209 @@
                     {{ effectivePreviewText(net).length }}{{ maxCharsFor(net) ? `/${maxCharsFor(net)}` : '' }}
                   </span>
                 </header>
-                <div v-if="postForm.media.length > 0" class="bm-sbs-media">
-                  <img
-                    v-if="postForm.media[0].type === 'IMAGE' || postForm.media[0].thumbnailUrl"
-                    :src="postForm.media[0].type === 'IMAGE' ? postForm.media[0].url : postForm.media[0].thumbnailUrl"
-                    :alt="`${net} attachment preview`"
-                  />
-                  <div v-else class="bm-post-preview__video">
-                    {{ postForm.media[0].type === 'DOCUMENT' ? 'PDF Carousel Deck' : 'Video attachment' }}
-                    <span v-if="postForm.media.length > 1"> (+{{ postForm.media.length - 1 }})</span>
-                  </div>
-                </div>
-                <p v-if="net === 'youtube' && getOverride('youtube').title" class="bm-sbs-title">
-                  {{ getOverride('youtube').title }}{{ getOverride('youtube').isShort ? ' #Shorts' : '' }}
-                </p>
-                <p v-if="net === 'discord' && getOverride('discord').embedTitle" class="bm-sbs-title">
-                  {{ getOverride('discord').embedTitle }}
-                </p>
-                <p class="bm-sbs-copy">
-                  {{ effectivePreviewText(net) || 'Write caption to preview...' }}
-                </p>
+
+                <!-- Vertical 9:16 Story / Reels / Shorts / TikTok preview -->
                 <div
-                  v-if="net === 'threads' && (getOverride('threads').threadParts?.length || 0) > 1"
-                  class="bm-sbs-thread-list"
+                  v-if="previewSpecFor(net).layout === 'story' || previewSpecFor(net).layout === 'vertical-video'"
+                  class="bm-vertical-stage bm-vertical-stage--sbs"
                 >
-                  <div
-                    v-for="(tp, tIdx) in getOverride('threads').threadParts || []"
-                    :key="`ptp-${tIdx}`"
-                    class="bm-sbs-thread-item"
-                  >
-                    <strong>{{ tIdx + 1 }}/{{ getOverride('threads').threadParts?.length }}</strong>
-                    {{ tp || '(empty)' }}
+                  <img
+                    v-if="activePreviewMedia && mediaThumbSrc(activePreviewMedia)"
+                    :src="mediaThumbSrc(activePreviewMedia)"
+                    :alt="`${net} vertical preview`"
+                    class="bm-vertical-stage__img"
+                  />
+                  <div v-else class="bm-vertical-stage__empty">
+                    {{ postForm.media.length > 0 ? 'Loading preview frame...' : `Attach 9:16 media for ${previewSpecFor(net).badge}` }}
+                  </div>
+                  <div v-if="previewSpecFor(net).layout === 'story'" class="bm-story-bars" aria-hidden="true">
+                    <span class="bm-story-bar bm-story-bar--active"></span>
+                  </div>
+                  <div class="bm-vertical-stage__top">
+                    <span class="bm-vertical-stage__avatar">{{ (store.activeBrand?.name || 'VO').slice(0, 2).toUpperCase() }}</span>
+                    <span class="bm-vertical-stage__brand">{{ store.activeBrand?.name || 'Workspace' }}</span>
+                    <span class="bm-vertical-stage__chip">{{ previewSpecFor(net).badge }}</span>
+                  </div>
+                  <div v-if="previewSpecFor(net).layout === 'vertical-video'" class="bm-vertical-stage__rail" aria-hidden="true">
+                    <span>&#9825;</span>
+                    <span>&#9993;</span>
+                    <span>&#8599;</span>
+                  </div>
+                  <div v-if="previewSpecFor(net).layout === 'vertical-video'" class="bm-vertical-stage__bottom">
+                    <p>{{ effectivePreviewText(net) || 'Write caption to preview overlay...' }}</p>
                   </div>
                 </div>
-                <p
-                  v-if="(net === 'instagram' || net === 'facebook') && effectivePreviewFirstComment(net)"
-                  class="bm-post-preview__comment"
-                >
-                  <strong>1st comment:</strong> {{ effectivePreviewFirstComment(net) }}
-                </p>
+
+                <!-- Standard Feed / YouTube 16:9 / Pinterest 2:3 / Carousel preview -->
+                <template v-else>
+                  <div
+                    v-if="postForm.media.length > 0"
+                    :class="['bm-sbs-media', previewSpecFor(net).aspectClass]"
+                  >
+                    <img
+                      v-if="activePreviewMedia && mediaThumbSrc(activePreviewMedia)"
+                      :src="mediaThumbSrc(activePreviewMedia)"
+                      :alt="`${net} attachment preview`"
+                    />
+                    <div v-else class="bm-post-preview__video">
+                      {{ activePreviewMedia?.type === 'DOCUMENT' ? 'PDF Carousel Deck' : 'Video attachment' }}
+                    </div>
+                    <span v-if="activePreviewMedia?.type === 'VIDEO'" class="bm-play-pill" aria-hidden="true">&#9654;</span>
+                    <template v-if="postForm.media.length > 1">
+                      <button type="button" class="bm-car-nav bm-car-nav--prev" aria-label="Previous slide" @click="stepPreviewSlide(-1)">&lsaquo;</button>
+                      <button type="button" class="bm-car-nav bm-car-nav--next" aria-label="Next slide" @click="stepPreviewSlide(1)">&rsaquo;</button>
+                      <span class="bm-car-count tabular-nums">{{ previewSlideIndex + 1 }} / {{ postForm.media.length }}</span>
+                    </template>
+                  </div>
+                  <p v-if="net === 'youtube' && getOverride('youtube').title" class="bm-sbs-title">
+                    {{ getOverride('youtube').title }}
+                  </p>
+                  <p v-if="net === 'pinterest' && getOverride('pinterest').title" class="bm-sbs-title">
+                    {{ getOverride('pinterest').title }}
+                  </p>
+                  <p v-if="net === 'discord' && getOverride('discord').embedTitle" class="bm-sbs-title">
+                    {{ getOverride('discord').embedTitle }}
+                  </p>
+                  <p class="bm-sbs-copy">
+                    {{ effectivePreviewText(net) || 'Write caption to preview...' }}
+                  </p>
+                  <div
+                    v-if="net === 'threads' && (getOverride('threads').threadParts?.length || 0) > 1"
+                    class="bm-sbs-thread-list"
+                  >
+                    <div
+                      v-for="(tp, tIdx) in getOverride('threads').threadParts || []"
+                      :key="`ptp-${tIdx}`"
+                      class="bm-sbs-thread-item"
+                    >
+                      <strong>{{ tIdx + 1 }}/{{ getOverride('threads').threadParts?.length }}</strong>
+                      {{ tp || '(empty)' }}
+                    </div>
+                  </div>
+                  <p
+                    v-if="(net === 'instagram' || net === 'facebook') && effectivePreviewFirstComment(net)"
+                    class="bm-post-preview__comment"
+                  >
+                    <strong>1st comment:</strong> {{ effectivePreviewFirstComment(net) }}
+                  </p>
+                </template>
               </article>
             </div>
 
-            <DeviceStage3D v-else label="Live 3D Post Preview" screen-bg="#fcfaf7">
-              <div class="bm-post-preview">
-                <div class="bm-post-preview__head">
-                  <div class="bm-post-preview__avatar" aria-hidden="true">
-                    {{ (store.activeBrand?.name || 'VO').slice(0, 2).toUpperCase() }}
+            <div v-else class="bm-device-wrap">
+              <div v-if="postForm.networks.length > 1" class="bm-preview-mode-bar">
+                <button
+                  v-for="net in postForm.networks"
+                  :key="`dev-${net}`"
+                  type="button"
+                  class="bm-override-tab"
+                  :class="{ 'bm-override-tab--active': activeDevicePreviewNet === net }"
+                  @click="devicePreviewNet = net"
+                >
+                  <NetworkBadge :network="net" />
+                  <span>{{ net }}</span>
+                </button>
+              </div>
+              <DeviceStage3D
+                :label="`Live 3D Preview · ${previewSpecFor(activeDevicePreviewNet).badge || activeDevicePreviewNet}`"
+                :screen-bg="devicePreviewIsDark ? '#111113' : '#fcfaf7'"
+              >
+                <!-- Full-bleed 9:16 Story / Reels / Shorts / TikTok phone screen -->
+                <div
+                  v-if="previewSpecFor(activeDevicePreviewNet).layout === 'story' || previewSpecFor(activeDevicePreviewNet).layout === 'vertical-video'"
+                  class="bm-vertical-stage bm-vertical-stage--phone"
+                >
+                  <img
+                    v-if="activePreviewMedia && mediaThumbSrc(activePreviewMedia)"
+                    :src="mediaThumbSrc(activePreviewMedia)"
+                    alt="Vertical mobile preview"
+                    class="bm-vertical-stage__img"
+                  />
+                  <div v-else class="bm-vertical-stage__empty">
+                    {{ postForm.media.length > 0 ? 'Extracting video thumbnail...' : `Attach 9:16 video or photo` }}
                   </div>
-                  <div>
-                    <strong>{{ store.activeBrand?.name || 'Workspace Brand' }}</strong>
-                    <div class="bm-post-preview__nets">
-                      <NetworkBadge v-for="n in postForm.networks" :key="n" :network="n" />
+                  <div v-if="previewSpecFor(activeDevicePreviewNet).layout === 'story'" class="bm-story-bars" aria-hidden="true">
+                    <span class="bm-story-bar bm-story-bar--active"></span>
+                  </div>
+                  <div class="bm-vertical-stage__top">
+                    <span class="bm-vertical-stage__avatar">{{ (store.activeBrand?.name || 'VO').slice(0, 2).toUpperCase() }}</span>
+                    <span class="bm-vertical-stage__brand">{{ store.activeBrand?.name || 'Workspace' }}</span>
+                    <span class="bm-vertical-stage__chip">{{ previewSpecFor(activeDevicePreviewNet).badge }}</span>
+                  </div>
+                  <div v-if="previewSpecFor(activeDevicePreviewNet).layout === 'vertical-video'" class="bm-vertical-stage__rail" aria-hidden="true">
+                    <span>&#9825;</span>
+                    <span>&#9993;</span>
+                    <span>&#8599;</span>
+                  </div>
+                  <div v-if="previewSpecFor(activeDevicePreviewNet).layout === 'vertical-video'" class="bm-vertical-stage__bottom">
+                    <p>{{ effectivePreviewText(activeDevicePreviewNet) || 'Type a caption or generate one with AI...' }}</p>
+                  </div>
+                </div>
+
+                <!-- Standard Feed / Carousel / YouTube 16:9 / Pinterest 2:3 phone screen -->
+                <div v-else class="bm-post-preview">
+                  <div class="bm-post-preview__head">
+                    <div class="bm-post-preview__avatar" aria-hidden="true">
+                      {{ (store.activeBrand?.name || 'VO').slice(0, 2).toUpperCase() }}
+                    </div>
+                    <div>
+                      <strong>{{ store.activeBrand?.name || 'Workspace Brand' }}</strong>
+                      <div class="bm-post-preview__nets">
+                        <NetworkBadge :network="activeDevicePreviewNet" />
+                        <span v-if="previewSpecFor(activeDevicePreviewNet).badge" class="bm-sbs-pill">
+                          {{ previewSpecFor(activeDevicePreviewNet).badge }}
+                        </span>
+                      </div>
                     </div>
                   </div>
-                </div>
 
-                <div v-if="postForm.media.length > 0" class="bm-post-preview__media">
-                  <img
-                    v-if="postForm.media[0].type === 'IMAGE' || postForm.media[0].thumbnailUrl"
-                    :src="postForm.media[0].type === 'IMAGE' ? postForm.media[0].url : postForm.media[0].thumbnailUrl"
-                    alt="Attached post media preview"
-                    width="240"
-                    height="240"
-                  />
-                  <div v-else class="bm-post-preview__video">
-                    {{ postForm.media[0].type === 'DOCUMENT' ? 'PDF document attached' : 'Video asset attached' }}
+                  <div
+                    v-if="postForm.media.length > 0"
+                    :class="['bm-post-preview__media', previewSpecFor(activeDevicePreviewNet).aspectClass]"
+                  >
+                    <img
+                      v-if="activePreviewMedia && mediaThumbSrc(activePreviewMedia)"
+                      :src="mediaThumbSrc(activePreviewMedia)"
+                      alt="Attached post media preview"
+                    />
+                    <div v-else class="bm-post-preview__video">
+                      {{ activePreviewMedia?.type === 'DOCUMENT' ? 'PDF document attached' : 'Video asset attached' }}
+                    </div>
+                    <span v-if="activePreviewMedia?.type === 'VIDEO'" class="bm-play-pill" aria-hidden="true">&#9654;</span>
+                    <template v-if="postForm.media.length > 1">
+                      <button type="button" class="bm-car-nav bm-car-nav--prev" aria-label="Previous slide" @click="stepPreviewSlide(-1)">&lsaquo;</button>
+                      <button type="button" class="bm-car-nav bm-car-nav--next" aria-label="Next slide" @click="stepPreviewSlide(1)">&rsaquo;</button>
+                      <span class="bm-car-count tabular-nums">{{ previewSlideIndex + 1 }} / {{ postForm.media.length }}</span>
+                    </template>
+                  </div>
+
+                  <div v-if="postForm.media.length > 1" class="bm-car-dots" aria-hidden="true">
+                    <span
+                      v-for="(_, dIdx) in postForm.media"
+                      :key="`dot-${dIdx}`"
+                      class="bm-car-dot"
+                      :class="{ 'bm-car-dot--active': dIdx === previewSlideIndex }"
+                    ></span>
+                  </div>
+
+                  <p v-if="activeDevicePreviewNet === 'youtube' && getOverride('youtube').title" class="bm-sbs-title">
+                    {{ getOverride('youtube').title }}
+                  </p>
+
+                  <p class="bm-post-preview__copy">
+                    {{ effectivePreviewText(activeDevicePreviewNet) || 'Type a caption or generate one with AI to preview how your post reads on mobile.' }}
+                  </p>
+
+                  <p v-if="effectivePreviewFirstComment(activeDevicePreviewNet)" class="bm-post-preview__comment">
+                    <strong>First comment:</strong> {{ effectivePreviewFirstComment(activeDevicePreviewNet) }}
+                  </p>
+
+                  <div class="bm-post-preview__time tabular-nums">
+                    Scheduled: {{ postForm.scheduledAt ? `${postForm.scheduledAt.replace('T', ' ')} (${brandTimeZone})` : 'Select time' }}
                   </div>
                 </div>
-
-                <p class="bm-post-preview__copy">
-                  {{ postForm.text || 'Type a caption or generate one with AI to preview how your post reads on mobile.' }}
-                </p>
-
-                <p v-if="postForm.firstComment" class="bm-post-preview__comment">
-                  <strong>First comment:</strong> {{ postForm.firstComment }}
-                </p>
-
-                <div class="bm-post-preview__time tabular-nums">
-                  Scheduled: {{ postForm.scheduledAt ? `${postForm.scheduledAt.replace('T', ' ')} (${brandTimeZone})` : 'Select time' }}
-                </div>
-              </div>
-            </DeviceStage3D>
+              </DeviceStage3D>
+            </div>
           </aside>
         </div>
       </BmModal>
@@ -1329,7 +1675,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import AppShell from '@/components/layout/AppShell.vue';
 import BmBadge from '@/components/common/designSystem/atoms/BmBadge.vue';
@@ -1341,6 +1687,7 @@ import NetworkBadge from '@/components/common/designSystem/atoms/NetworkBadge.vu
 import DeviceStage3D from '@/components/three/DeviceStage3D.vue';
 import { useAppStore } from '@/stores/appStore';
 import { ApiError, apiRequest } from '@/services/api';
+import { extractVideoFilmstrip, extractVideoFrame } from '@/utils/videoThumbnail';
 import {
   formatDateTimeInTimeZone,
   todayDateInTimeZone,
@@ -1360,7 +1707,8 @@ import type {
   PlannerIdea,
   PlannerIdeaStage,
   PlannerMediaItem,
-  PlannerPost
+  PlannerPost,
+  SocialPostFormat
 } from '@/types/api';
 import { createLatestRequestGuard } from '@/utils/latestRequest';
 
@@ -1478,8 +1826,220 @@ const MAX_TEXT_BY_NETWORK: Partial<Record<NetworkKey, number>> = {
 const availableReviewers = ref<Array<{ email: string; name: string; role: string; isDefault: boolean }>>([]);
 const mediaCaps = ref<MediaCapabilities | null>(null);
 const previewMode = ref<'side-by-side' | 'device'>('side-by-side');
+const devicePreviewNet = ref<NetworkKey>('instagram');
+const previewSlideIndex = ref(0);
 const activeOverrideNet = ref<NetworkKey | null>(null);
 const composerIdempotencyKey = ref('');
+const draggingMedia = ref(false);
+
+// Instant client-side thumbnails (data URLs) kept strictly out of persisted postForm.media JSON
+const localMediaThumbs = ref<Record<string, string>>({});
+const localVideoFiles = new Map<string, File>();
+const activeMetaPollTimers = new Map<string, number>();
+
+const coverPickerIndex = ref<number | null>(null);
+const coverPickerLoading = ref(false);
+const coverPickerNote = ref('');
+const coverDurationSec = ref(0);
+const coverSelectedTimeSec = ref(0);
+const coverPreviewDataUrl = ref('');
+const coverFilmstrip = ref<Array<{ timeSec: number; dataUrl: string }>>([]);
+const savingCustomCover = ref(false);
+
+function mediaThumbKey(m: PlannerMediaItem): string {
+  return m.id || m.url;
+}
+
+function mediaThumbSrc(m: PlannerMediaItem): string {
+  if (m.type === 'IMAGE') return m.url;
+  if (m.thumbnailUrl) return m.thumbnailUrl;
+  return localMediaThumbs.value[mediaThumbKey(m)] || '';
+}
+
+const activePreviewMedia = computed<PlannerMediaItem | null>(() => {
+  const list = postForm.value.media;
+  if (list.length === 0) return null;
+  const idx = Math.max(0, Math.min(previewSlideIndex.value, list.length - 1));
+  return list[idx] || list[0];
+});
+
+function stepPreviewSlide(delta: number): void {
+  const len = postForm.value.media.length;
+  if (len <= 1) {
+    previewSlideIndex.value = 0;
+    return;
+  }
+  previewSlideIndex.value = (previewSlideIndex.value + delta + len) % len;
+}
+
+const activeDevicePreviewNet = computed<NetworkKey>(() => {
+  const nets = postForm.value.networks;
+  if (nets.includes(devicePreviewNet.value)) return devicePreviewNet.value;
+  return nets[0] || 'instagram';
+});
+
+const devicePreviewIsDark = computed(() => {
+  const layout = previewSpecFor(activeDevicePreviewNet.value).layout;
+  return layout === 'story' || layout === 'vertical-video';
+});
+
+function formatOptionsFor(net: NetworkKey): Array<{ value: SocialPostFormat; label: string }> {
+  if (net === 'instagram') {
+    return [
+      { value: 'FEED', label: 'Feed / Carousel' },
+      { value: 'REELS', label: 'Reels 9:16' },
+      { value: 'STORY', label: 'Story 9:16' }
+    ];
+  }
+  if (net === 'facebook') {
+    return [
+      { value: 'FEED', label: 'Feed / Album' },
+      { value: 'REELS', label: 'Reels 9:16' },
+      { value: 'STORY', label: 'Story 9:16' }
+    ];
+  }
+  if (net === 'youtube') {
+    return [
+      { value: 'VIDEO', label: 'Video 16:9' },
+      { value: 'SHORT', label: 'Shorts 9:16' }
+    ];
+  }
+  if (net === 'tiktok') {
+    return [
+      { value: 'VIDEO', label: 'Video 9:16' },
+      { value: 'CAROUSEL', label: 'Photo Carousel' }
+    ];
+  }
+  if (net === 'pinterest') {
+    return [
+      { value: 'PIN', label: 'Pin 2:3' },
+      { value: 'CAROUSEL', label: 'Pin Carousel' }
+    ];
+  }
+  if (net === 'linkedin') {
+    return [
+      { value: 'FEED', label: 'Post' },
+      { value: 'DOCUMENT', label: 'PDF Carousel' }
+    ];
+  }
+  if (net === 'threads') {
+    return [
+      { value: 'FEED', label: 'Post' },
+      { value: 'THREAD', label: 'Thread' }
+    ];
+  }
+  return [{ value: 'FEED', label: 'Post' }];
+}
+
+function effectiveFormatFor(net: NetworkKey): SocialPostFormat {
+  const ov = getOverride(net);
+  const hasVideo = postForm.value.media.some((m) => m.type === 'VIDEO');
+  const imgCount = postForm.value.media.filter((m) => m.type === 'IMAGE').length;
+  const hasDoc = postForm.value.media.some((m) => m.type === 'DOCUMENT');
+
+  if (net === 'instagram') {
+    if (ov.igPlacement === 'STORY' || ov.postFormat === 'STORY') return 'STORY';
+    if (ov.igPlacement === 'REELS' || ov.postFormat === 'REELS') return 'REELS';
+    if (ov.igPlacement === 'FEED' || ov.postFormat === 'FEED' || ov.postFormat === 'CAROUSEL') return 'FEED';
+    return hasVideo && postForm.value.media.length === 1 ? 'REELS' : 'FEED';
+  }
+  if (net === 'facebook') {
+    if (ov.fbPlacement === 'STORY' || ov.postFormat === 'STORY') return 'STORY';
+    if (ov.fbPlacement === 'REELS' || ov.postFormat === 'REELS') return 'REELS';
+    if (ov.fbPlacement === 'FEED' || ov.postFormat === 'FEED') return 'FEED';
+    return 'FEED';
+  }
+  if (net === 'youtube') {
+    return ov.isShort || ov.postFormat === 'SHORT' ? 'SHORT' : 'VIDEO';
+  }
+  if (net === 'tiktok') {
+    if (ov.postFormat === 'CAROUSEL') return 'CAROUSEL';
+    if (ov.postFormat === 'VIDEO') return 'VIDEO';
+    return !hasVideo && imgCount > 0 ? 'CAROUSEL' : 'VIDEO';
+  }
+  if (net === 'pinterest') {
+    if (ov.postFormat === 'CAROUSEL') return 'CAROUSEL';
+    if (ov.postFormat === 'PIN') return 'PIN';
+    return imgCount > 1 ? 'CAROUSEL' : 'PIN';
+  }
+  if (net === 'linkedin') {
+    return hasDoc || ov.postFormat === 'DOCUMENT' ? 'DOCUMENT' : 'FEED';
+  }
+  if (net === 'threads') {
+    return (ov.threadParts?.length || 0) > 1 || ov.postFormat === 'THREAD' ? 'THREAD' : 'FEED';
+  }
+  return 'FEED';
+}
+
+function setNetworkFormat(net: NetworkKey, fmt: SocialPostFormat): void {
+  if (net === 'instagram') {
+    setOverrideField('instagram', 'igPlacement', fmt === 'REELS' || fmt === 'STORY' || fmt === 'FEED' ? fmt : 'FEED');
+    setOverrideField('instagram', 'postFormat', fmt);
+    return;
+  }
+  if (net === 'facebook') {
+    setOverrideField('facebook', 'fbPlacement', fmt === 'REELS' || fmt === 'STORY' || fmt === 'FEED' ? fmt : 'FEED');
+    setOverrideField('facebook', 'postFormat', fmt);
+    return;
+  }
+  if (net === 'youtube') {
+    setOverrideField('youtube', 'isShort', fmt === 'SHORT' ? true : undefined);
+    setOverrideField('youtube', 'postFormat', fmt);
+    return;
+  }
+  if (net === 'threads' && fmt === 'THREAD' && (getOverride('threads').threadParts?.length || 0) < 2) {
+    addThreadPart();
+  }
+  setOverrideField(net, 'postFormat', fmt === 'FEED' ? undefined : fmt);
+}
+
+const hasVerticalVideoChannel = computed(() =>
+  postForm.value.networks.some((n) => n === 'instagram' || n === 'facebook' || n === 'youtube' || n === 'tiktok')
+);
+
+const hasStoryChannel = computed(() =>
+  postForm.value.networks.some((n) => n === 'instagram' || n === 'facebook')
+);
+
+const activeQuickFormat = computed<'FEED' | 'REELS' | 'STORY' | ''>(() => {
+  const nets = postForm.value.networks;
+  if (nets.length === 0) return '';
+  const storyNets = nets.filter((n) => n === 'instagram' || n === 'facebook');
+  if (storyNets.length > 0 && storyNets.every((n) => effectiveFormatFor(n) === 'STORY')) return 'STORY';
+  const reelNets = nets.filter((n) => n === 'instagram' || n === 'facebook' || n === 'youtube' || n === 'tiktok');
+  if (
+    reelNets.length > 0 &&
+    reelNets.every((n) => {
+      const f = effectiveFormatFor(n);
+      return f === 'REELS' || f === 'SHORT' || (n === 'tiktok' && f === 'VIDEO');
+    })
+  ) {
+    return 'REELS';
+  }
+  return 'FEED';
+});
+
+function applyQuickFormat(mode: 'FEED' | 'REELS' | 'STORY'): void {
+  for (const net of postForm.value.networks) {
+    if (mode === 'STORY') {
+      if (net === 'instagram' || net === 'facebook') setNetworkFormat(net, 'STORY');
+    } else if (mode === 'REELS') {
+      if (net === 'instagram' || net === 'facebook') setNetworkFormat(net, 'REELS');
+      else if (net === 'youtube') setNetworkFormat(net, 'SHORT');
+      else if (net === 'tiktok') setNetworkFormat(net, 'VIDEO');
+    } else {
+      if (net === 'instagram' || net === 'facebook') setNetworkFormat(net, 'FEED');
+      else if (net === 'youtube') setNetworkFormat(net, 'VIDEO');
+      else if (net === 'tiktok' && postForm.value.media.some((m) => m.type === 'IMAGE')) setNetworkFormat(net, 'CAROUSEL');
+    }
+  }
+}
+
+const allDestinationsAreStories = computed(() => {
+  const nets = postForm.value.networks;
+  if (nets.length === 0 || postForm.value.media.length === 0) return false;
+  return nets.every((n) => (n === 'instagram' || n === 'facebook') && effectiveFormatFor(n) === 'STORY');
+});
 
 function nextIdempotencyKey(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -1583,18 +2143,67 @@ function isOverLimit(net: NetworkKey): boolean {
   return Boolean(max && effectivePreviewText(net).length > max);
 }
 
-function previewBadgeFor(net: NetworkKey): string {
+interface NetworkPreviewSpec {
+  layout: 'story' | 'vertical-video' | 'youtube-landscape' | 'pin' | 'feed';
+  aspectClass: 'bm-ar--9-16' | 'bm-ar--16-9' | 'bm-ar--2-3' | 'bm-ar--4-5' | 'bm-ar--1-1';
+  badge: string;
+}
+
+function previewSpecFor(net: NetworkKey): NetworkPreviewSpec {
+  const fmt = effectiveFormatFor(net);
   const ov = getOverride(net);
-  if (net === 'instagram') {
-    if (ov.igPlacement === 'STORY') return 'Story 9:16';
-    if (ov.igPlacement === 'REELS') return 'Reels';
-    if (ov.collaborators?.length) return `Collab (${ov.collaborators.length})`;
+  const mediaCount = postForm.value.media.length;
+
+  if ((net === 'instagram' || net === 'facebook') && fmt === 'STORY') {
+    return { layout: 'story', aspectClass: 'bm-ar--9-16', badge: 'Story 9:16' };
   }
-  if (net === 'tiktok' && ov.mode === 'DRAFT_INBOX') return 'Draft Inbox';
-  if (net === 'youtube' && ov.isShort) return 'Shorts';
-  if (net === 'threads' && (ov.threadParts?.length || 0) > 1) return `${ov.threadParts?.length} parts`;
-  if (net === 'linkedin' && postForm.value.media.some((m) => m.type === 'DOCUMENT')) return 'PDF Carousel';
-  return '';
+  if ((net === 'instagram' || net === 'facebook') && fmt === 'REELS') {
+    const collab = net === 'instagram' && ov.collaborators?.length ? ` · ${ov.collaborators.length} collab` : '';
+    return { layout: 'vertical-video', aspectClass: 'bm-ar--9-16', badge: `Reels 9:16${collab}` };
+  }
+  if (net === 'youtube') {
+    if (fmt === 'SHORT') {
+      return { layout: 'vertical-video', aspectClass: 'bm-ar--9-16', badge: 'Shorts 9:16' };
+    }
+    return { layout: 'youtube-landscape', aspectClass: 'bm-ar--16-9', badge: 'Video 16:9' };
+  }
+  if (net === 'tiktok') {
+    if (fmt === 'CAROUSEL') {
+      const modeTag = ov.mode === 'DRAFT_INBOX' ? ' · Draft' : '';
+      return {
+        layout: 'feed',
+        aspectClass: 'bm-ar--4-5',
+        badge: `${mediaCount > 1 ? `Carousel (${mediaCount})` : 'Photo'}${modeTag}`
+      };
+    }
+    const modeTag = ov.mode === 'DRAFT_INBOX' ? ' · Draft' : '';
+    return { layout: 'vertical-video', aspectClass: 'bm-ar--9-16', badge: `TikTok 9:16${modeTag}` };
+  }
+  if (net === 'pinterest') {
+    return {
+      layout: 'pin',
+      aspectClass: 'bm-ar--2-3',
+      badge: mediaCount > 1 ? `Pin Carousel (${mediaCount})` : 'Pin 2:3'
+    };
+  }
+  if (net === 'linkedin') {
+    if (postForm.value.media.some((m) => m.type === 'DOCUMENT')) {
+      return { layout: 'feed', aspectClass: 'bm-ar--4-5', badge: 'PDF Carousel' };
+    }
+    return { layout: 'feed', aspectClass: 'bm-ar--16-9', badge: 'Post' };
+  }
+  if (net === 'threads' && (ov.threadParts?.length || 0) > 1) {
+    return { layout: 'feed', aspectClass: 'bm-ar--4-5', badge: `${ov.threadParts?.length}-part Thread` };
+  }
+  if (net === 'instagram' || net === 'facebook') {
+    const badge = mediaCount > 1 ? `Carousel (${mediaCount})` : 'Feed 4:5';
+    return { layout: 'feed', aspectClass: 'bm-ar--4-5', badge };
+  }
+  return {
+    layout: 'feed',
+    aspectClass: 'bm-ar--16-9',
+    badge: mediaCount > 1 ? `Gallery (${mediaCount})` : ''
+  };
 }
 
 function buildCompactOverrides(): Partial<Record<NetworkKey, NetworkPostOverride>> | undefined {
@@ -1626,6 +2235,12 @@ const composerCapabilityWarnings = computed(() => {
   }
   if (nets.includes('instagram') && imgCount > 10) {
     warnings.push(`Instagram supports up to 10 images per carousel (${imgCount} attached).`);
+  }
+  if (nets.includes('facebook') && effectiveFormatFor('facebook') === 'REELS' && !hasVideo) {
+    warnings.push('Facebook Reels requires a video attachment.');
+  }
+  if (nets.includes('facebook') && effectiveFormatFor('facebook') === 'STORY' && !hasImage && !hasVideo) {
+    warnings.push('Facebook Story requires an image or video attachment.');
   }
   if (nets.includes('tiktok') && !hasImage && !hasVideo) {
     warnings.push('TikTok requires at least 1 video or image attachment.');
@@ -1918,6 +2533,8 @@ function openComposer(): void {
   dstSuggestion.value = null;
   pendingReviewDraft.value = null;
   activeOverrideNet.value = null;
+  previewSlideIndex.value = 0;
+  closeCoverPicker();
   composerIdempotencyKey.value = nextIdempotencyKey();
   postForm.value.scheduledAt = computeDefaultLocalSchedule();
   // Ensure reviewer selection ALWAYS belongs to the active brand roster on open
@@ -2061,6 +2678,11 @@ async function submitPost(dstGapPolicy?: 'reject' | 'shift-forward' | Event): Pr
     }
 
     pendingReviewDraft.value = null;
+    stopAllMetaPolls();
+    closeCoverPicker();
+    localVideoFiles.clear();
+    localMediaThumbs.value = {};
+    previewSlideIndex.value = 0;
     postForm.value.text = '';
     postForm.value.firstComment = '';
     postForm.value.media = [];
@@ -2120,15 +2742,260 @@ async function cancelMultipartUpload(): Promise<void> {
   }
 }
 
-async function handleMediaFileChange(ev: Event): Promise<void> {
+function stopAllMetaPolls(): void {
+  for (const timerId of activeMetaPollTimers.values()) {
+    window.clearTimeout(timerId);
+  }
+  activeMetaPollTimers.clear();
+}
+
+function stopMetaPoll(mediaId?: string): void {
+  if (!mediaId) return;
+  const existing = activeMetaPollTimers.get(mediaId);
+  if (existing !== undefined) {
+    window.clearTimeout(existing);
+    activeMetaPollTimers.delete(mediaId);
+  }
+}
+
+function startAutoPollVideoMeta(mediaId: string): void {
+  if (!mediaId || activeMetaPollTimers.has(mediaId)) return;
+  let attempts = 0;
+  const maxAttempts = 30;
+
+  const tick = async () => {
+    activeMetaPollTimers.delete(mediaId);
+    if (!composerOpen.value) return;
+    const item = postForm.value.media.find((m) => m.id === mediaId);
+    if (!item) return;
+    attempts += 1;
+    try {
+      const res = await apiRequest<{
+        data: {
+          thumbnailUrl?: string | null;
+          transcoded?: boolean;
+          processingStatus?: string;
+          mimeType?: string;
+        };
+      }>(`/api/v2/media/${encodeURIComponent(mediaId)}/meta`);
+      const target = postForm.value.media.find((m) => m.id === mediaId);
+      if (!target) return;
+      if (res.data.thumbnailUrl && !target.customThumbnail) {
+        target.thumbnailUrl = res.data.thumbnailUrl;
+      }
+      if (typeof res.data.transcoded === 'boolean') target.transcoded = res.data.transcoded;
+      if (res.data.processingStatus) target.processingStatus = res.data.processingStatus;
+      if (res.data.mimeType) target.mimeType = res.data.mimeType;
+
+      const done =
+        target.processingStatus === 'ready' ||
+        target.processingStatus === 'error' ||
+        target.processingStatus === 'ffmpeg_unavailable' ||
+        target.processingStatus === 'unsupported';
+      if (done) return;
+    } catch {
+      // Transient fetch failure: continue polling until attempts cap
+    }
+    if (attempts < maxAttempts && composerOpen.value) {
+      const timer = window.setTimeout(tick, 1500);
+      activeMetaPollTimers.set(mediaId, timer);
+    }
+  };
+
+  const timer = window.setTimeout(tick, 1200);
+  activeMetaPollTimers.set(mediaId, timer);
+}
+
+function moveMediaItem(idx: number, delta: number): void {
+  const list = [...postForm.value.media];
+  const nextIdx = idx + delta;
+  if (nextIdx < 0 || nextIdx >= list.length) return;
+  const [moved] = list.splice(idx, 1);
+  list.splice(nextIdx, 0, moved);
+  postForm.value.media = list;
+  previewSlideIndex.value = nextIdx;
+  if (coverPickerIndex.value === idx) coverPickerIndex.value = nextIdx;
+  else if (coverPickerIndex.value === nextIdx) coverPickerIndex.value = idx;
+}
+
+function removeMediaItem(idx: number): void {
+  const removed = postForm.value.media[idx];
+  if (removed?.id) stopMetaPoll(removed.id);
+  if (removed) {
+    const key = mediaThumbKey(removed);
+    localVideoFiles.delete(key);
+    const nextThumbs = { ...localMediaThumbs.value };
+    delete nextThumbs[key];
+    localMediaThumbs.value = nextThumbs;
+  }
+  postForm.value.media.splice(idx, 1);
+  if (previewSlideIndex.value >= postForm.value.media.length) {
+    previewSlideIndex.value = Math.max(0, postForm.value.media.length - 1);
+  }
+  if (coverPickerIndex.value === idx) closeCoverPicker();
+  else if (coverPickerIndex.value !== null && coverPickerIndex.value > idx) {
+    coverPickerIndex.value -= 1;
+  }
+}
+
+function closeCoverPicker(): void {
+  coverPickerIndex.value = null;
+  coverFilmstrip.value = [];
+  coverDurationSec.value = 0;
+  coverSelectedTimeSec.value = 0;
+  coverPreviewDataUrl.value = '';
+  coverPickerNote.value = '';
+}
+
+async function loadCoverFilmstripForActive(): Promise<void> {
+  if (coverPickerIndex.value === null) return;
+  const item = postForm.value.media[coverPickerIndex.value];
+  if (!item || item.type !== 'VIDEO') return;
+  const source: File | string = localVideoFiles.get(mediaThumbKey(item)) || item.url;
+  coverPickerLoading.value = true;
+  coverPickerNote.value = '';
+  try {
+    const strip = await extractVideoFilmstrip(source, 6, 320);
+    coverDurationSec.value = strip.durationSec;
+    coverFilmstrip.value = strip.frames;
+    if (strip.frames.length > 0) {
+      const initialSec =
+        typeof item.coverOffsetMs === 'number'
+          ? item.coverOffsetMs / 1000
+          : strip.frames[0].timeSec;
+      coverSelectedTimeSec.value = initialSec;
+      coverPreviewDataUrl.value = strip.frames[0].dataUrl;
+    }
+  } catch (err) {
+    coverPickerNote.value =
+      err instanceof Error
+        ? err.message
+        : 'Browser could not decode this video directly; upload a custom cover image or retry once H.264 finishes.';
+  } finally {
+    coverPickerLoading.value = false;
+  }
+}
+
+async function openCoverPicker(idx: number): Promise<void> {
+  if (coverPickerIndex.value === idx) {
+    closeCoverPicker();
+    return;
+  }
+  coverPickerIndex.value = idx;
+  coverFilmstrip.value = [];
+  coverDurationSec.value = 0;
+  coverSelectedTimeSec.value = 0;
+  coverPreviewDataUrl.value = '';
+  coverPickerNote.value = '';
+  previewSlideIndex.value = idx;
+  await loadCoverFilmstripForActive();
+}
+
+function selectCoverFrame(timeSec: number, dataUrl: string): void {
+  coverSelectedTimeSec.value = timeSec;
+  coverPreviewDataUrl.value = dataUrl;
+  if (coverPickerIndex.value !== null) {
+    const item = postForm.value.media[coverPickerIndex.value];
+    if (item) {
+      localMediaThumbs.value = { ...localMediaThumbs.value, [mediaThumbKey(item)]: dataUrl };
+    }
+  }
+}
+
+async function handleCoverScrubChange(ev: Event): Promise<void> {
+  if (coverPickerIndex.value === null) return;
+  const item = postForm.value.media[coverPickerIndex.value];
+  if (!item) return;
+  const sec = Number((ev.target as HTMLInputElement).value);
+  if (!Number.isFinite(sec)) return;
+  coverSelectedTimeSec.value = sec;
+  const source: File | string = localVideoFiles.get(mediaThumbKey(item)) || item.url;
+  try {
+    const frame = await extractVideoFrame(source, sec, 720, 0.85);
+    coverPreviewDataUrl.value = frame.dataUrl;
+    localMediaThumbs.value = { ...localMediaThumbs.value, [mediaThumbKey(item)]: frame.dataUrl };
+  } catch {
+    // Keep previous frame preview
+  }
+}
+
+async function uploadCoverImageDataUrl(filename: string, mimeType: string, dataBase64: string): Promise<string> {
+  const res = await apiRequest<{ data: { url: string } }>('/api/v2/media/upload', {
+    method: 'POST',
+    body: JSON.stringify({
+      blogId: store.activeBlogId,
+      filename,
+      mimeType,
+      dataBase64
+    })
+  });
+  return res.data.url;
+}
+
+async function applySelectedVideoFrameCover(): Promise<void> {
+  if (coverPickerIndex.value === null) return;
+  const item = postForm.value.media[coverPickerIndex.value];
+  if (!item) return;
+  savingCustomCover.value = true;
+  formError.value = '';
+  try {
+    const source: File | string = localVideoFiles.get(mediaThumbKey(item)) || item.url;
+    let hiResDataUrl = coverPreviewDataUrl.value;
+    try {
+      const frame = await extractVideoFrame(source, coverSelectedTimeSec.value, 1080, 0.9);
+      hiResDataUrl = frame.dataUrl;
+    } catch {
+      // Use already-extracted preview frame
+    }
+    const coverUrl = await uploadCoverImageDataUrl(
+      `cover-${Date.now()}.jpg`,
+      'image/jpeg',
+      hiResDataUrl
+    );
+    item.thumbnailUrl = coverUrl;
+    item.coverOffsetMs = Math.round(coverSelectedTimeSec.value * 1000);
+    item.customThumbnail = true;
+    localMediaThumbs.value = { ...localMediaThumbs.value, [mediaThumbKey(item)]: hiResDataUrl };
+    coverPickerNote.value = `Saved frame at ${coverSelectedTimeSec.value.toFixed(1)}s as custom cover.`;
+  } catch (err) {
+    formError.value = err instanceof Error ? err.message : 'Unable to save video frame cover.';
+  } finally {
+    savingCustomCover.value = false;
+  }
+}
+
+async function handleCustomCoverUpload(ev: Event): Promise<void> {
   const input = ev.target as HTMLInputElement;
   const file = input.files?.[0];
-  if (!file) return;
-  uploadingMedia.value = true;
-  uploadProgressPct.value = 0;
-  uploadStatusText.value = `Preparing ${file.name}...`;
-  activeMultipartAbort.value = null;
+  input.value = '';
+  if (!file || coverPickerIndex.value === null) return;
+  const item = postForm.value.media[coverPickerIndex.value];
+  if (!item) return;
+  savingCustomCover.value = true;
   formError.value = '';
+  try {
+    const dataBase64 = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('Failed to read cover image.'));
+      reader.readAsDataURL(file);
+    });
+    const mime = file.type || 'image/jpeg';
+    const coverUrl = await uploadCoverImageDataUrl(file.name, mime, dataBase64);
+    item.thumbnailUrl = coverUrl;
+    item.customThumbnail = true;
+    delete item.coverOffsetMs;
+    localMediaThumbs.value = { ...localMediaThumbs.value, [mediaThumbKey(item)]: dataBase64 };
+    coverPickerNote.value = `Custom cover "${file.name}" applied.`;
+  } catch (err) {
+    formError.value = err instanceof Error ? err.message : 'Unable to upload custom cover image.';
+  } finally {
+    savingCustomCover.value = false;
+  }
+}
+
+async function uploadSingleMediaFile(file: File, fileIndex: number, totalFiles: number): Promise<void> {
+  const batchPrefix = totalFiles > 1 ? `[${fileIndex + 1}/${totalFiles}] ` : '';
   const resolvedMime =
     file.type ||
     (file.name.toLowerCase().endsWith('.pdf')
@@ -2136,157 +3003,200 @@ async function handleMediaFileChange(ev: Event): Promise<void> {
       : file.name.toLowerCase().endsWith('.mov')
         ? 'video/quicktime'
         : '');
-  try {
-    const caps = mediaCaps.value;
-    const singleCap = caps?.maxSingleUploadBytes ?? 1_000_000;
-    const shouldUseMultipart = file.size > singleCap;
+  const isVideoFile = resolvedMime.startsWith('video/') || /\.(mp4|mov|webm|m4v)$/i.test(file.name);
 
-    if (shouldUseMultipart) {
-      if (!caps?.multipartSupported) {
-        throw new Error(
-          `File is ${(file.size / (1024 * 1024)).toFixed(1)} MB. Enable Cloudflare R2 (MEDIA_BUCKET) in Cloudflare Dashboard to unlock multipart uploads up to 1 GB; assets <= 1 MB work immediately.`
-        );
-      }
-      const initRes = await apiRequest<{
-        data: {
-          id: string;
-          uploadId: string;
-          uploadToken: string;
-          backend?: 'r2' | 'vps';
-          directUploadBaseUrl?: string | null;
-          mimeType: string;
-          mediaType: 'IMAGE' | 'VIDEO' | 'DOCUMENT';
-          chunkSizeBytes: number;
-        };
-      }>('/api/v2/media/multipart/init', {
-        method: 'POST',
-        body: JSON.stringify({
-          blogId: store.activeBlogId,
-          filename: file.name,
-          mimeType: resolvedMime,
-          totalBytes: file.size
-        })
-      });
-      const { uploadId, uploadToken, chunkSizeBytes, directUploadBaseUrl } = initRes.data;
-      const directBase = directUploadBaseUrl ? directUploadBaseUrl.replace(/\/+$/, '') : '';
-      let cancelled = false;
-      activeMultipartAbort.value = async () => {
-        cancelled = true;
-        const abortUrl = directBase
-          ? `${directBase}/multipart/${encodeURIComponent(uploadId)}`
-          : `/api/v2/media/multipart/${encodeURIComponent(uploadId)}`;
-        await fetch(abortUrl, {
-          method: 'DELETE',
-          credentials: directBase ? 'omit' : 'include',
-          headers: { 'X-Upload-Token': uploadToken }
-        });
+  // Grab an instant client-side video frame in parallel so thumbnail appears immediately with zero extra clicks
+  const instantThumbPromise: Promise<string | null> = isVideoFile
+    ? extractVideoFrame(file, undefined, 720, 0.82)
+        .then((f) => f.dataUrl)
+        .catch(() => null)
+    : Promise.resolve(null);
+
+  const caps = mediaCaps.value;
+  const singleCap = caps?.maxSingleUploadBytes ?? 1_000_000;
+  const shouldUseMultipart = file.size > singleCap;
+  let appended: PlannerMediaItem;
+
+  if (shouldUseMultipart) {
+    if (!caps?.multipartSupported) {
+      throw new Error(
+        `${file.name} is ${(file.size / (1024 * 1024)).toFixed(1)} MB. Enable VPS media server or R2 for multipart uploads up to 1 GB; assets <= 1 MB work immediately.`
+      );
+    }
+    const initRes = await apiRequest<{
+      data: {
+        id: string;
+        uploadId: string;
+        uploadToken: string;
+        backend?: 'r2' | 'vps';
+        directUploadBaseUrl?: string | null;
+        mimeType: string;
+        mediaType: 'IMAGE' | 'VIDEO' | 'DOCUMENT';
+        chunkSizeBytes: number;
       };
+    }>('/api/v2/media/multipart/init', {
+      method: 'POST',
+      body: JSON.stringify({
+        blogId: store.activeBlogId,
+        filename: file.name,
+        mimeType: resolvedMime,
+        totalBytes: file.size
+      })
+    });
+    const { uploadId, uploadToken, chunkSizeBytes, directUploadBaseUrl } = initRes.data;
+    const directBase = directUploadBaseUrl ? directUploadBaseUrl.replace(/\/+$/, '') : '';
+    let cancelled = false;
+    activeMultipartAbort.value = async () => {
+      cancelled = true;
+      const abortUrl = directBase
+        ? `${directBase}/multipart/${encodeURIComponent(uploadId)}`
+        : `/api/v2/media/multipart/${encodeURIComponent(uploadId)}`;
+      await fetch(abortUrl, {
+        method: 'DELETE',
+        credentials: directBase ? 'omit' : 'include',
+        headers: { 'X-Upload-Token': uploadToken }
+      });
+    };
 
-      const totalParts = Math.ceil(file.size / chunkSizeBytes);
-      const uploadedParts: Array<{ partNumber: number; etag: string }> = [];
-      for (let partNumber = 1; partNumber <= totalParts; partNumber += 1) {
-        if (cancelled) throw new Error('Multipart upload cancelled.');
-        const start = (partNumber - 1) * chunkSizeBytes;
-        const end = Math.min(file.size, start + chunkSizeBytes);
-        const chunk = file.slice(start, end);
-        uploadStatusText.value = `Uploading chunk ${partNumber}/${totalParts}...`;
-        const partUrl = directBase
-          ? `${directBase}/multipart/${encodeURIComponent(uploadId)}/part/${partNumber}`
-          : `/api/v2/media/multipart/${encodeURIComponent(uploadId)}/part/${partNumber}`;
-        const partResp = await fetch(partUrl, {
-          method: 'PUT',
-          credentials: directBase ? 'omit' : 'include',
-          headers: {
-            'Content-Type': 'application/octet-stream',
-            'X-Upload-Token': uploadToken
-          },
-          body: chunk
-        });
-        const partJson = (await partResp.json().catch(() => ({}))) as {
-          data?: { partNumber: number; etag: string };
-          error?: string;
-        };
-        if (!partResp.ok || !partJson.data?.etag) {
-          await activeMultipartAbort.value?.().catch(() => undefined);
-          throw new Error(partJson.error || `Chunk ${partNumber} failed (HTTP ${partResp.status}).`);
-        }
-        uploadedParts.push({ partNumber: partJson.data.partNumber, etag: partJson.data.etag });
-        uploadProgressPct.value = Math.min(95, Math.round((partNumber / totalParts) * 95));
+    const totalParts = Math.ceil(file.size / chunkSizeBytes);
+    const uploadedParts: Array<{ partNumber: number; etag: string }> = [];
+    for (let partNumber = 1; partNumber <= totalParts; partNumber += 1) {
+      if (cancelled) throw new Error('Multipart upload cancelled.');
+      const start = (partNumber - 1) * chunkSizeBytes;
+      const end = Math.min(file.size, start + chunkSizeBytes);
+      const chunk = file.slice(start, end);
+      uploadStatusText.value = `${batchPrefix}Uploading ${file.name} (${partNumber}/${totalParts})...`;
+      const partUrl = directBase
+        ? `${directBase}/multipart/${encodeURIComponent(uploadId)}/part/${partNumber}`
+        : `/api/v2/media/multipart/${encodeURIComponent(uploadId)}/part/${partNumber}`;
+      const partResp = await fetch(partUrl, {
+        method: 'PUT',
+        credentials: directBase ? 'omit' : 'include',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-Upload-Token': uploadToken
+        },
+        body: chunk
+      });
+      const partJson = (await partResp.json().catch(() => ({}))) as {
+        data?: { partNumber: number; etag: string };
+        error?: string;
+      };
+      if (!partResp.ok || !partJson.data?.etag) {
+        await activeMultipartAbort.value?.().catch(() => undefined);
+        throw new Error(partJson.error || `Chunk ${partNumber} failed (HTTP ${partResp.status}).`);
       }
+      uploadedParts.push({ partNumber: partJson.data.partNumber, etag: partJson.data.etag });
+      const fileFrac = partNumber / totalParts;
+      uploadProgressPct.value = Math.min(
+        98,
+        Math.round(((fileIndex + fileFrac * 0.95) / totalFiles) * 100)
+      );
+    }
 
-      uploadStatusText.value = 'Finalizing media upload...';
-      const doneRes = await apiRequest<{
-        data: {
-          id: string;
-          url: string;
-          mimeType: string;
-          mediaType: 'IMAGE' | 'VIDEO' | 'DOCUMENT';
-          thumbnailUrl?: string;
-          transcoded?: boolean;
-          processingStatus?: string;
-        };
-      }>(`/api/v2/media/multipart/${encodeURIComponent(uploadId)}/complete`, {
-        method: 'POST',
-        headers: { 'X-Upload-Token': uploadToken },
-        body: JSON.stringify({ parts: uploadedParts })
-      });
-      uploadProgressPct.value = 100;
-      postForm.value.media.push({
-        id: doneRes.data.id,
-        url: doneRes.data.url,
-        type: doneRes.data.mediaType,
-        title: file.name,
-        mimeType: doneRes.data.mimeType,
-        ...(doneRes.data.thumbnailUrl ? { thumbnailUrl: doneRes.data.thumbnailUrl } : {}),
-        ...(doneRes.data.transcoded !== undefined ? { transcoded: doneRes.data.transcoded } : {}),
-        ...(doneRes.data.processingStatus ? { processingStatus: doneRes.data.processingStatus } : {})
-      });
-    } else {
-      uploadStatusText.value = `Uploading ${file.name}...`;
-      uploadProgressPct.value = 40;
-      const dataBase64 = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('Failed to read file.'));
-        reader.readAsDataURL(file);
-      });
-      const res = await apiRequest<{
-        data: {
-          id?: string;
-          url: string;
-          mimeType: string;
-          mediaType?: 'IMAGE' | 'VIDEO' | 'DOCUMENT';
-          thumbnailUrl?: string;
-          transcoded?: boolean;
-          processingStatus?: string;
-        };
-      }>('/api/v2/media/upload', {
-        method: 'POST',
-        body: JSON.stringify({
-          blogId: store.activeBlogId,
-          filename: file.name,
-          mimeType: resolvedMime,
-          dataBase64
-        })
-      });
-      uploadProgressPct.value = 100;
-      const inferredType =
-        res.data.mediaType ||
-        (res.data.mimeType.startsWith('video/')
-          ? 'VIDEO'
-          : res.data.mimeType === 'application/pdf'
-            ? 'DOCUMENT'
-            : 'IMAGE');
-      postForm.value.media.push({
-        ...(res.data.id ? { id: res.data.id } : {}),
-        url: res.data.url,
-        type: inferredType,
-        title: file.name,
-        mimeType: res.data.mimeType,
-        ...(res.data.thumbnailUrl ? { thumbnailUrl: res.data.thumbnailUrl } : {}),
-        ...(res.data.transcoded !== undefined ? { transcoded: res.data.transcoded } : {}),
-        ...(res.data.processingStatus ? { processingStatus: res.data.processingStatus } : {})
-      });
+    uploadStatusText.value = `${batchPrefix}Finalizing ${file.name}...`;
+    const doneRes = await apiRequest<{
+      data: {
+        id: string;
+        url: string;
+        mimeType: string;
+        mediaType: 'IMAGE' | 'VIDEO' | 'DOCUMENT';
+        thumbnailUrl?: string;
+        transcoded?: boolean;
+        processingStatus?: string;
+      };
+    }>(`/api/v2/media/multipart/${encodeURIComponent(uploadId)}/complete`, {
+      method: 'POST',
+      headers: { 'X-Upload-Token': uploadToken },
+      body: JSON.stringify({ parts: uploadedParts })
+    });
+    appended = {
+      id: doneRes.data.id,
+      url: doneRes.data.url,
+      type: doneRes.data.mediaType,
+      title: file.name,
+      mimeType: doneRes.data.mimeType,
+      ...(doneRes.data.thumbnailUrl ? { thumbnailUrl: doneRes.data.thumbnailUrl } : {}),
+      ...(doneRes.data.transcoded !== undefined ? { transcoded: doneRes.data.transcoded } : {}),
+      ...(doneRes.data.processingStatus ? { processingStatus: doneRes.data.processingStatus } : {})
+    };
+  } else {
+    uploadStatusText.value = `${batchPrefix}Uploading ${file.name}...`;
+    uploadProgressPct.value = Math.round(((fileIndex + 0.4) / totalFiles) * 100);
+    const dataBase64 = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error(`Failed to read ${file.name}.`));
+      reader.readAsDataURL(file);
+    });
+    const res = await apiRequest<{
+      data: {
+        id?: string;
+        url: string;
+        mimeType: string;
+        mediaType?: 'IMAGE' | 'VIDEO' | 'DOCUMENT';
+        thumbnailUrl?: string;
+        transcoded?: boolean;
+        processingStatus?: string;
+      };
+    }>('/api/v2/media/upload', {
+      method: 'POST',
+      body: JSON.stringify({
+        blogId: store.activeBlogId,
+        filename: file.name,
+        mimeType: resolvedMime,
+        dataBase64
+      })
+    });
+    const inferredType =
+      res.data.mediaType ||
+      (res.data.mimeType.startsWith('video/')
+        ? 'VIDEO'
+        : res.data.mimeType === 'application/pdf'
+          ? 'DOCUMENT'
+          : 'IMAGE');
+    appended = {
+      ...(res.data.id ? { id: res.data.id } : {}),
+      url: res.data.url,
+      type: inferredType,
+      title: file.name,
+      mimeType: res.data.mimeType,
+      ...(res.data.thumbnailUrl ? { thumbnailUrl: res.data.thumbnailUrl } : {}),
+      ...(res.data.transcoded !== undefined ? { transcoded: res.data.transcoded } : {}),
+      ...(res.data.processingStatus ? { processingStatus: res.data.processingStatus } : {})
+    };
+  }
+
+  postForm.value.media.push(appended);
+  const key = mediaThumbKey(appended);
+  if (appended.type === 'VIDEO') {
+    localVideoFiles.set(key, file);
+    const instantThumb = await instantThumbPromise;
+    if (instantThumb) {
+      localMediaThumbs.value = { ...localMediaThumbs.value, [key]: instantThumb };
+    }
+    if (
+      appended.id &&
+      (!appended.thumbnailUrl ||
+        appended.processingStatus === 'queued' ||
+        appended.processingStatus === 'processing')
+    ) {
+      startAutoPollVideoMeta(appended.id);
+    }
+  }
+  uploadProgressPct.value = Math.round(((fileIndex + 1) / totalFiles) * 100);
+}
+
+async function handleMediaFiles(files: File[]): Promise<void> {
+  if (files.length === 0) return;
+  uploadingMedia.value = true;
+  uploadProgressPct.value = 0;
+  uploadStatusText.value = `Preparing ${files.length} file${files.length > 1 ? 's' : ''}...`;
+  activeMultipartAbort.value = null;
+  formError.value = '';
+  try {
+    for (let idx = 0; idx < files.length; idx += 1) {
+      await uploadSingleMediaFile(files[idx], idx, files.length);
     }
   } catch (err) {
     formError.value = err instanceof Error ? err.message : 'Media upload failed.';
@@ -2294,9 +3204,33 @@ async function handleMediaFileChange(ev: Event): Promise<void> {
     activeMultipartAbort.value = null;
     uploadingMedia.value = false;
     uploadStatusText.value = '';
-    input.value = '';
   }
 }
+
+async function handleMediaFileChange(ev: Event): Promise<void> {
+  const input = ev.target as HTMLInputElement;
+  const files = input.files ? Array.from(input.files) : [];
+  input.value = '';
+  await handleMediaFiles(files);
+}
+
+async function handleMediaDrop(ev: DragEvent): Promise<void> {
+  draggingMedia.value = false;
+  const files = ev.dataTransfer?.files ? Array.from(ev.dataTransfer.files) : [];
+  await handleMediaFiles(files);
+}
+
+watch(composerOpen, (open) => {
+  if (!open) {
+    stopAllMetaPolls();
+    closeCoverPicker();
+  }
+});
+
+onUnmounted(() => {
+  stopAllMetaPolls();
+  localVideoFiles.clear();
+});
 
 async function createIdea(): Promise<void> {
   if (!ideaDraft.value.title.trim()) return;
@@ -3183,13 +4117,537 @@ onMounted(async () => {
   margin-top: 2px;
 }
 
-.bm-post-preview__media img {
+.bm-post-preview__media {
+  position: relative;
   width: 100%;
-  height: auto;
-  aspect-ratio: 1 / 1;
-  object-fit: cover;
+  overflow: hidden;
   border-radius: 14px;
   border: 1px solid #e5dfd6;
+  background: #141416;
+}
+
+.bm-post-preview__media img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.bm-sbs-media {
+  position: relative;
+  width: 100%;
+  overflow: hidden;
+  border-radius: var(--bm-radius-sm);
+  border: 1px solid var(--bm-border-soft);
+  background: #141416;
+}
+
+.bm-sbs-media img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.bm-ar--1-1 {
+  aspect-ratio: 1 / 1;
+}
+
+.bm-ar--4-5 {
+  aspect-ratio: 4 / 5;
+}
+
+.bm-ar--16-9 {
+  aspect-ratio: 16 / 9;
+}
+
+.bm-ar--2-3 {
+  aspect-ratio: 2 / 3;
+  max-height: 290px;
+}
+
+.bm-ar--9-16 {
+  aspect-ratio: 9 / 16;
+}
+
+.bm-vertical-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 9 / 16;
+  border-radius: 14px;
+  overflow: hidden;
+  background: linear-gradient(180deg, #1b1d21 0%, #0d0e11 100%);
+  color: #ffffff;
+}
+
+.bm-vertical-stage--sbs {
+  max-width: 230px;
+  margin: 0 auto;
+}
+
+.bm-vertical-stage--phone {
+  border-radius: 12px;
+  min-height: 410px;
+}
+
+.bm-vertical-stage__img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.bm-vertical-stage__empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  text-align: center;
+  font-size: 0.78rem;
+  color: rgba(255, 255, 255, 0.76);
+}
+
+.bm-story-bars {
+  position: absolute;
+  top: 8px;
+  left: 10px;
+  right: 10px;
+  display: flex;
+  gap: 4px;
+  z-index: 2;
+}
+
+.bm-story-bar {
+  flex: 1;
+  height: 2.5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.35);
+}
+
+.bm-story-bar--active {
+  background: #ffffff;
+}
+
+.bm-vertical-stage__top {
+  position: absolute;
+  top: 16px;
+  left: 10px;
+  right: 10px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  z-index: 2;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.65);
+}
+
+.bm-vertical-stage__avatar {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: rgba(16, 185, 129, 0.92);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.bm-vertical-stage__brand {
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bm-vertical-stage__chip {
+  margin-left: auto;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  background: rgba(0, 0, 0, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  flex-shrink: 0;
+}
+
+.bm-vertical-stage__rail {
+  position: absolute;
+  right: 10px;
+  bottom: 72px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 15px;
+  z-index: 2;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.7);
+}
+
+.bm-vertical-stage__bottom {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 28px 36px 12px 12px;
+  background: linear-gradient(180deg, transparent 0%, rgba(0, 0, 0, 0.78) 100%);
+  z-index: 2;
+}
+
+.bm-vertical-stage__bottom p {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.38;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.bm-play-pill {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.62);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  pointer-events: none;
+}
+
+.bm-car-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 0;
+  background: rgba(0, 0, 0, 0.62);
+  color: #ffffff;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  z-index: 3;
+}
+
+.bm-car-nav--prev {
+  left: 8px;
+}
+
+.bm-car-nav--next {
+  right: 8px;
+}
+
+.bm-car-count {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.68);
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 700;
+  z-index: 3;
+}
+
+.bm-car-dots {
+  display: flex;
+  justify-content: center;
+  gap: 5px;
+  margin-top: -4px;
+}
+
+.bm-car-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #d5cfc6;
+}
+
+.bm-car-dot--active {
+  background: var(--bm-accent);
+}
+
+.bm-format-box {
+  border: 1px solid var(--bm-border-soft);
+  border-radius: var(--bm-radius-md);
+  padding: 10px 12px;
+  background: var(--bm-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bm-format-quick,
+.bm-format-row__opts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.bm-format-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--bm-border-soft);
+}
+
+.bm-format-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.bm-format-row__net {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  text-transform: capitalize;
+  min-width: 96px;
+}
+
+.bm-format-chip {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--bm-border-soft);
+  background: var(--bm-surface);
+  color: var(--bm-text);
+  font-size: 0.74rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.bm-format-chip--active {
+  border-color: var(--bm-accent);
+  background: var(--bm-accent);
+  color: #ffffff;
+}
+
+.bm-dropzone {
+  border: 1.5px dashed var(--bm-border-soft);
+  border-radius: var(--bm-radius-md);
+  padding: 10px;
+  background: var(--bm-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.bm-dropzone--over {
+  border-color: var(--bm-accent);
+  background: var(--bm-elevated);
+}
+
+.bm-dropzone__hint {
+  margin: 0;
+  font-size: 0.74rem;
+  color: var(--bm-text-muted);
+  line-height: 1.4;
+}
+
+.bm-media-grid {
+  margin-top: 8px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  gap: 8px;
+}
+
+.bm-media-card {
+  border: 1px solid var(--bm-border-soft);
+  border-radius: var(--bm-radius-sm);
+  background: var(--bm-surface);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.bm-media-card__thumb-wrap {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  background: #141416;
+  overflow: hidden;
+}
+
+.bm-media-card__thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.bm-media-card__placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.75);
+}
+
+.bm-media-card__idx {
+  position: absolute;
+  top: 5px;
+  left: 5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.72);
+  color: #ffffff;
+  font-size: 0.68rem;
+  font-weight: 700;
+}
+
+.bm-media-card__badge {
+  position: absolute;
+  bottom: 5px;
+  right: 5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.72);
+  color: #ffffff;
+  font-size: 0.65rem;
+  font-weight: 700;
+}
+
+.bm-media-card__meta {
+  padding: 7px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.bm-media-card__name {
+  font-size: 0.75rem;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bm-media-card__tags,
+.bm-media-card__actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.bm-media-pill__tag--accent {
+  border-color: var(--bm-accent);
+  color: var(--bm-accent);
+}
+
+.bm-media-pill__tag--err {
+  border-color: var(--bm-danger-text);
+  color: var(--bm-danger-text);
+}
+
+.bm-cover-picker {
+  margin-top: 10px;
+  padding: 12px;
+  border-radius: var(--bm-radius-md);
+  border: 1px solid var(--bm-border-soft);
+  background: var(--bm-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bm-filmstrip {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.bm-filmstrip__btn {
+  padding: 0;
+  border: 2px solid transparent;
+  border-radius: 6px;
+  overflow: hidden;
+  background: #141416;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+}
+
+.bm-filmstrip__btn--active {
+  border-color: var(--bm-accent);
+}
+
+.bm-filmstrip__btn img {
+  width: 100%;
+  aspect-ratio: 9 / 12;
+  object-fit: cover;
+  display: block;
+}
+
+.bm-filmstrip__btn span {
+  font-size: 0.65rem;
+  padding: 2px;
+  color: #ffffff;
+  text-align: center;
+  background: rgba(0, 0, 0, 0.75);
+}
+
+.bm-scrubber-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bm-scrubber-row input[type='range'] {
+  width: 100%;
+  accent-color: var(--bm-accent);
+}
+
+.bm-cover-picker__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.bm-cover-upload-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 11px;
+  border-radius: var(--bm-radius-sm);
+  border: 1px solid var(--bm-border-soft);
+  background: var(--bm-surface);
+  color: var(--bm-text);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.bm-cover-upload-btn:hover {
+  border-color: var(--bm-accent);
+}
+
+.bm-device-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .bm-post-preview__video {
@@ -3433,13 +4891,6 @@ onMounted(async () => {
 .bm-char-count--over {
   color: var(--bm-danger-text);
   font-weight: 700;
-}
-
-.bm-sbs-media img {
-  width: 100%;
-  max-height: 140px;
-  object-fit: cover;
-  border-radius: var(--bm-radius-sm);
 }
 
 .bm-sbs-title {

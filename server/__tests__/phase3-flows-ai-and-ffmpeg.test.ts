@@ -22,6 +22,7 @@ import {
 import { publishPostToConnectedNetworks } from '../services/socialPublish.js';
 import { MemoryPlatformRepository } from '../storage/memoryRepository.js';
 import type { PlannerPost } from '../types.js';
+import { computeFilmstripTimestamps } from '../../src/utils/videoThumbnail.js';
 // @ts-expect-error Zero-dependency standalone ESM daemon under services/voutio-media/
 import { createVoutioMediaServer, needsSocialVideoTranscode } from '../../services/voutio-media/server.mjs';
 
@@ -1245,5 +1246,165 @@ describe('Phase 3: VPS ffmpeg/YouTube streamer, Flows v2 & Knowledge AI Reply Ag
       reasoningEffort: 'none',
       configSource: 'env'
     });
+  });
+
+  it('publishes multi-platform formats (IG Reels cover_url/thumb_offset, FB Story & Reels, TikTok cover ms, Story empty caption) and computes video filmstrip timestamps', async () => {
+    expect(computeFilmstripTimestamps(10, 6)).toHaveLength(6);
+    expect(computeFilmstripTimestamps(10, 6)[0]).toBeGreaterThan(0);
+    expect(computeFilmstripTimestamps(10, 6)[5]).toBeLessThan(10);
+    expect(computeFilmstripTimestamps(0, 6)).toEqual([0]);
+
+    const repo = new MemoryPlatformRepository();
+    const env = { APP_ENCRYPTION_KEY: 'fmt_thumb_enc_key_32_chars_valid!' };
+    const app = await buildApp(repo, env);
+    cleanups.push(() => app.close());
+
+    const reg = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/register',
+      payload: { name: 'Creator', email: 'fmt-test@voution.app', password: 'StrongPassword99!' }
+    });
+    const cookie = extractCookie(reg.headers['set-cookie']);
+    const st = await app.inject({ method: 'GET', url: '/api/admin/userstatus', headers: { cookie } });
+    const blogId = st.json().brands[0].blogId as number;
+    const userId = (await repo.getBrandOwner(blogId))!.userId;
+
+    // Empty caption allowed when all destinations are Story with attached media, rejected for Feed
+    const storyRes = await app.inject({
+      method: 'POST',
+      url: '/api/v2/planner/posts',
+      headers: { cookie },
+      payload: {
+        blogId,
+        scheduledAt: '2026-12-20T10:00',
+        text: '',
+        networks: ['instagram', 'facebook'],
+        media: [{ id: 'med_s1', url: 'https://media.voution.com/m/med_s1.jpg', type: 'IMAGE' }],
+        networkOverrides: {
+          instagram: { igPlacement: 'STORY', postFormat: 'STORY' },
+          facebook: { fbPlacement: 'STORY', postFormat: 'STORY' }
+        }
+      }
+    });
+    expect(storyRes.statusCode).toBe(200);
+
+    const feedEmptyRes = await app.inject({
+      method: 'POST',
+      url: '/api/v2/planner/posts',
+      headers: { cookie },
+      payload: {
+        blogId,
+        scheduledAt: '2026-12-20T11:00',
+        text: '',
+        networks: ['instagram'],
+        media: [{ id: 'med_s1', url: 'https://media.voution.com/m/med_s1.jpg', type: 'IMAGE' }],
+        networkOverrides: { instagram: { igPlacement: 'FEED' } }
+      }
+    });
+    expect(feedEmptyRes.statusCode).toBe(400);
+
+    // Save mock OAuth credentials for IG, FB, and TikTok
+    const nowIso = new Date().toISOString();
+    const expIso = new Date(Date.now() + 3600_000).toISOString();
+    for (const [network, accountId, token] of [
+      ['instagram', '178414001', 'ig_tok_1'],
+      ['facebook', '100200300', 'fb_tok_1'],
+      ['tiktok', 'tt_open_1', 'tt_tok_1']
+    ] as const) {
+      await repo.saveOAuthCredential({
+        userId,
+        blogId,
+        network,
+        accountId,
+        accountName: network,
+        accessToken: token,
+        refreshToken: '',
+        expiresAt: expIso,
+        scopes: [],
+        updatedAt: nowIso
+      });
+    }
+
+    const calls: Array<{ url: string; body: Record<string, unknown> | null }> = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const bodyStr = typeof init?.body === 'string' ? init.body : null;
+      let parsed: Record<string, unknown> | null = null;
+      if (bodyStr) {
+        try {
+          parsed = JSON.parse(bodyStr) as Record<string, unknown>;
+        } catch {
+          parsed = null;
+        }
+      }
+      calls.push({ url, body: parsed });
+
+      if (url.includes('/video_reels') && parsed?.upload_phase === 'start') {
+        return new Response(
+          JSON.stringify({ video_id: 'fb_reel_99', upload_url: 'https://rupload.facebook.com/video-upload/v21.0/fb_reel_99' }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url.includes('rupload.facebook.com')) {
+        return new Response(JSON.stringify({ success: true }), { status: 200 });
+      }
+      if (url.includes('/video_reels') && parsed?.upload_phase === 'finish') {
+        return new Response(JSON.stringify({ post_id: 'fb_reel_post_99' }), { status: 200 });
+      }
+      if (url.includes('status_code')) {
+        return new Response(JSON.stringify({ status_code: 'FINISHED' }), { status: 200 });
+      }
+      if (url.includes('open.tiktokapis.com')) {
+        return new Response(JSON.stringify({ data: { publish_id: 'tt_pub_99' }, error: { code: 'ok' } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ id: 'graph_obj_99' }), { status: 200 });
+    });
+    cleanups.push(async () => {
+      fetchSpy.mockRestore();
+    });
+
+    const owner = (await repo.getUserById(userId))!;
+    const pub = await publishPostToConnectedNetworks({
+      repo,
+      env,
+      userId,
+      blogId,
+      workspace: owner.workspace,
+      post: {
+        id: 'pln_multi_fmt_1',
+        blogId,
+        scheduledAt: nowIso,
+        text: 'Launch Reel across IG, FB Reels, and TikTok!',
+        firstComment: '',
+        networks: ['instagram', 'facebook', 'tiktok'],
+        status: 'SCHEDULED',
+        notes: '',
+        media: [
+          {
+            id: 'med_vid_1',
+            url: 'https://media.voution.com/m/med_vid_1.mp4',
+            type: 'VIDEO',
+            thumbnailUrl: 'https://media.voution.com/m/med_cover_1.jpg',
+            customThumbnail: true,
+            coverOffsetMs: 2400
+          }
+        ],
+        networkOverrides: {
+          instagram: { igPlacement: 'REELS', postFormat: 'REELS' },
+          facebook: { fbPlacement: 'REELS', postFormat: 'REELS' },
+          tiktok: { mode: 'DIRECT_POST', privacyLevel: 'PUBLIC_TO_EVERYONE' }
+        }
+      }
+    });
+
+    expect(pub.allSucceeded).toBe(true);
+    const igCall = calls.find((c) => c.url.includes('/178414001/media') && c.body?.media_type === 'REELS');
+    expect(igCall?.body?.cover_url).toBe('https://media.voution.com/m/med_cover_1.jpg');
+
+    const fbReelFinish = calls.find((c) => c.url.includes('/100200300/video_reels') && c.body?.upload_phase === 'finish');
+    expect(fbReelFinish?.body?.video_id).toBe('fb_reel_99');
+
+    const ttCall = calls.find((c) => c.url.includes('/post/publish/video/init/'));
+    expect((ttCall?.body?.post_info as Record<string, unknown>)?.video_cover_timestamp_ms).toBe(2400);
   });
 });

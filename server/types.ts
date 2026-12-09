@@ -1014,9 +1014,22 @@ export interface PlannerMediaItem {
   title?: string;
   mimeType?: string;
   thumbnailUrl?: string;
+  coverOffsetMs?: number;
+  customThumbnail?: boolean;
   transcoded?: boolean;
   processingStatus?: string;
 }
+
+export type SocialPostFormat =
+  | 'FEED'
+  | 'REELS'
+  | 'STORY'
+  | 'CAROUSEL'
+  | 'SHORT'
+  | 'VIDEO'
+  | 'PIN'
+  | 'DOCUMENT'
+  | 'THREAD';
 
 export interface NetworkPostOverride {
   text?: string;
@@ -1035,6 +1048,8 @@ export interface NetworkPostOverride {
     | 'private';
   mode?: 'DIRECT_POST' | 'DRAFT_INBOX';
   igPlacement?: 'FEED' | 'REELS' | 'STORY';
+  fbPlacement?: 'FEED' | 'REELS' | 'STORY';
+  postFormat?: SocialPostFormat;
   collaborators?: string[];
   isShort?: boolean;
   threadParts?: string[];

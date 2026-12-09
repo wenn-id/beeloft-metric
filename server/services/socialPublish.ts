@@ -73,7 +73,9 @@ export const NETWORK_PUBLISH_CAPABILITIES: Partial<Record<NetworkKey, NetworkPub
     maxImages: 10,
     supportsVideo: true,
     requiresMedia: false,
-    supportsFirstComment: true
+    supportsFirstComment: true,
+    supportsStories: true,
+    supportsReels: true
   },
   instagram: {
     supportsImage: true,
@@ -359,9 +361,28 @@ export function validatePostDestinationCapabilities(
       acceptedAttachmentIds.push(docItems[idx].id || docItems[idx].url || `document-${idx}`);
     }
   }
-  if (net === 'instagram' && effective.override.igPlacement === 'STORY') {
+  if (
+    net === 'instagram' &&
+    (effective.override.igPlacement === 'STORY' || effective.override.postFormat === 'STORY')
+  ) {
     acceptedParts.push('story');
-  } else if (net === 'instagram' && (effective.override.igPlacement === 'REELS' || hasVideo)) {
+  } else if (
+    net === 'instagram' &&
+    (effective.override.igPlacement === 'REELS' ||
+      effective.override.postFormat === 'REELS' ||
+      (hasVideo && effective.override.igPlacement !== 'FEED'))
+  ) {
+    acceptedParts.push('reels');
+  }
+  if (
+    net === 'facebook' &&
+    (effective.override.fbPlacement === 'STORY' || effective.override.postFormat === 'STORY')
+  ) {
+    acceptedParts.push('story');
+  } else if (
+    net === 'facebook' &&
+    (effective.override.fbPlacement === 'REELS' || effective.override.postFormat === 'REELS')
+  ) {
     acceptedParts.push('reels');
   }
   if (net === 'instagram' && effective.override.collaborators?.length) {
@@ -659,8 +680,155 @@ export async function publishPostToConnectedNetworks(params: {
           let fbErr: string | null = null;
           let fbDetail = 'Posted live';
           const pageNode = encodeURIComponent(cred.accountId);
+          const fbPlacement =
+            override.fbPlacement ||
+            (override.postFormat === 'STORY'
+              ? 'STORY'
+              : override.postFormat === 'REELS'
+                ? 'REELS'
+                : 'FEED');
 
-          if (videoItems.length > 0) {
+          if (fbPlacement === 'STORY') {
+            if (videoItems.length > 0) {
+              const startRes = await fetchWithTimeout(metaGraphUrl(`${pageNode}/video_stories`, params.env), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  upload_phase: 'start',
+                  access_token: cred.accessToken
+                })
+              });
+              const startJson = (await startRes.json().catch(() => ({}))) as {
+                video_id?: string;
+                upload_url?: string;
+              };
+              if (!startRes.ok || !startJson.video_id || !startJson.upload_url) {
+                fbErr = `video story start HTTP ${startRes.status}`;
+              } else {
+                const upRes = await fetchWithTimeout(startJson.upload_url, {
+                  method: 'POST',
+                  headers: {
+                    Authorization: `OAuth ${cred.accessToken}`,
+                    file_url: videoItems[0].url
+                  }
+                });
+                if (!upRes.ok) {
+                  fbErr = `video story upload HTTP ${upRes.status}`;
+                } else {
+                  const finRes = await fetchWithTimeout(
+                    metaGraphUrl(`${pageNode}/video_stories`, params.env),
+                    {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        upload_phase: 'finish',
+                        video_id: startJson.video_id,
+                        access_token: cred.accessToken
+                      })
+                    }
+                  );
+                  const finJson = (await finRes.json().catch(() => ({}))) as {
+                    post_id?: string;
+                    success?: boolean;
+                  };
+                  if (!finRes.ok) fbErr = `video story finish HTTP ${finRes.status}`;
+                  else {
+                    fbPostId = finJson.post_id || startJson.video_id;
+                    fbDetail = 'Posted live (Facebook Video Story)';
+                  }
+                }
+              }
+            } else if (imageItems.length > 0) {
+              const pRes = await fetchWithTimeout(metaGraphUrl(`${pageNode}/photos`, params.env), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  url: imageItems[0].url,
+                  published: false,
+                  access_token: cred.accessToken
+                })
+              });
+              const pBody = (await pRes.json().catch(() => ({}))) as { id?: string };
+              if (!pRes.ok || !pBody.id) {
+                fbErr = `story photo HTTP ${pRes.status}`;
+              } else {
+                const sRes = await fetchWithTimeout(
+                  metaGraphUrl(`${pageNode}/photo_stories`, params.env),
+                  {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      photo_id: pBody.id,
+                      access_token: cred.accessToken
+                    })
+                  }
+                );
+                const sBody = (await sRes.json().catch(() => ({}))) as { post_id?: string; id?: string };
+                if (!sRes.ok) fbErr = `photo story HTTP ${sRes.status}`;
+                else {
+                  fbPostId = sBody.post_id || sBody.id || pBody.id;
+                  fbDetail = 'Posted live (Facebook Photo Story)';
+                }
+              }
+            } else {
+              fbErr = 'Facebook Story requires an image or video attachment';
+            }
+          } else if (fbPlacement === 'REELS') {
+            if (videoItems.length === 0) {
+              fbErr = 'Facebook Reels requires a video attachment';
+            } else {
+              const startRes = await fetchWithTimeout(metaGraphUrl(`${pageNode}/video_reels`, params.env), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  upload_phase: 'start',
+                  access_token: cred.accessToken
+                })
+              });
+              const startJson = (await startRes.json().catch(() => ({}))) as {
+                video_id?: string;
+                upload_url?: string;
+              };
+              if (!startRes.ok || !startJson.video_id || !startJson.upload_url) {
+                fbErr = `reel start HTTP ${startRes.status}`;
+              } else {
+                const upRes = await fetchWithTimeout(startJson.upload_url, {
+                  method: 'POST',
+                  headers: {
+                    Authorization: `OAuth ${cred.accessToken}`,
+                    file_url: videoItems[0].url
+                  }
+                });
+                if (!upRes.ok) {
+                  fbErr = `reel upload HTTP ${upRes.status}`;
+                } else {
+                  const finRes = await fetchWithTimeout(
+                    metaGraphUrl(`${pageNode}/video_reels`, params.env),
+                    {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        upload_phase: 'finish',
+                        video_id: startJson.video_id,
+                        video_state: 'PUBLISHED',
+                        description: effectiveText,
+                        access_token: cred.accessToken
+                      })
+                    }
+                  );
+                  const finJson = (await finRes.json().catch(() => ({}))) as {
+                    post_id?: string;
+                    video_id?: string;
+                  };
+                  if (!finRes.ok) fbErr = `reel finish HTTP ${finRes.status}`;
+                  else {
+                    fbPostId = finJson.post_id || finJson.video_id || startJson.video_id;
+                    fbDetail = 'Posted live (Facebook Reel)';
+                  }
+                }
+              }
+            }
+          } else if (videoItems.length > 0) {
             const res = await fetchWithTimeout(metaGraphUrl(`${pageNode}/videos`, params.env), {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -746,7 +914,7 @@ export async function publishPostToConnectedNetworks(params: {
           if (fbErr) {
             recordFail(fbErr);
           } else {
-            if (effectiveFirstComment && fbPostId) {
+            if (effectiveFirstComment && fbPlacement !== 'STORY' && fbPostId) {
               const cRes = await fetchWithTimeout(
                 metaGraphUrl(`${encodeURIComponent(fbPostId)}/comments`, params.env),
                 {
@@ -777,9 +945,22 @@ export async function publishPostToConnectedNetworks(params: {
           }
         }
       } else if (net === 'instagram') {
-        const placement = override.igPlacement || (videoItems.length > 0 ? 'REELS' : 'FEED');
+        const placement =
+          override.igPlacement ||
+          (override.postFormat === 'STORY'
+            ? 'STORY'
+            : override.postFormat === 'REELS'
+              ? 'REELS'
+              : override.postFormat === 'FEED' || override.postFormat === 'CAROUSEL'
+                ? 'FEED'
+                : videoItems.length > 0
+                  ? 'REELS'
+                  : 'FEED');
         const collaborators = override.collaborators?.slice(0, 3);
-        const totalMedia = imageItems.length + videoItems.length;
+        const orderedCarouselItems = (params.post.media ?? []).filter(
+          (m) => m.type === 'IMAGE' || m.type === 'VIDEO'
+        );
+        const totalMedia = orderedCarouselItems.length;
 
         if (!cred.accessToken.startsWith('igdirect:') && !cred.accountId) {
           recordFail('Connected Instagram credential is missing Business Account ID');
@@ -793,17 +974,16 @@ export async function publishPostToConnectedNetworks(params: {
           let successDetail = 'Posted live';
 
           if (placement === 'STORY') {
-            const firstVideo = videoItems[0];
-            const firstImage = imageItems[0];
+            const firstItem = orderedCarouselItems[0];
             const storyBody: Record<string, unknown> = {
               media_type: 'STORIES',
               access_token: rawToken
             };
-            if (firstVideo) {
-              storyBody.video_url = firstVideo.url;
+            if (firstItem.type === 'VIDEO') {
+              storyBody.video_url = firstItem.url;
               needsVideoPoll = true;
-            } else if (firstImage) {
-              storyBody.image_url = firstImage.url;
+            } else {
+              storyBody.image_url = firstItem.url;
             }
             const containerRes = await fetchWithTimeout(`${graphBase}/${targetNode}/media`, {
               method: 'POST',
@@ -817,14 +997,91 @@ export async function publishPostToConnectedNetworks(params: {
               creationId = containerJson.id;
               successDetail = 'Posted live (Story)';
             }
+          } else if (placement === 'FEED' && totalMedia >= 2) {
+            // Real Instagram Carousel flow (2-10 images and/or videos): child containers -> CAROUSEL parent -> media_publish
+            const childIds: string[] = [];
+            const cappedItems = orderedCarouselItems.slice(0, 10);
+            for (let idx = 0; idx < cappedItems.length; idx += 1) {
+              const item = cappedItems[idx];
+              const childBody: Record<string, unknown> =
+                item.type === 'VIDEO'
+                  ? {
+                      media_type: 'VIDEO',
+                      video_url: item.url,
+                      is_carousel_item: true,
+                      access_token: rawToken
+                    }
+                  : {
+                      image_url: item.url,
+                      is_carousel_item: true,
+                      access_token: rawToken
+                    };
+              const childRes = await fetchWithTimeout(`${graphBase}/${targetNode}/media`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(childBody)
+              });
+              const childJson = (await childRes.json().catch(() => ({}))) as { id?: string };
+              if (!childRes.ok || !childJson.id) {
+                igError = `carousel item ${idx + 1} container error HTTP ${childRes.status}`;
+                break;
+              }
+              if (item.type === 'VIDEO') {
+                const poll = await pollInstagramVideoContainer({
+                  graphBase,
+                  creationId: childJson.id,
+                  rawToken
+                });
+                if (!poll.ok) {
+                  igError = `carousel video ${idx + 1}: ${poll.detail}`;
+                  break;
+                }
+              }
+              childIds.push(childJson.id);
+            }
+
+            if (!igError) {
+              const parentRes = await fetchWithTimeout(`${graphBase}/${targetNode}/media`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  media_type: 'CAROUSEL',
+                  children: childIds.join(','),
+                  caption: effectiveText,
+                  ...(collaborators?.length ? { collaborators } : {}),
+                  access_token: rawToken
+                })
+              });
+              const parentJson = (await parentRes.json().catch(() => ({}))) as { id?: string };
+              if (!parentRes.ok || !parentJson.id) {
+                igError = `carousel container error HTTP ${parentRes.status}`;
+              } else {
+                creationId = parentJson.id;
+                successDetail = `Posted live (${cappedItems.length}-item carousel)`;
+              }
+            }
           } else if (videoItems.length > 0) {
+            const leadVideo = videoItems[0];
             const reelBody: Record<string, unknown> = {
               media_type: 'REELS',
-              video_url: videoItems[0].url,
+              video_url: leadVideo.url,
               caption: effectiveText,
               access_token: rawToken,
               ...(collaborators?.length ? { collaborators } : {})
             };
+            if (
+              leadVideo.customThumbnail &&
+              leadVideo.thumbnailUrl &&
+              /^https:\/\//i.test(leadVideo.thumbnailUrl)
+            ) {
+              reelBody.cover_url = leadVideo.thumbnailUrl;
+            } else if (
+              typeof leadVideo.coverOffsetMs === 'number' &&
+              Number.isFinite(leadVideo.coverOffsetMs) &&
+              leadVideo.coverOffsetMs >= 0
+            ) {
+              reelBody.thumb_offset = Math.round(leadVideo.coverOffsetMs);
+            }
             const containerRes = await fetchWithTimeout(`${graphBase}/${targetNode}/media`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -861,7 +1118,7 @@ export async function publishPostToConnectedNetworks(params: {
               }
             }
           } else {
-            // Real Instagram Carousel flow (2-10 images): child containers -> CAROUSEL parent -> media_publish
+            // Fallback carousel for 2-10 images when placement defaulted
             const childIds: string[] = [];
             for (let idx = 0; idx < imageItems.length; idx += 1) {
               const childRes = await fetchWithTimeout(`${graphBase}/${targetNode}/media`, {
@@ -1112,7 +1369,12 @@ export async function publishPostToConnectedNetworks(params: {
                   privacy_level: privacy,
                   disable_comment: Boolean(override.disableComment),
                   disable_duet: Boolean(override.disableDuet),
-                  disable_stitch: Boolean(override.disableStitch)
+                  disable_stitch: Boolean(override.disableStitch),
+                  ...(typeof videoItems[0].coverOffsetMs === 'number' &&
+                  Number.isFinite(videoItems[0].coverOffsetMs) &&
+                  videoItems[0].coverOffsetMs >= 0
+                    ? { video_cover_timestamp_ms: Math.round(videoItems[0].coverOffsetMs) }
+                    : {})
                 },
                 source_info: {
                   source: 'PULL_FROM_URL',
@@ -1247,9 +1509,35 @@ export async function publishPostToConnectedNetworks(params: {
             if (!streamed.ok) {
               recordFail(streamed.error);
             } else {
-              const detail = override.isShort
+              let detail = override.isShort
                 ? `Stream-uploaded YouTube Short via VPS (${privacyStatus}, ${streamed.data.chunksUploaded} chunks)`
                 : `Stream-uploaded YouTube video via VPS (${privacyStatus}, ${streamed.data.chunksUploaded} chunks)`;
+              if (streamed.data.id && videoItems[0].customThumbnail && videoItems[0].thumbnailUrl) {
+                const thumbLoaded = await loadMediaBytesForUpload(
+                  videoItems[0].thumbnailUrl,
+                  params.repo,
+                  params.env,
+                  2 * 1024 * 1024
+                );
+                if (!('error' in thumbLoaded)) {
+                  const thumbRes = await fetchWithTimeout(
+                    `https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(streamed.data.id)}&uploadType=media`,
+                    {
+                      method: 'POST',
+                      headers: {
+                        Authorization: `Bearer ${cred.accessToken}`,
+                        'Content-Type': thumbLoaded.contentType.startsWith('image/')
+                          ? thumbLoaded.contentType
+                          : 'image/jpeg'
+                      },
+                      body: thumbLoaded.bytes as BodyInit
+                    }
+                  );
+                  detail += thumbRes.ok
+                    ? ', custom thumbnail applied'
+                    : ` (custom thumbnail HTTP ${thumbRes.status})`;
+                }
+              }
               recordReceipt({
                 network: net,
                 status: 'PUBLISHED',
@@ -1315,9 +1603,35 @@ export async function publishPostToConnectedNetworks(params: {
                 if (!putRes.ok) {
                   recordFail(`video upload HTTP ${putRes.status}`);
                 } else {
-                  const detail = override.isShort
+                  let detail = override.isShort
                     ? `Uploaded YouTube Short (${privacyStatus})`
                     : `Uploaded YouTube video (${privacyStatus})`;
+                  if (putJson.id && videoItems[0].customThumbnail && videoItems[0].thumbnailUrl) {
+                    const thumbLoaded = await loadMediaBytesForUpload(
+                      videoItems[0].thumbnailUrl,
+                      params.repo,
+                      params.env,
+                      2 * 1024 * 1024
+                    );
+                    if (!('error' in thumbLoaded)) {
+                      const thumbRes = await fetchWithTimeout(
+                        `https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(putJson.id)}&uploadType=media`,
+                        {
+                          method: 'POST',
+                          headers: {
+                            Authorization: `Bearer ${cred.accessToken}`,
+                            'Content-Type': thumbLoaded.contentType.startsWith('image/')
+                              ? thumbLoaded.contentType
+                              : 'image/jpeg'
+                          },
+                          body: thumbLoaded.bytes as BodyInit
+                        }
+                      );
+                      detail += thumbRes.ok
+                        ? ', custom thumbnail applied'
+                        : ` (custom thumbnail HTTP ${thumbRes.status})`;
+                    }
+                  }
                   recordReceipt({
                     network: net,
                     status: 'PUBLISHED',
