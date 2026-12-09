@@ -706,8 +706,23 @@ export async function exchangeOAuthCallback(params: {
           grant_type: 'authorization_code'
         })
       });
-      const tJson = (await tRes.json()) as { access_token?: string; refresh_token?: string; expires_in?: number };
-      if (!tRes.ok || !tJson.access_token) return { error: 'Google OAuth token exchange failed.', popup: isPopup };
+      const tJson = (await tRes.json().catch(() => ({}))) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+        error?: string;
+        error_description?: string;
+      };
+      if (!tRes.ok || !tJson.access_token) {
+        const googleErr = [tJson.error, tJson.error_description].filter(Boolean).join(': ');
+        const msg =
+          tJson.error === 'invalid_client'
+            ? `Google OAuth client secret is invalid (${googleErr}). Update the Google Client Secret in Backoffice -> OAuth2 Providers.`
+            : googleErr
+              ? `Google OAuth token exchange failed (${googleErr}).`
+              : 'Google OAuth token exchange failed.';
+        return { error: msg, popup: isPopup };
+      }
       accessToken = tJson.access_token;
       refreshToken = tJson.refresh_token || null;
       expiresInSec = tJson.expires_in || 3600;

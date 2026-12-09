@@ -48,7 +48,7 @@
     </details>
 
     <div v-if="errorMsg" class="bs-error" role="alert">
-      <p>Could not update analytics. Showing {{ summary.periodLabel.toLowerCase() }}.</p>
+      <p>Could not update analytics ({{ errorMsg }}). Showing {{ summary.periodLabel.toLowerCase() }}.</p>
       <BmButton variant="secondary" size="sm" @click="$emit('retry')">Retry</BmButton>
     </div>
 

@@ -539,6 +539,11 @@
             <button type="button" class="bm-sync-banner__close" aria-label="Dismiss notification" @click="clearSyncFeedback">✕</button>
           </div>
 
+          <div v-if="oauthErrorMsg" class="bm-inline-alert" role="alert">
+            <span>{{ oauthErrorMsg }}</span>
+            <button type="button" class="bm-sync-banner__close" aria-label="Dismiss OAuth error" @click="oauthErrorMsg = ''">✕</button>
+          </div>
+
           <div v-if="errorMsg && deepDive" class="bm-inline-alert" role="alert">
             <span>{{ errorMsg }}</span>
             <button type="button" class="bm-sync-banner__close" aria-label="Dismiss error" @click="errorMsg = ''">✕</button>
@@ -652,7 +657,7 @@
               </template>
             </p>
             <div v-if="errorMsg" class="bm-date-error">
-              <p role="alert">Could not update analytics. Showing {{ summary.periodLabel.toLowerCase() }}.</p>
+              <p role="alert">Could not update analytics ({{ errorMsg }}). Showing {{ summary.periodLabel.toLowerCase() }}.</p>
               <BmButton variant="secondary" size="sm" @click="loadSummary">Retry</BmButton>
             </div>
             <dl class="bm-scorecard" aria-label="Key metrics">
@@ -864,6 +869,7 @@ let latestSummaryRequest = 0;
 // Real-time, competitor and hashtag responses: applied only for the brand and section on screen.
 const liveRequests = createLatestRequestGuard();
 const errorMsg = ref('');
+const oauthErrorMsg = ref('');
 const summary = ref<EvolutionSummaryResponse | null>(null);
 const deepDive = ref<EvolutionDeepDiveData | null>(null);
 const realtime = ref<RealtimeOverview | null>(null);
@@ -1129,6 +1135,7 @@ async function addHashtag(): Promise<void> {
 }
 
 function openQuickConnect(net: NetworkKey): void {
+  oauthErrorMsg.value = '';
   oauthModal.value?.openChannel(net, channelLabel(net));
 }
 
@@ -1154,6 +1161,7 @@ function showSyncFeedback(message: string, autoDismissMs = 6000): void {
 }
 
 async function onChannelConnected(payload: { network: NetworkKey; detail?: string }): Promise<void> {
+  oauthErrorMsg.value = '';
   const cleanDetail = payload.detail?.replace(/^Connected\s+/i, '').trim();
   showSyncFeedback(
     cleanDetail
@@ -1164,7 +1172,7 @@ async function onChannelConnected(payload: { network: NetworkKey; detail?: strin
 }
 
 function onChannelError(msg: string): void {
-  errorMsg.value = msg;
+  oauthErrorMsg.value = msg;
 }
 
 async function handleEmptyAction(): Promise<void> {
