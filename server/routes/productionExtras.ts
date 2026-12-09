@@ -1063,13 +1063,26 @@ export function registerProductionExtraRoutes(
 
   app.post('/api/v2/webhooks/:network', async (req, reply) => {
     const { network } = req.params as { network: NetworkKey };
-    if (!req.env?.META_APP_SECRET) {
+    const webhookGlobalMeta = await repo.getGlobalMeta();
+    const resolvedMetaSecret =
+      (network === 'threads'
+        ? resolveProviderCredentials('threads', req.env, webhookGlobalMeta).clientSecret
+        : '') ||
+      req.env?.META_APP_SECRET ||
+      resolveProviderCredentials('meta', req.env, webhookGlobalMeta).clientSecret ||
+      (network === 'instagram'
+        ? resolveProviderCredentials('instagram', req.env, webhookGlobalMeta).clientSecret
+        : '');
+    if (!resolvedMetaSecret) {
       reply.code(503);
-      return { error: 'META_APP_SECRET is not configured in Cloudflare secrets. Webhook ingestion is disabled.' };
+      return {
+        error:
+          'META_APP_SECRET is not configured in Cloudflare secrets or Backoffice OAuth2 Providers. Webhook ingestion is disabled.'
+      };
     }
     const rawBody = req.rawBody || JSON.stringify(req.body ?? {});
     const sigHeader = req.headers?.['x-hub-signature-256'];
-    const valid = await verifyWebhookSignature(req.env.META_APP_SECRET, rawBody, sigHeader);
+    const valid = await verifyWebhookSignature(resolvedMetaSecret, rawBody, sigHeader);
     if (!valid) {
       reply.code(401);
       return { error: 'Invalid webhook signature.' };
@@ -1346,7 +1359,6 @@ export function registerProductionExtraRoutes(
       } | null = null;
 
       try {
-        const webhookGlobalMeta = await repo.getGlobalMeta();
         // 1. Persist incoming inbox message FIRST before any outbound automation
         const saved = await runAtomicUserMutation(repo, targetUserId, (fresh) => {
           let thread = fresh.workspace.inboxThreads.find(
@@ -4705,7 +4717,8 @@ export function registerProductionExtraRoutes(
             req.env?.RESEND_API_KEY || req.env?.MAILCHANNELS_API_KEY || req.env?.SMTP_RELAY_URL
           ),
           webhookConfigured: Boolean(
-            req.env?.META_APP_SECRET && req.env?.META_WEBHOOK_VERIFY_TOKEN
+            (req.env?.META_APP_SECRET || resolveProviderCredentials('meta', req.env, meta).clientSecret) &&
+              req.env?.META_WEBHOOK_VERIFY_TOKEN
           ),
           billingProviders: {
             midtrans: Boolean(req.env?.MIDTRANS_SERVER_KEY),

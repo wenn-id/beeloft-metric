@@ -848,4 +848,82 @@ describe('Phase 3: VPS ffmpeg/YouTube streamer, Flows v2 & Knowledge AI Reply Ag
     });
     expect(delDoc.statusCode).toBe(200);
   });
+
+  it('verifies Meta webhook X-Hub-Signature-256 via Backoffice oauthAppConfig.meta when META_APP_SECRET env is absent', async () => {
+    const repo = new MemoryPlatformRepository();
+    const backofficeSecret = 'meta_backoffice_webhook_secret_2026';
+    const meta = await repo.getGlobalMeta();
+    await repo.saveGlobalMeta({
+      ...meta,
+      oauthAppConfig: {
+        ...(meta.oauthAppConfig ?? {}),
+        meta: {
+          clientId: '2639236416523266',
+          clientSecret: backofficeSecret,
+          updatedAt: new Date().toISOString()
+        }
+      }
+    });
+
+    const app = await buildApp(repo, {
+      META_WEBHOOK_VERIFY_TOKEN: 'voution_verify_test_token',
+      APP_ENCRYPTION_KEY: 'wh_encryption_key_32_chars_valid!'
+    });
+    cleanups.push(() => app.close());
+
+    const reg = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/register',
+      payload: { name: 'Webhook Owner', email: 'wh-bo@voution.app', password: 'StrongPassword99!' }
+    });
+    expect(reg.statusCode).toBe(200);
+    const cookie = extractCookie(reg.headers['set-cookie']);
+    const st = await app.inject({ method: 'GET', url: '/api/admin/userstatus', headers: { cookie } });
+    const blogId = st.json().brands[0].blogId as number;
+
+    // 1. GET challenge verification succeeds with matching token and rejects wrong token
+    const goodChallenge = await app.inject({
+      method: 'GET',
+      url: '/api/v2/webhooks/instagram?hub.mode=subscribe&hub.verify_token=voution_verify_test_token&hub.challenge=meta_ok_99'
+    });
+    expect(goodChallenge.statusCode).toBe(200);
+    expect(goodChallenge.body).toBe('meta_ok_99');
+
+    const badChallenge = await app.inject({
+      method: 'GET',
+      url: '/api/v2/webhooks/instagram?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=meta_ok_99'
+    });
+    expect(badChallenge.statusCode).toBe(403);
+
+    // 2. POST webhook rejects missing/bad signature with 401 (NOT 503) and accepts valid Backoffice HMAC
+    const payload = JSON.stringify({
+      blogId,
+      eventId: 'bo_wh_evt_1',
+      channelType: 'DM',
+      senderId: 'ig_sender_1',
+      contactHandle: '@buyer_bo',
+      contactName: 'Buyer Backoffice',
+      text: 'Halo kak, stok masih ada?'
+    });
+    const badSig = await app.inject({
+      method: 'POST',
+      url: '/api/v2/webhooks/instagram',
+      headers: { 'content-type': 'application/json', 'x-hub-signature-256': 'sha256=deadbeef' },
+      payload
+    });
+    expect(badSig.statusCode).toBe(401);
+
+    const goodSig = await app.inject({
+      method: 'POST',
+      url: '/api/v2/webhooks/instagram',
+      headers: {
+        'content-type': 'application/json',
+        'x-hub-signature-256': signMetaWebhook(backofficeSecret, payload)
+      },
+      payload
+    });
+    expect(goodSig.statusCode).toBe(200);
+    expect(goodSig.json().ok).toBe(true);
+    expect(typeof goodSig.json().threadId).toBe('string');
+  });
 });
