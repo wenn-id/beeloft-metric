@@ -335,7 +335,7 @@ export function createVoutioMediaServer(options) {
   const allowedOrigins = new Set(
     String(
       options.allowedOrigins ||
-        'https://beeloftmetric.biz.id,https://www.beeloftmetric.biz.id,https://voutio.app,https://www.voutio.app,http://localhost:5173'
+        'https://voution.com,https://www.voution.com,https://beeloftmetric.biz.id,https://www.beeloftmetric.biz.id,http://localhost:5173'
     )
       .split(',')
       .map((s) => s.trim())

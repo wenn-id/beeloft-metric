@@ -35,6 +35,8 @@ export function isTrustedOrigin(originHeader: string | null | undefined, env?: E
   const configured = parseConfiguredOrigin(env?.PUBLIC_APP_URL);
   if (configured && clean === configured) return true;
   if (
+    clean === 'https://voution.com' ||
+    clean === 'https://www.voution.com' ||
     clean === 'https://beeloftmetric.biz.id' ||
     clean === 'https://www.beeloftmetric.biz.id' ||
     /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(clean)
@@ -54,7 +56,11 @@ export function resolveTrustedHostOrigin(
   const rawHost = headers?.host?.trim().toLowerCase() || '';
   if (rawHost) {
     const isLocal = /^(127\.0\.0\.1|localhost)(:\d+)?$/.test(rawHost);
-    const isProdDomain = rawHost === 'beeloftmetric.biz.id' || rawHost === 'www.beeloftmetric.biz.id';
+    const isProdDomain =
+      rawHost === 'voution.com' ||
+      rawHost === 'www.voution.com' ||
+      rawHost === 'beeloftmetric.biz.id' ||
+      rawHost === 'www.beeloftmetric.biz.id';
     if (isLocal) {
       return `http://${rawHost}`;
     }
@@ -74,7 +80,7 @@ export function getRequestOrigin(req: RouteRequest): string {
   }
   const resolved = resolveTrustedHostOrigin(req.headers, req.env);
   if (resolved) return resolved;
-  return 'https://beeloftmetric.biz.id';
+  return 'https://voution.com';
 }
 
 export function isHttpsRequest(req: RouteRequest): boolean {

@@ -713,8 +713,8 @@ describe('Hardening & Universal AI Agent Connector (MCP + OpenAPI + 6-Gate Appro
 
     expect(pluginJson.name).toBe('voution');
     expect(pluginJson.suggestedPrompts).toHaveLength(3);
-    expect(mcpCfg.mcpServers.voution.serverUrl).toBe('https://beeloftmetric.biz.id/mcp');
-    expect(dotMcp.mcpServers.voution.url).toBe('https://beeloftmetric.biz.id/mcp');
+    expect(mcpCfg.mcpServers.voution.serverUrl).toBe('https://voution.com/mcp');
+    expect(dotMcp.mcpServers.voution.url).toBe('https://voution.com/mcp');
 
     for (const raw of [pluginJsonRaw, mcpCfgRaw, dotMcpRaw, skillRaw]) {
       expect(raw).not.toMatch(/bm_live_\d+_[a-zA-Z0-9]+/);

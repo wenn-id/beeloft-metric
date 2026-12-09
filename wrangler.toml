@@ -3,6 +3,8 @@ main = "worker/index.ts"
 compatibility_date = "2025-11-01"
 
 routes = [
+  { pattern = "voution.com", custom_domain = true },
+  { pattern = "www.voution.com", custom_domain = true },
   { pattern = "beeloftmetric.biz.id", custom_domain = true },
   { pattern = "www.beeloftmetric.biz.id", custom_domain = true }
 ]
@@ -22,7 +24,7 @@ run_worker_first = [
 ]
 
 [vars]
-PUBLIC_APP_URL = "https://beeloftmetric.biz.id"
+PUBLIC_APP_URL = "https://voution.com"
 MEDIA_SERVER_URL = "https://media.beeloftmetric.biz.id"
 
 [triggers]

@@ -493,11 +493,11 @@
           </article>
           <article class="bm-roadmap-card">
             <span class="bm-rm-badge">In progress · Roadmap</span>
-            <h3>Public App Reviews &amp; Domain Cutover</h3>
+            <h3>Public App Reviews &amp; Billing Keys</h3>
             <ul>
-              <li>Public Meta, Threads, TikTok &amp; Google OAuth App Reviews on <code>voution.app</code> (Phase 5)</li>
-              <li>Official Claude &amp; ChatGPT connector directory submission after domain cutover</li>
-              <li>Domain cutover from <code>beeloftmetric.biz.id</code> to <code>voution.app</code> and live Stripe/Midtrans checkout keys</li>
+              <li>Public Meta, Threads, TikTok &amp; Google OAuth App Reviews on <code>voution.com</code> (Phase 5)</li>
+              <li>Official Claude &amp; ChatGPT connector directory listing using OAuth 2.1 PKCE at <code>https://voution.com/mcp</code></li>
+              <li>Resend domain verification on <code>voution.com</code>, optional <code>media.voution.com</code> alias, and live Stripe/Midtrans checkout keys</li>
             </ul>
           </article>
         </div>

@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "description": "Connect AI Agents to Voution for verified multi-channel social analytics, Command Center goal pace, Content Pillar & Cross-Channel Mirror Intelligence, Planner drafts, and strict 6-gate human-approved live publishing.",
   "logo": "assets/logo.svg",
-  "homepage": "https://beeloftmetric.biz.id",
+  "homepage": "https://voution.com",
   "repository": "https://github.com/wenn-id/voution",
   "suggestedPrompts": [
     "Run a weekly review for my primary brand with verified KPIs, goal pace, and top 3 actions.",

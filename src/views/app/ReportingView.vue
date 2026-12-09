@@ -445,7 +445,7 @@ function brandLocalDate(ms: number): string {
 const todayStr = brandLocalDate(Date.now());
 // 30 days inclusive of today (today - 29): the same window as Evolution's "Last 30 days".
 const thirtyAgoStr = defaultReportRange(todayStr).dateFrom;
-const apiOrigin = typeof window !== 'undefined' ? window.location.origin : 'https://beeloftmetric.biz.id';
+const apiOrigin = typeof window !== 'undefined' ? window.location.origin : 'https://voution.com';
 
 const form = ref({
   title: 'Monthly Performance Summary',

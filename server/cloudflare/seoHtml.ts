@@ -62,13 +62,20 @@ export function normalizeSeoPath(rawPathname: string): string {
   return collapsed || '/';
 }
 
+const LEGACY_REDIRECT_HOSTS = new Set(['beeloftmetric.biz.id', 'www.beeloftmetric.biz.id']);
+
 export function getCanonicalHostRedirect(
   rawUrl: string,
   canonicalOrigin = DEFAULT_PUBLIC_URL
 ): string | null {
   const url = new URL(rawUrl);
   const canonical = new URL(canonicalOrigin);
-  if (url.hostname.toLowerCase() === `www.${canonical.hostname.toLowerCase()}`) {
+  const host = url.hostname.toLowerCase();
+  const canonicalHost = canonical.hostname.toLowerCase();
+  if (
+    host === `www.${canonicalHost}` ||
+    (canonicalHost !== 'beeloftmetric.biz.id' && LEGACY_REDIRECT_HOSTS.has(host))
+  ) {
     const targetPath = url.pathname === '/' ? '/' : url.pathname.replace(/\/+$/, '') || '/';
     return `${canonical.origin}${targetPath}${url.search}`;
   }

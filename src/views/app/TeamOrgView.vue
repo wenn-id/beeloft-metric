@@ -116,7 +116,7 @@
               v-model="agency.senderEmail"
               type="email"
               class="bm-input"
-              placeholder="no-reply@beeloftmetric.biz.id"
+              placeholder="no-reply@voution.com"
               required
             />
           </div>

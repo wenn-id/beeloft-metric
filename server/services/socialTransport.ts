@@ -506,7 +506,7 @@ export function resolveInstagramGraphContext(
 export function listOAuthProviderStatuses(
   env?: EdgeEnv,
   globalMeta?: PlatformGlobalMeta | null,
-  origin = 'https://beeloftmetric.biz.id'
+  origin = 'https://voution.com'
 ): OAuthProviderStatus[] {
   const cleanOrigin = origin.replace(/\/+$/, '');
   const meta = resolveProviderCredentials('meta', env, globalMeta);

@@ -34,6 +34,19 @@ import BrandHeaderPublic from '@/components/common/BrandHeaderPublic.vue';
 
 const releases = [
   {
+    version: '2026.12.09-voution-com',
+    date: 'Dec 9, 2026',
+    tag: 'Domain Cutover',
+    title: 'Primary domain live at voution.com (zero-downtime cutover)',
+    summary:
+      'Bound voution.com and www.voution.com directly on Cloudflare Edge with automatic 301 page redirects from www.voution.com and legacy beeloftmetric.biz.id while keeping dual-hosted API, webhook, tracker, and MCP endpoints uninterrupted.',
+    items: [
+      'Updated canonical SEO tags, OpenGraph metadata, robots.txt, sitemap.xml, OpenAPI 3.1, MCP OAuth 2.1 discovery URLs, and plugins/voution/ manifests to https://voution.com.',
+      'Preserved legacy /api/*, /mcp, /oauth/*, /.well-known/*, and /tracker.js routes on beeloftmetric.biz.id alongside voution.com so existing integrations and webhooks stay online.',
+      'Added https://voution.com and https://www.voution.com to Oracle VPS media server CORS allowlist while keeping media.beeloftmetric.biz.id and verified EMAIL_FROM sender active without outage.'
+    ]
+  },
+  {
     version: '2026.12.09-phase4',
     date: 'Dec 9, 2026',
     tag: 'MCP OAuth 2.1',

@@ -10,14 +10,16 @@ import {
 const INDEX_HTML = fs.readFileSync(path.resolve(process.cwd(), 'index.html'), 'utf8');
 
 describe('SEO Edge Canonical, WWW 301 Redirect, and Private Noindex', () => {
-  it('redirects www.beeloftmetric.biz.id to apex https://beeloftmetric.biz.id preserving path and query', () => {
-    expect(getCanonicalHostRedirect('https://www.beeloftmetric.biz.id/pricing?plan=starter')).toBe(
-      'https://beeloftmetric.biz.id/pricing?plan=starter'
+  it('redirects www.voution.com and legacy beeloftmetric.biz.id to apex https://voution.com preserving path and query', () => {
+    expect(getCanonicalHostRedirect('https://www.voution.com/pricing?plan=starter')).toBe(
+      'https://voution.com/pricing?plan=starter'
     );
-    expect(getCanonicalHostRedirect('https://www.beeloftmetric.biz.id/')).toBe(
-      'https://beeloftmetric.biz.id/'
+    expect(getCanonicalHostRedirect('https://www.voution.com/')).toBe('https://voution.com/');
+    expect(getCanonicalHostRedirect('https://beeloftmetric.biz.id/docs?ref=old')).toBe(
+      'https://voution.com/docs?ref=old'
     );
-    expect(getCanonicalHostRedirect('https://beeloftmetric.biz.id/pricing')).toBeNull();
+    expect(getCanonicalHostRedirect('https://www.beeloftmetric.biz.id/')).toBe('https://voution.com/');
+    expect(getCanonicalHostRedirect('https://voution.com/pricing')).toBeNull();
   });
 
   it('assigns self-referencing canonical URLs and route-specific titles to every sitemap public page', () => {
@@ -35,24 +37,24 @@ describe('SEO Edge Canonical, WWW 301 Redirect, and Private Noindex', () => {
       expect(html).toContain('Voution');
       expect(html).not.toContain('noindex');
     }
-    expect(locs).toContain('https://beeloftmetric.biz.id/docs');
-    expect(locs).toContain('https://beeloftmetric.biz.id/changelog');
+    expect(locs).toContain('https://voution.com/docs');
+    expect(locs).toContain('https://voution.com/changelog');
   });
 
-  it('supports custom canonical origin for future domain cutover', () => {
-    const docsMeta = resolveRouteSeoMeta('/docs', 'https://voution.app');
+  it('supports custom canonical origin overrides', () => {
+    const docsMeta = resolveRouteSeoMeta('/docs', 'https://preview.voution.com');
     expect(docsMeta.indexable).toBe(true);
-    expect(docsMeta.canonicalUrl).toBe('https://voution.app/docs');
+    expect(docsMeta.canonicalUrl).toBe('https://preview.voution.com/docs');
     expect(docsMeta.title).toContain('Voution');
-    expect(getCanonicalHostRedirect('https://www.voution.app/changelog', 'https://voution.app')).toBe(
-      'https://voution.app/changelog'
-    );
+    expect(
+      getCanonicalHostRedirect('https://www.preview.voution.com/changelog', 'https://preview.voution.com')
+    ).toBe('https://preview.voution.com/changelog');
   });
 
   it('canonicalizes /public/smartlink/:slug to /bio/:slug', () => {
     const meta = resolveRouteSeoMeta('/public/smartlink/kopi-nusantara');
     expect(meta.indexable).toBe(true);
-    expect(meta.canonicalUrl).toBe('https://beeloftmetric.biz.id/bio/kopi-nusantara');
+    expect(meta.canonicalUrl).toBe('https://voution.com/bio/kopi-nusantara');
   });
 
   it('marks private app, auth, and shared studio routes as noindex without canonical pointing to /', () => {

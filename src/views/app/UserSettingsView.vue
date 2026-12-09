@@ -667,7 +667,7 @@ const publicOrigin = computed(() => {
   if (typeof window !== 'undefined' && window.location.origin.startsWith('https://')) {
     return window.location.origin;
   }
-  return 'https://beeloftmetric.biz.id';
+  return 'https://voution.com';
 });
 const mcpEndpointUrl = computed(() => `${publicOrigin.value}/mcp`);
 const openApiUrl = computed(() => `${publicOrigin.value}/api/v2/openapi.json`);

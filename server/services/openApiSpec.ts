@@ -2,7 +2,7 @@
  * Live OpenAPI 3.1.0 specification for ChatGPT Custom GPT Actions, n8n, LangChain,
  * and automated HTTP clients integrating with Voution.
  */
-export function buildOpenApiSpec(baseUrl = 'https://beeloftmetric.biz.id'): Record<string, unknown> {
+export function buildOpenApiSpec(baseUrl = 'https://voution.com'): Record<string, unknown> {
   const origin = baseUrl.replace(/\/+$/, '');
   return {
     openapi: '3.1.0',

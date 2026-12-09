@@ -67,7 +67,7 @@
             </div>
             <div class="bm-demo-win__url">
               <span class="bm-demo-win__lock"></span>
-              <span>beeloftmetric.biz.id / {{ activeRouteLabel }}</span>
+              <span>voution.com / {{ activeRouteLabel }}</span>
             </div>
             <div class="bm-demo-win__edge-pill">
               <span class="bm-demo-win__pulse"></span>

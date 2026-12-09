@@ -4,4 +4,4 @@ Disallow: /api/
 Disallow: /s/
 Disallow: /backoffice
 
-Sitemap: https://beeloftmetric.biz.id/sitemap.xml
+Sitemap: https://voution.com/sitemap.xml

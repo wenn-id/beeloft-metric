@@ -4,11 +4,11 @@
 
 Multi-tenant social media analytics, **11-platform live publishing**, Cloudflare R2 chunked multipart media, 3D real-time web telemetry, Unified Inbox, SmartLinks (`/bio/:slug`), binary PDF/CSV reporting, and a **Remote MCP + OpenAPI 3.1 AI Agent Connector** protected by **6-gate SHA-256 human-in-the-loop approval** on Cloudflare Edge.
 
-- **Live Production App:** [beeloftmetric.biz.id](https://beeloftmetric.biz.id) *(transitioning to `voution.app` via [docs/VOUTION_DOMAIN_CUTOVER.md](./docs/VOUTION_DOMAIN_CUTOVER.md))*
-- **Public API & MCP Docs:** [beeloftmetric.biz.id/docs](https://beeloftmetric.biz.id/docs)
-- **Public Changelog:** [beeloftmetric.biz.id/changelog](https://beeloftmetric.biz.id/changelog)
-- **Remote MCP Endpoint:** `https://beeloftmetric.biz.id/mcp`
-- **OpenAPI 3.1 Schema:** `https://beeloftmetric.biz.id/api/v2/openapi.json`
+- **Live Production App:** [voution.com](https://voution.com) *(legacy `voution.com` 301-redirects page routes)*
+- **Public API & MCP Docs:** [voution.com/docs](https://voution.com/docs)
+- **Public Changelog:** [voution.com/changelog](https://voution.com/changelog)
+- **Remote MCP Endpoint:** `https://voution.com/mcp`
+- **OpenAPI 3.1 Schema:** `https://voution.com/api/v2/openapi.json`
 
 ---
 
@@ -94,7 +94,7 @@ npm run cf:deploy
 ```
 
 - Deployment & R2 setup details: [CLOUDFLARE_DEPLOY.md](./CLOUDFLARE_DEPLOY.md)
-- Custom domain (`voution.app`) & Stripe/Midtrans secrets cutover: [docs/VOUTION_DOMAIN_CUTOVER.md](./docs/VOUTION_DOMAIN_CUTOVER.md)
+- Custom domain (`voution.com`) & Stripe/Midtrans secrets cutover: [docs/VOUTION_DOMAIN_CUTOVER.md](./docs/VOUTION_DOMAIN_CUTOVER.md)
 - 5-Phase product roadmap spec: [docs/superpowers/specs/2026-12-08-voutio-rebrand-and-roadmap-design.md](./docs/superpowers/specs/2026-12-08-voutio-rebrand-and-roadmap-design.md)
 - Security policy & vulnerability disclosure: [SECURITY.md](./SECURITY.md)
 - Release history: [CHANGELOG.md](./CHANGELOG.md)

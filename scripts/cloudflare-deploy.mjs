@@ -118,7 +118,7 @@ try {
 console.log('6. Building production frontend bundle (dist/)...');
 run('npm run build');
 
-console.log('7. Deploying Worker + Static Assets + Cron to beeloftmetric.biz.id...');
+console.log('7. Deploying Worker + Static Assets + Cron to voution.com...');
 run('npx wrangler deploy');
 
-console.log('\nDeployment complete: https://beeloftmetric.biz.id');
+console.log('\nDeployment complete: https://voution.com');

@@ -399,7 +399,7 @@ function providerFor(net: NetworkKey): OAuthProviderInfo | null {
 }
 
 const trackerSnippet = computed(() => {
-  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://beeloftmetric.biz.id';
+  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://voution.com';
   const key = details.value?.trackingKey || store.activeTrackingKey || 'bm_trk_pending';
   return `<script defer src="${origin}/tracker.js" data-key="${key}"><` + '/script>';
 });

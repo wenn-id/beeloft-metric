@@ -499,7 +499,7 @@ export function registerProductionCoreRoutes(
     const env = req.env;
     return {
       ok: true,
-      domain: 'beeloftmetric.biz.id',
+      domain: 'voution.com',
       storageDriver: repo.driver,
       d1Bound: Boolean(env?.DB),
       r2Bound: Boolean(env?.MEDIA_BUCKET),
@@ -4740,7 +4740,7 @@ export function registerProductionCoreRoutes(
   app.get('/api/v2/openapi.json', async (req, reply) => {
     reply.header('Cache-Control', 'public, max-age=300');
     reply.header('Access-Control-Allow-Origin', '*');
-    const origin = getRequestOrigin(req) || 'https://beeloftmetric.biz.id';
+    const origin = getRequestOrigin(req) || 'https://voution.com';
     return buildOpenApiSpec(origin);
   });
 
@@ -4749,7 +4749,7 @@ export function registerProductionCoreRoutes(
   // (RFC 9728, RFC 8414, RFC 7591, RFC 7009)
   // ==========================================
   const serveProtectedResourceMeta = async (req: Parameters<Parameters<typeof app.get>[1]>[0], reply: Parameters<Parameters<typeof app.get>[1]>[1]) => {
-    const origin = getRequestOrigin(req) || 'https://beeloftmetric.biz.id';
+    const origin = getRequestOrigin(req) || 'https://voution.com';
     reply.header('Cache-Control', 'public, max-age=300');
     return buildProtectedResourceMetadata(origin);
   };
@@ -4757,7 +4757,7 @@ export function registerProductionCoreRoutes(
   app.get('/.well-known/oauth-protected-resource/mcp', serveProtectedResourceMeta);
 
   const serveAuthServerMeta = async (req: Parameters<Parameters<typeof app.get>[1]>[0], reply: Parameters<Parameters<typeof app.get>[1]>[1]) => {
-    const origin = getRequestOrigin(req) || 'https://beeloftmetric.biz.id';
+    const origin = getRequestOrigin(req) || 'https://voution.com';
     reply.header('Cache-Control', 'public, max-age=300');
     return buildAuthorizationServerMetadata(origin);
   };
@@ -4806,7 +4806,7 @@ export function registerProductionCoreRoutes(
       reply.code(checked.status);
       return { error: checked.error, error_description: checked.errorDescription };
     }
-    const origin = getRequestOrigin(req) || 'https://beeloftmetric.biz.id';
+    const origin = getRequestOrigin(req) || 'https://voution.com';
     const consentUrl = buildOAuthRedirectUrl(`${origin}/oauth/consent`, {
       response_type: 'code',
       client_id: checked.client.clientId,
@@ -5096,7 +5096,7 @@ export function registerProductionCoreRoutes(
         error: 'Stateless Streamable HTTP MCP server does not open standalone SSE streams. Send JSON-RPC 2.0 requests via POST /mcp.'
       };
     }
-    const origin = getRequestOrigin(req) || 'https://beeloftmetric.biz.id';
+    const origin = getRequestOrigin(req) || 'https://voution.com';
     reply.header('Cache-Control', 'public, max-age=60');
     reply.header('MCP-Protocol-Version', SUPPORTED_MCP_PROTOCOL_VERSIONS[0]);
     return {
@@ -5132,7 +5132,7 @@ export function registerProductionCoreRoutes(
   app.post('/mcp', async (req, reply) => {
     const auth = await requireAuthContext(req, reply, repo);
     if (!auth) {
-      const origin = getRequestOrigin(req) || 'https://beeloftmetric.biz.id';
+      const origin = getRequestOrigin(req) || 'https://voution.com';
       reply.header(
         'WWW-Authenticate',
         `Bearer realm="voution-mcp", resource_metadata="${origin}/.well-known/oauth-protected-resource"`

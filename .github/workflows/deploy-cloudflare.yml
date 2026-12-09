@@ -1,4 +1,4 @@
-name: Deploy Voution to Cloudflare (beeloftmetric.biz.id)
+name: Deploy Voution to Cloudflare (voution.com)
 
 on:
   push:

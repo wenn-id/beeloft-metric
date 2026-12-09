@@ -29,6 +29,6 @@ Please **do not** open a public GitHub issue for security vulnerabilities.
 
 Instead:
 1. Use GitHub **Private Vulnerability Reporting** under the **Security** tab of `wenn-id/voution` (if enabled), or
-2. Contact `support@beeloftmetric.biz.id` with reproduction steps, affected endpoint/file, and impact assessment.
+2. Contact `support@voution.com` with reproduction steps, affected endpoint/file, and impact assessment.
 
 We aim to acknowledge reports within 48 hours and deploy fixes as quickly as verified.

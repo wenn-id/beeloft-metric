@@ -143,7 +143,7 @@ export function buildReportPdfBytes(params: {
   const footerNote =
     brand?.whiteLabel.enabled && brand.whiteLabel.footerNote
       ? brand.whiteLabel.footerNote
-      : 'Generated live on beeloftmetric.biz.id';
+      : 'Generated live on voution.com';
 
   const usedUnicodeUnits = new Set<number>();
   let usesCjkFont = false;

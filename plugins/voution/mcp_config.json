@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "voution": {
-      "serverUrl": "https://beeloftmetric.biz.id/mcp",
+      "serverUrl": "https://voution.com/mcp",
       "headers": {
         "Authorization": "Bearer ${VOUTION_API_TOKEN}"
       }

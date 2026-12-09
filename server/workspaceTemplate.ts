@@ -248,7 +248,7 @@ export function createCleanUserWorkspace(params: {
     : (trialEndsAt ?? new Date(nowMs + 365 * 86400000).toISOString());
   const quota = PLAN_QUOTAS[plan];
   const effectiveBrandLimit = params.isAdmin ? UNLIMITED_BRAND_LIMIT : quota.brandLimit;
-  const baseOrigin = (params.origin || 'https://beeloftmetric.biz.id').replace(/\/+$/, '');
+  const baseOrigin = (params.origin || 'https://voution.com').replace(/\/+$/, '');
   const brandName = `${params.name.trim() || 'My'} Workspace`;
   const primaryBrand = createBrandRecord({
     blogId: params.blogId,
@@ -331,7 +331,7 @@ export function createCleanUserWorkspace(params: {
     agencySettings: {
       id: `org-${params.userId}`,
       organizationName: brandName,
-      customDomain: 'beeloftmetric.biz.id',
+      customDomain: 'voution.com',
       defaultLocale: 'id',
       smtpHost: '',
       smtpPort: 587,

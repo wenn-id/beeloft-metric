@@ -5,7 +5,7 @@ description: Operate Voution social analytics, Command Center, content pillars, 
 
 # Voution AI Agent Playbook
 
-Use the `voution` MCP server (`https://beeloftmetric.biz.id/mcp`, shifting to `https://voution.app/mcp` after domain cutover) when the user asks about their social media analytics, monthly goal pace, weekly briefs, content pillars, cross-channel mirrored posts, proactive alerts, inbox threads, ad campaigns, reports, or Planner drafts and live publishing.
+Use the `voution` MCP server (`https://voution.com/mcp`) when the user asks about their social media analytics, monthly goal pace, weekly briefs, content pillars, cross-channel mirrored posts, proactive alerts, inbox threads, ad campaigns, reports, or Planner drafts and live publishing.
 
 ## 1. Strict Data Honesty Rules
 - **Never turn `null` or unavailable into `0`.** If a channel or metric is `null`, listed in `unavailableChannels`, or marked `unavailable`, explicitly tell the user that the provider did not supply that observation.
@@ -42,11 +42,11 @@ Follow this exact sequence:
 2. **Report the exact snapshot to the human**, including:
    - `taskId`
    - Target brand, channel(s), and exact locked content/payload
-   - Review URL: `https://beeloftmetric.biz.id/my-tasks/received`
+   - Review URL: `https://voution.com/my-tasks/received`
    - Clear reminder that approval must be clicked from a signed-in browser session.
 3. **Wait for human confirmation** (do not edit the post after queueing, or even a 1-character change invalidates the SHA-256 `contentRevision`).
 4. **Verify status** with `get_approval_status({ taskId })` and confirm `readyToExecute === true` (`status === "APPROVED"`, `approvedVia === "human_session"`, `revisionCurrent === true`, `consumedAt` empty).
 5. **Execute once** via `execute_approved_action({ taskId })`. Each approval is single-use and stamped with `consumedAt` immediately upon execution.
 
 ## 5. Missing Scope (`-32003`)
-If the server returns JSON-RPC error `-32003` with `data.requiredScope`, tell the user the exact scope ID and link them to **Settings -> API, MCP & 2FA** (`https://beeloftmetric.biz.id/user-settings/api`) so they can toggle it in their browser session.
+If the server returns JSON-RPC error `-32003` with `data.requiredScope`, tell the user the exact scope ID and link them to **Settings -> API, MCP & 2FA** (`https://voution.com/user-settings/api`) so they can toggle it in their browser session.

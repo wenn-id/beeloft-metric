@@ -21,7 +21,7 @@
           <section id="privacy-policy" class="bm-legal-section">
             <h2>1. Privacy Policy &amp; Workspace Data Isolation</h2>
             <p>
-              Effective date: December 2026. Voution (<code>https://beeloftmetric.biz.id</code>)
+              Effective date: December 2026. Voution (<code>https://voution.com</code>)
               is a social media, web, and advertising analytics workspace. Account profiles, brand
               configurations, scheduled posts, SmartLinks, inbox threads, and analytics snapshots are
               isolated per authenticated workspace on Cloudflare D1 storage. Account passwords are
@@ -124,7 +124,7 @@
               Raw web events are retained on a rolling 90-day window and summarized into aggregate daily
               facts thereafter. Disconnecting any OAuth channel immediately purges its stored tokens.
               You may delete brands or request complete account and data deletion at any time by emailing
-              <a href="mailto:support@beeloftmetric.biz.id" class="bm-legal-ext-link">support@beeloftmetric.biz.id</a>
+              <a href="mailto:support@voution.com" class="bm-legal-ext-link">support@voution.com</a>
               (requests are completed within 7 business days).
             </p>
           </section>
@@ -132,7 +132,7 @@
           <section id="terms-of-service" class="bm-legal-section">
             <h2>6. Terms of Service</h2>
             <p>
-              By accessing or using Voution (<code>https://beeloftmetric.biz.id</code>), you confirm
+              By accessing or using Voution (<code>https://voution.com</code>), you confirm
               that you are authorized to connect and manage the social media, website, and advertising
               accounts linked to your workspace. You are solely responsible for all content scheduled or
               published through your workspace and for complying with the terms of each connected third-party
@@ -144,7 +144,7 @@
               availability depends in part on third-party platform APIs and quotas. Paid plans, renewals,
               and cancellations are governed by the plan terms shown at checkout. For support or legal
               inquiries, contact
-              <a href="mailto:support@beeloftmetric.biz.id" class="bm-legal-ext-link">support@beeloftmetric.biz.id</a>.
+              <a href="mailto:support@voution.com" class="bm-legal-ext-link">support@voution.com</a>.
             </p>
           </section>
 

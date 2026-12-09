@@ -733,7 +733,7 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
     expect(resReady.headers.get('x-frame-options')).toBe('SAMEORIGIN');
     const json = (await resReady.json()) as { ok: boolean; domain: string };
     expect(json.ok).toBe(true);
-    expect(json.domain).toBe('beeloftmetric.biz.id');
+    expect(json.domain).toBe('voution.com');
 
     const reqTracker = new Request('https://beeloftmetric.biz.id/tracker.js');
     const resTracker = await workerEntry.fetch(reqTracker, {});
