@@ -1,6 +1,10 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import Fastify, { type FastifyInstance } from 'fastify';
 import cors from '@fastify/cors';
 import cookie from '@fastify/cookie';
+import { getCanonicalHostRedirect, rewriteSpaHtmlForRoute } from './cloudflare/seoHtml.js';
+import { resolveBrandOrigin } from './config/brand.js';
 import { isTrustedOrigin, resolveTrustedHostOrigin } from './security/authGuard.js';
 import { isBinaryHttpPayload } from './services/media.js';
 import { isRedirectHttpPayload, registerProductionExtraRoutes } from './routes/productionExtras.js';
@@ -16,26 +20,38 @@ import {
   type RouteReply
 } from './types.js';
 
-function envFromNodeProcess(overrides?: EdgeEnv): EdgeEnv {
+export function envFromNodeProcess(overrides?: EdgeEnv): EdgeEnv {
   const p = (process.env ?? {}) as Record<string, string | undefined>;
   return {
     PUBLIC_APP_URL: p.PUBLIC_APP_URL,
     MEDIA_SERVER_URL: p.MEDIA_SERVER_URL,
     MEDIA_SERVER_SECRET: p.MEDIA_SERVER_SECRET,
+    ALLOW_EPHEMERAL_MEMORY_FALLBACK: p.ALLOW_EPHEMERAL_MEMORY_FALLBACK,
     ADMIN_BOOTSTRAP_TOKEN: p.ADMIN_BOOTSTRAP_TOKEN,
     APP_ENCRYPTION_KEY: p.APP_ENCRYPTION_KEY,
+    APP_ENCRYPTION_KEY_PREVIOUS: p.APP_ENCRYPTION_KEY_PREVIOUS,
     META_APP_ID: p.META_APP_ID,
     META_APP_SECRET: p.META_APP_SECRET,
     META_IG_CONFIG_ID: p.META_IG_CONFIG_ID,
     META_WEBHOOK_VERIFY_TOKEN: p.META_WEBHOOK_VERIFY_TOKEN,
+    META_GRAPH_API_VERSION: p.META_GRAPH_API_VERSION,
+    INSTAGRAM_GRAPH_API_VERSION: p.INSTAGRAM_GRAPH_API_VERSION,
     TIKTOK_CLIENT_KEY: p.TIKTOK_CLIENT_KEY,
     TIKTOK_CLIENT_SECRET: p.TIKTOK_CLIENT_SECRET,
+    TIKTOK_ADS_APP_ID: p.TIKTOK_ADS_APP_ID,
+    TIKTOK_ADS_APP_SECRET: p.TIKTOK_ADS_APP_SECRET,
     GOOGLE_CLIENT_ID: p.GOOGLE_CLIENT_ID,
     GOOGLE_CLIENT_SECRET: p.GOOGLE_CLIENT_SECRET,
+    GOOGLE_ADS_DEVELOPER_TOKEN: p.GOOGLE_ADS_DEVELOPER_TOKEN,
+    GOOGLE_ADS_LOGIN_CUSTOMER_ID: p.GOOGLE_ADS_LOGIN_CUSTOMER_ID,
+    GOOGLE_ADS_API_VERSION: p.GOOGLE_ADS_API_VERSION,
     X_CLIENT_ID: p.X_CLIENT_ID,
     X_CLIENT_SECRET: p.X_CLIENT_SECRET,
     LINKEDIN_CLIENT_ID: p.LINKEDIN_CLIENT_ID,
     LINKEDIN_CLIENT_SECRET: p.LINKEDIN_CLIENT_SECRET,
+    LINKEDIN_COMMUNITY_CLIENT_ID: p.LINKEDIN_COMMUNITY_CLIENT_ID,
+    LINKEDIN_COMMUNITY_CLIENT_SECRET: p.LINKEDIN_COMMUNITY_CLIENT_SECRET,
+    LINKEDIN_API_VERSION: p.LINKEDIN_API_VERSION,
     INSTAGRAM_APP_ID: p.INSTAGRAM_APP_ID,
     INSTAGRAM_APP_SECRET: p.INSTAGRAM_APP_SECRET,
     THREADS_APP_ID: p.THREADS_APP_ID,
@@ -44,6 +60,7 @@ function envFromNodeProcess(overrides?: EdgeEnv): EdgeEnv {
     PINTEREST_APP_SECRET: p.PINTEREST_APP_SECRET,
     TWITCH_CLIENT_ID: p.TWITCH_CLIENT_ID,
     TWITCH_CLIENT_SECRET: p.TWITCH_CLIENT_SECRET,
+    YOUTUBE_API_KEY: p.YOUTUBE_API_KEY,
     GEMINI_API_KEY: p.GEMINI_API_KEY,
     OPENAI_API_KEY: p.OPENAI_API_KEY,
     RESEND_API_KEY: p.RESEND_API_KEY,
@@ -59,9 +76,52 @@ function envFromNodeProcess(overrides?: EdgeEnv): EdgeEnv {
   };
 }
 
+const STATIC_MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.map': 'application/json; charset=utf-8'
+};
+
+function isBackendPath(pathname: string): boolean {
+  return (
+    pathname.startsWith('/api/') ||
+    pathname === '/mcp' ||
+    pathname.startsWith('/.well-known/oauth-') ||
+    pathname === '/.well-known/openid-configuration' ||
+    pathname === '/oauth/authorize' ||
+    pathname === '/oauth/register' ||
+    pathname === '/oauth/token' ||
+    pathname === '/oauth/revoke' ||
+    pathname === '/s' ||
+    pathname.startsWith('/s/') ||
+    pathname === '/p' ||
+    pathname === '/tracker.js'
+  );
+}
+
+export interface BuildAppOptions {
+  /** Directory containing Vite production build (`index.html`, `assets/`, etc.) for standalone VPS serving. */
+  serveSpaDistDir?: string;
+}
+
 export async function buildApp(
   repo: PlatformRepository = new NodeFilePlatformRepository(),
-  envOverride?: EdgeEnv
+  envOverride?: EdgeEnv,
+  options?: BuildAppOptions
 ): Promise<FastifyInstance> {
   await repo.ensureReady();
 
@@ -117,7 +177,7 @@ export async function buildApp(
     });
   });
 
-  app.addHook('onSend', async (_req, reply, payload) => {
+  app.addHook('onSend', async (req, reply, payload) => {
     if (!reply.getHeader('x-content-type-options')) {
       reply.header('X-Content-Type-Options', 'nosniff');
     }
@@ -129,6 +189,10 @@ export async function buildApp(
     }
     if (!reply.getHeader('x-frame-options')) {
       reply.header('X-Frame-Options', 'SAMEORIGIN');
+    }
+    const xfProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    if (xfProto === 'https' && !reply.getHeader('strict-transport-security')) {
+      reply.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     }
     return payload;
   });
@@ -220,6 +284,11 @@ export async function buildApp(
         }
       };
 
+      const realIp =
+        headersObj['cf-connecting-ip']?.trim() ||
+        headersObj['x-forwarded-for']?.split(',')[0]?.trim() ||
+        fReq.ip;
+
       const res = await handler(
         {
           body: fReq.body,
@@ -229,7 +298,7 @@ export async function buildApp(
           params: fReq.params,
           headers: headersObj,
           cookies: fReq.cookies,
-          ip: fReq.ip,
+          ip: realIp,
           countryCode: headersObj['cf-ipcountry'],
           origin: trustedOrigin,
           env: mergedEnv
@@ -241,6 +310,12 @@ export async function buildApp(
         return fReply.redirect(res.__redirectUrl, 302);
       }
       if (isBinaryHttpPayload(res)) {
+        if (!fReply.getHeader('content-type') && res.contentType) {
+          fReply.header('Content-Type', res.contentType);
+        }
+        if (!fReply.getHeader('cache-control') && res.cacheControl) {
+          fReply.header('Cache-Control', res.cacheControl);
+        }
         return fReply.send(Buffer.from(res.bytes));
       }
       return res;
@@ -257,6 +332,85 @@ export async function buildApp(
 
   registerProductionCoreRoutes(registry, repo);
   registerProductionExtraRoutes(registry, repo);
+
+  if (options?.serveSpaDistDir) {
+    const distRoot = path.resolve(options.serveSpaDistDir);
+    const indexPath = path.join(distRoot, 'index.html');
+    if (fs.existsSync(indexPath)) {
+      const rawIndexHtml = fs.readFileSync(indexPath, 'utf8');
+      const canonicalOrigin = resolveBrandOrigin(mergedEnv);
+
+      app.setNotFoundHandler(async (fReq, fReply) => {
+        const rawUrl = fReq.url || '/';
+        const qIdx = rawUrl.indexOf('?');
+        const rawPath = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+        const querySuffix = qIdx >= 0 ? rawUrl.slice(qIdx) : '';
+
+        if (isBackendPath(rawPath) || (fReq.method !== 'GET' && fReq.method !== 'HEAD')) {
+          return fReply.code(404).send({ error: `Endpoint not found: ${fReq.method} ${rawPath}` });
+        }
+
+        const hostHeader = String(fReq.headers.host || '').trim();
+        const protoHeader =
+          String(fReq.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https'
+            ? 'https'
+            : 'http';
+        if (hostHeader) {
+          const redirectTarget = getCanonicalHostRedirect(
+            `${protoHeader}://${hostHeader}${rawPath}${querySuffix}`,
+            canonicalOrigin
+          );
+          if (redirectTarget) {
+            return fReply.code(301).header('Location', redirectTarget).send();
+          }
+        }
+
+        // Serve static files from dist/ with strict path containment (never dotfiles or traversal).
+        let decodedPath: string;
+        try {
+          decodedPath = decodeURIComponent(rawPath);
+        } catch {
+          return fReply.code(400).send({ error: 'Malformed percent-encoded URL path.' });
+        }
+        if (decodedPath !== '/' && !decodedPath.includes('\0')) {
+          const rel = decodedPath.replace(/^\/+/, '');
+          const segments = rel.split('/');
+          const safeSegments = segments.every((seg) => seg && seg !== '.' && seg !== '..' && !seg.startsWith('.'));
+          if (safeSegments) {
+            const candidate = path.resolve(distRoot, rel);
+            if (candidate.startsWith(distRoot + path.sep) && fs.existsSync(candidate)) {
+              const stat = fs.statSync(candidate);
+              if (stat.isFile()) {
+                const ext = path.extname(candidate).toLowerCase();
+                const mime = STATIC_MIME_TYPES[ext] || 'application/octet-stream';
+                const cacheControl = rawPath.startsWith('/assets/')
+                  ? 'public, max-age=31536000, immutable'
+                  : 'public, max-age=3600';
+                fReply.header('Content-Type', mime);
+                fReply.header('Cache-Control', cacheControl);
+                if (fReq.method === 'HEAD') return fReply.code(200).send();
+                return fReply.code(200).send(fs.readFileSync(candidate));
+              }
+            }
+          }
+        }
+
+        // Never return 200 HTML for missing hashed JS/CSS bundle files.
+        if (rawPath.startsWith('/assets/')) {
+          return fReply.code(404).send({ error: 'Static asset not found.' });
+        }
+
+        const { html, meta } = rewriteSpaHtmlForRoute(rawIndexHtml, rawPath, canonicalOrigin);
+        if (!meta.indexable) {
+          fReply.header('X-Robots-Tag', 'noindex, nofollow');
+        }
+        fReply.header('Content-Type', 'text/html; charset=utf-8');
+        fReply.header('Cache-Control', 'no-cache');
+        if (fReq.method === 'HEAD') return fReply.code(200).send();
+        return fReply.code(200).send(html);
+      });
+    }
+  }
 
   return app;
 }
