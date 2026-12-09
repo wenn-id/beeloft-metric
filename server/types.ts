@@ -1673,6 +1673,7 @@ export interface EdgeEnv {
   OPENAI_API_KEY?: string;
   OPENAI_BASE_URL?: string;
   OPENAI_MODEL?: string;
+  OPENAI_REASONING_EFFORT?: string;
   RESEND_API_KEY?: string;
   MAILCHANNELS_API_KEY?: string;
   SMTP_RELAY_URL?: string;

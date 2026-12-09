@@ -2,7 +2,8 @@ import { fetchWithTimeout } from '../security/authGuard.js';
 import {
   extractOpenAiMessageText,
   resolveOpenAiChatCompletionsUrl,
-  resolveOpenAiModel
+  resolveOpenAiModel,
+  resolveOpenAiReasoningEffort
 } from './aiAssistant.js';
 import type {
   AiReplyAgentConfig,
@@ -371,21 +372,26 @@ export async function draftKnowledgeBackedReply(
     try {
       const endpoint = resolveOpenAiChatCompletionsUrl(env.OPENAI_BASE_URL);
       const model = resolveOpenAiModel(env.OPENAI_MODEL);
+      const reasoningEffort = resolveOpenAiReasoningEffort(env.OPENAI_REASONING_EFFORT);
+      const requestBody: Record<string, unknown> = {
+        model,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt }
+        ],
+        max_tokens: 1024
+      };
+      if (reasoningEffort) {
+        requestBody.reasoning_effort = reasoningEffort;
+      }
       const res = await fetchWithTimeout(endpoint, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${env.OPENAI_API_KEY}`,
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({
-          model,
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: userPrompt }
-          ],
-          max_tokens: 300
-        })
-      });
+        body: JSON.stringify(requestBody)
+      }, 20000);
       const j = await res.json().catch(() => ({}));
       const text = extractOpenAiMessageText(j);
       if (res.ok && text) {

@@ -52,6 +52,20 @@ export function resolveOpenAiModel(model?: string): string {
   return trimmed ? trimmed : DEFAULT_OPENAI_MODEL;
 }
 
+export function resolveOpenAiReasoningEffort(effort?: string): string | undefined {
+  const normalized = effort?.trim().toLowerCase();
+  if (
+    normalized === 'none' ||
+    normalized === 'minimal' ||
+    normalized === 'low' ||
+    normalized === 'medium' ||
+    normalized === 'high'
+  ) {
+    return normalized;
+  }
+  return undefined;
+}
+
 export function extractOpenAiMessageText(payload: unknown): string | null {
   const content = (
     payload as {
@@ -206,21 +220,26 @@ export async function generateSocialPostDraft(
     try {
       const endpoint = resolveOpenAiChatCompletionsUrl(env.OPENAI_BASE_URL);
       const model = resolveOpenAiModel(env.OPENAI_MODEL);
+      const reasoningEffort = resolveOpenAiReasoningEffort(env.OPENAI_REASONING_EFFORT);
+      const requestBody: Record<string, unknown> = {
+        model,
+        messages: [
+          { role: 'system', content: systemInstruction },
+          { role: 'user', content: params.prompt.trim() }
+        ],
+        max_tokens: 1024
+      };
+      if (reasoningEffort) {
+        requestBody.reasoning_effort = reasoningEffort;
+      }
       const res = await fetchWithTimeout(endpoint, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${env.OPENAI_API_KEY}`,
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({
-          model,
-          messages: [
-            { role: 'system', content: systemInstruction },
-            { role: 'user', content: params.prompt.trim() }
-          ],
-          max_tokens: 280
-        })
-      }, 12000);
+        body: JSON.stringify(requestBody)
+      }, 20000);
       if (res.ok) {
         const data = await res.json();
         const text = extractOpenAiMessageText(data);

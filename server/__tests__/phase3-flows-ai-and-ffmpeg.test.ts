@@ -10,7 +10,8 @@ import {
   extractOpenAiMessageText,
   generateSocialPostDraft,
   resolveOpenAiChatCompletionsUrl,
-  resolveOpenAiModel
+  resolveOpenAiModel,
+  resolveOpenAiReasoningEffort
 } from '../services/aiAssistant.js';
 import { computeFlowDelaySeconds } from '../services/flowEngine.js';
 import {
@@ -956,18 +957,27 @@ describe('Phase 3: VPS ffmpeg/YouTube streamer, Flows v2 & Knowledge AI Reply Ag
     );
     expect(resolveOpenAiModel('')).toBe('gpt-4o-mini');
     expect(resolveOpenAiModel('  gemini-2.5-flash  ')).toBe('gemini-2.5-flash');
+    expect(resolveOpenAiReasoningEffort('NONE')).toBe('none');
+    expect(resolveOpenAiReasoningEffort('low')).toBe('low');
+    expect(resolveOpenAiReasoningEffort('invalid')).toBeUndefined();
     expect(extractOpenAiMessageText({ choices: [{ message: { content: [{ type: 'text', text: 'Part 1 ' }, { type: 'text', text: 'Part 2' }] } }] })).toBe('Part 1 Part 2');
 
-    const captured: Array<{ url: string; auth: string; model: string }> = [];
+    const captured: Array<{ url: string; auth: string; model: string; maxTokens: number; reasoningEffort?: string }> = [];
     const gateway = http.createServer((req, res) => {
       const chunks: Buffer[] = [];
       req.on('data', (chunk) => chunks.push(chunk));
       req.on('end', () => {
-        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { model?: string };
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          model?: string;
+          max_tokens?: number;
+          reasoning_effort?: string;
+        };
         captured.push({
           url: req.url || '',
           auth: String(req.headers.authorization || ''),
-          model: String(body.model || '')
+          model: String(body.model || ''),
+          maxTokens: Number(body.max_tokens || 0),
+          reasoningEffort: body.reasoning_effort
         });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
@@ -991,7 +1001,8 @@ describe('Phase 3: VPS ffmpeg/YouTube streamer, Flows v2 & Knowledge AI Reply Ag
     const env = {
       OPENAI_API_KEY: 'sk-sumopod-test-key',
       OPENAI_BASE_URL: baseUrl,
-      OPENAI_MODEL: 'gpt-4o-mini'
+      OPENAI_MODEL: 'deepseek-v4.1-flash-1017',
+      OPENAI_REASONING_EFFORT: 'none'
     };
 
     const draft = await generateSocialPostDraft(env, {
@@ -1052,7 +1063,9 @@ describe('Phase 3: VPS ffmpeg/YouTube streamer, Flows v2 & Knowledge AI Reply Ag
     for (const call of captured) {
       expect(call.url).toBe('/v1/chat/completions');
       expect(call.auth).toBe('Bearer sk-sumopod-test-key');
-      expect(call.model).toBe('gpt-4o-mini');
+      expect(call.model).toBe('deepseek-v4.1-flash-1017');
+      expect(call.maxTokens).toBe(1024);
+      expect(call.reasoningEffort).toBe('none');
     }
   });
 });
