@@ -6,8 +6,18 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
+import {
+  extractOpenAiMessageText,
+  generateSocialPostDraft,
+  resolveOpenAiChatCompletionsUrl,
+  resolveOpenAiModel
+} from '../services/aiAssistant.js';
 import { computeFlowDelaySeconds } from '../services/flowEngine.js';
-import { extractReadablePdfText } from '../services/knowledgeReplyAgent.js';
+import {
+  defaultAiReplyConfig,
+  draftKnowledgeBackedReply,
+  extractReadablePdfText
+} from '../services/knowledgeReplyAgent.js';
 import { publishPostToConnectedNetworks } from '../services/socialPublish.js';
 import { MemoryPlatformRepository } from '../storage/memoryRepository.js';
 import type { PlannerPost } from '../types.js';
@@ -925,5 +935,124 @@ describe('Phase 3: VPS ffmpeg/YouTube streamer, Flows v2 & Knowledge AI Reply Ag
     expect(goodSig.statusCode).toBe(200);
     expect(goodSig.json().ok).toBe(true);
     expect(typeof goodSig.json().threadId).toBe('string');
+  });
+
+  it('routes OpenAI-compatible AI calls (SumoPod base URL & custom model) for both draft and KB reply agents', async () => {
+    expect(resolveOpenAiChatCompletionsUrl()).toBe('https://api.openai.com/v1/chat/completions');
+    expect(resolveOpenAiChatCompletionsUrl('https://ai.sumopod.com')).toBe(
+      'https://ai.sumopod.com/v1/chat/completions'
+    );
+    expect(resolveOpenAiChatCompletionsUrl('https://ai.sumopod.com/')).toBe(
+      'https://ai.sumopod.com/v1/chat/completions'
+    );
+    expect(resolveOpenAiChatCompletionsUrl('https://ai.sumopod.com/v1')).toBe(
+      'https://ai.sumopod.com/v1/chat/completions'
+    );
+    expect(resolveOpenAiChatCompletionsUrl('https://ai.sumopod.com/v1/chat/completions')).toBe(
+      'https://ai.sumopod.com/v1/chat/completions'
+    );
+    expect(resolveOpenAiChatCompletionsUrl('http://evil.example.com/v1')).toBe(
+      'https://api.openai.com/v1/chat/completions'
+    );
+    expect(resolveOpenAiModel('')).toBe('gpt-4o-mini');
+    expect(resolveOpenAiModel('  gemini-2.5-flash  ')).toBe('gemini-2.5-flash');
+    expect(extractOpenAiMessageText({ choices: [{ message: { content: [{ type: 'text', text: 'Part 1 ' }, { type: 'text', text: 'Part 2' }] } }] })).toBe('Part 1 Part 2');
+
+    const captured: Array<{ url: string; auth: string; model: string }> = [];
+    const gateway = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk) => chunks.push(chunk));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { model?: string };
+        captured.push({
+          url: req.url || '',
+          auth: String(req.headers.authorization || ''),
+          model: String(body.model || '')
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: 'Promo spesial akhir pekan di Voution. #voution #promo'
+                }
+              }
+            ]
+          })
+        );
+      });
+    });
+
+    await new Promise<void>((resolve) => gateway.listen(0, '127.0.0.1', () => resolve()));
+    cleanups.push(() => new Promise<void>((resolve) => gateway.close(() => resolve())));
+    const port = (gateway.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const env = {
+      OPENAI_API_KEY: 'sk-sumopod-test-key',
+      OPENAI_BASE_URL: baseUrl,
+      OPENAI_MODEL: 'gpt-4o-mini'
+    };
+
+    const draft = await generateSocialPostDraft(env, {
+      prompt: 'Tulis caption promo akhir pekan',
+      network: 'instagram',
+      language: 'id',
+      tone: 'ramah',
+      targetAudience: 'UMKM',
+      brandVoice: 'santai dan jelas',
+      bannedWords: ''
+    });
+    expect(draft.provider).toBe('openai');
+    expect(draft.generatedCopy).toContain('Promo spesial akhir pekan');
+
+    const reply = await draftKnowledgeBackedReply(env, {
+      brandName: 'Voution',
+      thread: {
+        id: 'thr_sumo_1',
+        blogId: 900001,
+        network: 'instagram',
+        channelType: 'DM',
+        externalThreadId: 'ext_1',
+        contactName: 'Rina',
+        contactHandle: '@rina',
+        status: 'open',
+        unreadCount: 1,
+        assignedTo: null,
+        labels: [],
+        lastMessageAt: new Date().toISOString(),
+        messages: [
+          {
+            id: 'msg_1',
+            sender: 'contact',
+            text: 'Apakah ada promo akhir pekan?',
+            createdAt: new Date().toISOString()
+          }
+        ]
+      },
+      knowledge: [
+        {
+          id: 'kb_1',
+          blogId: 900001,
+          title: 'Promo Akhir Pekan',
+          category: 'promo',
+          content: 'Promo akhir pekan berlaku setiap Sabtu dan Minggu.',
+          tags: ['promo'],
+          sourceType: 'text',
+          enabled: true,
+          updatedAt: new Date().toISOString()
+        }
+      ],
+      config: defaultAiReplyConfig()
+    });
+    expect(reply.provider).toBe('openai');
+    expect(reply.draftText).toContain('Promo spesial akhir pekan');
+
+    expect(captured).toHaveLength(2);
+    for (const call of captured) {
+      expect(call.url).toBe('/v1/chat/completions');
+      expect(call.auth).toBe('Bearer sk-sumopod-test-key');
+      expect(call.model).toBe('gpt-4o-mini');
+    }
   });
 });

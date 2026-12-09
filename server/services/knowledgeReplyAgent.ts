@@ -1,4 +1,9 @@
 import { fetchWithTimeout } from '../security/authGuard.js';
+import {
+  extractOpenAiMessageText,
+  resolveOpenAiChatCompletionsUrl,
+  resolveOpenAiModel
+} from './aiAssistant.js';
 import type {
   AiReplyAgentConfig,
   EdgeEnv,
@@ -361,17 +366,19 @@ export async function draftKnowledgeBackedReply(
     }
   }
 
-  // 3. OpenAI API
+  // 3. OpenAI-compatible API (OpenAI, SumoPod, etc.)
   if (env?.OPENAI_API_KEY) {
     try {
-      const res = await fetchWithTimeout('https://api.openai.com/v1/chat/completions', {
+      const endpoint = resolveOpenAiChatCompletionsUrl(env.OPENAI_BASE_URL);
+      const model = resolveOpenAiModel(env.OPENAI_MODEL);
+      const res = await fetchWithTimeout(endpoint, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${env.OPENAI_API_KEY}`,
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({
-          model: 'gpt-4o-mini',
+          model,
           messages: [
             { role: 'system', content: systemPrompt },
             { role: 'user', content: userPrompt }
@@ -379,10 +386,8 @@ export async function draftKnowledgeBackedReply(
           max_tokens: 300
         })
       });
-      const j = (await res.json().catch(() => ({}))) as {
-        choices?: Array<{ message?: { content?: string } }>;
-      };
-      const text = j.choices?.[0]?.message?.content?.trim();
+      const j = await res.json().catch(() => ({}));
+      const text = extractOpenAiMessageText(j);
       if (res.ok && text) {
         return {
           draftText: finalizeText(text),

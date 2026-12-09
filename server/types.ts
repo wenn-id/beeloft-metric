@@ -1671,6 +1671,8 @@ export interface EdgeEnv {
   YOUTUBE_API_KEY?: string;
   GEMINI_API_KEY?: string;
   OPENAI_API_KEY?: string;
+  OPENAI_BASE_URL?: string;
+  OPENAI_MODEL?: string;
   RESEND_API_KEY?: string;
   MAILCHANNELS_API_KEY?: string;
   SMTP_RELAY_URL?: string;

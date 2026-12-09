@@ -19,6 +19,63 @@ export interface AiDraftResult {
   provider: 'workers-ai' | 'gemini' | 'openai' | 'structured-fallback';
 }
 
+const DEFAULT_OPENAI_CHAT_COMPLETIONS_URL = 'https://api.openai.com/v1/chat/completions';
+const DEFAULT_OPENAI_MODEL = 'gpt-4o-mini';
+
+export function resolveOpenAiChatCompletionsUrl(baseUrl?: string): string {
+  const raw = baseUrl?.trim();
+  if (!raw) return DEFAULT_OPENAI_CHAT_COMPLETIONS_URL;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return DEFAULT_OPENAI_CHAT_COMPLETIONS_URL;
+  }
+  const isLocalHttp =
+    parsed.protocol === 'http:' &&
+    (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]');
+  if (parsed.protocol !== 'https:' && !isLocalHttp) {
+    return DEFAULT_OPENAI_CHAT_COMPLETIONS_URL;
+  }
+  const normalizedPath = parsed.pathname.replace(/\/+$/, '');
+  if (normalizedPath.endsWith('/chat/completions')) {
+    return `${parsed.origin}${normalizedPath}`;
+  }
+  if (!normalizedPath) {
+    return `${parsed.origin}/v1/chat/completions`;
+  }
+  return `${parsed.origin}${normalizedPath}/chat/completions`;
+}
+
+export function resolveOpenAiModel(model?: string): string {
+  const trimmed = model?.trim();
+  return trimmed ? trimmed : DEFAULT_OPENAI_MODEL;
+}
+
+export function extractOpenAiMessageText(payload: unknown): string | null {
+  const content = (
+    payload as {
+      choices?: Array<{
+        message?: {
+          content?: string | Array<{ type?: string; text?: string }>;
+        };
+      }>;
+    } | null
+  )?.choices?.[0]?.message?.content;
+  if (typeof content === 'string') {
+    const trimmed = content.trim();
+    return trimmed || null;
+  }
+  if (Array.isArray(content)) {
+    const joined = content
+      .map((part) => (typeof part?.text === 'string' ? part.text : ''))
+      .join('')
+      .trim();
+    return joined || null;
+  }
+  return null;
+}
+
 function nextOptimalScheduleSlot(): string {
   const d = new Date(Date.now() + 24 * 3600 * 1000);
   d.setUTCHours(11, 0, 0, 0); // 18:00 WIB (Asia/Jakarta)
@@ -144,17 +201,19 @@ export async function generateSocialPostDraft(
     }
   }
 
-  // 3. OpenAI API
+  // 3. OpenAI-compatible API (OpenAI, SumoPod, etc.)
   if (env?.OPENAI_API_KEY) {
     try {
-      const res = await fetchWithTimeout('https://api.openai.com/v1/chat/completions', {
+      const endpoint = resolveOpenAiChatCompletionsUrl(env.OPENAI_BASE_URL);
+      const model = resolveOpenAiModel(env.OPENAI_MODEL);
+      const res = await fetchWithTimeout(endpoint, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${env.OPENAI_API_KEY}`,
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({
-          model: 'gpt-4o-mini',
+          model,
           messages: [
             { role: 'system', content: systemInstruction },
             { role: 'user', content: params.prompt.trim() }
@@ -163,11 +222,9 @@ export async function generateSocialPostDraft(
         })
       }, 12000);
       if (res.ok) {
-        const data = (await res.json()) as {
-          choices?: Array<{ message?: { content?: string } }>;
-        };
-        const text = data.choices?.[0]?.message?.content;
-        if (text?.trim()) {
+        const data = await res.json();
+        const text = extractOpenAiMessageText(data);
+        if (text) {
           const filtered = sanitizeBannedWords(text.replace(/\u2014/g, ','), params.bannedWords);
           const { cleanCopy, tags } = extractHashtags(filtered, params.network);
           return {
