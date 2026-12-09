@@ -162,18 +162,33 @@ function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+const KEYWORD_REGEX_CACHE = new Map<string, RegExp>();
+const MAX_KEYWORD_REGEX_CACHE = 1024;
+
+function keywordRegexFor(cleanKw: string): RegExp {
+  let re = KEYWORD_REGEX_CACHE.get(cleanKw);
+  if (!re) {
+    re = new RegExp(`(?:^|[^\\p{L}\\p{N}_])#?${escapeRegex(cleanKw)}(?:$|[^\\p{L}\\p{N}_])`, 'iu');
+    if (KEYWORD_REGEX_CACHE.size >= MAX_KEYWORD_REGEX_CACHE) KEYWORD_REGEX_CACHE.clear();
+    KEYWORD_REGEX_CACHE.set(cleanKw, re);
+  }
+  return re;
+}
+
 export function classifyPostPillar(
   row: Pick<EvolutionPostRow, 'id' | 'providerPostId' | 'title'>,
   rules: ContentPillarRule[],
-  overrides?: Record<string, string>
+  overrides?: Record<string, string>,
+  preindexedRules?: Map<string, ContentPillarRule>
 ): { pillarId: string; pillarLabel: string; source: 'manual' | 'auto' | 'uncategorized' } {
-  const ruleById = new Map(rules.map((r) => [r.id, r]));
   const overrideId = overrides?.[row.id] ?? (row.providerPostId ? overrides?.[row.providerPostId] : undefined);
   if (overrideId) {
     if (overrideId === 'uncategorized') {
       return { pillarId: 'uncategorized', pillarLabel: 'Uncategorized', source: 'manual' };
     }
-    const matchedRule = ruleById.get(overrideId);
+    const matchedRule = preindexedRules
+      ? preindexedRules.get(overrideId)
+      : rules.find((r) => r.id === overrideId);
     if (matchedRule) {
       return { pillarId: matchedRule.id, pillarLabel: matchedRule.label, source: 'manual' };
     }
@@ -194,8 +209,8 @@ export function classifyPostPillar(
       if (cleanKw.includes(' ')) {
         if (text.includes(cleanKw)) hits += 1;
       } else {
-        const re = new RegExp(`(?:^|[^\\p{L}\\p{N}_])#?${escapeRegex(cleanKw)}(?:$|[^\\p{L}\\p{N}_])`, 'iu');
-        if (re.test(text)) hits += 1;
+        // Fast substring reject before running Unicode boundary RegExp.
+        if (text.includes(cleanKw) && keywordRegexFor(cleanKw).test(text)) hits += 1;
       }
     }
     if (hits > bestHits) {

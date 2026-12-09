@@ -14,7 +14,10 @@ const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const DAY_MS = 86400000;
 const formatters = new Map<string, Intl.DateTimeFormat>();
 const dateOnlyFormatters = new Map<string, Intl.DateTimeFormat>();
+/** Maps `${timeZone}|${utcDayIndex}` -> fixed UTC offset in minutes, or null on DST transition days. */
+const dayOffsetCache = new Map<string, number | null>();
 const MAX_FMT_CACHE = 512;
+const MAX_DAY_OFFSET_CACHE = 4096;
 
 function formatterFor(timeZone: string): Intl.DateTimeFormat {
   let fmt = formatters.get(timeZone);
@@ -59,12 +62,35 @@ function zonedParts(utcMs: number, timeZone: string): Record<string, number> {
   return map;
 }
 
+/**
+ * Fast UTC offset lookup for constant-offset UTC days (365/365 days in non-DST zones like
+ * Asia/Jakarta, 363/365 days in DST zones). Returns null on DST transition days so callers
+ * fall back to exact Intl formatting.
+ */
+export function fastZoneOffsetMinutes(utcMs: number, safeTz: string): number | null {
+  if (safeTz === 'UTC') return 0;
+  const dayIdx = Math.floor(utcMs / DAY_MS);
+  const key = `${safeTz}|${dayIdx}`;
+  const cached = dayOffsetCache.get(key);
+  if (cached !== undefined) return cached;
+  const startOff = zoneOffsetMinutes(dayIdx * DAY_MS, safeTz);
+  const endOff = zoneOffsetMinutes((dayIdx + 1) * DAY_MS - 1000, safeTz);
+  const resolved = startOff === endOff ? startOff : null;
+  if (dayOffsetCache.size >= MAX_DAY_OFFSET_CACHE) dayOffsetCache.clear();
+  dayOffsetCache.set(key, resolved);
+  return resolved;
+}
+
 /** Calendar date (YYYY-MM-DD) of an instant in a timezone. */
 export function localDateOf(instant: number | string, timeZone?: string | null): string {
   const ms = typeof instant === 'number' ? instant : Date.parse(instant);
   if (!Number.isFinite(ms)) return '';
   const tz = resolveSafeTimeZone(timeZone);
   if (tz === 'UTC') return new Date(ms).toISOString().slice(0, 10);
+  const fastOff = fastZoneOffsetMinutes(ms, tz);
+  if (fastOff !== null) {
+    return new Date(ms + fastOff * 60000).toISOString().slice(0, 10);
+  }
   let y = '';
   let m = '';
   let d = '';

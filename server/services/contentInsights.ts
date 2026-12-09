@@ -23,6 +23,7 @@ import { computeCanonicalBrandMetrics } from './analyticsMetrics.js';
 import { connectedAccountKey } from './metricAccounts.js';
 import { describePostInventoryCoverage, postLocalDate, selectPostsPublishedInWindow } from './postInventory.js';
 import { presentPostRows } from './postMetrics.js';
+import { fastZoneOffsetMinutes } from './reportingDay.js';
 import { resolveSafeTimeZone } from './timezone.js';
 
 const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
@@ -130,7 +131,13 @@ export function resolveLocalDayAndHour(iso: string | undefined, timeZone: string
   if (!iso) return null;
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return null;
-  const fmt = dayHourFormatterFor(timeZone);
+  const safeTz = resolveSafeTimeZone(timeZone);
+  const fastOff = fastZoneOffsetMinutes(ms, safeTz);
+  if (fastOff !== null) {
+    const shifted = new Date(ms + fastOff * 60000);
+    return { dayOfWeek: shifted.getUTCDay(), hour: shifted.getUTCHours() };
+  }
+  const fmt = dayHourFormatterFor(safeTz);
   if (fmt) {
     const parts = fmt.formatToParts(new Date(ms));
     let wd = '';
@@ -598,7 +605,8 @@ export async function buildEvolutionDeepDive(params: {
     dateTo,
     fillMissingDates: true,
     accountId: params.accountId,
-    postInventory
+    postInventory,
+    skipPublicationCounts: true
   });
 
   const activeAccountId = params.accountId ?? connectedAccountKey(brand, network);
@@ -787,7 +795,8 @@ export async function buildEvolutionDeepDive(params: {
       dateTo: compareRange.dateTo,
       fillMissingDates: true,
       accountId: activeAccountId,
-      postInventory
+      postInventory,
+      skipPublicationCounts: true
     });
     const prevRows = selectPostsPublishedInWindow(
       workspace,

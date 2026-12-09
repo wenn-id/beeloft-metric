@@ -2,6 +2,7 @@ import {
   POST_INVENTORY_NETWORKS,
   describePostInventoryCoverage,
   postInventoryNotice,
+  premergePostInventory,
   recordPublishedDeliveries,
   selectPostsPublishedInWindow
 } from '../services/postInventory.js';
@@ -2003,8 +2004,9 @@ export function registerProductionCoreRoutes(
     const { dateFrom, dateTo, prevDateFrom, prevDateTo } = interval;
 
     // Dedicated post_inventory rows (1 indexed query) survive workspace JSON trimming (#138).
-    // Filter by network on single-channel summary views so we avoid reading unrelated channels.
-    const postInventory = await repo.listPostInventory(brand.blogId, {
+    // Filter by network on single-channel summary views so we avoid reading unrelated channels,
+    // and pre-merge once per request so repeated read helpers do not re-merge and re-sort.
+    const rawPostInventory = await repo.listPostInventory(brand.blogId, {
       ...(network !== 'brandSummary' && network !== 'web' && brand.connections[network as NetworkKey]
         ? { network: network as NetworkKey }
         : {}),
@@ -2016,8 +2018,9 @@ export function registerProductionCoreRoutes(
       brand,
       POST_INVENTORY_NETWORKS,
       dateFrom,
-      postInventory
+      rawPostInventory
     );
+    const postInventory = premergePostInventory(workspace.topPosts ?? [], rawPostInventory);
     const channelPostCoverage = brandPostCoverage.filter((c) => c.network === network);
 
     const current = await computeCanonicalBrandMetrics({
@@ -2029,7 +2032,8 @@ export function registerProductionCoreRoutes(
       dateTo,
       fillMissingDates: true,
       accountId: network === 'brandSummary' ? undefined : q.accountId,
-      postInventory
+      postInventory,
+      skipPublicationCounts: true
     });
     // Accounts behind the figures: a past period keeps the account it was measured for (#128).
     const accountsInWindow = current.accounts.map((a) => ({
@@ -2104,7 +2108,8 @@ export function registerProductionCoreRoutes(
         dateFrom: prevDateFrom,
         dateTo: prevDateTo,
         fillMissingDates: false,
-        postInventory
+        postInventory,
+        skipPublicationCounts: true
       });
 
       // Channels that are connected but import no daily analytics are named, not counted as zeros.
@@ -2447,7 +2452,8 @@ export function registerProductionCoreRoutes(
       compareRange = { dateFrom: interval.prevDateFrom, dateTo: interval.prevDateTo };
     }
 
-    const postInventory = await repo.listPostInventory(brand.blogId, { network, limit: 2000 });
+    const rawDeepInventory = await repo.listPostInventory(brand.blogId, { network, limit: 2000 });
+    const postInventory = premergePostInventory(workspace.topPosts ?? [], rawDeepInventory);
     const data = await buildEvolutionDeepDive({
       repo,
       workspace,

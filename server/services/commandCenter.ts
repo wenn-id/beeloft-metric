@@ -254,7 +254,8 @@ export async function buildBrandCommandCenter(params: {
     dateFrom: bounds.monthStart,
     dateTo: bounds.today,
     fillMissingDates: false,
-    postInventory
+    postInventory,
+    skipPublicationCounts: true
   });
 
   // Month-to-date published non-story social posts & reels.

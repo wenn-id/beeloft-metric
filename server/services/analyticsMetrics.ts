@@ -445,12 +445,16 @@ export async function computeCanonicalBrandMetrics(params: {
   accountId?: string;
   /** Pre-fetched dedicated post_inventory rows for this brand to avoid repeated reads. */
   postInventory?: EvolutionPostRow[];
+  /** Skip cross-channel publication counting when the caller does not read `publications`/`postsPublished`. */
+  skipPublicationCounts?: boolean;
 }): Promise<CanonicalBrandMetrics> {
   const { repo, workspace, brand, dateFrom, dateTo } = params;
   const network = (params.network || 'brandSummary').trim();
   const fillMissingDates = params.fillMissingDates === true;
-  const postInventory =
-    params.postInventory ?? (await repo.listPostInventory(brand.blogId, { limit: 1000 }));
+  const skipPubs = params.skipPublicationCounts === true;
+  const postInventory = skipPubs
+    ? (params.postInventory ?? [])
+    : (params.postInventory ?? (await repo.listPostInventory(brand.blogId, { limit: 1000 })));
 
   const hasLiveWeb =
     Boolean(brand.connections.web?.connected) || (await repo.hasBrandWebEvents(brand.blogId));
@@ -476,23 +480,27 @@ export async function computeCanonicalBrandMetrics(params: {
   // Publications are immutable facts: successful delivery receipts (trash included) merged, by
   // provider post ID, with the dated provider inventory. A post published natively on a connected
   // channel counts; moving a planner item to trash changes nothing.
-  const publicationCounts = countPublicationsInRange(
-    workspace,
-    brand.blogId,
-    dateFrom,
-    dateTo,
-    brand.timezone,
-    postInventory
-  );
+  const publicationCounts = skipPubs
+    ? { publications: 0, plannerPosts: 0, plannerDeliveries: 0, importedOnly: 0 }
+    : countPublicationsInRange(
+        workspace,
+        brand.blogId,
+        dateFrom,
+        dateTo,
+        brand.timezone,
+        postInventory
+      );
   const postsPublished = publicationCounts.plannerPosts + publicationCounts.importedOnly;
   const deliveriesPublished = publicationCounts.plannerDeliveries;
-  const publicationCoverage = describePostInventoryCoverage(
-    workspace,
-    brand,
-    POST_INVENTORY_NETWORKS,
-    dateFrom,
-    postInventory
-  ).filter((c) => c.status !== 'complete');
+  const publicationCoverage = skipPubs
+    ? []
+    : describePostInventoryCoverage(
+        workspace,
+        brand,
+        POST_INVENTORY_NETWORKS,
+        dateFrom,
+        postInventory
+      ).filter((c) => c.status !== 'complete');
   const publications: PublicationBreakdown = {
     posts: postsPublished,
     plannerPosts: publicationCounts.plannerPosts,

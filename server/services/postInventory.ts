@@ -190,11 +190,29 @@ export function mergePostRowPair(prev: EvolutionPostRow, incoming: EvolutionPost
   return merged;
 }
 
+const PREMERGED_INVENTORY = new WeakSet<EvolutionPostRow[]>();
+
+/**
+ * Pre-merges `workspace.topPosts` and `post_inventory` rows once for a read-only request so
+ * downstream calls (`computeCanonicalBrandMetrics`, `selectPostsPublishedInWindow`,
+ * `countPublicationsInRange`, `buildBrandCommandCenter`) reuse the sorted list in O(1).
+ */
+export function premergePostInventory(
+  workspaceRows: EvolutionPostRow[],
+  tableRows?: EvolutionPostRow[] | null
+): EvolutionPostRow[] {
+  const merged = mergePostInventoryRows(workspaceRows, tableRows);
+  const snapshot = merged === workspaceRows ? merged.slice() : merged;
+  PREMERGED_INVENTORY.add(snapshot);
+  return snapshot;
+}
+
 function mergePostInventoryRowsUnsorted(
   workspaceRows: EvolutionPostRow[],
   tableRows?: EvolutionPostRow[] | null
 ): EvolutionPostRow[] {
   if (!tableRows || tableRows.length === 0) return workspaceRows;
+  if (PREMERGED_INVENTORY.has(tableRows)) return tableRows;
   const byKey = new Map<string, EvolutionPostRow>();
   const keyOf = (row: EvolutionPostRow) => `${row.blogId}|${row.network}|${postInventoryKeyOf(row)}`;
   for (const row of tableRows) {
@@ -235,6 +253,7 @@ export function mergePostInventoryRows(
   tableRows?: EvolutionPostRow[] | null
 ): EvolutionPostRow[] {
   if (!tableRows || tableRows.length === 0) return workspaceRows;
+  if (PREMERGED_INVENTORY.has(tableRows)) return tableRows;
   const keyed = mergePostInventoryRowsUnsorted(workspaceRows, tableRows).map((row) => ({
     row,
     instant: postInstant(row)
