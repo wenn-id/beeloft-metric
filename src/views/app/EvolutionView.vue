@@ -6,7 +6,7 @@
           <div v-if="useLiquidChrome" class="bm-bs-crumb">
             <span>Analytics</span>
             <span class="bm-bs-crumb__sep" aria-hidden="true">›</span>
-            <span class="bm-bs-crumb__cur">{{ isBrandSummary ? 'Overview' : sectionTitle }}</span>
+            <span class="bm-bs-crumb__cur">{{ isBrandSummary ? 'Overview' : pageHeading }}</span>
             <span v-if="store.activeBrand?.isSample" class="bm-demo-label">Sample data</span>
           </div>
           <div v-else class="bm-page-context">
@@ -616,175 +616,19 @@
           />
 
           <BrandSummaryPanel
-            v-else-if="summary && isBrandSummary"
+            v-else-if="summary"
             :summary="summary"
-            :connected-channels="connectedChannels"
-            :unverified-channels="unverifiedChannels"
+            :connected-channels="isBrandSummary ? connectedChannels : []"
+            :unverified-channels="isBrandSummary ? unverifiedChannels : []"
             :blog-id="store.activeBlogId"
             :error-msg="errorMsg"
+            :is-paid-channel="isPaidSection"
             @retry="loadSummary"
             @goals-updated="loadSummary"
             @pillars-updated="loadSummary"
             @open-planning="router.push(`/planner?blogId=${store.activeBlogId}`)"
+            @open-ads="router.push(`/advertising?blogId=${store.activeBlogId}`)"
           />
-
-          <template v-else-if="summary">
-            <div v-if="unverifiedChannels.length > 0 && activeSection === 'brandSummary'" class="bm-auth-notice" role="status">
-              <div>
-                <strong>{{ unverifiedChannels.length }} channel(s) need OAuth sign-in</strong>
-                <p>
-                  Sign in with your real {{ unverifiedChannels.map((c) => c.label).join(', ') }} account(s) in Brand Connections to sync live impressions, reach, and top posts.
-                </p>
-              </div>
-              <router-link
-                :to="{ path: '/brands/connections', query: { blogId: store.activeBlogId } }"
-                class="bm-auth-notice__cta"
-              >
-                Sign in with OAuth
-              </router-link>
-            </div>
-            <div v-if="summary.analyticsNotice" class="bm-auth-notice" role="status">
-              <div>
-                <strong>Some metrics are unavailable</strong>
-                <p>{{ summary.analyticsNotice }}</p>
-              </div>
-            </div>
-            <p v-if="summary.dayConvention" class="bm-workspace-context" data-testid="day-convention">
-              Days follow {{ summary.dayConvention.timeZone }} (brand timezone).
-              <template v-if="summary.dayConvention.providerDays.length">
-                {{ summary.dayConvention.providerDays.map((p) => p.network).join(', ') }}:
-                provider days ({{ Array.from(new Set(summary.dayConvention.providerDays.map((p) => p.timeZone))).join(', ') }}).
-              </template>
-            </p>
-            <div v-if="errorMsg" class="bm-date-error">
-              <p role="alert">Could not update analytics ({{ errorMsg }}). Showing {{ summary.periodLabel.toLowerCase() }}.</p>
-              <BmButton variant="secondary" size="sm" @click="loadSummary">Retry</BmButton>
-            </div>
-            <dl class="bm-scorecard" aria-label="Key metrics">
-              <div v-for="kpi in summary.kpis" :key="kpi.id" class="bm-kpi-card">
-                <dt class="bm-kpi-card__label">{{ kpi.label }}</dt>
-                <dd class="bm-kpi-card__value tabular-nums">
-                  <AnimatedNumber :value="kpi.value" />
-                </dd>
-                <dd v-if="!supportsDeepDive || compare === 'previous'" class="bm-kpi-card__delta">{{ kpi.deltaText }}</dd>
-              </div>
-            </dl>
-
-            <div class="bm-performance-grid" :class="{ 'bm-performance-grid--channels': showChannelOverview }">
-              <section class="bm-chart-card" aria-labelledby="impressions-trend">
-                <div class="bm-chart-card__head">
-                  <div>
-                    <h2 id="impressions-trend">Impressions and reach</h2>
-                    <p class="bm-chart-period" aria-live="polite">
-                      Daily trend · {{ summary.periodLabel }}
-                      <template v-if="summary.dayCoverage && summary.dayCoverage.unmeasuredDays > 0">
-                        · {{ summary.dayCoverage.measuredDays }} of {{ summary.dayCoverage.days }} days have data; the others are shown empty, not as zero
-                      </template>
-                    </p>
-                  </div>
-                  <div class="bm-chart-legend">
-                    <span><i class="bm-legend-swatch bm-legend-swatch--bar"></i> Impressions</span>
-                    <span><i class="bm-legend-swatch bm-legend-swatch--line"></i> Reach</span>
-                  </div>
-                </div>
-
-                <InteractiveMetricChart :series="summary.series" />
-              </section>
-
-              <section v-if="showChannelOverview" class="bm-channels-card" aria-labelledby="connected-channels">
-                <div class="bm-channels-head">
-                  <h2 id="connected-channels">Connected channels</h2>
-                  <span class="bm-channel-count tabular-nums">{{ connectedChannels.length }}</span>
-                </div>
-                <ul class="bm-channel-list">
-                  <li v-for="channel in connectedChannels" :key="channel.network">
-                    <router-link
-                      :to="channel.verified === false
-                        ? { path: '/brands/connections', query: { blogId: store.activeBlogId, connect: channel.network } }
-                        : { path: `/evolution/${channel.network}`, query: { blogId: store.activeBlogId } }"
-                      class="bm-channel-link"
-                    >
-                      <NetworkBadge :network="channel.network" />
-                      <span>{{ channel.label }}</span>
-                      <span
-                        class="bm-channel-status"
-                        :class="channel.verified === false ? 'bm-channel-status--warn' : 'bm-channel-status--live'"
-                      >
-                        {{ channel.verified === false ? 'Needs auth' : 'Live' }}
-                      </span>
-                    </router-link>
-                  </li>
-                </ul>
-                <router-link
-                  :to="{ path: '/brands/connections', query: { blogId: store.activeBlogId } }"
-                  class="bm-manage-channels"
-                >
-                  Manage connections
-                </router-link>
-              </section>
-            </div>
-
-            <section class="bm-card bm-posts-card">
-              <div class="bm-posts-card__head">
-                <h2>Top performing posts</h2>
-                <span class="bm-posts-basis" title="Posts published inside the selected dates (brand timezone). Their metrics are lifetime totals as of the last sync, not activity limited to the period.">
-                  Published in this period · lifetime metrics
-                </span>
-                <span class="bm-posts-count tabular-nums">
-                  {{ summary.topPosts.length }} {{ summary.topPosts.length === 1 ? 'post' : 'posts' }}
-                </span>
-              </div>
-
-              <p v-if="summary.topPostsNotice" class="bm-posts-notice" role="status">{{ summary.topPostsNotice }}</p>
-
-              <BmStateView
-                v-if="summary.topPosts.length === 0"
-                kind="empty"
-                badge-text="No posts in this period"
-                title="No posts published in the selected period"
-                description="Only posts published inside the selected dates are listed. Pick a wider period, or schedule or publish content from the Planning workspace."
-                action-label="Open Planning"
-                @action="router.push(`/planner?blogId=${store.activeBlogId}`)"
-              />
-
-              <div v-else class="bm-table-scroll" role="region" aria-label="Top performing posts table" tabindex="0">
-                <table class="bm-table bm-posts-table">
-                  <thead>
-                    <tr>
-                      <th>Post</th>
-                      <th>Channel</th>
-                      <th>Published</th>
-                      <th>Format</th>
-                      <th>Reach</th>
-                      <th>Engagement</th>
-                      <th>Clicks</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr v-for="post in summary.topPosts" :key="post.id">
-                      <td>
-                        <span class="bm-post-title-clamp" :title="post.title">
-                          {{ (post.title || 'Untitled').replace(/\s+/g, ' ').trim() }}
-                        </span>
-                      </td>
-                      <td><NetworkBadge :network="post.network" /></td>
-                      <td class="tabular-nums">{{ post.publishedAt.slice(0, 10) }}</td>
-                      <td>{{ post.format }}</td>
-                      <td class="tabular-nums" :title="post.reach === null ? 'Not measured by the provider for this post' : undefined">
-                        {{ formatPostMetric(post.reach) }}
-                      </td>
-                      <td class="tabular-nums" :title="postEngagementTitle(post)">
-                        {{ formatPostEngagement(post) }}
-                      </td>
-                      <td class="tabular-nums" :title="post.clicks === null ? 'Not measured by the provider for this post' : undefined">
-                        {{ formatPostMetric(post.clicks) }}
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            </section>
-          </template>
         </template>
       </section>
     </div>
@@ -807,7 +651,6 @@ import BmStateView from '@/components/common/designSystem/atoms/BmStateView.vue'
 import NetworkBadge from '@/components/common/designSystem/atoms/NetworkBadge.vue';
 import SocialOAuthModal from '@/components/common/SocialOAuthModal.vue';
 import AnimatedNumber from '@/components/common/motion/AnimatedNumber.vue';
-import InteractiveMetricChart from '@/components/common/motion/InteractiveMetricChart.vue';
 import BrandSummaryPanel from '@/components/analytics/BrandSummaryPanel.vue';
 import EvolutionDeepDive from '@/components/analytics/EvolutionDeepDive.vue';
 import TiltSurface from '@/components/common/motion/TiltSurface.vue';
@@ -830,7 +673,6 @@ const RealtimeGlobe3D = defineAsyncComponent({
 import type {
   CompetitorProfile,
   EvolutionDeepDiveData,
-  EvolutionPostRow,
   EvolutionSummaryResponse,
   HashtagTrack,
   NetworkKey,
@@ -896,7 +738,10 @@ const supportsDeepDive = computed(() =>
 );
 const hasConnectedData = computed(() => Boolean(summary.value?.connected || deepDive.value?.connected));
 const isBrandSummary = computed(() => activeSection.value === 'brandSummary');
-const useLiquidChrome = computed(() => isBrandSummary.value || supportsDeepDive.value);
+const isPaidSection = computed(
+  () => activeSection.value === 'metaAds' || activeSection.value === 'googleAds' || activeSection.value === 'tiktokAds'
+);
+const useLiquidChrome = computed(() => true);
 
 const rangeDateFmt = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short' });
 const rangeFullDateFmt = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
@@ -932,26 +777,6 @@ const connectedChannels = computed(() => store.connections.filter((channel) => c
 const unverifiedChannels = computed(() =>
   connectedChannels.value.filter((channel) => channel.network !== 'web' && channel.verified === false)
 );
-const showChannelOverview = computed(
-  () => activeSection.value === 'brandSummary' && connectedChannels.value.length > 0
-);
-
-/** Post metrics are nullable: null means the provider did not measure it, shown as a dash. */
-function formatPostMetric(value: number | null | undefined): string {
-  return typeof value === 'number' && Number.isFinite(value) ? value.toLocaleString() : '-';
-}
-
-function formatPostEngagement(post: EvolutionPostRow): string {
-  return typeof post.engagementRate === 'number' && Number.isFinite(post.engagementRate) ? `${post.engagementRate}%` : '-';
-}
-
-function postEngagementTitle(post: EvolutionPostRow): string {
-  if (!Number.isFinite(post.engagementRate)) {
-    return 'Not available: interactions or the engagement denominator were not measured for this post';
-  }
-  const basis = post.engagementBasis === 'followers' ? 'followers at sync' : 'post reach';
-  return `${formatPostMetric(post.interactions)} interactions / ${formatPostMetric(post.engagementDenominator)} ${basis}`;
-}
 
 function channelLabel(net: string): string {
   const found = store.connections.find((c) => c.network === net);
@@ -2239,6 +2064,68 @@ onUnmounted(() => {
 .bm-evo-layout--brand-summary .bm-evo-content {
   padding: 0 clamp(19px, 2.5vw, 38px) 42px;
   gap: 16px;
+}
+
+/* Unified Liquid Chrome cards for Real-Time Web, Competitors, Hashtag Tracker, and Connect banners */
+.bm-evo-layout--brand-summary .bm-card,
+.bm-evo-layout--brand-summary .bm-posts-card,
+.bm-evo-layout--brand-summary .bm-hashtag-form-wrap,
+.bm-evo-layout--brand-summary .bm-connect-preview {
+  background: var(--bs-surface);
+  border: 1px solid var(--bs-line);
+  border-radius: 16px;
+  box-shadow: var(--bs-shadow);
+  color: var(--bs-ink);
+}
+
+.bm-evo-layout--brand-summary .bm-connect-banner {
+  background: linear-gradient(135deg, var(--bs-surface) 0%, var(--bs-accent-soft) 100%);
+  border: 1px solid var(--bs-line);
+  border-radius: 16px;
+  box-shadow: var(--bs-shadow);
+}
+
+.bm-evo-layout--brand-summary .bm-posts-card h2,
+.bm-evo-layout--brand-summary .bm-hashtag-form-wrap h2,
+.bm-evo-layout--brand-summary .bm-connect-banner h2,
+.bm-evo-layout--brand-summary .bm-connect-preview h3 {
+  font-family: Inter, 'Segoe UI', system-ui, sans-serif;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--bs-ink);
+}
+
+.bm-evo-layout--brand-summary .bm-table th {
+  background: transparent;
+  color: var(--bs-muted);
+  border-bottom: 1px solid var(--bs-line);
+  font-family: Inter, 'Segoe UI', system-ui, sans-serif;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+}
+
+.bm-evo-layout--brand-summary .bm-table td {
+  border-bottom-color: var(--bs-line);
+  color: var(--bs-ink);
+}
+
+.bm-evo-layout--brand-summary .bm-kpi-grid .bm-kpi-card__label {
+  color: var(--bs-muted);
+  font-weight: 600;
+}
+
+.bm-evo-layout--brand-summary .bm-kpi-grid .bm-kpi-card__value {
+  font-size: 30px;
+  font-weight: 720;
+  letter-spacing: -0.03em;
+  color: var(--bs-ink);
+}
+
+.bm-evo-layout--brand-summary .bm-kpi-grid .bm-kpi-card__delta {
+  color: var(--bs-muted);
+  font-weight: 500;
 }
 
 .bm-bs-crumb {

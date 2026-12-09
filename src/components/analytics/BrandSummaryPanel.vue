@@ -199,8 +199,26 @@
       @pillars-updated="$emit('pillarsUpdated')"
     />
 
-    <!-- Bottom Full-Width Card: Top Performing Posts -->
-    <section class="bs-card bs-posts" aria-labelledby="top-posts-heading">
+    <!-- Bottom Full-Width Card: Top Performing Posts (or Paid Campaigns CTA for Ad Accounts) -->
+    <section v-if="isPaidChannel && summary.topPosts.length === 0" class="bs-card bs-posts" aria-labelledby="paid-campaigns-heading">
+      <div class="bs-panel-head bs-posts__head">
+        <div>
+          <h2 id="paid-campaigns-heading">Campaigns &amp; ad spend</h2>
+          <p class="bs-panel-sub">Paid campaign performance, daily spend, CPC, and conversions</p>
+        </div>
+      </div>
+
+      <BmStateView
+        kind="empty"
+        badge-text="Paid advertising"
+        title="Inspect campaign spend and conversions in Ads"
+        description="Organic post rankings do not apply to ad accounts. Open the Advertising workspace to review individual campaigns, spend, clicks, and conversions."
+        action-label="Open Ads workspace"
+        @action="$emit('openAds')"
+      />
+    </section>
+
+    <section v-else class="bs-card bs-posts" aria-labelledby="top-posts-heading">
       <div class="bs-panel-head bs-posts__head">
         <div>
           <h2 id="top-posts-heading">Top performing posts</h2>
@@ -381,11 +399,13 @@ const props = defineProps<{
   unverifiedChannels: ChannelSummaryItem[];
   blogId: number;
   errorMsg?: string;
+  isPaidChannel?: boolean;
 }>();
 
 const emit = defineEmits<{
   retry: [];
   openPlanning: [];
+  openAds: [];
   goalsUpdated: [];
   pillarsUpdated: [];
 }>();
