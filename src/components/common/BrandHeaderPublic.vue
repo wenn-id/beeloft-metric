@@ -110,6 +110,25 @@
               Start free trial
             </router-link>
           </template>
+
+          <div v-if="lang" class="bm-header-lang" role="group" aria-label="Language">
+            <button
+              type="button"
+              :class="['bm-header-lang__btn', { 'bm-header-lang__btn--active': lang === 'en' }]"
+              :aria-pressed="lang === 'en'"
+              @click="emit('update:lang', 'en')"
+            >
+              EN
+            </button>
+            <button
+              type="button"
+              :class="['bm-header-lang__btn', { 'bm-header-lang__btn--active': lang === 'id' }]"
+              :aria-pressed="lang === 'id'"
+              @click="emit('update:lang', 'id')"
+            >
+              ID
+            </button>
+          </div>
         </div>
 
         <button
@@ -144,6 +163,24 @@
             <router-link to="/login" class="bm-pill-soft" @click="closeAll">Open web app ↗</router-link>
             <router-link to="/register" class="bm-pill-dark" @click="closeAll">Start 14-day free trial</router-link>
           </template>
+          <div v-if="lang" class="bm-header-lang bm-header-lang--mobile" role="group" aria-label="Language">
+            <button
+              type="button"
+              :class="['bm-header-lang__btn', { 'bm-header-lang__btn--active': lang === 'en' }]"
+              :aria-pressed="lang === 'en'"
+              @click="emit('update:lang', 'en')"
+            >
+              EN
+            </button>
+            <button
+              type="button"
+              :class="['bm-header-lang__btn', { 'bm-header-lang__btn--active': lang === 'id' }]"
+              :aria-pressed="lang === 'id'"
+              @click="emit('update:lang', 'id')"
+            >
+              ID
+            </button>
+          </div>
         </div>
       </div>
     </header>
@@ -181,9 +218,20 @@ import { onBeforeUnmount, onMounted, ref } from 'vue';
 import { useAppStore } from '@/stores/appStore';
 import VoutionLogo from '@/components/common/VoutionLogo.vue';
 
-withDefaults(defineProps<{ showAnnouncement?: boolean }>(), {
-  showAnnouncement: false
-});
+withDefaults(
+  defineProps<{
+    showAnnouncement?: boolean;
+    lang?: 'en' | 'id';
+  }>(),
+  {
+    showAnnouncement: false,
+    lang: undefined
+  }
+);
+
+const emit = defineEmits<{
+  'update:lang': [value: 'en' | 'id'];
+}>();
 
 const store = useAppStore();
 const headerWrap = ref<HTMLElement | null>(null);
@@ -477,6 +525,51 @@ onBeforeUnmount(() => {
   transform: translateY(-1px);
 }
 
+.bm-header-lang {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 4px;
+  border-radius: 9999px;
+  border: 1px solid var(--bm-divider);
+  background: var(--bm-subtle);
+  gap: 2px;
+}
+
+.bm-header-lang--mobile {
+  justify-content: center;
+  width: 100%;
+}
+
+.bm-header-lang__btn {
+  min-width: 36px;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 9999px;
+  border: 0;
+  background: transparent;
+  color: var(--bm-text-muted);
+  font-family: var(--font-display);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+.bm-header-lang--mobile .bm-header-lang__btn {
+  flex: 1;
+}
+
+.bm-header-lang__btn:hover:not(.bm-header-lang__btn--active) {
+  color: var(--bm-text);
+}
+
+.bm-header-lang__btn--active {
+  background: var(--bm-brand);
+  color: var(--bm-brand-text);
+}
+
 .bm-pub-menu-btn {
   display: none;
   min-height: 44px;
@@ -606,7 +699,24 @@ onBeforeUnmount(() => {
   color: var(--bm-text);
 }
 
-@media (max-width: 960px) {
+@media (max-width: 1180px) {
+  .bm-pub-left {
+    gap: 14px;
+  }
+
+  .bm-pub-link {
+    padding: 0 9px;
+    font-size: 13.5px;
+  }
+
+  .bm-pill-soft,
+  .bm-pill-dark {
+    padding: 0 14px;
+    font-size: 13.5px;
+  }
+}
+
+@media (max-width: 1040px) {
   .bm-pub-nav,
   .bm-pub-actions {
     display: none;

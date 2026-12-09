@@ -1,7 +1,7 @@
 <template>
   <div ref="landing" class="bm-public-page bm-ag-landing">
     <a href="#landing-main" class="bm-skip-link">Skip to content</a>
-    <BrandHeaderPublic :show-announcement="true" />
+    <BrandHeaderPublic :show-announcement="true" v-model:lang="heroLang" />
 
     <main id="landing-main" tabindex="-1">
       <!-- 1. Centered Weightless Hero (Typewriter Entrance -> Lockup & Pill CTAs Bloom) -->
@@ -11,10 +11,6 @@
         <div class="bm-ag-hero__content" :style="heroLiftStyle">
           <div class="bm-ag-hero__lockup" :class="{ 'bm-is-visible': heroTyped }">
             <VoutionLogo variant="lockup" :height="28" />
-            <div class="bm-lang-toggle" role="group" aria-label="Hero language">
-              <button type="button" :class="['bm-lang-btn', { 'bm-lang-btn--active': heroLang === 'en' }]" @click="heroLang = 'en'">EN</button>
-              <button type="button" :class="['bm-lang-btn', { 'bm-lang-btn--active': heroLang === 'id' }]" @click="heroLang = 'id'">ID</button>
-            </div>
           </div>
 
           <h1 id="landing-title" class="bm-ag-hero__title">
@@ -27,14 +23,6 @@
               @complete="heroTyped = true"
             />
           </h1>
-
-          <p class="bm-ag-hero__sub" :class="{ 'bm-is-visible': heroTyped }">
-            {{
-              heroLang === 'en'
-                ? 'Verified multi-channel analytics, Paid Ads ROAS, PDF studio reports, scheduling, and Remote MCP locked behind SHA-256 human approval. Plans from $5/mo (Rp49k).'
-                : 'Analitik multi-channel terverifikasi, Paid Ads ROAS, laporan PDF Studio, penjadwalan, dan Remote MCP terkunci approval SHA-256 manusia. Mulai Rp49rb/bln ($5).'
-            }}
-          </p>
 
           <div class="bm-ag-hero__actions" :class="{ 'bm-is-visible': heroTyped }">
             <router-link to="/docs" class="bm-public-button">
@@ -57,13 +45,27 @@
             </router-link>
           </div>
 
-          <div class="bm-agent-strip" :class="{ 'bm-is-visible': heroTyped }" aria-label="Compatible AI clients">
+          <div class="bm-agent-strip" :class="{ 'bm-is-visible': heroTyped }" aria-label="Compatible AI agents">
             <span class="bm-agent-strip__label">{{ heroLang === 'en' ? 'Works with' : 'Terhubung ke' }}</span>
-            <span class="bm-agent-pill">Claude</span>
-            <span class="bm-agent-pill">ChatGPT Actions</span>
-            <span class="bm-agent-pill">Antigravity</span>
-            <span class="bm-agent-pill">Cursor</span>
-            <span class="bm-agent-pill">n8n</span>
+            <div class="bm-agent-logos" role="list">
+              <span
+                v-for="agent in compatibleAgents"
+                :key="agent.id"
+                class="bm-agent-chip"
+                role="listitem"
+                :title="agent.name"
+              >
+                <img
+                  :src="agent.logo"
+                  :alt="`${agent.name} logo`"
+                  width="18"
+                  height="18"
+                  class="bm-agent-chip__logo"
+                  :class="{ 'bm-agent-chip__logo--mono': agent.mono }"
+                />
+                <span class="bm-agent-chip__name">{{ agent.name }}</span>
+              </span>
+            </div>
           </div>
         </div>
 
@@ -553,6 +555,16 @@ const reducedMotion =
   typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 const heroLang = ref<'en' | 'id'>('en');
+const compatibleAgents = [
+  { id: 'claude', name: 'Claude', logo: '/logos/agents/claude.svg', mono: false },
+  { id: 'chatgpt', name: 'ChatGPT', logo: '/logos/agents/chatgpt.svg', mono: true },
+  { id: 'antigravity', name: 'Antigravity', logo: '/logos/agents/antigravity.svg', mono: false },
+  { id: 'cursor', name: 'Cursor', logo: '/logos/agents/cursor.svg', mono: true },
+  { id: 'devin', name: 'Devin', logo: '/logos/agents/devin.svg', mono: false },
+  { id: 'hermes', name: 'Hermes Agent', logo: '/logos/agents/hermes.svg', mono: true },
+  { id: 'openclaw', name: 'OpenClaw', logo: '/logos/agents/openclaw.svg', mono: false },
+  { id: 'n8n', name: 'n8n', logo: '/logos/agents/n8n.svg', mono: false }
+] as const;
 const heroTyped = ref(reducedMotion);
 const heroScroll = ref(0);
 const stageReveal = ref(0);
@@ -1674,55 +1686,12 @@ onBeforeUnmount(() => {
   }
 }
 
-.bm-lang-toggle {
-  display: inline-flex;
-  margin-left: 0.45rem;
-  padding: 2px;
-  border-radius: 999px;
-  border: 1px solid var(--bm-divider);
-  background: var(--bm-subtle);
-  gap: 2px;
-}
-
-.bm-lang-btn {
-  min-width: 30px;
-  height: 22px;
-  padding: 0 6px;
-  border-radius: 999px;
-  border: 0;
-  background: transparent;
-  color: var(--bm-text-muted);
-  font-size: 11px;
-  font-weight: 700;
-  cursor: pointer;
-}
-
-.bm-lang-btn--active {
-  background: var(--bm-text);
-  color: var(--bm-bg);
-}
-
-.bm-ag-hero__sub {
-  max-width: 58ch;
-  margin: 0 auto;
-  color: var(--bm-text-muted);
-  font-size: clamp(0.96rem, 1.4vw, 1.12rem);
-  line-height: 1.55;
-  opacity: 0;
-  transition: opacity 0.5s ease;
-}
-
-.bm-ag-hero__sub.bm-is-visible {
-  opacity: 1;
-}
-
 .bm-agent-strip {
   display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
+  flex-direction: column;
   align-items: center;
-  gap: 0.45rem;
-  margin-top: 0.5rem;
+  gap: 0.7rem;
+  margin-top: 1.15rem;
   opacity: 0;
   transition: opacity 0.6s ease;
 }
@@ -1732,19 +1701,60 @@ onBeforeUnmount(() => {
 }
 
 .bm-agent-strip__label {
-  font-size: 0.78rem;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
   color: var(--bm-text-muted);
-  margin-right: 0.25rem;
 }
 
-.bm-agent-pill {
-  padding: 0.26rem 0.68rem;
+.bm-agent-logos {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 0.5rem;
+  max-width: 720px;
+}
+
+.bm-agent-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.48rem;
+  padding: 0.42rem 0.85rem;
   border-radius: 999px;
   border: 1px solid var(--bm-divider);
-  background: var(--bm-elevated, var(--bm-surface));
-  font-size: 0.78rem;
+  background: color-mix(in srgb, var(--bm-elevated, var(--bm-surface)) 88%, transparent);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  font-family: var(--font-display);
+  font-size: 0.8rem;
   font-weight: 600;
   color: var(--bm-text);
+  transition: transform 160ms ease, border-color 160ms ease, background-color 160ms ease;
+}
+
+.bm-agent-chip:hover {
+  transform: translateY(-1px);
+  border-color: var(--bm-control-border);
+  background: var(--bm-elevated, var(--bm-surface));
+}
+
+.bm-agent-chip__logo {
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
+  display: block;
+  flex-shrink: 0;
+}
+
+:global([data-theme='dark']) .bm-agent-chip__logo--mono {
+  filter: invert(1);
+}
+
+.bm-agent-chip__name {
+  line-height: 1;
+  white-space: nowrap;
 }
 
 .bm-roadmap-band {
