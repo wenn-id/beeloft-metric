@@ -362,6 +362,42 @@ export function createVoutioMediaServer(options) {
   let activeFfmpegJobs = 0;
   const ffmpegQueue = [];
 
+  async function writeMetaAtomic(metaPath, data) {
+    const tmpPath = path.join(
+      tmpDir,
+      `${path.basename(metaPath)}.${crypto.randomBytes(6).toString('hex')}.tmp`
+    );
+    await fsp.writeFile(tmpPath, JSON.stringify(data), { mode: 0o640 });
+    try {
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        try {
+          await fsp.rename(tmpPath, metaPath);
+          return;
+        } catch (err) {
+          const code = err?.code;
+          if ((code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') && attempt < 3) {
+            await new Promise((r) => setTimeout(r, 5 * (attempt + 1)));
+            continue;
+          }
+          throw err;
+        }
+      }
+    } catch (err) {
+      await fsp.rm(tmpPath, { force: true }).catch(() => {});
+      throw err;
+    }
+  }
+
+  async function readMetaJson(metaPath, fallback = null) {
+    try {
+      const raw = await fsp.readFile(metaPath, 'utf8');
+      if (!raw) return fallback;
+      return JSON.parse(raw);
+    } catch {
+      return fallback;
+    }
+  }
+
   function runQueuedFfmpeg(taskFn) {
     return new Promise((resolve, reject) => {
       ffmpegQueue.push({ taskFn, resolve, reject });
@@ -418,30 +454,28 @@ export function createVoutioMediaServer(options) {
     const metaPath = path.join(objectsDir, `${id}.json`);
     const thumbPath = path.join(objectsDir, `${id}.thumb.jpg`);
 
-    const metaRaw = await fsp.readFile(metaPath, 'utf8').catch(() => null);
-    if (!metaRaw) {
+    const meta = await readMetaJson(metaPath, null);
+    if (!meta) {
       throw Object.assign(new Error('Media object not found.'), { statusCode: 404 });
     }
-    const meta = JSON.parse(metaRaw);
     if (!String(meta.mimeType || '').startsWith('video/')) {
       return { ...meta, processingStatus: 'skipped_non_video' };
     }
     if (!hasFf) {
       meta.processingStatus = 'ffmpeg_unavailable';
-      await fsp.writeFile(metaPath, JSON.stringify(meta), { mode: 0o640 });
+      await writeMetaAtomic(metaPath, meta);
       return meta;
     }
 
     meta.processingStatus = 'queued';
-    await fsp.writeFile(metaPath, JSON.stringify(meta), { mode: 0o640 });
+    await writeMetaAtomic(metaPath, meta);
 
     return runQueuedFfmpeg(async () => {
-      const currentRaw = await fsp.readFile(metaPath, 'utf8').catch(() => null);
-      if (!currentRaw) return null;
-      const current = JSON.parse(currentRaw);
+      const current = await readMetaJson(metaPath, null);
+      if (!current) return null;
       current.processingStatus = 'processing';
       current.processingError = null;
-      await fsp.writeFile(metaPath, JSON.stringify(current), { mode: 0o640 });
+      await writeMetaAtomic(metaPath, current);
 
       try {
         const initialProbe = await probeVideo(binPath);
@@ -549,12 +583,12 @@ export function createVoutioMediaServer(options) {
 
         current.processingStatus = 'ready';
         current.processedAt = new Date().toISOString();
-        await fsp.writeFile(metaPath, JSON.stringify(current), { mode: 0o640 });
+        await writeMetaAtomic(metaPath, current);
         return current;
       } catch (err) {
         current.processingStatus = 'error';
         current.processingError = String(err?.message || 'ffmpeg processing failed').slice(0, 300);
-        await fsp.writeFile(metaPath, JSON.stringify(current), { mode: 0o640 }).catch(() => {});
+        await writeMetaAtomic(metaPath, current).catch(() => {});
         return current;
       }
     });
@@ -576,8 +610,7 @@ export function createVoutioMediaServer(options) {
     if (!st || !st.isFile() || st.size === 0) {
       throw Object.assign(new Error('Video asset not found on media server.'), { statusCode: 404 });
     }
-    const metaRaw = await fsp.readFile(metaPath, 'utf8').catch(() => '{}');
-    const meta = JSON.parse(metaRaw || '{}');
+    const meta = (await readMetaJson(metaPath, {})) || {};
     const contentType = String(meta.mimeType || '').startsWith('video/')
       ? meta.mimeType
       : 'video/mp4';
@@ -898,8 +931,7 @@ export function createVoutioMediaServer(options) {
           sendJson(res, 404, { error: 'Media asset not found.' }, origin);
           return;
         }
-        const metaRaw = await fsp.readFile(metaPath, 'utf8').catch(() => '{}');
-        const meta = JSON.parse(metaRaw || '{}');
+        const meta = (await readMetaJson(metaPath, {})) || {};
         const mimeType = meta.mimeType || 'application/octet-stream';
         const etag = meta.etag || `"${id}-${st.size}"`;
 
@@ -1063,12 +1095,12 @@ export function createVoutioMediaServer(options) {
           sendJson(res, 400, { error: 'Invalid media id.' }, origin);
           return;
         }
-        const raw = await fsp.readFile(path.join(objectsDir, `${id}.json`), 'utf8').catch(() => null);
-        if (!raw) {
+        const parsedMeta = await readMetaJson(path.join(objectsDir, `${id}.json`), null);
+        if (!parsedMeta) {
           sendJson(res, 404, { error: 'Media metadata not found.' }, origin);
           return;
         }
-        sendJson(res, 200, { data: JSON.parse(raw) }, origin);
+        sendJson(res, 200, { data: parsedMeta }, origin);
         return;
       }
 
@@ -1173,7 +1205,7 @@ export function createVoutioMediaServer(options) {
           processingStatus: isVideo && autoProcessVideos && !skipAuto ? 'queued' : 'idle',
           createdAt: new Date().toISOString()
         };
-        await fsp.writeFile(metaPath, JSON.stringify(meta), { mode: 0o640 });
+        await writeMetaAtomic(metaPath, meta);
         cachedUsedBytes += written.totalBytes;
         cachedObjectCount += 1;
         if (isVideo && autoProcessVideos && !skipAuto) {
@@ -1366,7 +1398,7 @@ export function createVoutioMediaServer(options) {
           processingStatus: wantAuto ? 'queued' : 'idle',
           createdAt: new Date().toISOString()
         };
-        await fsp.writeFile(metaPath, JSON.stringify(meta), { mode: 0o640 });
+        await writeMetaAtomic(metaPath, meta);
         await fsp.rm(upDir, { recursive: true, force: true }).catch(() => {});
         cachedUsedBytes += writtenTotal;
         cachedObjectCount += 1;
