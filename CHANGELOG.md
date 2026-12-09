@@ -7,7 +7,7 @@ A public web view is also served at `https://voution.com/changelog`.
 - Bound `voution.com` and `www.voution.com` custom domains in `wrangler.toml` alongside legacy `beeloftmetric.biz.id` and `www.beeloftmetric.biz.id`.
 - Set `PUBLIC_APP_URL = "https://voution.com"` and enabled automatic `301` redirects from `www.voution.com`, `beeloftmetric.biz.id`, and `www.beeloftmetric.biz.id` to `https://voution.com` for browser pages (preserving path and query string) while keeping `/api/*`, `/mcp`, `/oauth/*`, `/.well-known/*`, and `/tracker.js` dual-hosted.
 - Updated `index.html`, `public/robots.txt`, `public/sitemap.xml`, fallback origins, `plugins/voution/`, and GitHub repository homepage to `https://voution.com`.
-- Added `https://voution.com` and `https://www.voution.com` to `MEDIA_ALLOWED_ORIGINS` on Oracle VPS `voutio-media` (keeping `media.beeloftmetric.biz.id` and verified `EMAIL_FROM` sender live until DNS `A media.voution.com` and Resend domain verification complete).
+- Added `media.voution.com` Let's Encrypt TLS virtual host on Oracle VPS Caddy (dual-hosted alongside `media.beeloftmetric.biz.id` for legacy links), switched `MEDIA_SERVER_URL` to `https://media.voution.com`, added `https://voution.com` + `https://www.voution.com` to `MEDIA_ALLOWED_ORIGINS`, and switched verified Resend `EMAIL_FROM` secret to `no-reply@voution.com`.
 
 ## 2026-12-09 - Phase 4: Voution Identity + OAuth 2.1 PKCE Remote MCP & Dynamic Client Registration
 - **Brand & Repo Update (`ef15775`):** Renamed brand from Voutio to **Voution** (`voution.app`, repo `wenn-id/voution` with `301` redirect from `wenn-id/voutio`; internal VPS daemon `voutio-media` preserved for zero downtime).

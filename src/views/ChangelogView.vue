@@ -43,7 +43,7 @@ const releases = [
     items: [
       'Updated canonical SEO tags, OpenGraph metadata, robots.txt, sitemap.xml, OpenAPI 3.1, MCP OAuth 2.1 discovery URLs, and plugins/voution/ manifests to https://voution.com.',
       'Preserved legacy /api/*, /mcp, /oauth/*, /.well-known/*, and /tracker.js routes on beeloftmetric.biz.id alongside voution.com so existing integrations and webhooks stay online.',
-      'Added https://voution.com and https://www.voution.com to Oracle VPS media server CORS allowlist while keeping media.beeloftmetric.biz.id and verified EMAIL_FROM sender active without outage.'
+      'Provisioned media.voution.com with Let\'s Encrypt TLS on Oracle VPS Caddy (dual-hosted alongside media.beeloftmetric.biz.id), enabled https://voution.com CORS, and switched verified Resend EMAIL_FROM to no-reply@voution.com.'
     ]
   },
   {

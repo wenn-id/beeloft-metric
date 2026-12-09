@@ -497,7 +497,7 @@
             <ul>
               <li>Public Meta, Threads, TikTok &amp; Google OAuth App Reviews on <code>voution.com</code> (Phase 5)</li>
               <li>Official Claude &amp; ChatGPT connector directory listing using OAuth 2.1 PKCE at <code>https://voution.com/mcp</code></li>
-              <li>Resend domain verification on <code>voution.com</code>, optional <code>media.voution.com</code> alias, and live Stripe/Midtrans checkout keys</li>
+              <li>Live Stripe (USD) &amp; Midtrans (IDR QRIS/VA) production checkout keys</li>
             </ul>
           </article>
         </div>

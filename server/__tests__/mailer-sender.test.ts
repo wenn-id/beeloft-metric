@@ -10,9 +10,9 @@ describe('Transactional mailer sender validation', () => {
   });
 
   it('parses valid bare and display-name sender addresses and rejects malformed values', () => {
-    expect(parseSenderAddress('no-reply@beeloftmetric.biz.id')).toEqual({
-      formatted: 'Voution <no-reply@beeloftmetric.biz.id>',
-      email: 'no-reply@beeloftmetric.biz.id'
+    expect(parseSenderAddress('no-reply@voution.com')).toEqual({
+      formatted: 'Voution <no-reply@voution.com>',
+      email: 'no-reply@voution.com'
     });
     expect(parseSenderAddress('My Brand <ops@brand.id>')).toEqual({
       formatted: 'My Brand <ops@brand.id>',
@@ -46,7 +46,7 @@ describe('Transactional mailer sender validation', () => {
     );
 
     expect(res.delivered).toBe(true);
-    expect(JSON.parse(sentBody).from).toBe('Voution <no-reply@beeloftmetric.biz.id>');
+    expect(JSON.parse(sentBody).from).toBe('Voution <no-reply@voution.com>');
     expect(sentBody).not.toContain(fakeHexSecret);
     expect(warnSpy).toHaveBeenCalledTimes(1);
     expect(String(warnSpy.mock.calls[0]?.[0] || '')).not.toContain(fakeHexSecret);
