@@ -1,3 +1,4 @@
+import { summarizeEffectiveAiConfig } from '../services/aiAssistant.js';
 import {
   POST_INVENTORY_NETWORKS,
   describePostInventoryCoverage,
@@ -498,13 +499,14 @@ export function registerProductionCoreRoutes(
 
   app.get('/api/v2/system/readiness', async (req) => {
     const env = req.env;
+    const meta = await repo.getGlobalMeta();
     return {
       ok: true,
       domain: 'voution.com',
       storageDriver: repo.driver,
       d1Bound: Boolean(env?.DB),
       r2Bound: Boolean(env?.MEDIA_BUCKET),
-      aiBound: Boolean(env?.AI || env?.GEMINI_API_KEY || env?.OPENAI_API_KEY),
+      aiBound: Boolean(env?.AI || summarizeEffectiveAiConfig(env, meta).hasApiKey),
       emailConfigured: Boolean(env?.RESEND_API_KEY || env?.MAILCHANNELS_API_KEY || env?.SMTP_RELAY_URL),
       billingProviders: {
         midtrans: Boolean(env?.MIDTRANS_SERVER_KEY),

@@ -1,5 +1,5 @@
 import { fetchWithTimeout } from '../security/authGuard.js';
-import type { EdgeEnv, NetworkKey } from '../types.js';
+import type { AiProviderMode, EdgeEnv, NetworkKey, PlatformGlobalMeta } from '../types.js';
 
 export interface AiDraftParams {
   prompt: string;
@@ -20,7 +20,9 @@ export interface AiDraftResult {
 }
 
 const DEFAULT_OPENAI_CHAT_COMPLETIONS_URL = 'https://api.openai.com/v1/chat/completions';
+const DEFAULT_OPENAI_MODELS_URL = 'https://api.openai.com/v1/models';
 const DEFAULT_OPENAI_MODEL = 'gpt-4o-mini';
+const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
 
 export function resolveOpenAiChatCompletionsUrl(baseUrl?: string): string {
   const raw = baseUrl?.trim();
@@ -47,9 +49,25 @@ export function resolveOpenAiChatCompletionsUrl(baseUrl?: string): string {
   return `${parsed.origin}${normalizedPath}/chat/completions`;
 }
 
+export function resolveOpenAiModelsUrl(baseUrl?: string): string {
+  const completionsUrl = resolveOpenAiChatCompletionsUrl(baseUrl);
+  if (completionsUrl.endsWith('/chat/completions')) {
+    return `${completionsUrl.slice(0, -'/chat/completions'.length)}/models`;
+  }
+  return DEFAULT_OPENAI_MODELS_URL;
+}
+
 export function resolveOpenAiModel(model?: string): string {
   const trimmed = model?.trim();
   return trimmed ? trimmed : DEFAULT_OPENAI_MODEL;
+}
+
+export function resolveGeminiModel(model?: string): string {
+  const trimmed = model?.trim();
+  if (trimmed && /^[A-Za-z0-9._-]{1,120}$/.test(trimmed)) {
+    return trimmed;
+  }
+  return DEFAULT_GEMINI_MODEL;
 }
 
 export function resolveOpenAiReasoningEffort(effort?: string): string | undefined {
@@ -64,6 +82,123 @@ export function resolveOpenAiReasoningEffort(effort?: string): string | undefine
     return normalized;
   }
   return undefined;
+}
+
+export interface EffectiveAiConfigSummary {
+  provider: AiProviderMode;
+  baseUrl: string;
+  model: string;
+  reasoningEffort: string;
+  hasApiKey: boolean;
+  apiKeySource: 'admin' | 'env' | 'none';
+  configSource: 'admin' | 'env' | 'none';
+  updatedAt: string | null;
+}
+
+export function resolveEffectiveAiEnv(
+  env: EdgeEnv | undefined,
+  meta?: PlatformGlobalMeta | null
+): EdgeEnv | undefined {
+  const adminCfg = meta?.aiProviderConfig;
+  if (!adminCfg) return env;
+
+  if (adminCfg.provider === 'gemini') {
+    const apiKey = adminCfg.apiKey?.trim() || env?.GEMINI_API_KEY?.trim() || '';
+    return {
+      ...env,
+      AI: apiKey ? undefined : env?.AI,
+      GEMINI_API_KEY: apiKey || undefined,
+      GEMINI_MODEL: adminCfg.model?.trim() || env?.GEMINI_MODEL || DEFAULT_GEMINI_MODEL,
+      OPENAI_API_KEY: apiKey ? undefined : env?.OPENAI_API_KEY
+    };
+  }
+
+  const apiKey = adminCfg.apiKey?.trim() || env?.OPENAI_API_KEY?.trim() || '';
+  return {
+    ...env,
+    AI: apiKey ? undefined : env?.AI,
+    GEMINI_API_KEY: apiKey ? undefined : env?.GEMINI_API_KEY,
+    OPENAI_API_KEY: apiKey || undefined,
+    OPENAI_BASE_URL: adminCfg.baseUrl?.trim() || env?.OPENAI_BASE_URL,
+    OPENAI_MODEL: adminCfg.model?.trim() || env?.OPENAI_MODEL || DEFAULT_OPENAI_MODEL,
+    OPENAI_REASONING_EFFORT:
+      adminCfg.reasoningEffort !== undefined
+        ? adminCfg.reasoningEffort.trim()
+        : env?.OPENAI_REASONING_EFFORT
+  };
+}
+
+export function summarizeEffectiveAiConfig(
+  env: EdgeEnv | undefined,
+  meta?: PlatformGlobalMeta | null
+): EffectiveAiConfigSummary {
+  const adminCfg = meta?.aiProviderConfig;
+  if (adminCfg) {
+    const provider: AiProviderMode = adminCfg.provider === 'gemini' ? 'gemini' : 'openai_compatible';
+    const hasAdminKey = Boolean(adminCfg.apiKey?.trim());
+    const hasEnvKey =
+      provider === 'gemini' ? Boolean(env?.GEMINI_API_KEY?.trim()) : Boolean(env?.OPENAI_API_KEY?.trim());
+    const apiKeySource = hasAdminKey ? 'admin' : hasEnvKey ? 'env' : 'none';
+    return {
+      provider,
+      baseUrl:
+        provider === 'openai_compatible'
+          ? (adminCfg.baseUrl?.trim() || env?.OPENAI_BASE_URL?.trim() || 'https://api.openai.com/v1')
+          : '',
+      model:
+        provider === 'gemini'
+          ? resolveGeminiModel(adminCfg.model || env?.GEMINI_MODEL)
+          : resolveOpenAiModel(adminCfg.model || env?.OPENAI_MODEL),
+      reasoningEffort:
+        provider === 'openai_compatible'
+          ? (adminCfg.reasoningEffort !== undefined
+              ? adminCfg.reasoningEffort.trim()
+              : (env?.OPENAI_REASONING_EFFORT?.trim() || ''))
+          : '',
+      hasApiKey: apiKeySource !== 'none',
+      apiKeySource,
+      configSource: 'admin',
+      updatedAt: adminCfg.updatedAt || null
+    };
+  }
+
+  if (env?.OPENAI_API_KEY?.trim() || env?.OPENAI_BASE_URL?.trim() || env?.OPENAI_MODEL?.trim()) {
+    const hasEnvKey = Boolean(env?.OPENAI_API_KEY?.trim());
+    return {
+      provider: 'openai_compatible',
+      baseUrl: env?.OPENAI_BASE_URL?.trim() || 'https://api.openai.com/v1',
+      model: resolveOpenAiModel(env?.OPENAI_MODEL),
+      reasoningEffort: env?.OPENAI_REASONING_EFFORT?.trim() || '',
+      hasApiKey: hasEnvKey,
+      apiKeySource: hasEnvKey ? 'env' : 'none',
+      configSource: hasEnvKey ? 'env' : 'none',
+      updatedAt: null
+    };
+  }
+
+  if (env?.GEMINI_API_KEY?.trim()) {
+    return {
+      provider: 'gemini',
+      baseUrl: '',
+      model: resolveGeminiModel(env?.GEMINI_MODEL),
+      reasoningEffort: '',
+      hasApiKey: true,
+      apiKeySource: 'env',
+      configSource: 'env',
+      updatedAt: null
+    };
+  }
+
+  return {
+    provider: 'openai_compatible',
+    baseUrl: 'https://ai.sumopod.com/v1',
+    model: DEFAULT_OPENAI_MODEL,
+    reasoningEffort: '',
+    hasApiKey: false,
+    apiKeySource: 'none',
+    configSource: 'none',
+    updatedAt: null
+  };
 }
 
 export function extractOpenAiMessageText(payload: unknown): string | null {
@@ -181,8 +316,9 @@ export async function generateSocialPostDraft(
   // 2. Gemini API
   if (env?.GEMINI_API_KEY) {
     try {
+      const geminiModel = resolveGeminiModel(env.GEMINI_MODEL);
       const res = await fetchWithTimeout(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

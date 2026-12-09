@@ -6,6 +6,7 @@ import { runScheduledJobs } from '../jobs/scheduler.js';
 import {
   enforceRateLimit,
   escapeHtml,
+  fetchWithTimeout,
   getClientIp,
   getRequestOrigin,
   requireAuthContext,
@@ -23,7 +24,17 @@ import {
   verifyPassword,
   verifyTotpCode
 } from '../security/crypto.js';
-import { generateSocialPostDraft } from '../services/aiAssistant.js';
+import {
+  extractOpenAiMessageText,
+  generateSocialPostDraft,
+  resolveEffectiveAiEnv,
+  resolveGeminiModel,
+  resolveOpenAiChatCompletionsUrl,
+  resolveOpenAiModel,
+  resolveOpenAiModelsUrl,
+  resolveOpenAiReasoningEffort,
+  summarizeEffectiveAiConfig
+} from '../services/aiAssistant.js';
 import {
   createSubscriptionCheckout,
   handleMidtransWebhook,
@@ -2790,7 +2801,9 @@ export function registerProductionExtraRoutes(
     const config =
       found.owner.workspace.aiReplyConfigs?.[String(found.blogId)] ?? defaultAiReplyConfig();
 
-    const draft = await draftKnowledgeBackedReply(req.env, {
+    const globalMeta = await repo.getGlobalMeta();
+    const effectiveAiEnv = resolveEffectiveAiEnv(req.env, globalMeta);
+    const draft = await draftKnowledgeBackedReply(effectiveAiEnv, {
       brandName: brand?.name || 'Brand',
       thread: found.item,
       knowledge,
@@ -3011,7 +3024,9 @@ export function registerProductionExtraRoutes(
       }
     }
 
-    const draft = await generateSocialPostDraft(req.env, {
+    const globalMeta = await repo.getGlobalMeta();
+    const effectiveAiEnv = resolveEffectiveAiEnv(req.env, globalMeta);
+    const draft = await generateSocialPostDraft(effectiveAiEnv, {
       prompt: body.prompt.trim(),
       network: body.network || 'instagram',
       language: body.language || 'id',
@@ -4712,7 +4727,9 @@ export function registerProductionExtraRoutes(
         readiness: {
           d1Bound: Boolean(req.env?.DB),
           r2Bound: Boolean(req.env?.MEDIA_BUCKET),
-          aiBound: Boolean(req.env?.AI || req.env?.GEMINI_API_KEY || req.env?.OPENAI_API_KEY),
+          aiBound: Boolean(
+            req.env?.AI || summarizeEffectiveAiConfig(req.env, meta).hasApiKey
+          ),
           emailConfigured: Boolean(
             req.env?.RESEND_API_KEY || req.env?.MAILCHANNELS_API_KEY || req.env?.SMTP_RELAY_URL
           ),
@@ -4925,6 +4942,331 @@ export function registerProductionExtraRoutes(
 
     await repo.saveGlobalMeta(meta);
     return { ok: true, provider: body.provider };
+  });
+
+  app.get('/api/v2/backoffice/ai-provider', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    if (user.role !== 'ADMIN') {
+      reply.code(403);
+      return { error: 'Administrator privileges required.' };
+    }
+    const meta = await repo.getGlobalMeta();
+    return { data: summarizeEffectiveAiConfig(req.env, meta) };
+  });
+
+  app.put('/api/v2/backoffice/ai-provider', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    if (user.role !== 'ADMIN') {
+      reply.code(403);
+      return { error: 'Administrator privileges required.' };
+    }
+    const body = (req.body ?? {}) as {
+      provider?: 'openai_compatible' | 'gemini';
+      baseUrl?: string;
+      model?: string;
+      reasoningEffort?: string;
+      apiKey?: string;
+      clear?: boolean;
+    };
+    const meta = await repo.getGlobalMeta();
+
+    if (body.clear) {
+      delete meta.aiProviderConfig;
+      await repo.saveGlobalMeta(meta);
+      return { ok: true, data: summarizeEffectiveAiConfig(req.env, meta) };
+    }
+
+    const provider = body.provider;
+    if (provider !== 'openai_compatible' && provider !== 'gemini') {
+      reply.code(400);
+      return { error: 'Provider must be openai_compatible or gemini.' };
+    }
+
+    const cleanModel = (body.model || '').trim();
+    if (!cleanModel || !/^[A-Za-z0-9._:/-]{1,120}$/.test(cleanModel)) {
+      reply.code(400);
+      return { error: 'Invalid or empty model ID.' };
+    }
+
+    let cleanBaseUrl = '';
+    let cleanReasoning = '';
+    if (provider === 'openai_compatible') {
+      const rawUrl = (body.baseUrl || '').trim() || 'https://api.openai.com/v1';
+      const safeUrl = sanitizePublicHttpsUrl(rawUrl);
+      if (!safeUrl) {
+        reply.code(400);
+        return { error: 'Base URL must be a valid public HTTPS URL (e.g. https://ai.sumopod.com/v1).' };
+      }
+      cleanBaseUrl = safeUrl.replace(/\/+$/, '');
+
+      const rawEffort = typeof body.reasoningEffort === 'string' ? body.reasoningEffort.trim() : '';
+      if (rawEffort) {
+        const validated = resolveOpenAiReasoningEffort(rawEffort);
+        if (!validated) {
+          reply.code(400);
+          return { error: 'Reasoning effort must be empty, none, minimal, low, medium, or high.' };
+        }
+        cleanReasoning = validated;
+      }
+    }
+
+    const prev = meta.aiProviderConfig;
+    const incomingKey = (body.apiKey || '').trim();
+    const preservedAdminKey = prev?.provider === provider ? (prev.apiKey || '').trim() : '';
+    const nextAdminKey = incomingKey || preservedAdminKey;
+    const hasEnvKey =
+      provider === 'gemini'
+        ? Boolean(req.env?.GEMINI_API_KEY?.trim())
+        : Boolean(req.env?.OPENAI_API_KEY?.trim());
+
+    if (!nextAdminKey && !hasEnvKey) {
+      reply.code(400);
+      return { error: 'API key is required because no server environment key is configured for this provider.' };
+    }
+
+    meta.aiProviderConfig = {
+      provider,
+      ...(provider === 'openai_compatible'
+        ? { baseUrl: cleanBaseUrl, reasoningEffort: cleanReasoning }
+        : {}),
+      model: cleanModel,
+      ...(nextAdminKey ? { apiKey: nextAdminKey } : {}),
+      updatedAt: new Date().toISOString()
+    };
+
+    await repo.saveGlobalMeta(meta);
+    return { ok: true, data: summarizeEffectiveAiConfig(req.env, meta) };
+  });
+
+  app.post('/api/v2/backoffice/ai-provider/models', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    if (user.role !== 'ADMIN') {
+      reply.code(403);
+      return { error: 'Administrator privileges required.' };
+    }
+    const body = (req.body ?? {}) as {
+      provider?: 'openai_compatible' | 'gemini';
+      baseUrl?: string;
+      apiKey?: string;
+    };
+    const meta = await repo.getGlobalMeta();
+    const summary = summarizeEffectiveAiConfig(req.env, meta);
+    const provider = body.provider === 'gemini' || body.provider === 'openai_compatible'
+      ? body.provider
+      : summary.provider;
+    const prevKey = meta.aiProviderConfig?.provider === provider ? (meta.aiProviderConfig.apiKey || '').trim() : '';
+    const envKey = provider === 'gemini' ? (req.env?.GEMINI_API_KEY || '').trim() : (req.env?.OPENAI_API_KEY || '').trim();
+    const apiKey = (body.apiKey || '').trim() || prevKey || envKey;
+    if (!apiKey) {
+      reply.code(400);
+      return { error: 'Enter or save an API key first before loading models.' };
+    }
+
+    try {
+      if (provider === 'gemini') {
+        const res = await fetchWithTimeout(
+          `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
+          { method: 'GET' },
+          12000
+        );
+        if (!res.ok) {
+          reply.code(502);
+          return { error: `Gemini models endpoint returned HTTP ${res.status}.` };
+        }
+        const json = (await res.json()) as {
+          models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
+        };
+        const models = (json.models ?? [])
+          .filter((m) => (m.supportedGenerationMethods ?? []).includes('generateContent'))
+          .map((m) => String(m.name || '').replace(/^models\//, '').trim())
+          .filter(Boolean)
+          .slice(0, 200);
+        return { data: { provider, models } };
+      }
+
+      const rawBase = (body.baseUrl || '').trim() || summary.baseUrl || 'https://api.openai.com/v1';
+      const safeBase = sanitizePublicHttpsUrl(rawBase);
+      if (!safeBase) {
+        reply.code(400);
+        return { error: 'Base URL must be a valid public HTTPS URL.' };
+      }
+      const modelsUrl = resolveOpenAiModelsUrl(safeBase);
+      const res = await fetchWithTimeout(
+        modelsUrl,
+        {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            Accept: 'application/json'
+          }
+        },
+        12000
+      );
+      if (!res.ok) {
+        reply.code(502);
+        return { error: `Gateway /models returned HTTP ${res.status}. Verify API key and Base URL.` };
+      }
+      const json = (await res.json()) as { data?: Array<{ id?: string }> };
+      const unique = Array.from(
+        new Set(
+          (json.data ?? [])
+            .map((m) => String(m?.id || '').trim())
+            .filter(Boolean)
+        )
+      )
+        .sort((a, b) => a.localeCompare(b))
+        .slice(0, 200);
+      return { data: { provider, models: unique } };
+    } catch {
+      reply.code(502);
+      return { error: 'Unable to reach AI provider models endpoint.' };
+    }
+  });
+
+  app.post('/api/v2/backoffice/ai-provider/test', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    if (user.role !== 'ADMIN') {
+      reply.code(403);
+      return { error: 'Administrator privileges required.' };
+    }
+    const body = (req.body ?? {}) as {
+      provider?: 'openai_compatible' | 'gemini';
+      baseUrl?: string;
+      model?: string;
+      reasoningEffort?: string;
+      apiKey?: string;
+    };
+    const meta = await repo.getGlobalMeta();
+    const summary = summarizeEffectiveAiConfig(req.env, meta);
+    const provider = body.provider === 'gemini' || body.provider === 'openai_compatible'
+      ? body.provider
+      : summary.provider;
+    const prevKey = meta.aiProviderConfig?.provider === provider ? (meta.aiProviderConfig.apiKey || '').trim() : '';
+    const envKey = provider === 'gemini' ? (req.env?.GEMINI_API_KEY || '').trim() : (req.env?.OPENAI_API_KEY || '').trim();
+    const apiKey = (body.apiKey || '').trim() || prevKey || envKey;
+    if (!apiKey) {
+      reply.code(400);
+      return { error: 'Enter or save an API key before testing connection.' };
+    }
+
+    const started = Date.now();
+    try {
+      if (provider === 'gemini') {
+        const model = resolveGeminiModel((body.model || '').trim() || summary.model);
+        const res = await fetchWithTimeout(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              contents: [{ role: 'user', parts: [{ text: 'Reply with exactly: OK' }] }]
+            })
+          },
+          20000
+        );
+        const latencyMs = Date.now() - started;
+        if (!res.ok) {
+          reply.code(502);
+          return { error: `Gemini returned HTTP ${res.status} for model "${model}".` };
+        }
+        const json = (await res.json()) as {
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        };
+        const text = json.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '';
+        if (!text) {
+          reply.code(502);
+          return { error: 'Gemini returned an empty response.' };
+        }
+        return {
+          data: {
+            ok: true,
+            provider,
+            model,
+            latencyMs,
+            replyPreview: text.slice(0, 120),
+            completionTokens: null,
+            reasoningTokens: null
+          }
+        };
+      }
+
+      const rawBase = (body.baseUrl || '').trim() || summary.baseUrl || 'https://api.openai.com/v1';
+      const safeBase = sanitizePublicHttpsUrl(rawBase);
+      if (!safeBase) {
+        reply.code(400);
+        return { error: 'Base URL must be a valid public HTTPS URL.' };
+      }
+      const model = resolveOpenAiModel((body.model || '').trim() || summary.model);
+      const rawEffort =
+        typeof body.reasoningEffort === 'string'
+          ? body.reasoningEffort.trim()
+          : summary.reasoningEffort;
+      const reasoningEffort = resolveOpenAiReasoningEffort(rawEffort);
+      const payload: Record<string, unknown> = {
+        model,
+        messages: [{ role: 'user', content: 'Reply with exactly: OK' }],
+        max_tokens: 256
+      };
+      if (reasoningEffort) {
+        payload.reasoning_effort = reasoningEffort;
+      }
+
+      const res = await fetchWithTimeout(
+        resolveOpenAiChatCompletionsUrl(safeBase),
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify(payload)
+        },
+        20000
+      );
+      const latencyMs = Date.now() - started;
+      const json = (await res.json().catch(() => ({}))) as {
+        error?: { message?: string };
+        usage?: {
+          completion_tokens?: number;
+          completion_tokens_details?: { reasoning_tokens?: number };
+        };
+      };
+      if (!res.ok) {
+        const msg = typeof json?.error?.message === 'string' ? json.error.message.slice(0, 160) : '';
+        reply.code(502);
+        return {
+          error: `Gateway returned HTTP ${res.status} for model "${model}"${msg ? `: ${msg}` : ''}.`
+        };
+      }
+      const text = extractOpenAiMessageText(json);
+      const completionTokens = json.usage?.completion_tokens ?? null;
+      const reasoningTokens = json.usage?.completion_tokens_details?.reasoning_tokens ?? null;
+      if (!text) {
+        reply.code(502);
+        return {
+          error:
+            'Model returned empty content (reasoning tokens may have filled the budget). Try setting Reasoning Effort to "none" or "low".'
+        };
+      }
+      return {
+        data: {
+          ok: true,
+          provider,
+          model,
+          latencyMs,
+          replyPreview: text.slice(0, 120),
+          completionTokens,
+          reasoningTokens
+        }
+      };
+    } catch {
+      reply.code(502);
+      return { error: 'Timed out or failed to connect to AI provider.' };
+    }
   });
 
   app.post('/api/v2/backoffice/coupons', async (req, reply) => {

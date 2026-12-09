@@ -1670,6 +1670,7 @@ export interface EdgeEnv {
   TWITCH_CLIENT_SECRET?: string;
   YOUTUBE_API_KEY?: string;
   GEMINI_API_KEY?: string;
+  GEMINI_MODEL?: string;
   OPENAI_API_KEY?: string;
   OPENAI_BASE_URL?: string;
   OPENAI_MODEL?: string;
@@ -1835,6 +1836,17 @@ export interface PaymentOrderRow {
   paidAt: string | null;
 }
 
+export type AiProviderMode = 'openai_compatible' | 'gemini';
+
+export interface AiProviderAdminConfig {
+  provider: AiProviderMode;
+  baseUrl?: string;
+  model?: string;
+  reasoningEffort?: string;
+  apiKey?: string;
+  updatedAt?: string;
+}
+
 export interface PlatformGlobalMeta {
   coupons: CouponItem[];
   invoices: InvoiceItem[];
@@ -1842,6 +1854,7 @@ export interface PlatformGlobalMeta {
   apiCallsToday: number;
   apiCallsDate: string;
   oauthAppConfig?: Partial<Record<OAuthAppProviderKey, OAuthAppSecretPair>>;
+  aiProviderConfig?: AiProviderAdminConfig;
 }
 
 export interface RateLimitResult {

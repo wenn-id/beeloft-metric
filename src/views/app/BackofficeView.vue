@@ -6,7 +6,7 @@
           <h1>Operator Backoffice</h1>
           <p class="bm-page-sub">
             Internal administration console covering Feature Flags, Coupons, Deleted Brands,
-            Invoices, API Quota, and Build metadata.
+            OAuth2 Providers, AI Provider, Invoices, API Quota, and Build metadata.
           </p>
         </div>
       </div>
@@ -259,7 +259,184 @@
           </article>
         </section>
 
-        <!-- Tab 5: Invoices, API Consumption & Build -->
+        <!-- Tab 5: AI Provider & Model -->
+        <section v-else-if="activeTab === 'ai-provider'" class="bm-bo-oauth-list">
+          <div class="bm-card bm-bo-form-card">
+            <div class="bm-bo-card__head">
+              <div>
+                <h2>AI Provider &amp; Model Settings</h2>
+                <p class="bm-page-sub">
+                  Switch AI gateway, model, or reasoning effort immediately without SSH or server restart. API keys saved here are encrypted at rest in SQLite.
+                </p>
+              </div>
+              <BmBadge :tone="aiProvider?.hasApiKey ? 'success' : 'warning'">
+                {{
+                  aiProvider?.configSource === 'admin'
+                    ? 'Active (Backoffice)'
+                    : aiProvider?.configSource === 'env'
+                      ? 'Active (Server .env)'
+                      : 'Fallback Only'
+                }}
+              </BmBadge>
+            </div>
+
+            <div class="bm-bo-presets">
+              <span class="bm-label">Quick presets:</span>
+              <div class="bm-bo-cb-list">
+                <button type="button" class="bm-bo-cb-code" @click="applyAiPreset('sumopod')">
+                  <span>SumoPod</span>
+                  <span class="bm-bo-cb-copy">ai.sumopod.com/v1</span>
+                </button>
+                <button type="button" class="bm-bo-cb-code" @click="applyAiPreset('openai')">
+                  <span>OpenAI</span>
+                  <span class="bm-bo-cb-copy">api.openai.com/v1</span>
+                </button>
+                <button type="button" class="bm-bo-cb-code" @click="applyAiPreset('gemini')">
+                  <span>Google Gemini</span>
+                  <span class="bm-bo-cb-copy">gemini-2.5-flash</span>
+                </button>
+              </div>
+            </div>
+
+            <p
+              v-if="aiFeedback"
+              :class="['bm-bo-feedback', aiFeedbackIsError ? 'bm-bo-feedback--error' : '']"
+              role="status"
+            >
+              {{ aiFeedback }}
+            </p>
+          </div>
+
+          <article class="bm-card bm-bo-form-card">
+            <form class="bm-bo-ai-form" @submit.prevent="saveAiProvider">
+              <div class="bm-bo-ai-grid">
+                <div>
+                  <label for="ai-provider-mode" class="bm-label">Provider Type</label>
+                  <select id="ai-provider-mode" v-model="aiDraft.provider" class="bm-select">
+                    <option value="openai_compatible">OpenAI-compatible (SumoPod / OpenAI / Gateway)</option>
+                    <option value="gemini">Google Gemini API</option>
+                  </select>
+                </div>
+
+                <div v-if="aiDraft.provider === 'openai_compatible'">
+                  <label for="ai-base-url" class="bm-label">Base URL</label>
+                  <input
+                    id="ai-base-url"
+                    v-model="aiDraft.baseUrl"
+                    type="url"
+                    class="bm-input"
+                    placeholder="https://ai.sumopod.com/v1"
+                    required
+                  />
+                </div>
+
+                <div>
+                  <label for="ai-model-id" class="bm-label">Model ID</label>
+                  <div class="bm-bo-model-row">
+                    <input
+                      id="ai-model-id"
+                      v-model="aiDraft.model"
+                      type="text"
+                      class="bm-input"
+                      placeholder="deepseek-v4.1-flash-1017 or gpt-4o-mini"
+                      required
+                    />
+                    <BmButton
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      :loading="loadingAiModels"
+                      @click="loadAiModels"
+                    >
+                      Load models
+                    </BmButton>
+                  </div>
+                </div>
+
+                <div v-if="aiDraft.provider === 'openai_compatible'">
+                  <label for="ai-reasoning-effort" class="bm-label">Reasoning Effort</label>
+                  <select id="ai-reasoning-effort" v-model="aiDraft.reasoningEffort" class="bm-select">
+                    <option value="">Auto / omit (non-reasoning models like gpt-4o-mini)</option>
+                    <option value="none">none (fastest &amp; lowest tokens for reasoning models)</option>
+                    <option value="minimal">minimal</option>
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                  </select>
+                </div>
+
+                <div class="bm-bo-ai-full">
+                  <label for="ai-api-key" class="bm-label">
+                    API Key
+                    {{
+                      aiProvider?.provider === aiDraft.provider && aiProvider?.apiKeySource === 'admin'
+                        ? '(saved in Backoffice, leave blank to keep)'
+                        : aiProvider?.provider === aiDraft.provider && aiProvider?.apiKeySource === 'env'
+                          ? '(using server .env key, leave blank to keep)'
+                          : '(required)'
+                    }}
+                  </label>
+                  <input
+                    id="ai-api-key"
+                    v-model="aiDraft.apiKey"
+                    type="password"
+                    class="bm-input"
+                    :placeholder="
+                      aiProvider?.provider === aiDraft.provider && aiProvider?.hasApiKey
+                        ? '•••••••• (saved)'
+                        : aiDraft.provider === 'gemini'
+                          ? 'AIza...'
+                          : 'sk-...'
+                    "
+                    :required="!(aiProvider?.provider === aiDraft.provider && aiProvider?.hasApiKey)"
+                  />
+                </div>
+              </div>
+
+              <div v-if="availableAiModels.length > 0" class="bm-bo-callbacks">
+                <span class="bm-label">Available models from provider (click to select):</span>
+                <div class="bm-bo-cb-list">
+                  <button
+                    v-for="m in availableAiModels"
+                    :key="m"
+                    type="button"
+                    :class="['bm-bo-cb-code', aiDraft.model === m ? 'bm-bo-cb-code--active' : '']"
+                    @click="aiDraft.model = m"
+                  >
+                    <code>{{ m }}</code>
+                  </button>
+                </div>
+              </div>
+
+              <div class="bm-bo-oauth-actions">
+                <BmButton type="submit" variant="primary" size="sm" :loading="savingAi">
+                  Save AI settings
+                </BmButton>
+                <BmButton
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  :loading="testingAi"
+                  @click="testAiConnection"
+                >
+                  Test connection
+                </BmButton>
+                <BmButton
+                  v-if="aiProvider?.configSource === 'admin'"
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  :loading="savingAi"
+                  @click="clearAiProvider"
+                >
+                  Reset to server .env
+                </BmButton>
+              </div>
+            </form>
+          </article>
+        </section>
+
+        <!-- Tab 6: Invoices, API Consumption & Build -->
         <template v-else>
           <div class="bm-bo-grid">
             <article class="bm-card bm-bo-card">
@@ -415,6 +592,7 @@ const tabs = [
   { id: 'coupons-list', label: 'Coupons' },
   { id: 'restoreProfiles', label: 'Users & Restore' },
   { id: 'oauth-apps', label: 'OAuth2 Providers' },
+  { id: 'ai-provider', label: 'AI Provider' },
   { id: 'build', label: 'Invoices, API & Build' }
 ];
 
@@ -422,8 +600,20 @@ function tabFromPath(p: string): string {
   if (p.includes('coupons')) return 'coupons-list';
   if (p.includes('restore') || p.includes('user-search')) return 'restoreProfiles';
   if (p.includes('oauth-apps')) return 'oauth-apps';
+  if (p.includes('ai-provider')) return 'ai-provider';
   if (p.includes('invoices') || p.includes('api-consumption') || p.includes('build')) return 'build';
   return 'feature-flags';
+}
+
+interface AiProviderSummary {
+  provider: 'openai_compatible' | 'gemini';
+  baseUrl: string;
+  model: string;
+  reasoningEffort: string;
+  hasApiKey: boolean;
+  apiKeySource: 'admin' | 'env' | 'none';
+  configSource: 'admin' | 'env' | 'none';
+  updatedAt: string | null;
 }
 
 interface OAuthAppRow {
@@ -456,6 +646,26 @@ const oauthDrafts = ref<Record<string, { clientId: string; clientSecret: string;
 });
 const savingOAuth = ref('');
 const oauthFeedback = ref('');
+const aiProvider = ref<AiProviderSummary | null>(null);
+const aiDraft = ref<{
+  provider: 'openai_compatible' | 'gemini';
+  baseUrl: string;
+  model: string;
+  reasoningEffort: string;
+  apiKey: string;
+}>({
+  provider: 'openai_compatible',
+  baseUrl: 'https://ai.sumopod.com/v1',
+  model: 'deepseek-v4.1-flash-1017',
+  reasoningEffort: '',
+  apiKey: ''
+});
+const availableAiModels = ref<string[]>([]);
+const savingAi = ref(false);
+const loadingAiModels = ref(false);
+const testingAi = ref(false);
+const aiFeedback = ref('');
+const aiFeedbackIsError = ref(false);
 const cpnCode = ref('');
 const cpnPct = ref(20);
 const cpnPlan = ref('STARTER');
@@ -489,9 +699,10 @@ async function loadInvoicesPage(offset: number): Promise<void> {
 }
 
 async function loadBackoffice(): Promise<void> {
-  const [res, oaRes] = await Promise.all([
+  const [res, oaRes, aiRes] = await Promise.all([
     apiRequest<{ data: BackofficeOverview }>('/api/v2/backoffice/overview'),
-    apiRequest<{ data: OAuthAppRow[] }>('/api/v2/backoffice/oauth-apps').catch(() => ({ data: [] }))
+    apiRequest<{ data: OAuthAppRow[] }>('/api/v2/backoffice/oauth-apps').catch(() => ({ data: [] })),
+    apiRequest<{ data: AiProviderSummary }>('/api/v2/backoffice/ai-provider').catch(() => ({ data: null }))
   ]);
   overview.value = res.data;
   invoiceItems.value = res.data.invoices;
@@ -505,6 +716,165 @@ async function loadBackoffice(): Promise<void> {
       clientSecret: '',
       ...(row.provider === 'meta' ? { configId: row.configId || '' } : {})
     };
+  }
+  if (aiRes.data) {
+    aiProvider.value = aiRes.data;
+    aiDraft.value = {
+      provider: aiRes.data.provider,
+      baseUrl: aiRes.data.baseUrl || 'https://ai.sumopod.com/v1',
+      model: aiRes.data.model || '',
+      reasoningEffort: aiRes.data.reasoningEffort || '',
+      apiKey: ''
+    };
+  }
+}
+
+function applyAiPreset(preset: 'sumopod' | 'openai' | 'gemini'): void {
+  aiFeedback.value = '';
+  aiFeedbackIsError.value = false;
+  availableAiModels.value = [];
+  if (preset === 'sumopod') {
+    aiDraft.value.provider = 'openai_compatible';
+    aiDraft.value.baseUrl = 'https://ai.sumopod.com/v1';
+    if (!aiDraft.value.model || aiDraft.value.model.startsWith('gemini-')) {
+      aiDraft.value.model = 'deepseek-v4.1-flash-1017';
+    }
+    return;
+  }
+  if (preset === 'openai') {
+    aiDraft.value.provider = 'openai_compatible';
+    aiDraft.value.baseUrl = 'https://api.openai.com/v1';
+    aiDraft.value.model = 'gpt-4o-mini';
+    aiDraft.value.reasoningEffort = '';
+    return;
+  }
+  aiDraft.value.provider = 'gemini';
+  aiDraft.value.baseUrl = '';
+  aiDraft.value.model = 'gemini-2.5-flash';
+  aiDraft.value.reasoningEffort = '';
+}
+
+async function loadAiModels(): Promise<void> {
+  loadingAiModels.value = true;
+  aiFeedback.value = '';
+  aiFeedbackIsError.value = false;
+  try {
+    const res = await apiRequest<{ data: { provider: string; models: string[] } }>(
+      '/api/v2/backoffice/ai-provider/models',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          provider: aiDraft.value.provider,
+          baseUrl: aiDraft.value.baseUrl || undefined,
+          apiKey: aiDraft.value.apiKey || undefined
+        })
+      }
+    );
+    availableAiModels.value = res.data.models;
+    if (res.data.models.length === 0) {
+      aiFeedback.value = 'Provider returned 0 models for this API key.';
+      aiFeedbackIsError.value = true;
+    } else {
+      if (!res.data.models.includes(aiDraft.value.model)) {
+        aiDraft.value.model = res.data.models[0];
+      }
+      aiFeedback.value = `Loaded ${res.data.models.length} model(s) from provider. Click a model below then save.`;
+    }
+  } catch (err) {
+    aiFeedbackIsError.value = true;
+    aiFeedback.value = err instanceof Error ? err.message : 'Unable to load models from provider.';
+  } finally {
+    loadingAiModels.value = false;
+  }
+}
+
+async function saveAiProvider(): Promise<void> {
+  savingAi.value = true;
+  aiFeedback.value = '';
+  aiFeedbackIsError.value = false;
+  try {
+    const res = await apiRequest<{ ok: boolean; data: AiProviderSummary }>(
+      '/api/v2/backoffice/ai-provider',
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          provider: aiDraft.value.provider,
+          baseUrl: aiDraft.value.provider === 'openai_compatible' ? aiDraft.value.baseUrl : undefined,
+          model: aiDraft.value.model,
+          reasoningEffort:
+            aiDraft.value.provider === 'openai_compatible' ? aiDraft.value.reasoningEffort : undefined,
+          apiKey: aiDraft.value.apiKey || undefined
+        })
+      }
+    );
+    aiProvider.value = res.data;
+    aiDraft.value.apiKey = '';
+    aiFeedback.value = `Saved AI settings (${res.data.model}). Active immediately across Planner AI Draft and Inbox AI Reply without restarting the server.`;
+    await loadBackoffice();
+  } catch (err) {
+    aiFeedbackIsError.value = true;
+    aiFeedback.value = err instanceof Error ? err.message : 'Unable to save AI provider settings.';
+  } finally {
+    savingAi.value = false;
+  }
+}
+
+async function clearAiProvider(): Promise<void> {
+  savingAi.value = true;
+  aiFeedback.value = '';
+  aiFeedbackIsError.value = false;
+  try {
+    await apiRequest('/api/v2/backoffice/ai-provider', {
+      method: 'PUT',
+      body: JSON.stringify({ clear: true })
+    });
+    availableAiModels.value = [];
+    aiFeedback.value = 'Cleared Backoffice AI override. Now using server .env defaults.';
+    await loadBackoffice();
+  } catch (err) {
+    aiFeedbackIsError.value = true;
+    aiFeedback.value = err instanceof Error ? err.message : 'Unable to reset AI provider settings.';
+  } finally {
+    savingAi.value = false;
+  }
+}
+
+async function testAiConnection(): Promise<void> {
+  testingAi.value = true;
+  aiFeedback.value = '';
+  aiFeedbackIsError.value = false;
+  try {
+    const res = await apiRequest<{
+      data: {
+        ok: boolean;
+        model: string;
+        latencyMs: number;
+        replyPreview: string;
+        completionTokens: number | null;
+        reasoningTokens: number | null;
+      };
+    }>('/api/v2/backoffice/ai-provider/test', {
+      method: 'POST',
+      body: JSON.stringify({
+        provider: aiDraft.value.provider,
+        baseUrl: aiDraft.value.provider === 'openai_compatible' ? aiDraft.value.baseUrl : undefined,
+        model: aiDraft.value.model,
+        reasoningEffort:
+          aiDraft.value.provider === 'openai_compatible' ? aiDraft.value.reasoningEffort : undefined,
+        apiKey: aiDraft.value.apiKey || undefined
+      })
+    });
+    const d = res.data;
+    const tokenNote =
+      d.completionTokens !== null
+        ? `, ${d.completionTokens} tokens${d.reasoningTokens !== null ? ` (${d.reasoningTokens} reasoning)` : ''}`
+        : '';
+    aiFeedback.value = `Connection OK: ${d.model} responded "${d.replyPreview}" in ${d.latencyMs} ms${tokenNote}.`;
+  } catch (err) {
+    aiFeedbackIsError.value = true;
+    aiFeedback.value = err instanceof Error ? err.message : 'AI connection test failed.';
+  } finally {
+    testingAi.value = false;
   }
 }
 
@@ -749,6 +1119,57 @@ onMounted(loadBackoffice);
 
 .bm-bo-oauth-actions {
   display: inline-flex;
+  flex-wrap: wrap;
   gap: 0.5rem;
+}
+
+.bm-bo-presets {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.bm-bo-ai-form {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.bm-bo-ai-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.85rem;
+}
+
+.bm-bo-ai-full {
+  grid-column: 1 / -1;
+}
+
+.bm-bo-model-row {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.bm-bo-model-row .bm-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.bm-bo-cb-code--active {
+  border-color: var(--bm-accent);
+  background: var(--bm-accent-soft, var(--bm-subtle));
+}
+
+.bm-bo-feedback--error {
+  background: var(--bm-danger-bg, #fef2f2);
+  color: var(--bm-danger-text, #b91c1c);
+  border-color: var(--bm-danger-border, #fecaca);
+}
+
+@media (max-width: 820px) {
+  .bm-bo-ai-grid {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

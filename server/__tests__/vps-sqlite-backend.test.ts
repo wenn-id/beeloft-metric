@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { buildApp } from '../app.js';
+import { isEncryptedValue } from '../security/crypto.js';
 import { D1PlatformRepository } from '../storage/d1Repository.js';
 import { createFileSqliteD1Adapter } from '../storage/sqliteD1Adapter.js';
 
@@ -142,7 +143,26 @@ describe('VPS Node + SQLite WAL Backend Parity (D1PlatformRepository + Fastify S
     expect(whOk.statusCode).toBe(200);
     expect(whOk.body).toBe('vps_ok');
 
-    // 6. Close, WAL checkpoint, reopen from disk -> verify encrypted token decrypts cleanly
+    // Also verify Backoffice AI provider key is encrypted at rest in SQLite WAL
+    const meta1 = await repo1.getGlobalMeta();
+    meta1.aiProviderConfig = {
+      provider: 'openai_compatible',
+      baseUrl: 'https://ai.sumopod.com/v1',
+      model: 'deepseek-v4.1-flash-1017',
+      reasoningEffort: 'none',
+      apiKey: 'sk-backoffice-encrypted-check',
+      updatedAt: new Date().toISOString()
+    };
+    await repo1.saveGlobalMeta(meta1);
+    const rawMetaRow = await handle1.db
+      .prepare("SELECT value_json FROM platform_meta WHERE key = 'global'")
+      .first<{ value_json: string }>();
+    const rawParsed = JSON.parse(rawMetaRow?.value_json || '{}') as {
+      aiProviderConfig?: { apiKey?: string };
+    };
+    expect(isEncryptedValue(rawParsed.aiProviderConfig?.apiKey)).toBe(true);
+
+    // 6. Close, WAL checkpoint, reopen from disk -> verify encrypted token & AI key decrypt cleanly
     await app1.close();
     handle1.checkpointAndClose();
 
@@ -157,5 +177,8 @@ describe('VPS Node + SQLite WAL Backend Parity (D1PlatformRepository + Fastify S
     const reopenedCred = await repo2.getOAuthCredential(blogId, 'instagram');
     expect(reopenedCred?.accessToken).toBe('ig_secret_token_xyz');
     expect(reopenedCred?.accountHandle).toBe('@voution_test');
+    const reopenedMeta = await repo2.getGlobalMeta();
+    expect(reopenedMeta.aiProviderConfig?.apiKey).toBe('sk-backoffice-encrypted-check');
+    expect(reopenedMeta.aiProviderConfig?.model).toBe('deepseek-v4.1-flash-1017');
   });
 });

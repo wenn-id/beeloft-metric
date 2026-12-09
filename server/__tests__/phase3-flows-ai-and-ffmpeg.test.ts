@@ -1068,4 +1068,182 @@ describe('Phase 3: VPS ffmpeg/YouTube streamer, Flows v2 & Knowledge AI Reply Ag
       expect(call.reasoningEffort).toBe('none');
     }
   });
+
+  it('manages Backoffice AI Provider settings (auth, SSRF guard, load models, live test, hot-switch without restart)', async () => {
+    const repo = new MemoryPlatformRepository();
+    const app = await buildApp(repo, {
+      APP_ENCRYPTION_KEY: 'ai_bo_enc_key_32_chars_valid_2026',
+      OPENAI_BASE_URL: 'https://ai.sumopod.com/v1',
+      OPENAI_MODEL: 'deepseek-v4.1-flash-1017',
+      OPENAI_REASONING_EFFORT: 'none',
+      OPENAI_API_KEY: 'sk-env-sumopod-key'
+    });
+    cleanups.push(() => app.close());
+
+    const adminReg = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/register',
+      payload: { name: 'Admin', email: 'ai-admin@voution.app', password: 'StrongPassword99!' }
+    });
+    expect(adminReg.statusCode).toBe(200);
+    const adminCookie = extractCookie(adminReg.headers['set-cookie']);
+    const adminRec = await repo.getUserByEmail('ai-admin@voution.app');
+    expect(adminRec).not.toBeNull();
+    adminRec!.role = 'ADMIN';
+    adminRec!.workspace.user.role = 'ADMIN';
+    await repo.saveUser(adminRec!);
+
+    const userReg = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/register',
+      payload: { name: 'Member', email: 'ai-member@voution.app', password: 'StrongPassword99!' }
+    });
+    expect(userReg.statusCode).toBe(200);
+    const userCookie = extractCookie(userReg.headers['set-cookie']);
+
+    // Non-admin rejected with 403
+    const forbidden = await app.inject({
+      method: 'GET',
+      url: '/api/v2/backoffice/ai-provider',
+      headers: { cookie: userCookie }
+    });
+    expect(forbidden.statusCode).toBe(403);
+
+    // Admin sees server .env summary without leaking raw API key
+    const initial = await app.inject({
+      method: 'GET',
+      url: '/api/v2/backoffice/ai-provider',
+      headers: { cookie: adminCookie }
+    });
+    expect(initial.statusCode).toBe(200);
+    expect(initial.body).not.toContain('sk-env-sumopod-key');
+    expect(initial.json().data).toMatchObject({
+      provider: 'openai_compatible',
+      baseUrl: 'https://ai.sumopod.com/v1',
+      model: 'deepseek-v4.1-flash-1017',
+      reasoningEffort: 'none',
+      hasApiKey: true,
+      apiKeySource: 'env',
+      configSource: 'env'
+    });
+
+    // SSRF / non-HTTPS base URL rejected with 400
+    const badUrl = await app.inject({
+      method: 'PUT',
+      url: '/api/v2/backoffice/ai-provider',
+      headers: { cookie: adminCookie },
+      payload: {
+        provider: 'openai_compatible',
+        baseUrl: 'https://169.254.169.254/latest',
+        model: 'gpt-4o-mini'
+      }
+    });
+    expect(badUrl.statusCode).toBe(400);
+
+    // Admin switches model & clears reasoning effort while keeping server .env API key
+    const saved = await app.inject({
+      method: 'PUT',
+      url: '/api/v2/backoffice/ai-provider',
+      headers: { cookie: adminCookie },
+      payload: {
+        provider: 'openai_compatible',
+        baseUrl: 'https://ai.sumopod.com/v1',
+        model: 'gpt-4o-mini',
+        reasoningEffort: ''
+      }
+    });
+    expect(saved.statusCode).toBe(200);
+    expect(saved.json().data).toMatchObject({
+      model: 'gpt-4o-mini',
+      reasoningEffort: '',
+      apiKeySource: 'env',
+      configSource: 'admin'
+    });
+
+    // Mock fetch to verify /models, /test, and hot-switched /api/v2/ai/draft
+    const seenRequests: Array<{ url: string; auth: string; body: Record<string, unknown> | null }> = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = new Headers(init?.headers);
+      const bodyText = typeof init?.body === 'string' ? init.body : null;
+      seenRequests.push({
+        url,
+        auth: headers.get('authorization') || '',
+        body: bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : null
+      });
+      if (url.endsWith('/models')) {
+        return new Response(
+          JSON.stringify({ data: [{ id: 'gpt-4o-mini' }, { id: 'deepseek-v4.1-flash-1017' }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: 'OK from Backoffice model! #voution' } }],
+          usage: { completion_tokens: 12, completion_tokens_details: { reasoning_tokens: 0 } }
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    });
+    cleanups.push(async () => {
+      fetchSpy.mockRestore();
+    });
+
+    const modelsRes = await app.inject({
+      method: 'POST',
+      url: '/api/v2/backoffice/ai-provider/models',
+      headers: { cookie: adminCookie },
+      payload: { provider: 'openai_compatible', baseUrl: 'https://ai.sumopod.com/v1' }
+    });
+    expect(modelsRes.statusCode).toBe(200);
+    expect(modelsRes.json().data.models).toEqual(['deepseek-v4.1-flash-1017', 'gpt-4o-mini']);
+
+    const testRes = await app.inject({
+      method: 'POST',
+      url: '/api/v2/backoffice/ai-provider/test',
+      headers: { cookie: adminCookie },
+      payload: {
+        provider: 'openai_compatible',
+        baseUrl: 'https://ai.sumopod.com/v1',
+        model: 'gpt-4o-mini',
+        reasoningEffort: ''
+      }
+    });
+    expect(testRes.statusCode).toBe(200);
+    expect(testRes.json().data).toMatchObject({
+      ok: true,
+      model: 'gpt-4o-mini',
+      completionTokens: 12,
+      reasoningTokens: 0
+    });
+
+    // Live AI draft endpoint immediately uses hot-switched Backoffice model (gpt-4o-mini) with omitted reasoning_effort
+    const draftRes = await app.inject({
+      method: 'POST',
+      url: '/api/v2/integrations/ai/natural-language-scheduling',
+      headers: { cookie: adminCookie },
+      payload: { prompt: 'Promo minggu ini', network: 'instagram', language: 'id' }
+    });
+    expect(draftRes.statusCode).toBe(200);
+    expect(draftRes.json().data.provider).toBe('openai');
+    const draftCall = seenRequests[seenRequests.length - 1];
+    expect(draftCall.url).toBe('https://ai.sumopod.com/v1/chat/completions');
+    expect(draftCall.auth).toBe('Bearer sk-env-sumopod-key');
+    expect(draftCall.body?.model).toBe('gpt-4o-mini');
+    expect(draftCall.body?.reasoning_effort).toBeUndefined();
+
+    // Clear restores server .env defaults
+    const cleared = await app.inject({
+      method: 'PUT',
+      url: '/api/v2/backoffice/ai-provider',
+      headers: { cookie: adminCookie },
+      payload: { clear: true }
+    });
+    expect(cleared.statusCode).toBe(200);
+    expect(cleared.json().data).toMatchObject({
+      model: 'deepseek-v4.1-flash-1017',
+      reasoningEffort: 'none',
+      configSource: 'env'
+    });
+  });
 });

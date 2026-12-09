@@ -796,18 +796,34 @@ export class D1PlatformRepository implements PlatformRepository {
 
       const originalJson = metaRow.value_json;
       const parsed = JSON.parse(originalJson) as PlatformGlobalMeta;
-      if (!parsed.oauthAppConfig) break;
+      if (!parsed.oauthAppConfig && !parsed.aiProviderConfig?.apiKey) break;
 
       let dirty = false;
       let rotatedCount = 0;
-      for (const provider of Object.keys(parsed.oauthAppConfig) as OAuthAppProviderKey[]) {
-        const pair = parsed.oauthAppConfig[provider];
-        if (!pair?.clientSecret) continue;
-        const dec = await decryptAtRestWithStatus(pair.clientSecret, targetKey, candidateFallbacks);
-        if (isEncryptedValue(pair.clientSecret) && dec.usedPrimaryKey) continue;
-        pair.clientSecret = await encryptAtRest(dec.plaintext, targetKey, { requireKey: true });
-        rotatedCount += 1;
-        dirty = true;
+      if (parsed.oauthAppConfig) {
+        for (const provider of Object.keys(parsed.oauthAppConfig) as OAuthAppProviderKey[]) {
+          const pair = parsed.oauthAppConfig[provider];
+          if (!pair?.clientSecret) continue;
+          const dec = await decryptAtRestWithStatus(pair.clientSecret, targetKey, candidateFallbacks);
+          if (isEncryptedValue(pair.clientSecret) && dec.usedPrimaryKey) continue;
+          pair.clientSecret = await encryptAtRest(dec.plaintext, targetKey, { requireKey: true });
+          rotatedCount += 1;
+          dirty = true;
+        }
+      }
+      if (parsed.aiProviderConfig?.apiKey) {
+        const dec = await decryptAtRestWithStatus(
+          parsed.aiProviderConfig.apiKey,
+          targetKey,
+          candidateFallbacks
+        );
+        if (!(isEncryptedValue(parsed.aiProviderConfig.apiKey) && dec.usedPrimaryKey)) {
+          parsed.aiProviderConfig.apiKey = await encryptAtRest(dec.plaintext, targetKey, {
+            requireKey: true
+          });
+          rotatedCount += 1;
+          dirty = true;
+        }
       }
       if (!dirty) break;
 
@@ -5061,6 +5077,13 @@ export class D1PlatformRepository implements PlatformRepository {
         }
       }
     }
+    if (meta.aiProviderConfig?.apiKey) {
+      meta.aiProviderConfig.apiKey = await decryptAtRest(
+        meta.aiProviderConfig.apiKey,
+        this.encryptionKey,
+        this.previousEncryptionKeys
+      );
+    }
     const couponMap = new Map<string, number>();
     for (const c of couponCountsRes.results) {
       couponMap.set(String(c.coupon_code).toUpperCase(), Number(c.cnt));
@@ -5099,6 +5122,13 @@ export class D1PlatformRepository implements PlatformRepository {
           });
         }
       }
+    }
+    if (toStore.aiProviderConfig?.apiKey) {
+      toStore.aiProviderConfig.apiKey = await encryptAtRest(
+        toStore.aiProviderConfig.apiKey,
+        this.encryptionKey,
+        { requireKey: this.requireEncryptionKey }
+      );
     }
     await this.db
       .prepare("INSERT OR REPLACE INTO platform_meta (key, value_json) VALUES ('global', ?)")
