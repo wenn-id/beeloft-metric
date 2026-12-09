@@ -103,23 +103,44 @@ function extractRawHashtags(text: string): string[] {
   return Array.from(seen.values());
 }
 
+const DAY_HOUR_FORMATTERS = new Map<string, Intl.DateTimeFormat>();
+const MAX_DAY_HOUR_CACHE = 512;
+
+function dayHourFormatterFor(timeZone: string): Intl.DateTimeFormat | null {
+  const safeTz = resolveSafeTimeZone(timeZone);
+  let fmt = DAY_HOUR_FORMATTERS.get(safeTz);
+  if (!fmt) {
+    try {
+      fmt = new Intl.DateTimeFormat('en-US', {
+        timeZone: safeTz,
+        weekday: 'short',
+        hour: '2-digit',
+        hourCycle: 'h23'
+      });
+      if (DAY_HOUR_FORMATTERS.size >= MAX_DAY_HOUR_CACHE) DAY_HOUR_FORMATTERS.clear();
+      DAY_HOUR_FORMATTERS.set(safeTz, fmt);
+    } catch {
+      return null;
+    }
+  }
+  return fmt;
+}
+
 export function resolveLocalDayAndHour(iso: string | undefined, timeZone: string): { dayOfWeek: number; hour: number } | null {
   if (!iso) return null;
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return null;
-  try {
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone,
-      weekday: 'short',
-      hour: '2-digit',
-      hourCycle: 'h23'
-    }).formatToParts(new Date(ms));
-    const wd = parts.find((p) => p.type === 'weekday')?.value ?? '';
-    const hr = Number(parts.find((p) => p.type === 'hour')?.value ?? NaN);
+  const fmt = dayHourFormatterFor(timeZone);
+  if (fmt) {
+    const parts = fmt.formatToParts(new Date(ms));
+    let wd = '';
+    let hr = NaN;
+    for (const p of parts) {
+      if (p.type === 'weekday') wd = p.value;
+      else if (p.type === 'hour') hr = Number(p.value);
+    }
     const dayIdx = DAY_NAMES.indexOf(wd as (typeof DAY_NAMES)[number]);
     if (dayIdx >= 0 && Number.isFinite(hr)) return { dayOfWeek: dayIdx, hour: hr % 24 };
-  } catch {
-    // Fallback to UTC
   }
   const d = new Date(ms);
   return { dayOfWeek: d.getUTCDay(), hour: d.getUTCHours() };

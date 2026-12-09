@@ -2003,7 +2003,13 @@ export function registerProductionCoreRoutes(
     const { dateFrom, dateTo, prevDateFrom, prevDateTo } = interval;
 
     // Dedicated post_inventory rows (1 indexed query) survive workspace JSON trimming (#138).
-    const postInventory = await repo.listPostInventory(brand.blogId, { limit: 1000 });
+    // Filter by network on single-channel summary views so we avoid reading unrelated channels.
+    const postInventory = await repo.listPostInventory(brand.blogId, {
+      ...(network !== 'brandSummary' && network !== 'web' && brand.connections[network as NetworkKey]
+        ? { network: network as NetworkKey }
+        : {}),
+      limit: 1000
+    });
     // How far back each channel's post list has been read, against the start of this window.
     const brandPostCoverage = describePostInventoryCoverage(
       workspace,

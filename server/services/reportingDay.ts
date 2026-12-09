@@ -13,6 +13,8 @@ export const META_REPORTING_TIME_ZONE = 'America/Los_Angeles';
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const DAY_MS = 86400000;
 const formatters = new Map<string, Intl.DateTimeFormat>();
+const dateOnlyFormatters = new Map<string, Intl.DateTimeFormat>();
+const MAX_FMT_CACHE = 512;
 
 function formatterFor(timeZone: string): Intl.DateTimeFormat {
   let fmt = formatters.get(timeZone);
@@ -27,7 +29,23 @@ function formatterFor(timeZone: string): Intl.DateTimeFormat {
       second: '2-digit',
       hourCycle: 'h23'
     });
+    if (formatters.size >= MAX_FMT_CACHE) formatters.clear();
     formatters.set(timeZone, fmt);
+  }
+  return fmt;
+}
+
+function dateOnlyFormatterFor(timeZone: string): Intl.DateTimeFormat {
+  let fmt = dateOnlyFormatters.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    });
+    if (dateOnlyFormatters.size >= MAX_FMT_CACHE) dateOnlyFormatters.clear();
+    dateOnlyFormatters.set(timeZone, fmt);
   }
   return fmt;
 }
@@ -47,9 +65,15 @@ export function localDateOf(instant: number | string, timeZone?: string | null):
   if (!Number.isFinite(ms)) return '';
   const tz = resolveSafeTimeZone(timeZone);
   if (tz === 'UTC') return new Date(ms).toISOString().slice(0, 10);
-  const p = zonedParts(ms, tz);
-  const pad = (n: number, w = 2) => String(n).padStart(w, '0');
-  return `${pad(p.year, 4)}-${pad(p.month)}-${pad(p.day)}`;
+  let y = '';
+  let m = '';
+  let d = '';
+  for (const part of dateOnlyFormatterFor(tz).formatToParts(new Date(ms))) {
+    if (part.type === 'year') y = part.value;
+    else if (part.type === 'month') m = part.value;
+    else if (part.type === 'day') d = part.value;
+  }
+  return `${y.length < 4 ? y.padStart(4, '0') : y}-${m.length < 2 ? m.padStart(2, '0') : m}-${d.length < 2 ? d.padStart(2, '0') : d}`;
 }
 
 /** Minutes east of UTC at an instant (whole minutes; reporting needs no finer resolution). */

@@ -19,35 +19,55 @@ export interface ZonedLocalError {
   suggestedUtcIso?: string;
 }
 
+const SAFE_TZ_CACHE = new Map<string, string>();
+const ZONED_PARTS_FORMATTERS = new Map<string, Intl.DateTimeFormat>();
+const MAX_TZ_CACHE_SIZE = 512;
+
 export function resolveSafeTimeZone(raw?: string | null): string {
   const candidate = (raw || '').trim();
   if (!candidate) return 'UTC';
+  const cached = SAFE_TZ_CACHE.get(candidate);
+  if (cached !== undefined) return cached;
+  let resolved = 'UTC';
   try {
     new Intl.DateTimeFormat('en-US', { timeZone: candidate });
-    return candidate;
+    resolved = candidate;
   } catch {
-    return 'UTC';
+    resolved = 'UTC';
   }
+  if (SAFE_TZ_CACHE.size >= MAX_TZ_CACHE_SIZE) SAFE_TZ_CACHE.clear();
+  SAFE_TZ_CACHE.set(candidate, resolved);
+  return resolved;
 }
 
 export function hasExplicitTimezoneOffset(raw: string): boolean {
   return EXPLICIT_OFFSET_RE.test(raw.trim());
 }
 
+function zonedPartsFormatterFor(timeZone: string): Intl.DateTimeFormat {
+  let fmt = ZONED_PARTS_FORMATTERS.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23'
+    });
+    if (ZONED_PARTS_FORMATTERS.size >= MAX_TZ_CACHE_SIZE) ZONED_PARTS_FORMATTERS.clear();
+    ZONED_PARTS_FORMATTERS.set(timeZone, fmt);
+  }
+  return fmt;
+}
+
 function getZonedDateParts(
   utcMs: number,
   timeZone: string
 ): { year: number; month: number; day: number; hour: number; minute: number; second: number } {
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23'
-  }).formatToParts(new Date(utcMs));
+  const parts = zonedPartsFormatterFor(timeZone).formatToParts(new Date(utcMs));
 
   const map: Record<string, number> = {};
   for (const part of parts) {

@@ -448,7 +448,7 @@ export function buildBrandContentIntelligence(params: {
       if (usedIdx.has(j)) continue;
       const cand = remaining[j];
       if (seenNets.has(cand.row.network)) continue;
-      if (Math.abs(seed.ts - cand.ts) > MIRROR_WINDOW_MS) continue;
+      if (seed.ts - cand.ts > MIRROR_WINDOW_MS) break;
       const sim = captionJaccardSimilarity(seed.tokens, cand.tokens);
       if (sim >= MIRROR_MIN_JACCARD) {
         groupMembers.push(cand);

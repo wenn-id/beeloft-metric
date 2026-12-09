@@ -81,8 +81,9 @@ export function postLocalDate(
   row: Pick<EvolutionPostRow, 'publishedAt' | 'publishedTime'>,
   timeZone?: string | null
 ): string {
-  if (row.publishedTime && Number.isFinite(Date.parse(row.publishedTime))) {
-    return localDateOf(Date.parse(row.publishedTime), timeZone);
+  if (row.publishedTime) {
+    const ms = Date.parse(row.publishedTime);
+    if (Number.isFinite(ms)) return localDateOf(ms, timeZone);
   }
   return row.publishedAt.slice(0, 10);
 }
@@ -189,13 +190,7 @@ export function mergePostRowPair(prev: EvolutionPostRow, incoming: EvolutionPost
   return merged;
 }
 
-/**
- * Combines workspace JSON mirror rows and dedicated `post_inventory` table rows into one
- * deduplicated list (newest first). Measured rows win over unmeasured receipts; when both sides
- * are measured (or both unmeasured), the fresher `observedAt` wins, with `workspaceRows` winning
- * ties so in-memory edits saved directly to the workspace stay visible.
- */
-export function mergePostInventoryRows(
+function mergePostInventoryRowsUnsorted(
   workspaceRows: EvolutionPostRow[],
   tableRows?: EvolutionPostRow[] | null
 ): EvolutionPostRow[] {
@@ -226,7 +221,26 @@ export function mergePostInventoryRows(
       byKey.set(k, mergePostRowPair(prev, row));
     }
   }
-  return Array.from(byKey.values()).sort((a, b) => postInstant(b).localeCompare(postInstant(a)));
+  return Array.from(byKey.values());
+}
+
+/**
+ * Combines workspace JSON mirror rows and dedicated `post_inventory` table rows into one
+ * deduplicated list (newest first). Measured rows win over unmeasured receipts; when both sides
+ * are measured (or both unmeasured), the fresher `observedAt` wins, with `workspaceRows` winning
+ * ties so in-memory edits saved directly to the workspace stay visible.
+ */
+export function mergePostInventoryRows(
+  workspaceRows: EvolutionPostRow[],
+  tableRows?: EvolutionPostRow[] | null
+): EvolutionPostRow[] {
+  if (!tableRows || tableRows.length === 0) return workspaceRows;
+  const keyed = mergePostInventoryRowsUnsorted(workspaceRows, tableRows).map((row) => ({
+    row,
+    instant: postInstant(row)
+  }));
+  keyed.sort((a, b) => (b.instant > a.instant ? 1 : b.instant < a.instant ? -1 : 0));
+  return keyed.map((entry) => entry.row);
 }
 
 /**
@@ -762,7 +776,7 @@ export function countPublicationsInRange(
   };
 
   let importedOnly = 0;
-  for (const row of mergePostInventoryRows(workspace.topPosts ?? [], extraPosts)) {
+  for (const row of mergePostInventoryRowsUnsorted(workspace.topPosts ?? [], extraPosts)) {
     if (row.blogId !== blogId) continue;
     const pid = providerPostIdOf(row);
     const receiptKeys = [
