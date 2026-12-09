@@ -16,7 +16,7 @@
       <!-- Act 1 & ambient background canvas: glowing spectrum dome + orbital dust -->
       <canvas ref="introCanvas" class="bm-cinema__canvas" aria-hidden="true" />
 
-      <!-- Act 1: Centered Prism Logo Reveal on pure black -->
+      <!-- Act 1: Centered Voution Brand Reveal on pure black -->
       <div
         class="bm-cinema__logo-reveal"
         :style="{
@@ -25,22 +25,8 @@
         }"
         aria-hidden="true"
       >
-        <svg class="bm-cinema__prism-svg" width="54" height="54" viewBox="0 0 24 24" fill="none">
-          <defs>
-            <linearGradient :id="prismGradId" x1="3" y1="20" x2="21" y2="4" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stop-color="#4285f4" />
-              <stop offset="48%" stop-color="#34a853" />
-              <stop offset="78%" stop-color="#fbbc04" />
-              <stop offset="100%" stop-color="#ea4335" />
-            </linearGradient>
-          </defs>
-          <path
-            d="M4.2 19.2L10.9 4.5C11.35 3.55 12.65 3.55 13.1 4.5L19.8 19.2C20.22 20.12 19.22 21.02 18.36 20.48L13.15 17.22C12.44 16.78 11.56 16.78 10.85 17.22L5.64 20.48C4.78 21.02 3.78 20.12 4.2 19.2Z"
-            :fill="`url(#${prismGradId})`"
-          />
-        </svg>
         <div class="bm-cinema__wordmark">
-          <span class="bm-cinema__brand-name">Voution</span>
+          <VoutionLogo variant="lockup" :height="52" decorative class="bm-cinema__brand-lockup" />
           <span class="bm-cinema__brand-sub" :style="{ opacity: subtitleOpacity }">
             Cloudflare Edge analytics, AI publishing &amp; attribution
           </span>
@@ -79,12 +65,7 @@
             <!-- Left workspace rail -->
             <aside class="bm-demo-rail">
               <div class="bm-demo-rail__brand">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
-                  <path
-                    d="M4.2 19.2L10.9 4.5C11.35 3.55 12.65 3.55 13.1 4.5L19.8 19.2C20.22 20.12 19.22 21.02 18.36 20.48L13.15 17.22C12.44 16.78 11.56 16.78 10.85 17.22L5.64 20.48C4.78 21.02 3.78 20.12 4.2 19.2Z"
-                    fill="#4285f4"
-                  />
-                </svg>
+                <VoutionLogo variant="icon" :height="18" decorative />
                 <span>Studio Brand</span>
               </div>
               <div
@@ -501,6 +482,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
+import VoutionLogo from '@/components/common/VoutionLogo.vue';
 
 defineOptions({ name: 'ProductDemoReel' });
 
@@ -523,7 +505,6 @@ const emit = defineEmits<{
 }>();
 
 const TOTAL_DURATION = 24;
-const prismGradId = computed(() => (props.isModal ? 'bm-cinema-prism-modal' : 'bm-cinema-prism-inline'));
 
 const chapters = [
   { id: 'intro', index: '01', label: 'Prism Intro', start: 0 },
@@ -1118,29 +1099,22 @@ onBeforeUnmount(() => {
   z-index: 2;
   display: flex;
   align-items: center;
-  gap: 18px;
+  justify-content: center;
   pointer-events: none;
   will-change: transform, opacity;
-}
-
-.bm-cinema__prism-svg {
-  flex-shrink: 0;
-  filter: drop-shadow(0 0 24px rgba(66, 133, 244, 0.45));
 }
 
 .bm-cinema__wordmark {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  align-items: center;
+  text-align: center;
+  gap: 14px;
 }
 
-.bm-cinema__brand-name {
-  font-family: var(--font-display);
-  font-size: clamp(1.9rem, 4.2vw, 3.35rem);
-  font-weight: 500;
-  letter-spacing: -0.04em;
+.bm-cinema__brand-lockup {
   color: #ffffff;
-  line-height: 1;
+  filter: drop-shadow(0 0 24px rgba(16, 185, 129, 0.22));
 }
 
 .bm-cinema__brand-sub {

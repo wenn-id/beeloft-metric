@@ -5,23 +5,8 @@
     <header class="bm-topbar">
       <div class="bm-topbar__inner">
         <div class="bm-topbar__left">
-          <router-link :to="brandUrl('/evolution/brandSummary')" class="bm-brand-link">
-            <svg width="24" height="24" viewBox="0 0 64 64" fill="none" aria-hidden="true">
-              <defs>
-                <linearGradient id="bm-shell-prism" x1="12" y1="12" x2="54" y2="52" gradientUnits="userSpaceOnUse">
-                  <stop offset="0%" stop-color="#10b981" />
-                  <stop offset="55%" stop-color="#0ea5e9" />
-                  <stop offset="100%" stop-color="#2563eb" />
-                </linearGradient>
-              </defs>
-              <rect width="64" height="64" rx="16" fill="#111318" />
-              <path
-                d="M15.5 18.5L29.6 47.8C30.6 49.9 33.4 49.9 34.4 47.8L48.8 18.2C49.6 16.5 48.3 14.5 46.4 14.5H41.6C40.5 14.5 39.5 15.1 39 16.1L32 31.4L25.2 16.1C24.7 15.1 23.7 14.5 22.6 14.5H17.9C16 14.5 14.7 16.6 15.5 18.5Z"
-                fill="url(#bm-shell-prism)"
-              />
-              <circle cx="46.5" cy="45.5" r="4.5" fill="#10b981" />
-            </svg>
-            <strong class="bm-shell-wordmark">Voution</strong>
+          <router-link :to="brandUrl('/evolution/brandSummary')" class="bm-brand-link" aria-label="Voution workspace">
+            <VoutionLogo variant="lockup" :height="23" decorative />
           </router-link>
 
           <nav class="bm-primary-nav" aria-label="Primary sections">
@@ -322,6 +307,7 @@ import BmButton from '@/components/common/designSystem/atoms/BmButton.vue';
 import BmModal from '@/components/common/designSystem/atoms/BmModal.vue';
 import BmTabs from '@/components/common/designSystem/atoms/BmTabs.vue';
 import CommandPalette from '@/components/common/CommandPalette.vue';
+import VoutionLogo from '@/components/common/VoutionLogo.vue';
 
 const route = useRoute();
 const router = useRouter();
@@ -505,16 +491,10 @@ onUnmounted(() => {
 .bm-brand-link {
   display: inline-flex;
   align-items: center;
-  gap: 0.5rem;
+  color: var(--bm-text);
   text-decoration: none;
   min-height: 44px;
   flex-shrink: 0;
-}
-
-.bm-shell-wordmark {
-  font-weight: 650;
-  font-size: 16px;
-  letter-spacing: -0.035em;
 }
 
 .bm-shell-mark {

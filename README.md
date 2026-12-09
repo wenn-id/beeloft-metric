@@ -1,10 +1,16 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./public/brand/voution-lockup-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="./public/brand/voution-lockup-light.svg" />
+  <img alt="Voution" src="./public/brand/voution-lockup-light.svg" height="44" />
+</picture>
+
 # Voution
 
 > **Run social media with AI. Publish only what you approve.**
 
 Multi-tenant social media analytics, **11-platform live publishing**, Cloudflare R2 chunked multipart media, 3D real-time web telemetry, Unified Inbox, SmartLinks (`/bio/:slug`), binary PDF/CSV reporting, and a **Remote MCP + OpenAPI 3.1 AI Agent Connector** protected by **6-gate SHA-256 human-in-the-loop approval** on Cloudflare Edge.
 
-- **Live Production App:** [voution.com](https://voution.com) *(legacy `voution.com` 301-redirects page routes)*
+- **Live Production App:** [voution.com](https://voution.com) *(legacy `beeloftmetric.biz.id` 301-redirects page routes)*
 - **Public API & MCP Docs:** [voution.com/docs](https://voution.com/docs)
 - **Public Changelog:** [voution.com/changelog](https://voution.com/changelog)
 - **Remote MCP Endpoint:** `https://voution.com/mcp`

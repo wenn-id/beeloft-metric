@@ -10,22 +10,7 @@
 
         <div class="bm-ag-hero__content" :style="heroLiftStyle">
           <div class="bm-ag-hero__lockup" :class="{ 'bm-is-visible': heroTyped }">
-            <svg width="26" height="26" viewBox="0 0 64 64" fill="none" aria-hidden="true">
-              <defs>
-                <linearGradient id="bm-hero-prism" x1="12" y1="12" x2="54" y2="52" gradientUnits="userSpaceOnUse">
-                  <stop offset="0%" stop-color="#10b981" />
-                  <stop offset="55%" stop-color="#0ea5e9" />
-                  <stop offset="100%" stop-color="#2563eb" />
-                </linearGradient>
-              </defs>
-              <rect width="64" height="64" rx="16" fill="#111318" />
-              <path
-                d="M15.5 18.5L29.6 47.8C30.6 49.9 33.4 49.9 34.4 47.8L48.8 18.2C49.6 16.5 48.3 14.5 46.4 14.5H41.6C40.5 14.5 39.5 15.1 39 16.1L32 31.4L25.2 16.1C24.7 15.1 23.7 14.5 22.6 14.5H17.9C16 14.5 14.7 16.6 15.5 18.5Z"
-                fill="url(#bm-hero-prism)"
-              />
-              <circle cx="46.5" cy="45.5" r="4.5" fill="#10b981" />
-            </svg>
-            <span>Voution</span>
+            <VoutionLogo variant="lockup" :height="28" />
             <div class="bm-lang-toggle" role="group" aria-label="Hero language">
               <button type="button" :class="['bm-lang-btn', { 'bm-lang-btn--active': heroLang === 'en' }]" @click="heroLang = 'en'">EN</button>
               <button type="button" :class="['bm-lang-btn', { 'bm-lang-btn--active': heroLang === 'id' }]" @click="heroLang = 'id'">ID</button>
@@ -527,7 +512,9 @@
 
     <footer class="bm-ag-footer">
       <div class="bm-ag-container bm-ag-footer__inner">
-        <router-link to="/" class="bm-footer-brand">Voution</router-link>
+        <router-link to="/" class="bm-footer-brand" aria-label="Voution home">
+          <VoutionLogo variant="lockup" :height="22" decorative />
+        </router-link>
         <nav aria-label="Footer navigation">
           <a href="#showcase" class="bm-footer-link">Live Demo</a>
           <a href="#capabilities" class="bm-footer-link">Capabilities</a>
@@ -546,6 +533,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import BrandHeaderPublic from '@/components/common/BrandHeaderPublic.vue';
+import VoutionLogo from '@/components/common/VoutionLogo.vue';
 import FloatingIconWave from '@/components/common/motion/FloatingIconWave.vue';
 import HeroSignalField from '@/components/common/motion/HeroSignalField.vue';
 import InteractiveMetricChart from '@/components/common/motion/InteractiveMetricChart.vue';
@@ -1655,10 +1643,10 @@ onBeforeUnmount(() => {
 }
 
 .bm-footer-brand {
-  font-family: var(--font-display);
-  font-weight: 600;
-  font-size: 16px;
-  letter-spacing: -0.025em;
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  color: var(--bm-text);
   text-decoration: none;
 }
 

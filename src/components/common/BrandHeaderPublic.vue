@@ -12,30 +12,8 @@
     <header class="bm-pub-header" :class="{ 'bm-pub-header--scrolled': scrolled }">
       <div class="bm-pub-header__inner">
         <div class="bm-pub-left">
-          <router-link to="/" class="bm-pub-brand" @click="closeAll">
-            <svg
-              class="bm-brand-prism"
-              width="24"
-              height="24"
-              viewBox="0 0 64 64"
-              fill="none"
-              aria-hidden="true"
-            >
-              <defs>
-                <linearGradient id="bm-prism-grad" x1="12" y1="12" x2="54" y2="52" gradientUnits="userSpaceOnUse">
-                  <stop offset="0%" stop-color="#10b981" />
-                  <stop offset="55%" stop-color="#0ea5e9" />
-                  <stop offset="100%" stop-color="#2563eb" />
-                </linearGradient>
-              </defs>
-              <rect width="64" height="64" rx="16" fill="#111318" />
-              <path
-                d="M15.5 18.5L29.6 47.8C30.6 49.9 33.4 49.9 34.4 47.8L48.8 18.2C49.6 16.5 48.3 14.5 46.4 14.5H41.6C40.5 14.5 39.5 15.1 39 16.1L32 31.4L25.2 16.1C24.7 15.1 23.7 14.5 22.6 14.5H17.9C16 14.5 14.7 16.6 15.5 18.5Z"
-                fill="url(#bm-prism-grad)"
-              />
-              <circle cx="46.5" cy="45.5" r="4.5" fill="#10b981" />
-            </svg>
-            <strong class="bm-pub-wordmark">Voution</strong>
+          <router-link to="/" class="bm-pub-brand" aria-label="Voution home" @click="closeAll">
+            <VoutionLogo variant="lockup" :height="25" decorative />
           </router-link>
 
           <nav class="bm-pub-nav" aria-label="Primary navigation">
@@ -201,6 +179,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue';
 import { useAppStore } from '@/stores/appStore';
+import VoutionLogo from '@/components/common/VoutionLogo.vue';
 
 withDefaults(defineProps<{ showAnnouncement?: boolean }>(), {
   showAnnouncement: false
@@ -340,22 +319,10 @@ onBeforeUnmount(() => {
 .bm-pub-brand {
   display: inline-flex;
   align-items: center;
-  gap: 9px;
   min-height: 44px;
+  color: var(--bm-text);
   text-decoration: none;
   flex-shrink: 0;
-}
-
-.bm-brand-prism {
-  flex-shrink: 0;
-}
-
-.bm-pub-wordmark {
-  font-family: var(--font-display);
-  font-weight: 600;
-  font-size: 18px;
-  letter-spacing: -0.03em;
-  color: var(--bm-text);
 }
 
 .bm-pub-nav {
