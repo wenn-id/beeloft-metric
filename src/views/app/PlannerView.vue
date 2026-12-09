@@ -1,410 +1,65 @@
 <template>
   <AppShell class="bm-shell--editorial">
     <div class="bm-workspace-page bm-planner-page">
-      <!-- Dedicated Full-Page Voution Content Studio Composer -->
-      <section v-if="composerOpen" class="vs-studio" aria-label="Content Studio Editor">
-        <div class="vs-intro">
-          <nav class="vs-crumb" aria-label="Breadcrumb">
-            <button type="button" class="vs-crumb__back" @click="composerOpen = false">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M7 3v4m10-4v4M7 14h3"/></svg>
-              <span>Content Calendar</span>
+      <!-- Meta-Style Single-Scroll Voution Content Composer -->
+      <section v-if="composerOpen" class="vm-composer" aria-label="Create post">
+        <header class="vm-topbar">
+          <div class="vm-topbar__left">
+            <button type="button" class="vm-back" @click="composerOpen = false">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+              <span>Calendar</span>
             </button>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
-            <span>Editor</span>
-          </nav>
-          <div class="vs-between vs-intro__bar">
-            <div class="vs-row vs-headline">
-              <h1>New post</h1>
-              <span class="vs-status">{{ postForm.requestReview ? 'Review draft' : 'Draft' }}</span>
-            </div>
-            <div class="vs-row">
-              <button type="button" class="vs-btn vs-mobile-prev" @click="scrollToStudioPreview">
-                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>
-                Preview
-              </button>
-              <button type="button" class="vs-btn" @click="composerOpen = false">
-                Back to calendar
-              </button>
-            </div>
+            <span class="vm-topbar__sep" aria-hidden="true">/</span>
+            <h1 class="vm-topbar__title">Create post</h1>
+            <span class="vm-status-pill" :class="{ 'vm-status-pill--live': !scheduleEnabled }">
+              {{ !scheduleEnabled ? 'Publish now' : postForm.requestReview ? 'Review draft' : 'Scheduled' }}
+            </span>
           </div>
-        </div>
+          <div class="vm-topbar__right">
+            <button type="button" class="vm-btn vm-mobile-prev" @click="scrollToStudioPreview">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>
+              <span>Preview</span>
+            </button>
+          </div>
+        </header>
 
         <div v-if="remixHint" class="bm-remix-banner" role="status">
           <span>{{ remixHint }}</span>
           <button type="button" class="bm-remix-banner__close" aria-label="Dismiss hint" @click="remixHint = ''">✕</button>
         </div>
 
-        <div class="vs-grid">
-          <!-- Left: Calm 3-Tab Editor Card -->
-          <section class="vs-card">
-            <div class="vs-tabs" role="tablist" aria-label="Post editor sections">
-              <button
-                id="vs-tab-0"
-                type="button"
-                role="tab"
-                class="vs-tab"
-                :aria-selected="studioTab === 0"
-                :tabindex="studioTab === 0 ? 0 : -1"
-                aria-controls="vs-panel-0"
-                @click="studioTab = 0"
-                @keydown="handleStudioTabKey($event, 0)"
-              >
-                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7M12 15l-4 1 1-4 9-9 3 3Z"/></svg>
-                <span>Content</span>
-              </button>
-              <button
-                id="vs-tab-1"
-                type="button"
-                role="tab"
-                class="vs-tab"
-                :aria-selected="studioTab === 1"
-                :tabindex="studioTab === 1 ? 0 : -1"
-                aria-controls="vs-panel-1"
-                @click="studioTab = 1"
-                @keydown="handleStudioTabKey($event, 1)"
-              >
-                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 7 9-5 9 5-9 5-9-5Zm0 5 9 5 9-5M3 17l9 5 9-5"/></svg>
-                <span>Channels &amp; formats</span>
-                <span class="vs-tab-count tabular-nums">{{ postForm.networks.length }}</span>
-              </button>
-              <button
-                id="vs-tab-2"
-                type="button"
-                role="tab"
-                class="vs-tab"
-                :aria-selected="studioTab === 2"
-                :tabindex="studioTab === 2 ? 0 : -1"
-                aria-controls="vs-panel-2"
-                @click="studioTab = 2"
-                @keydown="handleStudioTabKey($event, 2)"
-              >
-                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M7 3v4m10-4v4M7 14h3"/></svg>
-                <span>Schedule</span>
-                <span v-if="composerCapabilityWarnings.length > 0" class="vs-tab-warn" :title="`${composerCapabilityWarnings.length} warning(s)`">!</span>
-              </button>
-            </div>
-
-            <!-- Panel 0: Content -->
-            <div v-show="studioTab === 0" id="vs-panel-0" role="tabpanel" aria-labelledby="vs-tab-0">
-              <div class="vs-form">
-                <!-- Destination channels summary -->
-                <div class="vs-group">
-                  <div class="vs-between">
-                    <h3 class="vs-fieldtitle">Destination channels</h3>
-                    <button type="button" class="vs-textbtn" @click="studioTab = 1">
-                      <span>Edit channels &amp; formats</span>
-                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
-                    </button>
-                  </div>
-                  <div class="vs-chips">
-                    <span
-                      v-for="net in postForm.networks.slice(0, 4)"
-                      :key="`chip-${net}`"
-                      class="vs-chip"
-                      @click="devicePreviewNet = net"
-                    >
-                      <NetworkBadge :network="net" />
-                      <span class="vs-cap">{{ net }}</span>
-                      <span class="vs-chip__fmt">{{ previewSpecFor(net).shortFormat }}</span>
-                    </span>
-                    <button
-                      v-if="postForm.networks.length > 4"
-                      type="button"
-                      class="vs-chip vs-chip--more"
-                      @click="studioTab = 1"
-                    >
-                      +{{ postForm.networks.length - 4 }} more
-                    </button>
-                    <span v-if="postForm.networks.length === 0" class="vs-sub">
-                      Select at least one channel to preview and publish.
-                    </span>
-                  </div>
+        <div class="vm-split">
+          <!-- LEFT COLUMN: Single-Scroll Form + Permanently Pinned Action Footer -->
+          <div class="vm-left">
+            <div class="vm-left__scroll">
+              <!-- Card 1: Post to (Channels & Formats) -->
+              <section class="vm-card">
+                <div class="vm-card__head">
+                  <h2 class="vm-card__title">Post to</h2>
+                  <span class="vm-muted tabular-nums">{{ postForm.networks.length }} selected</span>
                 </div>
 
-                <!-- Unified Caption Composer -->
-                <div class="vs-group">
-                  <div class="vs-between">
-                    <label class="vs-fieldtitle" for="post-text">
-                      Caption{{ allDestinationsAreStories ? ' (optional for Story)' : '' }}
-                    </label>
-                    <button type="button" class="vs-ai-pill" @click="openAiAssistantModal">
-                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 4 2.3 5.7L20 12l-5.7 2.3L12 20l-2.3-5.7L4 12l5.7-2.3L12 4Zm7-3 1 2 2 1-2 1-1 2-1-2-2-1 2-1Z"/></svg>
-                      <span>AI Assistant</span>
-                    </button>
-                  </div>
-                  <div class="vs-compose">
-                    <textarea
-                      id="post-text"
-                      ref="captionTextareaEl"
-                      v-model="postForm.text"
-                      :placeholder="allDestinationsAreStories ? 'Optional internal note (Stories do not show feed captions)...' : 'Write the caption for this post...'"
-                    ></textarea>
-                    <div class="vs-compose-foot">
-                      <div class="vs-row">
-                        <button type="button" class="vs-mini" title="Insert hashtag" aria-label="Insert hashtag" @click="insertCaptionSymbol('#')">
-                          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 3-3 18M17 3l-3 18M3 9h18M2 15h18"/></svg>
-                        </button>
-                        <button type="button" class="vs-mini" title="Insert mention" aria-label="Insert mention" @click="insertCaptionSymbol('@')">
-                          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M16 8v6c0 4 5 2 5-2a9 9 0 1 0-4 7"/></svg>
-                        </button>
-                      </div>
-                      <span
-                        class="vs-count tabular-nums"
-                        :class="{ 'bm-char-count--over': isOverLimit(activeDevicePreviewNet) }"
-                      >
-                        {{ postForm.text.length }} chars{{ maxCharsFor(activeDevicePreviewNet) ? ` / ${maxCharsFor(activeDevicePreviewNet)}` : '' }}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                <!-- Post Media (Multi-select + Drag-and-drop + Auto-thumb + Cover Picker) -->
-                <div class="vs-group">
-                  <div class="vs-between">
-                    <h3 class="vs-fieldtitle">Post media</h3>
-                    <span class="vs-count tabular-nums">
-                      {{ postForm.media.length }} {{ postForm.media.length === 1 ? 'file' : 'files' }} ·
-                      {{
-                        mediaCaps?.backend === 'vps'
-                          ? 'Up to 1 GB'
-                          : mediaCaps?.multipartSupported
-                            ? 'Up to 1 GB'
-                            : 'Up to 1 MB'
-                      }}
+                <button
+                  type="button"
+                  class="vm-dest-trigger"
+                  :aria-expanded="channelsDropdownOpen"
+                  @click="channelsDropdownOpen = !channelsDropdownOpen"
+                >
+                  <span class="vm-dest-trigger__main">
+                    <span v-if="postForm.networks.length > 0" class="vm-dest-badges">
+                      <NetworkBadge v-for="net in postForm.networks.slice(0, 4)" :key="`hdr-${net}`" :network="net" />
                     </span>
-                  </div>
-
-                  <input
-                    id="post-media"
-                    ref="mediaFileInputEl"
-                    type="file"
-                    multiple
-                    accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm,video/quicktime,application/pdf"
-                    hidden
-                    @change="handleMediaFileChange"
-                  />
-
-                  <div v-if="uploadingMedia" class="bm-upload-progress" role="status">
-                    <span>{{ uploadStatusText || 'Uploading media asset...' }} ({{ uploadProgressPct }}%)</span>
-                    <div class="bm-upload-bar">
-                      <div class="bm-upload-bar__fill" :style="{ width: `${uploadProgressPct}%` }"></div>
-                    </div>
-                    <button
-                      v-if="activeMultipartAbort"
-                      type="button"
-                      class="bm-slot-del"
-                      @click="cancelMultipartUpload"
-                    >
-                      Cancel
-                    </button>
-                  </div>
-
-                  <div class="vs-media-flex">
-                    <div
-                      v-for="(m, mIdx) in postForm.media"
-                      :key="`${m.id || m.url}-${mIdx}`"
-                      class="vs-asset"
-                      :class="{ 'vs-asset--active': previewSlideIndex === mIdx }"
-                      @click="previewSlideIndex = mIdx"
-                    >
-                      <div class="vs-asset__thumbwrap">
-                        <img
-                          v-if="mediaThumbSrc(m)"
-                          :src="mediaThumbSrc(m)"
-                          :alt="`${m.title || m.type} thumbnail`"
-                          class="vs-thumb"
-                        />
-                        <span v-else class="vs-thumb vs-thumb--empty">
-                          {{ m.type === 'DOCUMENT' ? 'PDF' : m.type === 'VIDEO' ? 'VID' : 'IMG' }}
-                        </span>
-                        <span v-if="postForm.media.length > 1" class="vs-asset__idx tabular-nums">{{ mIdx + 1 }}</span>
-                      </div>
-                      <div class="vs-asset__info">
-                        <strong :title="m.title || m.url">{{ m.title || m.type }}</strong>
-                        <small>
-                          {{ m.type === 'VIDEO' ? 'Video' : m.type === 'DOCUMENT' ? 'PDF' : 'Photo' }}
-                          <template v-if="m.customThumbnail"> · Custom cover</template>
-                          <template v-else-if="m.transcoded"> · H.264 ready</template>
-                          <template v-else-if="m.type === 'VIDEO' && (m.processingStatus === 'queued' || m.processingStatus === 'processing')"> · Optimizing...</template>
-                        </small>
-                        <div class="vs-asset__links">
-                          <button
-                            v-if="m.type === 'VIDEO'"
-                            type="button"
-                            class="vs-link"
-                            @click.stop="openCoverPicker(mIdx)"
-                          >
-                            {{ coverPickerIndex === mIdx ? 'Close cover' : 'Change cover' }}
-                          </button>
-                          <button
-                            v-if="m.type === 'VIDEO' && m.id && m.processingStatus === 'error'"
-                            type="button"
-                            class="vs-link"
-                            :disabled="processingMediaId === m.id"
-                            @click.stop="processAttachedVideo(m)"
-                          >
-                            Retry
-                          </button>
-                          <template v-if="postForm.media.length > 1">
-                            <button
-                              type="button"
-                              class="vs-reorder"
-                              :disabled="mIdx === 0"
-                              aria-label="Move earlier"
-                              title="Move earlier in carousel"
-                              @click.stop="moveMediaItem(mIdx, -1)"
-                            >
-                              &lsaquo;
-                            </button>
-                            <button
-                              type="button"
-                              class="vs-reorder"
-                              :disabled="mIdx === postForm.media.length - 1"
-                              aria-label="Move later"
-                              title="Move later in carousel"
-                              @click.stop="moveMediaItem(mIdx, 1)"
-                            >
-                              &rsaquo;
-                            </button>
-                          </template>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        class="vs-mini vs-remove"
-                        :aria-label="`Remove ${m.title || 'media'}`"
-                        @click.stop="removeMediaItem(mIdx)"
-                      >
-                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
-                      </button>
-                    </div>
-
-                    <button
-                      type="button"
-                      class="vs-drop"
-                      :class="{ 'vs-drop--drag': draggingMedia }"
-                      title="Select multiple photos, videos, or PDFs (or drag and drop here)"
-                      @click="triggerMediaPicker"
-                      @dragover.prevent="draggingMedia = true"
-                      @dragleave.prevent="draggingMedia = false"
-                      @drop.prevent="handleMediaDrop"
-                    >
-                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>
-                      <span>Add media</span>
-                    </button>
-                  </div>
-
-                  <!-- Inline Video Cover / Frame Picker -->
-                  <div
-                    v-if="coverPickerIndex !== null && postForm.media[coverPickerIndex]?.type === 'VIDEO'"
-                    class="bm-cover-picker"
-                  >
-                    <div class="vs-between">
-                      <strong>Video cover &amp; thumbnail (all platforms)</strong>
-                      <button type="button" class="vs-link" @click="closeCoverPicker">Done</button>
-                    </div>
-                    <p class="vs-sub">
-                      Pick any frame from your video or upload a custom cover image (sent to Instagram Reels, YouTube, TikTok, Facebook, and previews).
-                    </p>
-
-                    <div v-if="coverPickerLoading" class="vs-count">Extracting video frames...</div>
-                    <p v-if="coverPickerNote" class="vs-count">{{ coverPickerNote }}</p>
-
-                    <div v-if="coverFilmstrip.length > 0" class="bm-filmstrip">
-                      <button
-                        v-for="(frame, fIdx) in coverFilmstrip"
-                        :key="`cf-${fIdx}`"
-                        type="button"
-                        class="bm-filmstrip__btn"
-                        :class="{ 'bm-filmstrip__btn--active': Math.abs(coverSelectedTimeSec - frame.timeSec) < 0.08 }"
-                        @click="selectCoverFrame(frame.timeSec, frame.dataUrl)"
-                      >
-                        <img :src="frame.dataUrl" :alt="`Frame at ${frame.timeSec}s`" />
-                        <span class="tabular-nums">{{ frame.timeSec.toFixed(1) }}s</span>
-                      </button>
-                    </div>
-
-                    <div v-if="coverDurationSec > 0.2" class="bm-scrubber-row">
-                      <label for="cover-scrub" class="vs-count tabular-nums">
-                        Frame time: {{ coverSelectedTimeSec.toFixed(1) }}s / {{ coverDurationSec.toFixed(1) }}s
-                      </label>
-                      <input
-                        id="cover-scrub"
-                        type="range"
-                        min="0"
-                        :max="Math.max(0.1, coverDurationSec - 0.1)"
-                        step="0.1"
-                        :value="coverSelectedTimeSec"
-                        @change="handleCoverScrubChange"
-                      />
-                    </div>
-
-                    <div class="bm-cover-picker__actions">
-                      <BmButton
-                        v-if="coverPreviewDataUrl"
-                        type="button"
-                        variant="primary"
-                        size="sm"
-                        :loading="savingCustomCover"
-                        @click="applySelectedVideoFrameCover"
-                      >
-                        Use frame ({{ coverSelectedTimeSec.toFixed(1) }}s) as cover
-                      </BmButton>
-                      <label class="bm-cover-upload-btn">
-                        <input
-                          type="file"
-                          accept="image/jpeg,image/png,image/webp"
-                          class="sr-only"
-                          :disabled="savingCustomCover"
-                          @change="handleCustomCoverUpload"
-                        />
-                        <span>{{ savingCustomCover ? 'Uploading cover...' : 'Upload custom cover image' }}</span>
-                      </label>
-                      <button
-                        v-if="coverFilmstrip.length === 0 && !coverPickerLoading"
-                        type="button"
-                        class="bm-media-pill__proc"
-                        @click="loadCoverFilmstripForActive"
-                      >
-                        Load video frames
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <!-- Collapsible First Comment -->
-              <details class="vs-more" :open="Boolean(postForm.firstComment.trim())">
-                <summary>
-                  <span class="vs-row">
-                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 0 1-8 8H8l-5 2 1.5-5A8 8 0 1 1 20 11Z"/></svg>
-                    <span>First comment</span>
-                    <span v-if="postForm.firstComment.trim()" class="vs-dot-badge">Added</span>
+                    <span class="vm-dest-trigger__text">{{ destinationsSummary }}</span>
                   </span>
-                  <svg class="vs-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>
-                </summary>
-                <div class="vs-more__body">
-                  <label class="vs-sub" for="post-comment">Auto-posted right after publishing on Instagram &amp; Facebook</label>
-                  <input
-                    id="post-comment"
-                    v-model="postForm.firstComment"
-                    type="text"
-                    class="bm-input"
-                    placeholder="Add hashtags, CTA, or link..."
-                  />
-                </div>
-              </details>
-            </div>
+                  <svg class="vm-chev" :class="{ 'vm-chev--open': channelsDropdownOpen }" viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="m6 9 6 6 6-6"/>
+                  </svg>
+                </button>
 
-            <!-- Panel 1: Channels & Formats -->
-            <div v-show="studioTab === 1" id="vs-panel-1" role="tabpanel" aria-labelledby="vs-tab-1">
-              <div class="vs-form">
-                <div class="vs-between vs-panel-head">
-                  <div>
-                    <h2 class="vs-h2">Channels &amp; formats</h2>
-                    <p class="vs-sub">Choose destination channels and exact placement format for each platform.</p>
-                  </div>
-                  <div class="vs-quick-bar">
+                <!-- Quick 1-click format switcher always visible -->
+                <div v-if="postForm.networks.length > 0 && (hasVerticalVideoChannel || hasStoryChannel)" class="vm-quick-formats">
+                  <span class="vm-quick-formats__label">Format</span>
+                  <div class="vm-quick-formats__pills">
                     <button
                       type="button"
                       class="bm-format-chip"
@@ -434,15 +89,16 @@
                   </div>
                 </div>
 
-                <div class="vs-network-list">
-                  <div v-for="net in composerNetworks" :key="`row-${net}`" class="vs-formrow">
-                    <label :for="`net-${net}`" class="vs-formrow__label">
+                <!-- Expandable multi-channel + per-channel format list -->
+                <div v-if="channelsDropdownOpen" class="vm-channel-drawer">
+                  <div v-for="net in composerNetworks" :key="`row-${net}`" class="vm-channel-row">
+                    <label :for="`net-${net}`" class="vm-channel-row__check">
                       <input :id="`net-${net}`" v-model="postForm.networks" type="checkbox" :value="net" />
                       <NetworkBadge :network="net" />
                       <span class="vs-cap">{{ net }}</span>
                     </label>
                     <select
-                      class="vs-formrow__select"
+                      class="vm-channel-row__select"
                       :aria-label="`Format for ${net}`"
                       :disabled="!postForm.networks.includes(net)"
                       :value="effectiveFormatFor(net)"
@@ -458,525 +114,1098 @@
                     </select>
                   </div>
                 </div>
-              </div>
+              </section>
 
-              <!-- Collapsible Per-Channel Custom Caption & Platform Options -->
-              <details class="vs-more" :open="Boolean(activeOverrideNet)">
-                <summary>
-                  <span class="vs-row">
-                    <span>Custom caption &amp; platform options</span>
-                    <span v-if="overrideCount > 0" class="vs-dot-badge">{{ overrideCount }} customized</span>
+              <!-- Card 2: Media (Vertical Drag-Reorder List + Multi-Select + Auto-Thumb + Cover Picker) -->
+              <section
+                class="vm-card vm-media-card"
+                :class="{ 'vm-media-card--drag': draggingMedia }"
+                @dragover.prevent="onMediaCardDragOver"
+                @dragleave.prevent="onMediaCardDragLeave"
+                @drop.prevent="handleMediaDrop"
+              >
+                <div class="vm-card__head">
+                  <h2 class="vm-card__title">Media</h2>
+                  <span class="vm-muted tabular-nums">
+                    {{ postForm.media.length }} {{ postForm.media.length === 1 ? 'file' : 'files' }} ·
+                    {{
+                      mediaCaps?.backend === 'vps' || mediaCaps?.multipartSupported
+                        ? 'Up to 1 GB'
+                        : 'Up to 1 MB'
+                    }}
                   </span>
-                  <svg class="vs-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>
-                </summary>
-                <div class="vs-more__body">
-                  <div v-if="postForm.networks.length === 0" class="vs-sub">
-                    Select a channel above to customize platform-specific options.
-                  </div>
-                  <template v-else>
-                    <div class="vs-stack">
-                      <label for="vs-override-net" class="bm-label">Channel</label>
-                      <select
-                        id="vs-override-net"
-                        class="bm-select"
-                        :value="activeOverrideSelectNet"
-                        @change="selectOverrideChannel(($event.target as HTMLSelectElement).value as NetworkKey)"
-                      >
-                        <option v-for="net in postForm.networks" :key="`ovs-${net}`" :value="net">
-                          {{ net }}{{ hasOverrideFor(net) ? ' (customized)' : '' }}
-                        </option>
-                      </select>
+                </div>
+                <p class="vm-card__sub">
+                  Share photos, videos, or PDFs. Up to 10 photos on Instagram, 35 on TikTok. Drag rows to reorder.
+                </p>
 
-                      <label for="vs-override-caption" class="bm-label">
-                        Custom caption for {{ activeOverrideSelectNet }} (blank = shared caption)
+                <input
+                  id="post-media"
+                  ref="mediaFileInputEl"
+                  type="file"
+                  multiple
+                  accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm,video/quicktime,application/pdf"
+                  hidden
+                  @change="handleMediaFileChange"
+                />
+
+                <div v-if="uploadingMedia" class="bm-upload-progress" role="status">
+                  <span>{{ uploadStatusText || 'Uploading media...' }} ({{ uploadProgressPct }}%)</span>
+                  <div class="bm-upload-bar">
+                    <div class="bm-upload-bar__fill" :style="{ width: `${uploadProgressPct}%` }"></div>
+                  </div>
+                  <button
+                    v-if="activeMultipartAbort"
+                    type="button"
+                    class="bm-slot-del"
+                    @click="cancelMultipartUpload"
+                  >
+                    Cancel
+                  </button>
+                </div>
+
+                <!-- Meta-style clean vertical media rows -->
+                <div v-if="postForm.media.length > 0" class="vm-media-list">
+                  <div
+                    v-for="(m, mIdx) in postForm.media"
+                    :key="`${m.id || m.url}-${mIdx}`"
+                    class="vm-media-row"
+                    :class="{
+                      'vm-media-row--active': previewSlideIndex === mIdx,
+                      'vm-media-row--dragging': draggedMediaIdx === mIdx,
+                      'vm-media-row--drop-target': dragOverMediaIdx === mIdx && draggedMediaIdx !== mIdx
+                    }"
+                    draggable="true"
+                    @click="previewSlideIndex = mIdx"
+                    @dragstart="onMediaRowDragStart(mIdx, $event)"
+                    @dragover.prevent="onMediaRowDragOver(mIdx, $event)"
+                    @drop.prevent.stop="onMediaRowDrop(mIdx, $event)"
+                    @dragend="onMediaRowDragEnd"
+                  >
+                    <span class="vm-grip" title="Drag to reorder" aria-hidden="true">
+                      <svg viewBox="0 0 16 16"><circle cx="5.5" cy="3.5" r="1.1"/><circle cx="10.5" cy="3.5" r="1.1"/><circle cx="5.5" cy="8" r="1.1"/><circle cx="10.5" cy="8" r="1.1"/><circle cx="5.5" cy="12.5" r="1.1"/><circle cx="10.5" cy="12.5" r="1.1"/></svg>
+                    </span>
+
+                    <div class="vm-media-row__thumbwrap">
+                      <img
+                        v-if="mediaThumbSrc(m)"
+                        :src="mediaThumbSrc(m)"
+                        :alt="`${m.title || m.type} thumbnail`"
+                        class="vm-media-row__thumb"
+                        @load="recordMediaDimensions(m, $event)"
+                      />
+                      <span v-else class="vm-media-row__thumb vm-media-row__thumb--empty">
+                        {{ m.type === 'DOCUMENT' ? 'PDF' : m.type === 'VIDEO' ? 'VID' : 'IMG' }}
+                      </span>
+                      <span v-if="postForm.media.length > 1" class="vm-media-row__idx tabular-nums">{{ mIdx + 1 }}</span>
+                    </div>
+
+                    <div class="vm-media-row__meta">
+                      <strong class="tabular-nums" :title="m.title || m.url">
+                        {{ localMediaDims[mediaThumbKey(m)] || m.title || m.type }}
+                      </strong>
+                      <small>
+                        <span v-if="localMediaDims[mediaThumbKey(m)] && m.title" class="vm-media-row__fname">{{ m.title }}</span>
+                        <span v-else>{{ m.type === 'VIDEO' ? 'Video' : m.type === 'DOCUMENT' ? 'PDF' : 'Photo' }}</span>
+                        <template v-if="m.customThumbnail"> · Custom cover</template>
+                        <template v-else-if="m.transcoded"> · H.264 ready</template>
+                        <template v-else-if="m.type === 'VIDEO' && (m.processingStatus === 'queued' || m.processingStatus === 'processing')"> · Optimizing...</template>
+                      </small>
+                    </div>
+
+                    <div class="vm-media-row__actions">
+                      <button
+                        v-if="m.type === 'VIDEO'"
+                        type="button"
+                        class="vm-icon-btn"
+                        :class="{ 'vm-icon-btn--active': coverPickerIndex === mIdx }"
+                        :title="coverPickerIndex === mIdx ? 'Close cover picker' : 'Choose video cover / thumbnail'"
+                        :aria-label="coverPickerIndex === mIdx ? 'Close cover picker' : 'Choose video cover'"
+                        @click.stop="openCoverPicker(mIdx)"
+                      >
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+                      </button>
+                      <button
+                        v-if="m.type === 'VIDEO' && m.id && m.processingStatus === 'error'"
+                        type="button"
+                        class="vm-icon-btn"
+                        title="Retry video processing"
+                        aria-label="Retry video processing"
+                        :disabled="processingMediaId === m.id"
+                        @click.stop="processAttachedVideo(m)"
+                      >
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8m0-5v5h-5"/></svg>
+                      </button>
+                      <template v-if="postForm.media.length > 1">
+                        <button
+                          type="button"
+                          class="vm-icon-btn"
+                          :disabled="mIdx === 0"
+                          title="Move up"
+                          aria-label="Move up"
+                          @click.stop="moveMediaItem(mIdx, -1)"
+                        >
+                          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m18 15-6-6-6 6"/></svg>
+                        </button>
+                        <button
+                          type="button"
+                          class="vm-icon-btn"
+                          :disabled="mIdx === postForm.media.length - 1"
+                          title="Move down"
+                          aria-label="Move down"
+                          @click.stop="moveMediaItem(mIdx, 1)"
+                        >
+                          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                        </button>
+                      </template>
+                      <button
+                        type="button"
+                        class="vm-icon-btn vm-icon-btn--danger"
+                        title="Remove media"
+                        :aria-label="`Remove ${m.title || 'media'}`"
+                        @click.stop="removeMediaItem(mIdx)"
+                      >
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2m-7 4v7m6-7v7M5 6l1 14h12l1-14"/></svg>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Inline Video Cover / Frame Picker -->
+                <div
+                  v-if="coverPickerIndex !== null && postForm.media[coverPickerIndex]?.type === 'VIDEO'"
+                  class="bm-cover-picker"
+                >
+                  <div class="vm-card__head">
+                    <strong>Video cover &amp; thumbnail (all platforms)</strong>
+                    <button type="button" class="vm-link" @click="closeCoverPicker">Done</button>
+                  </div>
+                  <p class="vm-card__sub">
+                    Pick any frame from your video or upload a custom cover image for Instagram Reels, YouTube, TikTok, Facebook, and previews.
+                  </p>
+
+                  <div v-if="coverPickerLoading" class="vm-muted">Extracting video frames...</div>
+                  <p v-if="coverPickerNote" class="vm-muted">{{ coverPickerNote }}</p>
+
+                  <div v-if="coverFilmstrip.length > 0" class="bm-filmstrip">
+                    <button
+                      v-for="(frame, fIdx) in coverFilmstrip"
+                      :key="`cf-${fIdx}`"
+                      type="button"
+                      class="bm-filmstrip__btn"
+                      :class="{ 'bm-filmstrip__btn--active': Math.abs(coverSelectedTimeSec - frame.timeSec) < 0.08 }"
+                      @click="selectCoverFrame(frame.timeSec, frame.dataUrl)"
+                    >
+                      <img :src="frame.dataUrl" :alt="`Frame at ${frame.timeSec}s`" />
+                      <span class="tabular-nums">{{ frame.timeSec.toFixed(1) }}s</span>
+                    </button>
+                  </div>
+
+                  <div v-if="coverDurationSec > 0.2" class="bm-scrubber-row">
+                    <label for="cover-scrub" class="vm-muted tabular-nums">
+                      Frame time: {{ coverSelectedTimeSec.toFixed(1) }}s / {{ coverDurationSec.toFixed(1) }}s
+                    </label>
+                    <input
+                      id="cover-scrub"
+                      type="range"
+                      min="0"
+                      :max="Math.max(0.1, coverDurationSec - 0.1)"
+                      step="0.1"
+                      :value="coverSelectedTimeSec"
+                      @change="handleCoverScrubChange"
+                    />
+                  </div>
+
+                  <div class="bm-cover-picker__actions">
+                    <BmButton
+                      v-if="coverPreviewDataUrl"
+                      type="button"
+                      variant="primary"
+                      size="sm"
+                      :loading="savingCustomCover"
+                      @click="applySelectedVideoFrameCover"
+                    >
+                      Use frame ({{ coverSelectedTimeSec.toFixed(1) }}s) as cover
+                    </BmButton>
+                    <label class="bm-cover-upload-btn">
+                      <input
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp"
+                        class="sr-only"
+                        :disabled="savingCustomCover"
+                        @change="handleCustomCoverUpload"
+                      />
+                      <span>{{ savingCustomCover ? 'Uploading cover...' : 'Upload custom cover image' }}</span>
+                    </label>
+                    <button
+                      v-if="coverFilmstrip.length === 0 && !coverPickerLoading"
+                      type="button"
+                      class="bm-media-pill__proc"
+                      @click="loadCoverFilmstripForActive"
+                    >
+                      Load video frames
+                    </button>
+                  </div>
+                </div>
+
+                <button type="button" class="vm-add-media-btn" @click="triggerMediaPicker">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 15-5-5L5 20"/></svg>
+                  <span>Add photo / video</span>
+                </button>
+              </section>
+
+              <!-- Card 3: Post details (Meta-style Toggle for Per-Platform Customization + Caption + First Comment) -->
+              <section class="vm-card">
+                <h2 class="vm-card__title">Post details</h2>
+
+                <label v-if="postForm.networks.length > 1" class="vm-switch-row">
+                  <span class="vm-switch">
+                    <input
+                      v-model="customizePerChannel"
+                      type="checkbox"
+                      @change="handleCustomizeToggle"
+                    />
+                    <span class="vm-switch__track" aria-hidden="true"></span>
+                  </span>
+                  <span>Customize post for each platform</span>
+                </label>
+
+                <!-- Unified Shared Caption Mode -->
+                <template v-if="!customizePerChannel || postForm.networks.length <= 1">
+                  <div class="vm-field">
+                    <div class="vm-card__head">
+                      <label class="vm-label" for="post-text">
+                        Text{{ allDestinationsAreStories ? ' (optional for Story)' : '' }}
                       </label>
+                      <button type="button" class="vm-ai-btn" @click="openAiAssistantModal">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 4 2.3 5.7L20 12l-5.7 2.3L12 20l-2.3-5.7L4 12l5.7-2.3L12 4Zm7-3 1 2 2 1-2 1-1 2-1-2-2-1 2-1Z"/></svg>
+                        <span>AI Assistant</span>
+                      </button>
+                    </div>
+                    <div class="vm-textbox">
                       <textarea
-                        id="vs-override-caption"
-                        :value="getOverride(activeOverrideSelectNet).text || ''"
-                        class="bm-textarea bm-textarea--sm"
-                        :placeholder="`Override caption only for ${activeOverrideSelectNet}...`"
+                        id="post-text"
+                        ref="captionTextareaEl"
+                        v-model="postForm.text"
+                        :placeholder="allDestinationsAreStories ? 'Optional internal note (Stories do not show feed captions)...' : 'Write your post caption...'"
+                      ></textarea>
+                      <div class="vm-textbox__bar">
+                        <div class="vm-textbox__tools">
+                          <button type="button" class="vm-mini-btn" title="Insert hashtag" aria-label="Insert hashtag" @click="insertCaptionSymbol('#')">
+                            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 3-3 18M17 3l-3 18M3 9h18M2 15h18"/></svg>
+                          </button>
+                          <button type="button" class="vm-mini-btn" title="Insert mention" aria-label="Insert mention" @click="insertCaptionSymbol('@')">
+                            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M16 8v6c0 4 5 2 5-2a9 9 0 1 0-4 7"/></svg>
+                          </button>
+                        </div>
+                        <span
+                          class="vm-muted tabular-nums"
+                          :class="{ 'bm-char-count--over': isOverLimit(activeDevicePreviewNet) }"
+                        >
+                          {{ postForm.text.length }} chars{{ maxCharsFor(activeDevicePreviewNet) ? ` / ${maxCharsFor(activeDevicePreviewNet)}` : '' }}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div
+                    v-if="postForm.networks.includes('instagram') || postForm.networks.includes('facebook')"
+                    class="vm-field"
+                  >
+                    <label class="vm-label" for="post-comment">First comment (optional, Instagram &amp; Facebook)</label>
+                    <input
+                      id="post-comment"
+                      v-model="postForm.firstComment"
+                      type="text"
+                      class="bm-input"
+                      placeholder="Add hashtags, CTA, or link posted right after publishing..."
+                    />
+                  </div>
+                </template>
+
+                <!-- Customized Per-Platform Mode -->
+                <template v-else>
+                  <div class="vm-channel-pills" role="tablist" aria-label="Customize per platform">
+                    <button
+                      v-for="net in postForm.networks"
+                      :key="`cpill-${net}`"
+                      type="button"
+                      role="tab"
+                      class="vm-channel-pill"
+                      :class="{ 'vm-channel-pill--active': activeOverrideSelectNet === net }"
+                      :aria-selected="activeOverrideSelectNet === net"
+                      @click="selectOverrideChannel(net)"
+                    >
+                      <NetworkBadge :network="net" />
+                      <span class="vs-cap">{{ net }}</span>
+                      <span v-if="hasOverrideFor(net)" class="vm-pill-dot" aria-hidden="true"></span>
+                    </button>
+                  </div>
+
+                  <div class="vm-field">
+                    <div class="vm-card__head">
+                      <label class="vm-label vs-cap" for="vm-override-caption">
+                        {{ activeOverrideSelectNet }} caption
+                      </label>
+                      <button type="button" class="vm-ai-btn" @click="openAiAssistantModal">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 4 2.3 5.7L20 12l-5.7 2.3L12 20l-2.3-5.7L4 12l5.7-2.3L12 4Zm7-3 1 2 2 1-2 1-1 2-1-2-2-1 2-1Z"/></svg>
+                        <span>AI Assistant</span>
+                      </button>
+                    </div>
+                    <div class="vm-textbox">
+                      <textarea
+                        id="vm-override-caption"
+                        :value="getOverride(activeOverrideSelectNet).text ?? postForm.text"
+                        :placeholder="`Write custom caption for ${activeOverrideSelectNet}...`"
                         @input="setOverrideField(activeOverrideSelectNet, 'text', ($event.target as HTMLTextAreaElement).value)"
                       ></textarea>
-                    </div>
-
-                    <div v-if="activeOverrideSelectNet === 'instagram'" class="bm-ov-grid">
-                      <div>
-                        <label class="bm-label">Collaborators (comma-separated, max 3)</label>
-                        <input
-                          type="text"
-                          class="bm-input"
-                          :value="(getOverride('instagram').collaborators || []).join(', ')"
-                          placeholder="partner1, partner2"
-                          @input="setInstagramCollaborators(($event.target as HTMLInputElement).value)"
-                        />
-                      </div>
-                    </div>
-
-                    <div v-if="activeOverrideSelectNet === 'tiktok'" class="bm-ov-grid">
-                      <div>
-                        <label class="bm-label">Publish mode</label>
-                        <select
-                          :value="getOverride('tiktok').mode || 'DIRECT_POST'"
-                          class="bm-select"
-                          @change="setOverrideField('tiktok', 'mode', ($event.target as HTMLSelectElement).value)"
+                      <div class="vm-textbox__bar">
+                        <span class="vm-muted">
+                          {{ getOverride(activeOverrideSelectNet).text ? 'Custom override active' : 'Using shared base text' }}
+                        </span>
+                        <span
+                          class="vm-muted tabular-nums"
+                          :class="{ 'bm-char-count--over': isOverLimit(activeOverrideSelectNet) }"
                         >
-                          <option value="DIRECT_POST">Direct publish</option>
-                          <option value="DRAFT_INBOX">Export draft to Creator Inbox</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label class="bm-label">Privacy level</label>
-                        <select
-                          :value="getOverride('tiktok').privacyLevel || 'SELF_ONLY'"
-                          class="bm-select"
-                          @change="setOverrideField('tiktok', 'privacyLevel', ($event.target as HTMLSelectElement).value)"
-                        >
-                          <option value="PUBLIC_TO_EVERYONE">Public</option>
-                          <option value="MUTUAL_FOLLOW_FRIENDS">Friends</option>
-                          <option value="FOLLOWER_OF_CREATOR">Followers</option>
-                          <option value="SELF_ONLY">Self only (sandbox safe)</option>
-                        </select>
+                          {{ effectivePreviewText(activeOverrideSelectNet).length }}{{ maxCharsFor(activeOverrideSelectNet) ? ` / ${maxCharsFor(activeOverrideSelectNet)}` : '' }}
+                        </span>
                       </div>
                     </div>
+                  </div>
 
-                    <div v-if="activeOverrideSelectNet === 'youtube'" class="bm-ov-grid">
-                      <div>
-                        <label class="bm-label">Video title (max 100 chars)</label>
-                        <input
-                          type="text"
-                          class="bm-input"
-                          :value="getOverride('youtube').title || ''"
-                          placeholder="Leave blank to use first line of caption"
-                          @input="setOverrideField('youtube', 'title', ($event.target as HTMLInputElement).value)"
-                        />
-                      </div>
-                      <div>
-                        <label class="bm-label">Visibility</label>
-                        <select
-                          :value="getOverride('youtube').privacyLevel || 'private'"
-                          class="bm-select"
-                          @change="setOverrideField('youtube', 'privacyLevel', ($event.target as HTMLSelectElement).value)"
-                        >
-                          <option value="public">Public</option>
-                          <option value="unlisted">Unlisted</option>
-                          <option value="private">Private</option>
-                        </select>
-                      </div>
-                    </div>
+                  <div
+                    v-if="activeOverrideSelectNet === 'instagram' || activeOverrideSelectNet === 'facebook'"
+                    class="vm-field"
+                  >
+                    <label class="vm-label vs-cap">First comment for {{ activeOverrideSelectNet }}</label>
+                    <input
+                      type="text"
+                      class="bm-input"
+                      :value="getOverride(activeOverrideSelectNet).firstComment ?? postForm.firstComment"
+                      placeholder="Optional first comment..."
+                      @input="setOverrideField(activeOverrideSelectNet, 'firstComment', ($event.target as HTMLInputElement).value)"
+                    />
+                  </div>
+                </template>
+              </section>
 
-                    <div v-if="activeOverrideSelectNet === 'threads'" class="bm-threads-builder">
-                      <div class="bm-copy-head">
-                        <label class="bm-label">Multi-part thread (up to 11 posts)</label>
-                        <div class="bm-threads-controls">
-                          <label class="bm-char-count">
-                            Delay (s):
-                            <input
-                              type="number"
-                              min="0"
-                              max="30"
-                              class="bm-input bm-input--tiny"
-                              :value="getOverride('threads').threadDelaySeconds ?? 0"
-                              @input="setOverrideField('threads', 'threadDelaySeconds', Number(($event.target as HTMLInputElement).value) || 0)"
-                            />
-                          </label>
-                          <BmButton
-                            type="button"
-                            variant="secondary"
-                            size="sm"
-                            :disabled="(getOverride('threads').threadParts?.length || 0) >= 11"
-                            @click="addThreadPart"
-                          >
-                            + Add part
-                          </BmButton>
-                        </div>
-                      </div>
-                      <div
-                        v-for="(part, pIdx) in getOverride('threads').threadParts || []"
-                        :key="`tp-${pIdx}`"
-                        class="bm-thread-part"
-                      >
-                        <span class="bm-char-count tabular-nums">{{ pIdx + 1 }}/11</span>
-                        <input
-                          type="text"
-                          class="bm-input"
-                          :value="part"
-                          maxlength="500"
-                          :placeholder="`Thread reply part ${pIdx + 1}...`"
-                          @input="updateThreadPart(pIdx, ($event.target as HTMLInputElement).value)"
-                        />
-                        <button type="button" class="bm-slot-del" @click="removeThreadPart(pIdx)">x</button>
-                      </div>
-                    </div>
-
-                    <div v-if="activeOverrideSelectNet === 'pinterest'" class="bm-ov-grid">
-                      <div>
-                        <label class="bm-label">Pin board ID</label>
-                        <input
-                          type="text"
-                          class="bm-input"
-                          :value="getOverride('pinterest').boardId || ''"
-                          placeholder="Pinterest board ID"
-                          @input="setOverrideField('pinterest', 'boardId', ($event.target as HTMLInputElement).value)"
-                        />
-                      </div>
-                      <div>
-                        <label class="bm-label">Pin title</label>
-                        <input
-                          type="text"
-                          class="bm-input"
-                          :value="getOverride('pinterest').title || ''"
-                          placeholder="Optional pin headline"
-                          @input="setOverrideField('pinterest', 'title', ($event.target as HTMLInputElement).value)"
-                        />
-                      </div>
-                      <div>
-                        <label class="bm-label">Destination link (https://)</label>
-                        <input
-                          type="url"
-                          class="bm-input"
-                          :value="getOverride('pinterest').link || ''"
-                          placeholder="https://yoursite.com/offer"
-                          @input="setOverrideField('pinterest', 'link', ($event.target as HTMLInputElement).value)"
-                        />
-                      </div>
-                    </div>
-
-                    <div v-if="activeOverrideSelectNet === 'linkedin'">
-                      <label class="bm-label">Document / PDF carousel title</label>
-                      <input
-                        type="text"
-                        class="bm-input"
-                        :value="getOverride('linkedin').title || ''"
-                        placeholder="e.g. Q4 Growth Playbook (PDF)"
-                        @input="setOverrideField('linkedin', 'title', ($event.target as HTMLInputElement).value)"
-                      />
-                    </div>
-
-                    <div v-if="activeOverrideSelectNet === 'telegram'" class="bm-ov-grid">
-                      <div>
-                        <label class="bm-label">Target Chat ID override (optional)</label>
-                        <input
-                          type="text"
-                          class="bm-input"
-                          :value="getOverride('telegram').chatId || ''"
-                          placeholder="@mychannel or -100..."
-                          @input="setOverrideField('telegram', 'chatId', ($event.target as HTMLInputElement).value)"
-                        />
-                      </div>
-                      <div>
-                        <label class="bm-label">Parse mode</label>
-                        <select
-                          :value="getOverride('telegram').parseMode || ''"
-                          class="bm-select"
-                          @change="setOverrideField('telegram', 'parseMode', ($event.target as HTMLSelectElement).value || undefined)"
-                        >
-                          <option value="">Plain text</option>
-                          <option value="HTML">HTML</option>
-                          <option value="MarkdownV2">MarkdownV2</option>
-                        </select>
-                      </div>
-                    </div>
-
-                    <div v-if="activeOverrideSelectNet === 'discord'" class="bm-ov-grid">
-                      <div>
-                        <label class="bm-label">Embed title (optional rich card)</label>
-                        <input
-                          type="text"
-                          class="bm-input"
-                          :value="getOverride('discord').embedTitle || ''"
-                          placeholder="Release announcement"
-                          @input="setOverrideField('discord', 'embedTitle', ($event.target as HTMLInputElement).value)"
-                        />
-                      </div>
-                      <div>
-                        <label class="bm-label">Webhook display username</label>
-                        <input
-                          type="text"
-                          class="bm-input"
-                          :value="getOverride('discord').username || ''"
-                          placeholder="Voution Updates"
-                          @input="setOverrideField('discord', 'username', ($event.target as HTMLInputElement).value)"
-                        />
-                      </div>
-                    </div>
-
-                    <div v-if="activeOverrideSelectNet === 'instagram' || activeOverrideSelectNet === 'facebook'" class="vs-stack">
-                      <label class="bm-label">Custom first comment for {{ activeOverrideSelectNet }}</label>
-                      <input
-                        type="text"
-                        class="bm-input"
-                        :value="getOverride(activeOverrideSelectNet).firstComment || ''"
-                        placeholder="Blank = shared first comment"
-                        @input="setOverrideField(activeOverrideSelectNet, 'firstComment', ($event.target as HTMLInputElement).value)"
-                      />
-                    </div>
-                  </template>
+              <!-- Card 4: Scheduling options (Meta-style Toggle: Set date and time -> Schedule vs Publish now) -->
+              <section class="vm-card">
+                <div class="vm-card__head">
+                  <h2 class="vm-card__title">Scheduling options</h2>
+                  <label class="vm-switch-inline">
+                    <span class="vm-muted">Set date and time</span>
+                    <span class="vm-switch">
+                      <input v-model="scheduleEnabled" type="checkbox" />
+                      <span class="vm-switch__track" aria-hidden="true"></span>
+                    </span>
+                  </label>
                 </div>
-              </details>
-            </div>
 
-            <!-- Panel 2: Schedule & Review -->
-            <div v-show="studioTab === 2" id="vs-panel-2" role="tabpanel" aria-labelledby="vs-tab-2" class="vs-form">
-              <h2 class="vs-h2">Publish schedule</h2>
-              <p class="vs-sub">Set the publish time in your brand timezone and optionally request reviewer sign-off.</p>
+                <template v-if="scheduleEnabled">
+                  <div class="vm-field">
+                    <label for="post-dt" class="vm-label">Publish date &amp; time ({{ brandTimeZone }})</label>
+                    <input id="post-dt" v-model="postForm.scheduledAt" type="datetime-local" class="bm-input" required />
+                  </div>
 
-              <div class="vs-stack">
-                <label for="post-dt" class="bm-label">Date &amp; time ({{ brandTimeZone }})</label>
-                <input id="post-dt" v-model="postForm.scheduledAt" type="datetime-local" class="bm-input" required />
-              </div>
+                  <label for="post-review" class="vm-switch-row">
+                    <span class="vm-switch">
+                      <input id="post-review" v-model="postForm.requestReview" type="checkbox" />
+                      <span class="vm-switch__track" aria-hidden="true"></span>
+                    </span>
+                    <span>Request team approval in My Tasks before publishing</span>
+                  </label>
 
-              <label for="post-review" class="vs-toggle">
-                <input id="post-review" v-model="postForm.requestReview" type="checkbox" />
-                <span>Submit approval task to My Tasks reviewer queue</span>
-              </label>
-
-              <div v-if="postForm.requestReview" class="vs-stack">
-                <label for="post-reviewer" class="bm-label">Assigned reviewer</label>
-                <select
-                  v-if="availableReviewers.length > 0"
-                  id="post-reviewer"
-                  v-model="postForm.assigneeEmail"
-                  class="bm-select"
-                  required
-                >
-                  <option v-for="rev in availableReviewers" :key="rev.email" :value="rev.email">
-                    {{ rev.name }} ({{ rev.email }} · {{ rev.role }})
-                  </option>
-                </select>
-                <p class="bm-field-hint">
-                  Reviewers must be active members of this brand so they can open and approve tasks.
-                  <router-link to="/user-management">Invite a reviewer in Team &amp; Users</router-link>.
+                  <div v-if="postForm.requestReview" class="vm-field">
+                    <label for="post-reviewer" class="vm-label">Assigned reviewer</label>
+                    <select
+                      v-if="availableReviewers.length > 0"
+                      id="post-reviewer"
+                      v-model="postForm.assigneeEmail"
+                      class="bm-select"
+                      required
+                    >
+                      <option v-for="rev in availableReviewers" :key="rev.email" :value="rev.email">
+                        {{ rev.name }} ({{ rev.email }} · {{ rev.role }})
+                      </option>
+                    </select>
+                    <p class="bm-field-hint">
+                      Reviewers must be active members of this brand.
+                      <router-link to="/user-management">Invite a reviewer in Team &amp; Users</router-link>.
+                    </p>
+                  </div>
+                </template>
+                <p v-else class="vm-card__sub">
+                  Your post will be dispatched immediately to the selected channels when you click <strong>Publish now</strong>.
                 </p>
-              </div>
+              </section>
 
-              <div v-if="composerCapabilityWarnings.length > 0" class="vs-warning" role="status">
+              <!-- Card 5: Collaborators (Meta-style dedicated card when Instagram is selected) -->
+              <section v-if="postForm.networks.includes('instagram')" class="vm-card">
+                <h2 class="vm-card__title">Collaborators</h2>
+                <p class="vm-card__sub">Invite up to 3 Instagram collaborator handles (comma-separated) to share credit on this post.</p>
+                <input
+                  type="text"
+                  class="bm-input"
+                  :value="(getOverride('instagram').collaborators || []).join(', ')"
+                  placeholder="Enter usernames, e.g. partner1, partner2"
+                  @input="setInstagramCollaborators(($event.target as HTMLInputElement).value)"
+                />
+              </section>
+
+              <!-- Card 6: Platform-specific settings (contextual: only shown when relevant channels are selected) -->
+              <section v-if="hasPlatformSpecificOptions" class="vm-card">
+                <h2 class="vm-card__title">Platform settings</h2>
+
+                <div v-if="postForm.networks.includes('tiktok')" class="vm-subblock">
+                  <div class="vm-subblock__head">
+                    <NetworkBadge network="tiktok" />
+                    <strong>TikTok</strong>
+                  </div>
+                  <div class="bm-ov-grid">
+                    <div>
+                      <label class="vm-label">Publish mode</label>
+                      <select
+                        :value="getOverride('tiktok').mode || 'DIRECT_POST'"
+                        class="bm-select"
+                        @change="setOverrideField('tiktok', 'mode', ($event.target as HTMLSelectElement).value)"
+                      >
+                        <option value="DIRECT_POST">Direct publish</option>
+                        <option value="DRAFT_INBOX">Export draft to Creator Inbox</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label class="vm-label">Privacy level</label>
+                      <select
+                        :value="getOverride('tiktok').privacyLevel || 'SELF_ONLY'"
+                        class="bm-select"
+                        @change="setOverrideField('tiktok', 'privacyLevel', ($event.target as HTMLSelectElement).value)"
+                      >
+                        <option value="PUBLIC_TO_EVERYONE">Public</option>
+                        <option value="MUTUAL_FOLLOW_FRIENDS">Friends</option>
+                        <option value="FOLLOWER_OF_CREATOR">Followers</option>
+                        <option value="SELF_ONLY">Self only (sandbox safe)</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
+                <div v-if="postForm.networks.includes('youtube')" class="vm-subblock">
+                  <div class="vm-subblock__head">
+                    <NetworkBadge network="youtube" />
+                    <strong>YouTube</strong>
+                  </div>
+                  <div class="bm-ov-grid">
+                    <div>
+                      <label class="vm-label">Video title (max 100 chars)</label>
+                      <input
+                        type="text"
+                        class="bm-input"
+                        :value="getOverride('youtube').title || ''"
+                        placeholder="Leave blank to use first line of caption"
+                        @input="setOverrideField('youtube', 'title', ($event.target as HTMLInputElement).value)"
+                      />
+                    </div>
+                    <div>
+                      <label class="vm-label">Visibility</label>
+                      <select
+                        :value="getOverride('youtube').privacyLevel || 'private'"
+                        class="bm-select"
+                        @change="setOverrideField('youtube', 'privacyLevel', ($event.target as HTMLSelectElement).value)"
+                      >
+                        <option value="public">Public</option>
+                        <option value="unlisted">Unlisted</option>
+                        <option value="private">Private</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
+                <div v-if="postForm.networks.includes('threads')" class="vm-subblock">
+                  <div class="bm-copy-head">
+                    <div class="vm-subblock__head">
+                      <NetworkBadge network="threads" />
+                      <strong>Threads multi-part (up to 11)</strong>
+                    </div>
+                    <div class="bm-threads-controls">
+                      <label class="bm-char-count">
+                        Delay (s):
+                        <input
+                          type="number"
+                          min="0"
+                          max="30"
+                          class="bm-input bm-input--tiny"
+                          :value="getOverride('threads').threadDelaySeconds ?? 0"
+                          @input="setOverrideField('threads', 'threadDelaySeconds', Number(($event.target as HTMLInputElement).value) || 0)"
+                        />
+                      </label>
+                      <BmButton
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        :disabled="(getOverride('threads').threadParts?.length || 0) >= 11"
+                        @click="addThreadPart"
+                      >
+                        + Add part
+                      </BmButton>
+                    </div>
+                  </div>
+                  <div
+                    v-for="(part, pIdx) in getOverride('threads').threadParts || []"
+                    :key="`tp-${pIdx}`"
+                    class="bm-thread-part"
+                  >
+                    <span class="bm-char-count tabular-nums">{{ pIdx + 1 }}/11</span>
+                    <input
+                      type="text"
+                      class="bm-input"
+                      :value="part"
+                      maxlength="500"
+                      :placeholder="`Thread reply part ${pIdx + 1}...`"
+                      @input="updateThreadPart(pIdx, ($event.target as HTMLInputElement).value)"
+                    />
+                    <button type="button" class="bm-slot-del" @click="removeThreadPart(pIdx)">x</button>
+                  </div>
+                </div>
+
+                <div v-if="postForm.networks.includes('pinterest')" class="vm-subblock">
+                  <div class="vm-subblock__head">
+                    <NetworkBadge network="pinterest" />
+                    <strong>Pinterest</strong>
+                  </div>
+                  <div class="bm-ov-grid">
+                    <div>
+                      <label class="vm-label">Board ID</label>
+                      <input
+                        type="text"
+                        class="bm-input"
+                        :value="getOverride('pinterest').boardId || ''"
+                        placeholder="Pinterest board ID"
+                        @input="setOverrideField('pinterest', 'boardId', ($event.target as HTMLInputElement).value)"
+                      />
+                    </div>
+                    <div>
+                      <label class="vm-label">Pin title</label>
+                      <input
+                        type="text"
+                        class="bm-input"
+                        :value="getOverride('pinterest').title || ''"
+                        placeholder="Optional pin headline"
+                        @input="setOverrideField('pinterest', 'title', ($event.target as HTMLInputElement).value)"
+                      />
+                    </div>
+                    <div>
+                      <label class="vm-label">Destination link (https://)</label>
+                      <input
+                        type="url"
+                        class="bm-input"
+                        :value="getOverride('pinterest').link || ''"
+                        placeholder="https://yoursite.com/offer"
+                        @input="setOverrideField('pinterest', 'link', ($event.target as HTMLInputElement).value)"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div v-if="postForm.networks.includes('linkedin')" class="vm-subblock">
+                  <div class="vm-subblock__head">
+                    <NetworkBadge network="linkedin" />
+                    <strong>LinkedIn</strong>
+                  </div>
+                  <div>
+                    <label class="vm-label">Document / PDF carousel title</label>
+                    <input
+                      type="text"
+                      class="bm-input"
+                      :value="getOverride('linkedin').title || ''"
+                      placeholder="e.g. Q4 Growth Playbook (PDF)"
+                      @input="setOverrideField('linkedin', 'title', ($event.target as HTMLInputElement).value)"
+                    />
+                  </div>
+                </div>
+
+                <div v-if="postForm.networks.includes('telegram')" class="vm-subblock">
+                  <div class="vm-subblock__head">
+                    <NetworkBadge network="telegram" />
+                    <strong>Telegram</strong>
+                  </div>
+                  <div class="bm-ov-grid">
+                    <div>
+                      <label class="vm-label">Target Chat ID override</label>
+                      <input
+                        type="text"
+                        class="bm-input"
+                        :value="getOverride('telegram').chatId || ''"
+                        placeholder="@mychannel or -100..."
+                        @input="setOverrideField('telegram', 'chatId', ($event.target as HTMLInputElement).value)"
+                      />
+                    </div>
+                    <div>
+                      <label class="vm-label">Parse mode</label>
+                      <select
+                        :value="getOverride('telegram').parseMode || ''"
+                        class="bm-select"
+                        @change="setOverrideField('telegram', 'parseMode', ($event.target as HTMLSelectElement).value || undefined)"
+                      >
+                        <option value="">Plain text</option>
+                        <option value="HTML">HTML</option>
+                        <option value="MarkdownV2">MarkdownV2</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
+                <div v-if="postForm.networks.includes('discord')" class="vm-subblock">
+                  <div class="vm-subblock__head">
+                    <NetworkBadge network="discord" />
+                    <strong>Discord</strong>
+                  </div>
+                  <div class="bm-ov-grid">
+                    <div>
+                      <label class="vm-label">Embed title</label>
+                      <input
+                        type="text"
+                        class="bm-input"
+                        :value="getOverride('discord').embedTitle || ''"
+                        placeholder="Release announcement"
+                        @input="setOverrideField('discord', 'embedTitle', ($event.target as HTMLInputElement).value)"
+                      />
+                    </div>
+                    <div>
+                      <label class="vm-label">Webhook display username</label>
+                      <input
+                        type="text"
+                        class="bm-input"
+                        :value="getOverride('discord').username || ''"
+                        placeholder="Voution Updates"
+                        @input="setOverrideField('discord', 'username', ($event.target as HTMLInputElement).value)"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              <!-- Compatibility warnings right in flow -->
+              <div v-if="composerCapabilityWarnings.length > 0" class="vm-warning" role="status">
                 <strong>Check channel compatibility</strong>
                 <p>{{ composerCapabilityWarnings.join(' ') }}</p>
-                <button type="button" class="vs-link" @click="studioTab = 1">Adjust channels &amp; formats</button>
               </div>
             </div>
-          </section>
 
-          <!-- Right: Sticky Live Studio Preview Card -->
-          <aside ref="studioPreviewEl" class="vs-card vs-preview" aria-labelledby="vs-prev-title">
-            <div class="vs-between vs-prev-head">
-              <h2 id="vs-prev-title" class="vs-h2">Preview</h2>
-              <span class="vs-live">Live</span>
+            <!-- Inline Validation / DST Errors Pinned Right Above Action Footer -->
+            <div v-if="formError || dstSuggestion" class="vm-alerts">
+              <div v-if="formError" class="bm-inline-alert" role="alert">
+                <span>{{ formError }}</span>
+                <button type="button" class="bm-inline-alert__close" aria-label="Dismiss error" @click="formError = ''">✕</button>
+              </div>
+              <div v-if="dstSuggestion" class="bm-dst-prompt" role="status">
+                <span>
+                  That wall-clock time is skipped by DST in {{ brandTimeZone }}. Next valid time:
+                  <strong>{{ dstSuggestion.localTime.replace('T', ' ') }}</strong>
+                </span>
+                <BmButton type="button" variant="secondary" size="sm" :loading="saving" @click="confirmDstShift">
+                  Schedule at {{ dstSuggestion.localTime.replace('T', ' ') }}
+                </BmButton>
+              </div>
             </div>
 
-            <div class="vs-between vs-prev-tools">
-              <div class="vs-row">
-                <NetworkBadge v-if="postForm.networks.length > 0" :network="activeDevicePreviewNet" />
-                <select
-                  class="vs-channel-select"
-                  aria-label="Preview channel"
-                  :disabled="postForm.networks.length === 0"
-                  :value="activeDevicePreviewNet"
-                  @change="devicePreviewNet = ($event.target as HTMLSelectElement).value as NetworkKey"
+            <!-- Pinned Action Footer (Always visible at bottom of left column, just like Meta) -->
+            <footer class="vm-left__footer">
+              <button type="button" class="vm-btn vm-btn--ghost" :disabled="saving" @click="composerOpen = false">
+                Cancel
+              </button>
+              <div class="vm-left__footer-right">
+                <button type="button" class="vm-btn" :disabled="saving" @click="saveStudioDraft">
+                  Save draft
+                </button>
+                <button type="button" class="vm-btn vm-btn--primary" :disabled="saving" @click="handleComposerPrimarySubmit">
+                  {{ saving ? 'Working...' : composerPrimaryLabel }}
+                </button>
+              </div>
+            </footer>
+          </div>
+
+          <!-- RIGHT COLUMN: Spacious Airy Native Platform Preview Canvas -->
+          <aside ref="studioPreviewEl" class="vm-right" aria-label="Live post preview">
+            <div class="vm-prev-bar">
+              <div class="vm-prev-bar__left">
+                <div class="vm-prev-select-wrap">
+                  <NetworkBadge v-if="postForm.networks.length > 0" :network="activeDevicePreviewNet" />
+                  <select
+                    class="vm-prev-select"
+                    aria-label="Preview channel"
+                    :disabled="postForm.networks.length === 0"
+                    :value="activeDevicePreviewNet"
+                    @change="devicePreviewNet = ($event.target as HTMLSelectElement).value as NetworkKey"
+                  >
+                    <option v-for="net in postForm.networks" :key="`pnet-${net}`" :value="net">
+                      {{ previewOptionLabel(net) }}
+                    </option>
+                  </select>
+                </div>
+                <button
+                  v-if="postForm.networks.length > 1"
+                  type="button"
+                  class="vm-btn vm-btn--sm"
+                  @click="compareModalOpen = true"
                 >
-                  <option v-for="net in postForm.networks" :key="`pnet-${net}`" :value="net">
-                    {{ net }}
-                  </option>
-                </select>
+                  Compare
+                </button>
               </div>
-              <div class="vs-row">
+
+              <div class="vm-prev-bar__right">
                 <button
                   v-if="activePreviewMedia?.type === 'VIDEO'"
                   type="button"
-                  class="vs-play-toggle"
+                  class="vm-btn vm-btn--sm"
                   @click="previewVideoPlaying = !previewVideoPlaying"
                 >
                   {{ previewVideoPlaying ? 'Overlay view' : 'Play video' }}
                 </button>
-                <span class="vs-sub">{{ previewSpecFor(activeDevicePreviewNet).shortFormat }}</span>
+                <div class="vm-vp-toggle" role="group" aria-label="Preview viewport">
+                  <button
+                    type="button"
+                    class="vm-vp-btn"
+                    :class="{ 'vm-vp-btn--active': previewViewport === 'desktop' }"
+                    title="Desktop preview"
+                    aria-label="Desktop preview"
+                    @click="previewViewport = 'desktop'"
+                  >
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg>
+                  </button>
+                  <button
+                    type="button"
+                    class="vm-vp-btn"
+                    :class="{ 'vm-vp-btn--active': previewViewport === 'mobile' }"
+                    title="Mobile preview"
+                    aria-label="Mobile preview"
+                    @click="previewViewport = 'mobile'"
+                  >
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M10.5 18.5h3"/></svg>
+                  </button>
+                </div>
               </div>
             </div>
 
-            <!-- Architectural Blueprint Stage with Corner Registration Marks -->
-            <div class="vs-stage">
-              <span class="vs-cross vs-c1" aria-hidden="true">+</span>
-              <span class="vs-cross vs-c2" aria-hidden="true">+</span>
-              <span class="vs-cross vs-c3" aria-hidden="true">+</span>
-              <span class="vs-cross vs-c4" aria-hidden="true">+</span>
+            <div class="vm-prev-canvas">
+              <div v-if="postForm.networks.length === 0" class="vm-prev-empty">
+                Select at least one destination channel on the left to preview your post.
+              </div>
 
+              <!-- CASE 1: 9:16 Vertical Formats (Story / Reels / Shorts / TikTok) -->
               <div
-                class="vs-device"
-                :class="[
-                  `vs-device--${previewSpecFor(activeDevicePreviewNet).layout}`,
-                  previewSpecFor(activeDevicePreviewNet).aspectClass
-                ]"
+                v-else-if="previewSpecFor(activeDevicePreviewNet).layout === 'story' || previewSpecFor(activeDevicePreviewNet).layout === 'vertical-video'"
+                class="vm-phone-frame bm-ar--9-16"
+                :class="{ 'vm-phone-frame--mobile': previewViewport === 'mobile' }"
               >
-                <template v-if="postForm.networks.length === 0">
-                  <span class="vs-empty">Select a destination channel</span>
-                </template>
-                <template v-else-if="previewVideoPlaying && activePreviewMedia?.type === 'VIDEO'">
+                <template v-if="previewVideoPlaying && activePreviewMedia?.type === 'VIDEO'">
                   <video
                     controls
                     playsinline
                     preload="metadata"
                     :poster="mediaThumbSrc(activePreviewMedia) || undefined"
                     :src="videoPlaybackSrc(activePreviewMedia)"
-                    class="vs-device__video"
+                    class="vm-media-video"
                   ></video>
                 </template>
                 <template v-else>
                   <img
                     v-if="activePreviewMedia && mediaThumbSrc(activePreviewMedia)"
                     :src="mediaThumbSrc(activePreviewMedia)"
-                    :alt="`${activeDevicePreviewNet} post preview`"
-                    class="vs-device__img"
+                    :alt="`${activeDevicePreviewNet} vertical preview`"
+                    class="vm-media-img"
                   />
-                  <span v-else class="vs-empty">
-                    {{
-                      activePreviewMedia?.type === 'DOCUMENT'
-                        ? activePreviewMedia.title || 'PDF document'
-                        : postForm.media.length > 0
-                          ? 'Loading preview...'
-                          : 'Add media to preview'
-                    }}
-                  </span>
+                  <div v-else class="vm-media-placeholder">
+                    {{ postForm.media.length > 0 ? 'Loading preview...' : 'Add photo or video to preview' }}
+                  </div>
 
-                  <!-- Story Top Progress Bar -->
                   <div v-if="previewSpecFor(activeDevicePreviewNet).layout === 'story'" class="bm-story-bars" aria-hidden="true">
                     <span class="bm-story-bar bm-story-bar--active"></span>
                   </div>
 
-                  <!-- Dark Gradient Scrim for Vertical/Overlay Formats -->
-                  <div
-                    v-if="previewSpecFor(activeDevicePreviewNet).layout === 'story' || previewSpecFor(activeDevicePreviewNet).layout === 'vertical-video'"
-                    class="vs-shade"
-                    aria-hidden="true"
-                  ></div>
+                  <div class="vm-phone-shade" aria-hidden="true"></div>
 
-                  <!-- Device Top Bar -->
-                  <div
-                    v-if="previewSpecFor(activeDevicePreviewNet).layout === 'story' || previewSpecFor(activeDevicePreviewNet).layout === 'vertical-video'"
-                    class="vs-device-head"
-                  >
+                  <div class="vm-phone-head">
                     <span>{{ previewSpecFor(activeDevicePreviewNet).shortFormat }}</span>
-                    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="14" rx="3"/><path d="m7 6 2-3h6l2 3"/><circle cx="12" cy="13" r="3"/></svg>
+                    <NetworkBadge :network="activeDevicePreviewNet" />
                   </div>
 
-                  <!-- Right Social Rail (Reels / Shorts / TikTok) -->
-                  <div
-                    v-if="previewSpecFor(activeDevicePreviewNet).layout === 'vertical-video'"
-                    class="vs-social-rail"
-                    aria-hidden="true"
-                  >
+                  <div v-if="previewSpecFor(activeDevicePreviewNet).layout === 'vertical-video'" class="vm-phone-rail" aria-hidden="true">
                     <svg viewBox="0 0 24 24"><path d="M12 20 4.5 13C-2 6 7 0 12 7c5-7 14-1 7.5 6Z"/></svg>
                     <svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 1-8 8H8l-5 2 1.5-5A8 8 0 1 1 20 11Z"/></svg>
                     <svg viewBox="0 0 24 24"><path d="m2 10 19-7-5 18-5-7-9-4Zm9 4L21 3"/></svg>
                   </div>
 
-                  <!-- Bottom Overlay Caption (Reels / Shorts / TikTok) or Brand Pill (Story) -->
-                  <div
-                    v-if="previewSpecFor(activeDevicePreviewNet).layout === 'vertical-video' || previewSpecFor(activeDevicePreviewNet).layout === 'story'"
-                    class="vs-device-foot"
-                  >
-                    <div class="vs-row">
-                      <span class="vs-mini-avatar">{{ (store.activeBrand?.name || 'VO').slice(0, 2).toUpperCase() }}</span>
-                      <b>{{ store.activeBrand?.name || 'Workspace' }}</b>
+                  <div class="vm-phone-foot">
+                    <div class="vm-phone-brand">
+                      <span class="vm-avatar vm-avatar--sm">{{ (store.activeBrand?.name || 'VO').slice(0, 2).toUpperCase() }}</span>
+                      <strong>{{ store.activeBrand?.name || 'Workspace' }}</strong>
                     </div>
-                    <p v-if="previewSpecFor(activeDevicePreviewNet).layout === 'vertical-video'" class="vs-pcaption">
+                    <p v-if="previewSpecFor(activeDevicePreviewNet).layout === 'vertical-video'" class="vm-phone-caption">
                       {{ effectivePreviewText(activeDevicePreviewNet) || 'Your caption will appear here.' }}
                     </p>
                   </div>
-
-                  <!-- Subtle Play Indicator on Feed/YouTube Videos -->
-                  <span
-                    v-if="activePreviewMedia?.type === 'VIDEO' && previewSpecFor(activeDevicePreviewNet).layout !== 'story' && previewSpecFor(activeDevicePreviewNet).layout !== 'vertical-video'"
-                    class="bm-play-pill"
-                    aria-hidden="true"
-                  >&#9654;</span>
                 </template>
               </div>
-            </div>
 
-            <!-- Feed / YouTube / Pin Caption Below Stage -->
-            <div
-              v-if="postForm.networks.length > 0 && previewSpecFor(activeDevicePreviewNet).layout !== 'story' && previewSpecFor(activeDevicePreviewNet).layout !== 'vertical-video'"
-              class="vs-feed-caption"
-            >
-              <strong v-if="activeDevicePreviewNet === 'youtube' && getOverride('youtube').title">
-                {{ getOverride('youtube').title }}
-              </strong>
-              <strong v-else-if="activeDevicePreviewNet === 'pinterest' && getOverride('pinterest').title">
-                {{ getOverride('pinterest').title }}
-              </strong>
-              <p>{{ effectivePreviewText(activeDevicePreviewNet) || 'Your caption will appear here.' }}</p>
-              <small v-if="(activeDevicePreviewNet === 'instagram' || activeDevicePreviewNet === 'facebook') && effectivePreviewFirstComment(activeDevicePreviewNet)">
-                1st comment: {{ effectivePreviewFirstComment(activeDevicePreviewNet) }}
-              </small>
-            </div>
+              <!-- CASE 2: Native Facebook Feed Card (with Multi-Photo Meta Collage Grid!) -->
+              <article
+                v-else-if="activeDevicePreviewNet === 'facebook'"
+                class="vm-native-card"
+                :class="{ 'vm-native-card--mobile': previewViewport === 'mobile' }"
+              >
+                <header class="vm-native-card__head">
+                  <span class="vm-avatar">{{ (store.activeBrand?.name || 'VO').slice(0, 2).toUpperCase() }}</span>
+                  <div class="vm-native-card__author">
+                    <strong>{{ store.activeBrand?.name || 'Workspace' }}</strong>
+                    <small>Just now · Public</small>
+                  </div>
+                  <span class="vm-native-card__dots" aria-hidden="true">···</span>
+                </header>
 
-            <div class="vs-between vs-preview-foot">
-              <span class="vs-row">
-                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M10 18h4"/></svg>
-                <span>{{ previewSpecFor(activeDevicePreviewNet).ratioLabel }}</span>
-              </span>
-              <div class="vs-row">
-                <span class="vs-gallery-nav tabular-nums">
-                  <template v-if="postForm.media.length > 1">
-                    <button type="button" aria-label="Previous media" @click="stepPreviewSlide(-1)">&lsaquo;</button>
-                    <span>{{ previewSlideIndex + 1 }} / {{ postForm.media.length }}</span>
-                    <button type="button" aria-label="Next media" @click="stepPreviewSlide(1)">&rsaquo;</button>
+                <p v-if="effectivePreviewText('facebook')" class="vm-native-card__text vm-native-card__text--top">
+                  {{ effectivePreviewText('facebook') }}
+                </p>
+
+                <div v-if="postForm.media.length > 0" class="vm-fb-media">
+                  <template v-if="previewVideoPlaying && activePreviewMedia?.type === 'VIDEO'">
+                    <video
+                      controls
+                      playsinline
+                      preload="metadata"
+                      :poster="mediaThumbSrc(activePreviewMedia) || undefined"
+                      :src="videoPlaybackSrc(activePreviewMedia)"
+                      class="vm-fb-video"
+                    ></video>
                   </template>
-                  <template v-else>{{ postForm.media.length ? '1 / 1' : '0 / 0' }}</template>
-                </span>
-                <button type="button" class="vs-compare" @click="compareModalOpen = true">Compare</button>
+                  <!-- Single photo/video -->
+                  <div v-else-if="postForm.media.length === 1" class="vm-fb-single">
+                    <img
+                      v-if="mediaThumbSrc(postForm.media[0])"
+                      :src="mediaThumbSrc(postForm.media[0])"
+                      alt="Facebook preview"
+                    />
+                    <span v-else class="vm-media-placeholder">Loading preview...</span>
+                    <span v-if="postForm.media[0].type === 'VIDEO'" class="bm-play-pill" aria-hidden="true">&#9654;</span>
+                  </div>
+                  <!-- 2 photos side-by-side -->
+                  <div v-else-if="postForm.media.length === 2" class="vm-fb-collage vm-fb-collage--2">
+                    <div
+                      v-for="(item, idx) in postForm.media.slice(0, 2)"
+                      :key="`fb2-${idx}`"
+                      class="vm-fb-tile"
+                      @click="previewSlideIndex = idx"
+                    >
+                      <img v-if="mediaThumbSrc(item)" :src="mediaThumbSrc(item)" :alt="`Slide ${idx + 1}`" />
+                      <span v-else class="vm-media-placeholder">{{ item.type }}</span>
+                    </div>
+                  </div>
+                  <!-- 3 photos: 1 large left + 2 stacked right -->
+                  <div v-else-if="postForm.media.length === 3" class="vm-fb-collage vm-fb-collage--3">
+                    <div class="vm-fb-tile vm-fb-tile--lead" @click="previewSlideIndex = 0">
+                      <img v-if="mediaThumbSrc(postForm.media[0])" :src="mediaThumbSrc(postForm.media[0])" alt="Slide 1" />
+                    </div>
+                    <div class="vm-fb-tile-stack">
+                      <div
+                        v-for="(item, idx) in postForm.media.slice(1, 3)"
+                        :key="`fb3-${idx}`"
+                        class="vm-fb-tile"
+                        @click="previewSlideIndex = idx + 1"
+                      >
+                        <img v-if="mediaThumbSrc(item)" :src="mediaThumbSrc(item)" :alt="`Slide ${idx + 2}`" />
+                      </div>
+                    </div>
+                  </div>
+                  <!-- 4+ photos: 1 large left + 3 stacked right (Meta Business Suite classic collage!) -->
+                  <div v-else class="vm-fb-collage vm-fb-collage--4">
+                    <div class="vm-fb-tile vm-fb-tile--lead" @click="previewSlideIndex = 0">
+                      <img v-if="mediaThumbSrc(postForm.media[0])" :src="mediaThumbSrc(postForm.media[0])" alt="Slide 1" />
+                    </div>
+                    <div class="vm-fb-tile-stack vm-fb-tile-stack--3">
+                      <div
+                        v-for="(item, idx) in postForm.media.slice(1, 4)"
+                        :key="`fb4-${idx}`"
+                        class="vm-fb-tile"
+                        @click="previewSlideIndex = idx + 1"
+                      >
+                        <img v-if="mediaThumbSrc(item)" :src="mediaThumbSrc(item)" :alt="`Slide ${idx + 2}`" />
+                        <span v-if="idx === 2 && postForm.media.length > 4" class="vm-fb-more tabular-nums">
+                          +{{ postForm.media.length - 4 }}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div v-else class="vm-native-card__empty">
+                  Add photos or video to see your Facebook Feed layout
+                </div>
+
+                <div class="vm-fb-actions" aria-hidden="true">
+                  <span>Like</span>
+                  <span>Comment</span>
+                  <span>Share</span>
+                </div>
+                <div v-if="effectivePreviewFirstComment('facebook')" class="vm-first-comment-prev">
+                  <strong>{{ store.activeBrand?.name || 'Workspace' }}</strong>
+                  <span>{{ effectivePreviewFirstComment('facebook') }}</span>
+                </div>
+              </article>
+
+              <!-- CASE 3: Native Instagram Feed / Carousel Card -->
+              <article
+                v-else-if="activeDevicePreviewNet === 'instagram'"
+                class="vm-native-card"
+                :class="{ 'vm-native-card--mobile': previewViewport === 'mobile' }"
+              >
+                <header class="vm-native-card__head">
+                  <span class="vm-avatar vm-avatar--ig">{{ (store.activeBrand?.name || 'VO').slice(0, 2).toUpperCase() }}</span>
+                  <div class="vm-native-card__author">
+                    <strong>{{ store.activeBrand?.name || 'Workspace' }}</strong>
+                    <small v-if="getOverride('instagram').collaborators?.length">
+                      with {{ getOverride('instagram').collaborators?.join(', ') }}
+                    </small>
+                  </div>
+                  <span class="vm-native-card__dots" aria-hidden="true">···</span>
+                </header>
+
+                <div class="vm-ig-stage bm-ar--4-5">
+                  <template v-if="previewVideoPlaying && activePreviewMedia?.type === 'VIDEO'">
+                    <video
+                      controls
+                      playsinline
+                      preload="metadata"
+                      :poster="mediaThumbSrc(activePreviewMedia) || undefined"
+                      :src="videoPlaybackSrc(activePreviewMedia)"
+                      class="vm-media-video"
+                    ></video>
+                  </template>
+                  <template v-else-if="activePreviewMedia && mediaThumbSrc(activePreviewMedia)">
+                    <img
+                      :src="mediaThumbSrc(activePreviewMedia)"
+                      alt="Instagram feed preview"
+                      class="vm-media-img"
+                    />
+                    <span v-if="activePreviewMedia.type === 'VIDEO'" class="bm-play-pill" aria-hidden="true">&#9654;</span>
+                  </template>
+                  <div v-else class="vm-media-placeholder">
+                    Add photo or video to preview Instagram Feed
+                  </div>
+
+                  <template v-if="postForm.media.length > 1 && !previewVideoPlaying">
+                    <span class="vm-ig-counter tabular-nums">{{ previewSlideIndex + 1 }}/{{ postForm.media.length }}</span>
+                    <button type="button" class="vm-slide-arrow vm-slide-arrow--prev" aria-label="Previous slide" @click="stepPreviewSlide(-1)">&lsaquo;</button>
+                    <button type="button" class="vm-slide-arrow vm-slide-arrow--next" aria-label="Next slide" @click="stepPreviewSlide(1)">&rsaquo;</button>
+                  </template>
+                </div>
+
+                <div class="vm-ig-bar" aria-hidden="true">
+                  <div class="vm-ig-bar__left">
+                    <svg viewBox="0 0 24 24"><path d="M12 20 4.5 13C-2 6 7 0 12 7c5-7 14-1 7.5 6Z"/></svg>
+                    <svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 1-8 8H8l-5 2 1.5-5A8 8 0 1 1 20 11Z"/></svg>
+                    <svg viewBox="0 0 24 24"><path d="m2 10 19-7-5 18-5-7-9-4Zm9 4L21 3"/></svg>
+                  </div>
+                  <div v-if="postForm.media.length > 1" class="vm-ig-dots">
+                    <span
+                      v-for="(_, dotIdx) in postForm.media.slice(0, 10)"
+                      :key="`dot-${dotIdx}`"
+                      class="vm-ig-dot"
+                      :class="{ 'vm-ig-dot--active': dotIdx === previewSlideIndex }"
+                    ></span>
+                  </div>
+                  <svg viewBox="0 0 24 24"><path d="M6 3h12v18l-6-4-6 4V3Z"/></svg>
+                </div>
+
+                <p class="vm-native-card__text vm-native-card__text--bottom">
+                  <strong>{{ store.activeBrand?.name || 'Workspace' }}</strong>
+                  {{ effectivePreviewText('instagram') || 'Your caption will appear here.' }}
+                </p>
+                <div v-if="effectivePreviewFirstComment('instagram')" class="vm-first-comment-prev">
+                  <strong>{{ store.activeBrand?.name || 'Workspace' }}</strong>
+                  <span>{{ effectivePreviewFirstComment('instagram') }}</span>
+                </div>
+              </article>
+
+              <!-- CASE 4: YouTube / Pinterest / LinkedIn / Threads / X / Bluesky / Telegram / Discord -->
+              <article
+                v-else
+                class="vm-native-card"
+                :class="{ 'vm-native-card--mobile': previewViewport === 'mobile' }"
+              >
+                <header class="vm-native-card__head">
+                  <span class="vm-avatar">{{ (store.activeBrand?.name || 'VO').slice(0, 2).toUpperCase() }}</span>
+                  <div class="vm-native-card__author">
+                    <strong>{{ store.activeBrand?.name || 'Workspace' }}</strong>
+                    <small class="vs-cap">{{ activeDevicePreviewNet }} · {{ previewSpecFor(activeDevicePreviewNet).shortFormat }}</small>
+                  </div>
+                  <NetworkBadge :network="activeDevicePreviewNet" />
+                </header>
+
+                <p
+                  v-if="activeDevicePreviewNet !== 'youtube' && activeDevicePreviewNet !== 'pinterest'"
+                  class="vm-native-card__text vm-native-card__text--top"
+                >
+                  {{ effectivePreviewText(activeDevicePreviewNet) || 'Your caption will appear here.' }}
+                </p>
+
+                <div
+                  v-if="postForm.media.length > 0"
+                  class="vm-ig-stage"
+                  :class="previewSpecFor(activeDevicePreviewNet).aspectClass"
+                >
+                  <template v-if="previewVideoPlaying && activePreviewMedia?.type === 'VIDEO'">
+                    <video
+                      controls
+                      playsinline
+                      preload="metadata"
+                      :poster="mediaThumbSrc(activePreviewMedia) || undefined"
+                      :src="videoPlaybackSrc(activePreviewMedia)"
+                      class="vm-media-video"
+                    ></video>
+                  </template>
+                  <template v-else-if="activePreviewMedia && mediaThumbSrc(activePreviewMedia)">
+                    <img
+                      :src="mediaThumbSrc(activePreviewMedia)"
+                      :alt="`${activeDevicePreviewNet} preview`"
+                      class="vm-media-img"
+                    />
+                    <span v-if="activePreviewMedia.type === 'VIDEO'" class="bm-play-pill" aria-hidden="true">&#9654;</span>
+                  </template>
+                  <div v-else class="vm-media-placeholder">
+                    {{ activePreviewMedia?.type === 'DOCUMENT' ? activePreviewMedia.title || 'PDF document' : 'Loading preview...' }}
+                  </div>
+                  <template v-if="postForm.media.length > 1 && !previewVideoPlaying">
+                    <span class="vm-ig-counter tabular-nums">{{ previewSlideIndex + 1 }}/{{ postForm.media.length }}</span>
+                    <button type="button" class="vm-slide-arrow vm-slide-arrow--prev" aria-label="Previous slide" @click="stepPreviewSlide(-1)">&lsaquo;</button>
+                    <button type="button" class="vm-slide-arrow vm-slide-arrow--next" aria-label="Next slide" @click="stepPreviewSlide(1)">&rsaquo;</button>
+                  </template>
+                </div>
+
+                <div
+                  v-if="activeDevicePreviewNet === 'youtube' || activeDevicePreviewNet === 'pinterest'"
+                  class="vm-native-card__meta"
+                >
+                  <strong>
+                    {{
+                      (activeDevicePreviewNet === 'youtube'
+                        ? getOverride('youtube').title
+                        : getOverride('pinterest').title) ||
+                      effectivePreviewText(activeDevicePreviewNet).split('\n')[0] ||
+                      'Untitled post'
+                    }}
+                  </strong>
+                  <p>{{ effectivePreviewText(activeDevicePreviewNet) || 'Description preview will appear here.' }}</p>
+                </div>
+              </article>
+
+              <!-- Subtle Preview Meta Caption -->
+              <div v-if="postForm.networks.length > 0" class="vm-prev-meta tabular-nums">
+                <span>{{ previewSpecFor(activeDevicePreviewNet).ratioLabel }}</span>
+                <span>·</span>
+                <span>{{ scheduleEnabled ? `Scheduled ${formattedStudioSchedule}` : 'Publishes immediately' }}</span>
               </div>
             </div>
           </aside>
         </div>
-
-        <!-- Inline Validation / DST Alerts (visible across all Studio tabs) -->
-        <div v-if="formError || dstSuggestion" class="vs-alerts">
-          <div v-if="formError" class="bm-inline-alert" role="alert">
-            <span>{{ formError }}</span>
-            <button type="button" class="bm-inline-alert__close" aria-label="Dismiss error" @click="formError = ''">✕</button>
-          </div>
-          <div v-if="dstSuggestion" class="bm-dst-prompt" role="status">
-            <span>
-              That wall-clock time is skipped by DST in {{ brandTimeZone }}. Next valid time:
-              <strong>{{ dstSuggestion.localTime.replace('T', ' ') }}</strong>
-            </span>
-            <BmButton type="button" variant="secondary" size="sm" :loading="saving" @click="confirmDstShift">
-              Schedule at {{ dstSuggestion.localTime.replace('T', ' ') }}
-            </BmButton>
-          </div>
-        </div>
-
-        <!-- Anchored Studio Action Footer -->
-        <footer class="vs-between vs-footer">
-          <div class="vs-when">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M7 3v4m10-4v4M7 14h3"/></svg>
-            <div>
-              <small>Publish schedule</small>
-              <strong class="tabular-nums">{{ formattedStudioSchedule }}</strong>
-            </div>
-          </div>
-          <div class="vs-row vs-footer__actions">
-            <button
-              type="button"
-              class="vs-btn"
-              :disabled="saving"
-              @click="saveStudioDraft"
-            >
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 3h13l4 4v14H3V3Zm3 0v6h9V3M7 21v-8h10v8"/></svg>
-              <span>Save draft</span>
-            </button>
-            <button
-              type="button"
-              class="vs-btn vs-btn--primary"
-              :disabled="saving"
-              @click="handleStudioPrimaryAction"
-            >
-              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M7 3v4m10-4v4M7 14h3"/></svg>
-              <span>{{ studioPrimaryLabel }}</span>
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
-            </button>
-          </div>
-        </footer>
       </section>
 
       <!-- Main Planner Workspace (Calendar, List, Idea Board, AutoLists, Flows, Library, Trash, History, Best Times) -->
@@ -1955,13 +2184,18 @@ const MAX_TEXT_BY_NETWORK: Partial<Record<NetworkKey, number>> = {
 };
 const availableReviewers = ref<Array<{ email: string; name: string; role: string; isDefault: boolean }>>([]);
 const mediaCaps = ref<MediaCapabilities | null>(null);
-const studioTab = ref<0 | 1 | 2>(0);
+const channelsDropdownOpen = ref(false);
+const customizePerChannel = ref(false);
+const scheduleEnabled = ref(true);
+const previewViewport = ref<'desktop' | 'mobile'>('desktop');
 const devicePreviewNet = ref<NetworkKey>('instagram');
 const previewSlideIndex = ref(0);
 const previewVideoPlaying = ref(false);
 const activeOverrideNet = ref<NetworkKey | null>(null);
 const composerIdempotencyKey = ref('');
 const draggingMedia = ref(false);
+const draggedMediaIdx = ref<number | null>(null);
+const dragOverMediaIdx = ref<number | null>(null);
 const aiModalOpen = ref(false);
 const aiModalError = ref('');
 const compareModalOpen = ref(false);
@@ -1969,8 +2203,9 @@ const captionTextareaEl = ref<HTMLTextAreaElement | null>(null);
 const mediaFileInputEl = ref<HTMLInputElement | null>(null);
 const studioPreviewEl = ref<HTMLElement | null>(null);
 
-// Instant client-side thumbnails & local video object URLs kept strictly out of persisted postForm.media JSON
+// Instant client-side thumbnails, pixel dimensions & local video object URLs kept strictly out of persisted postForm.media JSON
 const localMediaThumbs = ref<Record<string, string>>({});
+const localMediaDims = ref<Record<string, string>>({});
 const localVideoFiles = new Map<string, File>();
 const localVideoObjectUrls = new Map<string, string>();
 const activeMetaPollTimers = new Map<string, number>();
@@ -1996,19 +2231,71 @@ function videoPlaybackSrc(m: PlannerMediaItem): string {
   return m.url;
 }
 
-function handleStudioTabKey(ev: KeyboardEvent, idx: 0 | 1 | 2): void {
-  const map: Record<string, 0 | 1 | 2> = {
-    ArrowRight: ((idx + 1) % 3) as 0 | 1 | 2,
-    ArrowLeft: ((idx + 2) % 3) as 0 | 1 | 2,
-    Home: 0,
-    End: 2
-  };
-  const next = map[ev.key];
-  if (next !== undefined) {
-    ev.preventDefault();
-    studioTab.value = next;
-    document.getElementById(`vs-tab-${next}`)?.focus();
+function recordMediaDimensions(m: PlannerMediaItem, ev: Event): void {
+  const img = ev.target as HTMLImageElement | null;
+  if (!img || !img.naturalWidth || !img.naturalHeight) return;
+  const key = mediaThumbKey(m);
+  const label = `${img.naturalWidth} × ${img.naturalHeight}`;
+  if (localMediaDims.value[key] !== label) {
+    localMediaDims.value = { ...localMediaDims.value, [key]: label };
   }
+}
+
+function onMediaCardDragOver(ev: DragEvent): void {
+  if (draggedMediaIdx.value !== null) return;
+  if (ev.dataTransfer?.types?.includes('Files')) {
+    draggingMedia.value = true;
+  }
+}
+
+function onMediaCardDragLeave(ev: DragEvent): void {
+  const current = ev.currentTarget as HTMLElement | null;
+  const related = ev.relatedTarget as Node | null;
+  if (current && related && current.contains(related)) return;
+  draggingMedia.value = false;
+}
+
+function onMediaRowDragStart(idx: number, ev: DragEvent): void {
+  draggedMediaIdx.value = idx;
+  dragOverMediaIdx.value = idx;
+  if (ev.dataTransfer) {
+    ev.dataTransfer.effectAllowed = 'move';
+    ev.dataTransfer.setData('text/plain', String(idx));
+  }
+}
+
+function onMediaRowDragOver(idx: number, ev: DragEvent): void {
+  if (draggedMediaIdx.value !== null) {
+    if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+    dragOverMediaIdx.value = idx;
+    return;
+  }
+  if (ev.dataTransfer?.types?.includes('Files')) {
+    draggingMedia.value = true;
+  }
+}
+
+async function onMediaRowDrop(targetIdx: number, ev: DragEvent): Promise<void> {
+  if (ev.dataTransfer?.files && ev.dataTransfer.files.length > 0 && draggedMediaIdx.value === null) {
+    await handleMediaDrop(ev);
+    return;
+  }
+  const fromIdx = draggedMediaIdx.value;
+  draggedMediaIdx.value = null;
+  dragOverMediaIdx.value = null;
+  if (fromIdx === null || fromIdx === targetIdx) return;
+  const list = [...postForm.value.media];
+  const [moved] = list.splice(fromIdx, 1);
+  if (!moved) return;
+  list.splice(targetIdx, 0, moved);
+  postForm.value.media = list;
+  previewSlideIndex.value = targetIdx;
+  if (coverPickerIndex.value === fromIdx) coverPickerIndex.value = targetIdx;
+}
+
+function onMediaRowDragEnd(): void {
+  draggedMediaIdx.value = null;
+  dragOverMediaIdx.value = null;
 }
 
 function scrollToStudioPreview(): void {
@@ -2041,6 +2328,33 @@ function openAiAssistantModal(): void {
   aiModalOpen.value = true;
 }
 
+const destinationsSummary = computed(() => {
+  const nets = postForm.value.networks;
+  if (nets.length === 0) return 'Select channels to post to';
+  const pretty = nets.map((n) => n.charAt(0).toUpperCase() + n.slice(1));
+  if (pretty.length === 1) return pretty[0];
+  if (pretty.length === 2) return `${pretty[0]} and ${pretty[1]}`;
+  return `${pretty[0]}, ${pretty[1]} +${pretty.length - 2} more`;
+});
+
+function previewOptionLabel(net: NetworkKey): string {
+  const name = net.charAt(0).toUpperCase() + net.slice(1);
+  return `${name} ${previewSpecFor(net).shortFormat} preview`;
+}
+
+const hasPlatformSpecificOptions = computed(() =>
+  postForm.value.networks.some(
+    (n) =>
+      n === 'tiktok' ||
+      n === 'youtube' ||
+      n === 'threads' ||
+      n === 'pinterest' ||
+      n === 'linkedin' ||
+      n === 'telegram' ||
+      n === 'discord'
+  )
+);
+
 const activeOverrideSelectNet = computed<NetworkKey>(() => {
   const nets = postForm.value.networks;
   if (activeOverrideNet.value && nets.includes(activeOverrideNet.value)) return activeOverrideNet.value;
@@ -2052,9 +2366,13 @@ function selectOverrideChannel(net: NetworkKey): void {
   devicePreviewNet.value = net;
 }
 
-const overrideCount = computed(() =>
-  postForm.value.networks.filter((net) => hasOverrideFor(net)).length
-);
+function handleCustomizeToggle(): void {
+  if (customizePerChannel.value && postForm.value.networks.length > 0) {
+    const target = activeOverrideSelectNet.value;
+    activeOverrideNet.value = target;
+    devicePreviewNet.value = target;
+  }
+}
 
 function handleNetworkFormatSelect(net: NetworkKey, fmt: SocialPostFormat): void {
   setNetworkFormat(net, fmt);
@@ -2067,21 +2385,17 @@ const formattedStudioSchedule = computed(() => {
   return `${raw.replace('T', ', ')} (${brandTimeZone.value})`;
 });
 
-const studioPrimaryLabel = computed(() => {
-  if (studioTab.value !== 2) return 'Schedule';
-  return postForm.value.requestReview ? 'Submit for review' : 'Schedule post';
+const composerPrimaryLabel = computed(() => {
+  if (!scheduleEnabled.value) return 'Publish now';
+  return postForm.value.requestReview ? 'Submit for review' : 'Schedule';
 });
 
 async function saveStudioDraft(): Promise<void> {
   await submitPost(undefined, { forceDraft: true });
 }
 
-async function handleStudioPrimaryAction(): Promise<void> {
-  if (studioTab.value !== 2) {
-    studioTab.value = 2;
-    return;
-  }
-  await submitPost();
+async function handleComposerPrimarySubmit(): Promise<void> {
+  await submitPost(undefined, { publishNow: !scheduleEnabled.value });
 }
 
 const coverPickerIndex = ref<number | null>(null);
@@ -2838,7 +3152,9 @@ function openComposer(): void {
   dstSuggestion.value = null;
   pendingReviewDraft.value = null;
   activeOverrideNet.value = null;
-  studioTab.value = 0;
+  channelsDropdownOpen.value = false;
+  customizePerChannel.value = false;
+  scheduleEnabled.value = true;
   previewSlideIndex.value = 0;
   previewVideoPlaying.value = false;
   closeCoverPicker();
@@ -2889,23 +3205,29 @@ async function generateAiCopy(): Promise<void> {
 
 async function submitPost(
   dstGapPolicy?: 'reject' | 'shift-forward' | Event,
-  opts?: { forceDraft?: boolean }
+  opts?: { forceDraft?: boolean; publishNow?: boolean }
 ): Promise<void> {
   const forceDraft = Boolean(opts?.forceDraft);
+  const publishNow = !forceDraft && Boolean(opts?.publishNow);
   if (postForm.value.networks.length === 0) {
     formError.value = 'Select at least one destination channel.';
-    studioTab.value = 1;
+    channelsDropdownOpen.value = true;
     return;
   }
-  if (!postForm.value.text.trim() && !allDestinationsAreStories.value) {
-    formError.value = 'Enter a caption before saving or scheduling this post.';
-    studioTab.value = 0;
+  const resolvedBaseText =
+    postForm.value.text.trim() ||
+    postForm.value.networks.map((n) => getOverride(n).text?.trim()).find(Boolean) ||
+    '';
+  if (!resolvedBaseText && !allDestinationsAreStories.value) {
+    formError.value = 'Enter a caption before saving or publishing this post.';
     return;
   }
-  const rawLocalSchedule = postForm.value.scheduledAt.trim();
+  const rawLocalSchedule =
+    publishNow || (!scheduleEnabled.value && forceDraft)
+      ? utcIsoToZonedLocal(new Date().toISOString(), brandTimeZone.value)
+      : postForm.value.scheduledAt.trim();
   if (!rawLocalSchedule) {
     formError.value = 'Enter a valid schedule date and time.';
-    studioTab.value = 2;
     return;
   }
   const policy = dstGapPolicy === 'shift-forward' ? 'shift-forward' : undefined;
@@ -2914,9 +3236,9 @@ async function submitPost(
   dstSuggestion.value = null;
   try {
     let createdPost: PlannerPost;
+    const isReviewFlow = !forceDraft && !publishNow && postForm.value.requestReview;
     const reusePending =
-      !forceDraft &&
-      postForm.value.requestReview &&
+      isReviewFlow &&
       pendingReviewDraft.value &&
       pendingReviewDraft.value.blogId === store.activeBlogId;
 
@@ -2931,7 +3253,7 @@ async function submitPost(
           body: JSON.stringify({
             scheduledAt: rawLocalSchedule,
             ...(policy ? { dstGapPolicy: policy } : {}),
-            text: postForm.value.text,
+            text: resolvedBaseText,
             firstComment: postForm.value.firstComment,
             media: postForm.value.media,
             networks: postForm.value.networks,
@@ -2951,16 +3273,16 @@ async function submitPost(
           blogId: store.activeBlogId,
           scheduledAt: rawLocalSchedule,
           ...(policy ? { dstGapPolicy: policy } : {}),
-          text: postForm.value.text,
+          text: resolvedBaseText,
           firstComment: postForm.value.firstComment,
           media: postForm.value.media,
           networks: postForm.value.networks,
           ...(compactOverrides ? { networkOverrides: compactOverrides } : {}),
-          status: forceDraft || postForm.value.requestReview ? 'DRAFT' : 'SCHEDULED'
+          status: forceDraft || isReviewFlow ? 'DRAFT' : 'SCHEDULED'
         })
       });
       createdPost = created.data;
-      if (!forceDraft && postForm.value.requestReview) {
+      if (isReviewFlow) {
         const submissionId = `revsub-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
         pendingReviewDraft.value = {
           id: createdPost.id,
@@ -2973,7 +3295,12 @@ async function submitPost(
       }
     }
 
-    if (!forceDraft && postForm.value.requestReview) {
+    if (publishNow) {
+      await apiRequest<{ data: PlannerPost }>(`/api/v2/planner/posts/${createdPost.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: 'PUBLISHED' })
+      });
+    } else if (isReviewFlow) {
       const selectedReviewer = postForm.value.assigneeEmail.trim();
       const submissionId =
         pendingReviewDraft.value?.submissionId ||
@@ -3006,9 +3333,11 @@ async function submitPost(
     revokeLocalVideoUrls();
     localVideoFiles.clear();
     localMediaThumbs.value = {};
+    localMediaDims.value = {};
     previewSlideIndex.value = 0;
     previewVideoPlaying.value = false;
-    studioTab.value = 0;
+    channelsDropdownOpen.value = false;
+    customizePerChannel.value = false;
     postForm.value.text = '';
     postForm.value.firstComment = '';
     postForm.value.media = [];
@@ -3158,6 +3487,9 @@ function removeMediaItem(idx: number): void {
     const nextThumbs = { ...localMediaThumbs.value };
     delete nextThumbs[key];
     localMediaThumbs.value = nextThumbs;
+    const nextDims = { ...localMediaDims.value };
+    delete nextDims[key];
+    localMediaDims.value = nextDims;
   }
   previewVideoPlaying.value = false;
   postForm.value.media.splice(idx, 1);
@@ -5459,126 +5791,113 @@ onMounted(async () => {
 }
 
 /* ==========================================================================
-   Voution Content Studio Composer (sela-studio clean architecture + Voution tokens)
+   Voution Meta-Style Single-Scroll Content Composer (Light & Dark Voution Tokens)
    ========================================================================== */
-.vs-studio {
-  --vs-emerald: #10b981;
-  --vs-emerald-deep: #059669;
-  --vs-emerald-soft: rgba(16, 185, 129, 0.11);
-  --vs-emerald-border: rgba(16, 185, 129, 0.28);
-  --vs-stage-bg: #eef2f0;
-  --vs-stage-dot: rgba(17, 18, 21, 0.15);
-  --vs-stage-cross: rgba(17, 18, 21, 0.34);
+.vm-composer {
+  --vm-emerald: #10b981;
+  --vm-emerald-deep: #059669;
+  --vm-emerald-soft: rgba(16, 185, 129, 0.11);
+  --vm-emerald-border: rgba(16, 185, 129, 0.3);
+  --vm-canvas-bg: radial-gradient(circle at 14% 12%, rgba(16, 185, 129, 0.06), transparent 46%),
+    radial-gradient(circle at 88% 88%, rgba(16, 185, 129, 0.05), transparent 44%),
+    var(--bm-subtle);
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 14px;
 }
 
-:global([data-theme='dark']) .vs-studio {
-  --vs-emerald: #34d399;
-  --vs-emerald-deep: #10b981;
-  --vs-emerald-soft: rgba(16, 185, 129, 0.14);
-  --vs-emerald-border: rgba(52, 211, 153, 0.32);
-  --vs-stage-bg: #12161c;
-  --vs-stage-dot: rgba(255, 255, 255, 0.12);
-  --vs-stage-cross: rgba(255, 255, 255, 0.32);
+:global([data-theme='dark']) .vm-composer {
+  --vm-emerald: #34d399;
+  --vm-emerald-deep: #10b981;
+  --vm-emerald-soft: rgba(16, 185, 129, 0.14);
+  --vm-emerald-border: rgba(52, 211, 153, 0.34);
+  --vm-canvas-bg: radial-gradient(circle at 14% 12%, rgba(52, 211, 153, 0.08), transparent 46%),
+    radial-gradient(circle at 88% 88%, rgba(52, 211, 153, 0.06), transparent 44%),
+    #0e1117;
 }
 
-.vs-studio svg {
-  width: 17px;
-  height: 17px;
+.vm-composer svg {
+  width: 16px;
+  height: 16px;
   fill: none;
   stroke: currentColor;
-  stroke-width: 1.7;
+  stroke-width: 1.75;
   stroke-linecap: round;
   stroke-linejoin: round;
   flex: none;
 }
 
-.vs-row,
-.vs-between {
+.vm-grip svg {
+  fill: currentColor;
+  stroke: none;
+  width: 15px;
+  height: 15px;
+}
+
+/* Top Slim Header */
+.vm-topbar {
   display: flex;
   align-items: center;
-}
-
-.vs-row {
-  gap: 10px;
-}
-
-.vs-between {
   justify-content: space-between;
-  gap: 12px;
-}
-
-.vs-cap {
-  text-transform: capitalize;
-}
-
-.vs-intro {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.vs-crumb {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 0.78rem;
-  color: var(--bm-text-muted);
-}
-
-.vs-crumb svg {
-  width: 14px;
-  height: 14px;
-}
-
-.vs-crumb__back {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  border: 0;
-  background: transparent;
-  padding: 0;
-  color: var(--bm-text-muted);
-  font-weight: 500;
-  cursor: pointer;
-}
-
-.vs-crumb__back:hover {
-  color: var(--bm-text);
-}
-
-.vs-headline {
   gap: 12px;
   flex-wrap: wrap;
 }
 
-.vs-headline h1 {
-  margin: 0;
-  font-family: var(--font-display);
-  font-size: clamp(1.75rem, 2.8vw, 2.5rem);
-  line-height: 1.12;
-  letter-spacing: -0.04em;
-  font-weight: 680;
+.vm-topbar__left,
+.vm-topbar__right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.vm-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  background: transparent;
+  padding: 4px 6px 4px 2px;
+  border-radius: 8px;
+  color: var(--bm-text-muted);
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.vm-back:hover {
+  background: var(--bm-surface);
   color: var(--bm-text);
 }
 
-.vs-status {
+.vm-topbar__sep {
+  color: var(--bm-text-muted);
+  opacity: 0.55;
+  font-size: 0.86rem;
+}
+
+.vm-topbar__title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1.28rem;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  color: var(--bm-text);
+}
+
+.vm-status-pill {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 0.75rem;
-  font-weight: 600;
+  font-size: 0.72rem;
+  font-weight: 650;
+  padding: 3px 10px;
   border-radius: 999px;
-  padding: 4px 11px;
   background: var(--bm-surface);
   color: var(--bm-text-muted);
   border: 1px solid var(--bm-border-soft);
 }
 
-.vs-status::before,
-.vs-live::before {
+.vm-status-pill::before {
   content: '';
   width: 6px;
   height: 6px;
@@ -5586,358 +5905,320 @@ onMounted(async () => {
   background: currentColor;
 }
 
-.vs-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  padding: 9px 16px;
-  border-radius: 10px;
-  background: var(--bm-elevated);
-  border: 1px solid var(--bm-control-border);
-  color: var(--bm-text);
-  font-size: 0.84rem;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background 140ms ease, border-color 140ms ease, opacity 140ms ease;
+.vm-status-pill--live {
+  background: var(--vm-emerald-soft);
+  border-color: var(--vm-emerald-border);
+  color: var(--vm-emerald-deep);
 }
 
-.vs-btn:hover:not(:disabled) {
-  background: var(--bm-surface);
+:global([data-theme='dark']) .vm-status-pill--live {
+  color: var(--vm-emerald);
 }
 
-.vs-btn:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-
-.vs-btn svg {
-  width: 15px;
-  height: 15px;
-}
-
-.vs-btn--primary {
-  background: var(--bm-brand);
-  border-color: var(--bm-brand);
-  color: var(--bm-brand-text);
-}
-
-.vs-btn--primary:hover:not(:disabled) {
-  background: var(--bm-brand-hover);
-  border-color: var(--bm-brand-hover);
-}
-
-.vs-mobile-prev {
-  display: none;
-}
-
-.vs-grid {
+/* Main 2-Column Split */
+.vm-split {
   display: grid;
-  grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
-  gap: 22px;
-  align-items: start;
+  grid-template-columns: minmax(400px, 490px) minmax(0, 1fr);
+  gap: 20px;
+  align-items: stretch;
 }
 
-.vs-card {
+/* Left Scrollable Column + Pinned Footer */
+.vm-left {
+  display: flex;
+  flex-direction: column;
   border: 1px solid var(--bm-border-soft);
   border-radius: 16px;
-  background: var(--bm-elevated);
+  background: var(--bm-subtle);
   overflow: hidden;
+  max-height: calc(100vh - 156px);
+  min-height: 540px;
 }
 
-.vs-tabs {
+.vm-left__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px;
   display: flex;
-  gap: 22px;
-  border-bottom: 1px solid var(--bm-border-soft);
-  padding: 0 24px;
-  overflow-x: auto;
+  flex-direction: column;
+  gap: 10px;
 }
 
-.vs-tab {
-  display: inline-flex;
+.vm-card {
+  background: var(--bm-elevated);
+  border: 1px solid var(--bm-border-soft);
+  border-radius: 12px;
+  padding: 14px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.vm-card__head {
+  display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 15px 0 13px;
-  border: 0;
-  border-bottom: 2.5px solid transparent;
-  background: transparent;
-  color: var(--bm-text-muted);
-  font-size: 0.84rem;
-  font-weight: 600;
-  white-space: nowrap;
-  cursor: pointer;
+  justify-content: space-between;
+  gap: 10px;
 }
 
-.vs-tab[aria-selected='true'] {
-  border-bottom-color: var(--vs-emerald);
-  color: var(--bm-text);
-}
-
-.vs-tab[aria-selected='true'] svg {
-  color: var(--vs-emerald);
-}
-
-.vs-tab svg {
-  width: 15px;
-  height: 15px;
-}
-
-.vs-tab-count {
-  font-size: 0.7rem;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--bm-surface);
-  color: var(--bm-text-muted);
-}
-
-.vs-tab-warn {
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: var(--bm-warning-bg);
-  color: var(--bm-warning-text);
-  border: 1px solid var(--bm-warning-border);
-  font-size: 0.68rem;
-  font-weight: 700;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.vs-form {
-  padding: 22px 24px;
-}
-
-.vs-group + .vs-group {
-  border-top: 1px solid var(--bm-border-soft);
-  margin-top: 20px;
-  padding-top: 18px;
-}
-
-.vs-h2 {
-  margin: 0;
-  font-family: var(--font-display);
-  font-size: 1.1rem;
-  letter-spacing: -0.02em;
-  font-weight: 650;
-  color: var(--bm-text);
-}
-
-.vs-fieldtitle {
+.vm-card__title {
   margin: 0;
   font-size: 0.92rem;
-  font-weight: 650;
+  font-weight: 700;
   letter-spacing: -0.01em;
   color: var(--bm-text);
 }
 
-.vs-sub,
-.vs-count {
+.vm-card__sub,
+.vm-muted {
   margin: 0;
-  font-size: 0.78rem;
+  font-size: 0.77rem;
+  line-height: 1.42;
   color: var(--bm-text-muted);
 }
 
-.vs-textbtn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  border: 0;
-  background: transparent;
-  color: var(--vs-emerald-deep);
-  font-size: 0.8rem;
-  font-weight: 650;
-  padding: 4px 0;
-  cursor: pointer;
-}
-
-:global([data-theme='dark']) .vs-textbtn {
-  color: var(--vs-emerald);
-}
-
-.vs-textbtn svg {
-  width: 14px;
-  height: 14px;
-}
-
-.vs-chips {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin-top: 12px;
-}
-
-.vs-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
+.vm-label {
+  display: block;
   font-size: 0.78rem;
   font-weight: 600;
-  border: 1px solid var(--bm-border-soft);
-  border-radius: 9px;
-  padding: 6px 10px;
-  background: var(--bm-subtle);
   color: var(--bm-text);
-  cursor: pointer;
+  margin-bottom: 4px;
 }
 
-.vs-chip:hover {
-  border-color: var(--bm-control-border);
-}
-
-.vs-chip__fmt {
-  font-size: 0.7rem;
-  font-weight: 500;
-  color: var(--bm-text-muted);
-  border-left: 1px solid var(--bm-border-soft);
-  padding-left: 7px;
-}
-
-.vs-chip--more {
-  background: var(--bm-elevated);
-  color: var(--bm-text-muted);
-}
-
-.vs-ai-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--vs-emerald-deep);
-  background: var(--vs-emerald-soft);
-  border: 1px solid var(--vs-emerald-border);
-  padding: 5px 11px;
-  border-radius: 999px;
-  font-size: 0.76rem;
-  font-weight: 650;
-  cursor: pointer;
-}
-
-:global([data-theme='dark']) .vs-ai-pill {
-  color: var(--vs-emerald);
-}
-
-.vs-ai-pill svg {
-  width: 14px;
-  height: 14px;
-}
-
-.vs-compose {
-  border: 1px solid var(--bm-control-border);
-  border-radius: 12px;
-  margin-top: 10px;
-  background: var(--bm-elevated);
-  overflow: hidden;
-  transition: border-color 140ms ease;
-}
-
-.vs-compose:focus-within {
-  border-color: var(--vs-emerald);
-}
-
-.vs-compose textarea {
-  border: 0;
-  display: block;
-  width: 100%;
-  min-height: 98px;
-  resize: vertical;
-  padding: 14px 15px 8px;
-  font-size: 0.9rem;
-  line-height: 1.5;
-  background: transparent;
-  color: var(--bm-text);
-  outline: none;
-}
-
-.vs-compose-foot {
+.vm-field {
   display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 4px 12px 9px;
+  flex-direction: column;
+  gap: 4px;
 }
 
-.vs-mini {
+/* Post To Dropdown Trigger */
+.vm-dest-trigger {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--bm-control-border);
+  background: var(--bm-elevated);
+  color: var(--bm-text);
+  font-size: 0.84rem;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.vm-dest-trigger:hover {
+  border-color: var(--vm-emerald);
+}
+
+.vm-dest-trigger__main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.vm-dest-badges {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  padding: 5px;
-  border: 0;
-  background: transparent;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.vm-dest-trigger__text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vm-chev {
   color: var(--bm-text-muted);
-  border-radius: 6px;
+  transition: transform 150ms ease;
+}
+
+.vm-chev--open {
+  transform: rotate(180deg);
+}
+
+.vm-quick-formats {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
+
+.vm-quick-formats__label {
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--bm-text-muted);
+}
+
+.vm-quick-formats__pills {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.vm-channel-drawer {
+  border-top: 1px solid var(--bm-border-soft);
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.vm-channel-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 4px;
+  border-radius: 8px;
+}
+
+.vm-channel-row:hover {
+  background: var(--bm-subtle);
+}
+
+.vm-channel-row__check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.83rem;
+  font-weight: 600;
+  color: var(--bm-text);
   cursor: pointer;
 }
 
-.vs-mini:hover {
-  background: var(--bm-surface);
-  color: var(--bm-text);
-}
-
-.vs-mini svg {
+.vm-channel-row__check input {
+  accent-color: var(--vm-emerald);
   width: 16px;
   height: 16px;
 }
 
-.vs-media-flex {
-  display: flex;
-  gap: 10px;
-  margin-top: 12px;
-  flex-wrap: wrap;
+.vm-channel-row__select {
+  border: 1px solid var(--bm-control-border);
+  border-radius: 8px;
+  padding: 5px 8px;
+  background: var(--bm-elevated);
+  color: var(--bm-text);
+  font-size: 0.76rem;
+  font-weight: 600;
+  min-width: 136px;
 }
 
-.vs-asset {
-  flex: 1 1 200px;
-  min-width: 180px;
-  border: 1px solid var(--bm-border-soft);
-  border-radius: 11px;
+.vm-channel-row__select:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Media Card & Vertical Drag-Reorder List */
+.vm-media-card {
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.vm-media-card--drag {
+  border-color: var(--vm-emerald);
+  background: var(--vm-emerald-soft);
+}
+
+.vm-media-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.vm-media-row {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 8px;
+  gap: 9px;
+  padding: 7px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--bm-border-soft);
   background: var(--bm-subtle);
   cursor: pointer;
-  transition: border-color 140ms ease;
+  transition: border-color 140ms ease, opacity 140ms ease, background 140ms ease;
 }
 
-.vs-asset--active {
-  border-color: var(--vs-emerald);
+.vm-media-row:hover {
+  border-color: var(--bm-control-border);
 }
 
-.vs-asset__thumbwrap {
+.vm-media-row--active {
+  border-color: var(--vm-emerald);
+  background: var(--bm-elevated);
+}
+
+.vm-media-row--dragging {
+  opacity: 0.45;
+}
+
+.vm-media-row--drop-target {
+  border-color: var(--vm-emerald);
+  box-shadow: 0 0 0 2px var(--vm-emerald-soft);
+}
+
+.vm-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--bm-text-muted);
+  cursor: grab;
+  padding: 4px 2px;
+}
+
+.vm-grip:active {
+  cursor: grabbing;
+}
+
+.vm-media-row__thumbwrap {
   position: relative;
   flex-shrink: 0;
 }
 
-.vs-thumb {
-  width: 50px;
-  height: 62px;
+.vm-media-row__thumb {
+  width: 44px;
+  height: 44px;
   border-radius: 7px;
   object-fit: cover;
   display: block;
   background: #14161a;
+  border: 1px solid var(--bm-border-soft);
 }
 
-.vs-thumb--empty {
+.vm-media-row__thumb--empty {
   display: grid;
   place-items: center;
-  font-size: 0.68rem;
+  font-size: 0.66rem;
   font-weight: 700;
   color: var(--bm-text-muted);
   background: var(--bm-surface);
 }
 
-.vs-asset__idx {
+.vm-media-row__idx {
   position: absolute;
-  top: 3px;
-  left: 3px;
-  padding: 0 5px;
+  top: -4px;
+  left: -4px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
   border-radius: 999px;
-  background: rgba(0, 0, 0, 0.72);
-  color: #ffffff;
-  font-size: 0.64rem;
+  background: var(--bm-brand);
+  color: var(--bm-brand-text);
+  font-size: 0.63rem;
   font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
-.vs-asset__info {
+.vm-media-row__meta {
   min-width: 0;
   flex: 1;
   display: flex;
@@ -5945,412 +6226,541 @@ onMounted(async () => {
   gap: 2px;
 }
 
-.vs-asset__info strong {
-  display: block;
+.vm-media-row__meta strong {
   font-size: 0.8rem;
+  font-weight: 650;
   color: var(--bm-text);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.vs-asset__info small {
-  font-size: 0.7rem;
+.vm-media-row__meta small {
+  font-size: 0.71rem;
   color: var(--bm-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.vs-asset__links {
-  display: flex;
+.vm-media-row__actions {
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
-  margin-top: 2px;
-  flex-wrap: wrap;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
-.vs-link {
-  border: 0;
-  background: transparent;
-  padding: 0;
-  color: var(--vs-emerald-deep);
-  font-size: 0.74rem;
-  font-weight: 600;
-  text-decoration: underline;
-  text-underline-offset: 2px;
-  cursor: pointer;
-}
-
-:global([data-theme='dark']) .vs-link {
-  color: var(--vs-emerald);
-}
-
-.vs-reorder {
+.vm-icon-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
   border: 1px solid var(--bm-border-soft);
   background: var(--bm-elevated);
   color: var(--bm-text);
-  border-radius: 5px;
-  width: 22px;
-  height: 20px;
-  font-size: 0.78rem;
-  line-height: 1;
-  cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
-.vs-reorder:disabled {
-  opacity: 0.4;
+.vm-icon-btn:hover:not(:disabled) {
+  background: var(--bm-surface);
+  border-color: var(--bm-control-border);
+}
+
+.vm-icon-btn:disabled {
+  opacity: 0.36;
   cursor: not-allowed;
 }
 
-.vs-remove {
-  margin-left: auto;
-  align-self: flex-start;
+.vm-icon-btn--active {
+  border-color: var(--vm-emerald);
+  background: var(--vm-emerald-soft);
+  color: var(--vm-emerald-deep);
 }
 
-.vs-drop {
-  flex: 0 1 34%;
-  min-width: 132px;
-  min-height: 78px;
-  border: 1.5px dashed var(--bm-control-border);
-  border-radius: 11px;
-  background: var(--bm-subtle);
-  color: var(--vs-emerald-deep);
-  font-size: 0.78rem;
+:global([data-theme='dark']) .vm-icon-btn--active {
+  color: var(--vm-emerald);
+}
+
+.vm-icon-btn--danger:hover:not(:disabled) {
+  border-color: var(--bm-danger-border);
+  background: var(--bm-danger-bg);
+  color: var(--bm-danger-text);
+}
+
+.vm-add-media-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: fit-content;
+  padding: 8px 13px;
+  border-radius: 9px;
+  border: 1px solid var(--bm-control-border);
+  background: var(--bm-elevated);
+  color: var(--bm-text);
+  font-size: 0.8rem;
   font-weight: 650;
-  display: grid;
-  place-content: center;
-  justify-items: center;
-  gap: 4px;
   cursor: pointer;
   transition: background 140ms ease, border-color 140ms ease;
 }
 
-:global([data-theme='dark']) .vs-drop {
-  color: var(--vs-emerald);
+.vm-add-media-btn:hover {
+  border-color: var(--vm-emerald);
+  background: var(--vm-emerald-soft);
 }
 
-.vs-drop:hover,
-.vs-drop--drag {
-  border-color: var(--vs-emerald);
-  background: var(--vs-emerald-soft);
+.vm-link {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--vm-emerald-deep);
+  font-size: 0.76rem;
+  font-weight: 650;
+  cursor: pointer;
 }
 
-.vs-more {
-  border-top: 1px solid var(--bm-border-soft);
-  padding: 13px 24px;
+:global([data-theme='dark']) .vm-link {
+  color: var(--vm-emerald);
 }
 
-.vs-more summary {
-  display: flex;
+/* Pill Toggle Switch (Meta ergonomics + Voution Emerald) */
+.vm-switch-row,
+.vm-switch-inline {
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  list-style: none;
-  font-size: 0.84rem;
+  gap: 9px;
+  font-size: 0.82rem;
   font-weight: 600;
   color: var(--bm-text);
   cursor: pointer;
 }
 
-.vs-more summary::-webkit-details-marker {
-  display: none;
+.vm-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 38px;
+  height: 22px;
+  flex-shrink: 0;
 }
 
-.vs-more[open] .vs-chev {
-  transform: rotate(180deg);
+.vm-switch input {
+  position: absolute;
+  opacity: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  cursor: pointer;
 }
 
-.vs-chev {
-  transition: transform 160ms ease;
-  color: var(--bm-text-muted);
-}
-
-.vs-more__body {
-  margin-top: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.vs-dot-badge {
-  font-size: 0.7rem;
-  font-weight: 600;
-  padding: 2px 7px;
+.vm-switch__track {
+  width: 100%;
+  height: 100%;
   border-radius: 999px;
-  background: var(--vs-emerald-soft);
-  color: var(--vs-emerald-deep);
+  background: var(--bm-control-border);
+  transition: background 160ms ease;
+  position: relative;
 }
 
-:global([data-theme='dark']) .vs-dot-badge {
-  color: var(--vs-emerald);
+.vm-switch__track::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+  transition: transform 160ms ease;
 }
 
-.vs-panel-head {
-  align-items: flex-start;
-  flex-wrap: wrap;
-  margin-bottom: 12px;
+.vm-switch input:checked + .vm-switch__track {
+  background: var(--vm-emerald);
 }
 
-.vs-quick-bar {
+.vm-switch input:checked + .vm-switch__track::after {
+  transform: translateX(16px);
+}
+
+.vm-switch input:focus-visible + .vm-switch__track {
+  outline: 2px solid var(--vm-emerald);
+  outline-offset: 2px;
+}
+
+/* Caption Box & AI Button */
+.vm-ai-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--vm-emerald-border);
+  background: var(--vm-emerald-soft);
+  color: var(--vm-emerald-deep);
+  font-size: 0.74rem;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+:global([data-theme='dark']) .vm-ai-btn {
+  color: var(--vm-emerald);
+}
+
+.vm-ai-btn svg {
+  width: 13px;
+  height: 13px;
+}
+
+.vm-textbox {
+  border: 1px solid var(--bm-control-border);
+  border-radius: 10px;
+  background: var(--bm-elevated);
+  overflow: hidden;
+  transition: border-color 140ms ease;
+}
+
+.vm-textbox:focus-within {
+  border-color: var(--vm-emerald);
+}
+
+.vm-textbox textarea {
+  display: block;
+  width: 100%;
+  min-height: 92px;
+  border: 0;
+  resize: vertical;
+  padding: 11px 12px 6px;
+  font-size: 0.86rem;
+  line-height: 1.5;
+  background: transparent;
+  color: var(--bm-text);
+  outline: none;
+}
+
+.vm-textbox__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 10px 7px;
+  border-top: 1px solid var(--bm-border-soft);
+  background: var(--bm-subtle);
+}
+
+.vm-textbox__tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.vm-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--bm-text-muted);
+  cursor: pointer;
+}
+
+.vm-mini-btn:hover {
+  background: var(--bm-surface);
+  color: var(--bm-text);
+}
+
+.vm-channel-pills {
   display: flex;
   gap: 6px;
   flex-wrap: wrap;
 }
 
-.vs-network-list {
-  display: flex;
-  flex-direction: column;
-}
-
-.vs-formrow {
-  display: flex;
+.vm-channel-pill {
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  border-bottom: 1px solid var(--bm-border-soft);
-  padding: 10px 0;
-}
-
-.vs-formrow:last-child {
-  border-bottom: 0;
-}
-
-.vs-formrow__label,
-.vs-toggle {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  font-size: 0.88rem;
-  font-weight: 550;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--bm-border-soft);
+  background: var(--bm-subtle);
   color: var(--bm-text);
+  font-size: 0.76rem;
+  font-weight: 600;
   cursor: pointer;
 }
 
-.vs-formrow__label input,
-.vs-toggle input {
-  accent-color: var(--vs-emerald);
-  width: 17px;
-  height: 17px;
+.vm-channel-pill--active {
+  border-color: var(--vm-emerald);
+  background: var(--vm-emerald-soft);
 }
 
-.vs-formrow__select {
-  border: 1px solid var(--bm-control-border);
-  border-radius: 8px;
-  padding: 6px 10px;
-  background: var(--bm-elevated);
-  color: var(--bm-text);
-  font-size: 0.78rem;
-  font-weight: 600;
-  min-width: 148px;
+.vm-pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--vm-emerald);
 }
 
-.vs-formrow__select:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.vs-stack {
-  display: grid;
+.vm-subblock {
+  display: flex;
+  flex-direction: column;
   gap: 8px;
-  margin: 14px 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--bm-border-soft);
 }
 
-.vs-warning {
-  margin-top: 14px;
-  padding: 12px 14px;
+.vm-subblock:first-of-type {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.vm-subblock__head {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.82rem;
+  color: var(--bm-text);
+}
+
+.vm-warning {
+  padding: 11px 13px;
   border-radius: 10px;
   background: var(--bm-warning-bg);
   color: var(--bm-warning-text);
   border: 1px solid var(--bm-warning-border);
-  font-size: 0.82rem;
+  font-size: 0.79rem;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
 }
 
-.vs-warning p {
+.vm-warning p {
   margin: 0;
-  line-height: 1.45;
+  line-height: 1.42;
 }
 
-/* Sticky Right Preview Card */
-.vs-preview {
-  position: sticky;
-  top: 16px;
+.vm-alerts {
+  padding: 8px 12px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--bm-elevated);
+  border-top: 1px solid var(--bm-border-soft);
 }
 
-.vs-prev-head {
-  padding: 18px 20px 12px;
+/* Pinned Left Action Footer */
+.vm-left__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 11px 14px;
+  border-top: 1px solid var(--bm-border-soft);
+  background: var(--bm-elevated);
+  flex-shrink: 0;
 }
 
-.vs-live {
+.vm-left__footer-right {
   display: inline-flex;
   align-items: center;
+  gap: 8px;
+}
+
+.vm-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   gap: 6px;
-  font-size: 0.74rem;
-  color: var(--vs-emerald-deep);
-  font-weight: 650;
-}
-
-:global([data-theme='dark']) .vs-live {
-  color: var(--vs-emerald);
-}
-
-.vs-prev-tools {
-  padding: 0 20px 14px;
-  flex-wrap: wrap;
-}
-
-.vs-channel-select {
+  padding: 8px 14px;
+  border-radius: 9px;
   border: 1px solid var(--bm-control-border);
-  border-radius: 8px;
-  padding: 5px 8px;
   background: var(--bm-elevated);
   color: var(--bm-text);
-  font-size: 0.78rem;
-  font-weight: 600;
-  text-transform: capitalize;
+  font-size: 0.82rem;
+  font-weight: 650;
+  cursor: pointer;
+  transition: background 130ms ease, border-color 130ms ease, opacity 130ms ease;
 }
 
-.vs-play-toggle {
+.vm-btn:hover:not(:disabled) {
+  background: var(--bm-surface);
+}
+
+.vm-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.vm-btn--sm {
+  padding: 5px 10px;
+  font-size: 0.76rem;
+}
+
+.vm-btn--ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--bm-text-muted);
+}
+
+.vm-btn--ghost:hover:not(:disabled) {
+  background: var(--bm-surface);
+  color: var(--bm-text);
+}
+
+.vm-btn--primary {
+  background: var(--bm-brand);
+  border-color: var(--bm-brand);
+  color: var(--bm-brand-text);
+}
+
+.vm-btn--primary:hover:not(:disabled) {
+  background: var(--bm-brand-hover);
+  border-color: var(--bm-brand-hover);
+}
+
+.vm-mobile-prev {
+  display: none;
+}
+
+/* RIGHT COLUMN: Spacious Airy Live Native Preview Canvas */
+.vm-right {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--bm-border-soft);
+  border-radius: 16px;
+  background: var(--vm-canvas-bg);
+  overflow: hidden;
+  max-height: calc(100vh - 156px);
+  min-height: 540px;
+}
+
+.vm-prev-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--bm-border-soft);
+  background: var(--bm-elevated);
+}
+
+.vm-prev-bar__left,
+.vm-prev-bar__right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.vm-prev-select-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  border-radius: 9px;
   border: 1px solid var(--bm-control-border);
   background: var(--bm-subtle);
+}
+
+.vm-prev-select {
+  border: 0;
+  background: transparent;
   color: var(--bm-text);
-  border-radius: 999px;
-  padding: 3px 9px;
-  font-size: 0.72rem;
-  font-weight: 600;
+  font-size: 0.8rem;
+  font-weight: 650;
+  outline: none;
   cursor: pointer;
 }
 
-.vs-play-toggle:hover {
-  border-color: var(--vs-emerald);
+.vm-vp-toggle {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 9px;
+  border: 1px solid var(--bm-border-soft);
+  background: var(--bm-subtle);
 }
 
-.vs-stage {
-  position: relative;
-  isolation: isolate;
-  margin: 0 12px;
-  background-color: var(--vs-stage-bg);
-  background-image: radial-gradient(var(--vs-stage-dot) 0.9px, transparent 0.9px);
-  background-size: 13px 13px;
-  border: 1px solid var(--bm-border-soft);
-  border-radius: 12px;
-  min-height: 350px;
-  padding: 24px 20px;
-  display: flex;
+.vm-vp-btn {
+  width: 30px;
+  height: 26px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--bm-text-muted);
+  display: inline-flex;
   align-items: center;
   justify-content: center;
+  cursor: pointer;
 }
 
-.vs-cross {
-  position: absolute;
-  color: var(--vs-stage-cross);
-  font-family: var(--font-data);
-  font-size: 15px;
-  line-height: 1;
-  user-select: none;
+.vm-vp-btn--active {
+  background: var(--bm-elevated);
+  color: var(--bm-text);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
 }
 
-.vs-c1 { left: 12px; top: 9px; }
-.vs-c2 { right: 12px; top: 9px; }
-.vs-c3 { left: 12px; bottom: 9px; }
-.vs-c4 { right: 12px; bottom: 9px; }
+.vm-prev-canvas {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 24px 20px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 12px;
+}
 
-.vs-device {
-  position: relative;
-  width: min(100%, 196px);
-  border-radius: 22px;
-  background: #14171c;
+.vm-prev-empty {
+  margin: auto;
+  max-width: 320px;
+  text-align: center;
+  font-size: 0.84rem;
+  color: var(--bm-text-muted);
+  padding: 24px;
+  border-radius: 12px;
+  border: 1px dashed var(--bm-control-border);
+  background: var(--bm-elevated);
+}
+
+/* Native Platform Feed Cards (Facebook / Instagram / LinkedIn / YouTube / etc.) */
+.vm-native-card {
+  width: min(100%, 480px);
+  border-radius: 14px;
+  border: 1px solid var(--bm-border-soft);
+  background: var(--bm-elevated);
+  box-shadow: 0 8px 28px rgba(17, 18, 21, 0.08);
   overflow: hidden;
-  border: 4px solid #1e232b;
-  box-shadow: 0 10px 26px rgba(17, 18, 21, 0.24);
-  color: #ffffff;
   transition: width 180ms ease;
 }
 
-.vs-device--feed,
-.vs-device--youtube-landscape,
-.vs-device--pin {
-  width: min(100%, 268px);
-  border-radius: 14px;
-  border-width: 2px;
+:global([data-theme='dark']) .vm-native-card {
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.36);
 }
 
-.vs-device__img,
-.vs-device__video {
-  width: 100%;
-  height: 100%;
-  display: block;
+.vm-native-card--mobile {
+  width: min(100%, 340px);
 }
 
-.vs-device__img {
-  object-fit: cover;
-}
-
-.vs-device__video {
-  object-fit: contain;
-  background: #000000;
-}
-
-.vs-empty {
-  position: absolute;
-  inset: 0;
+.vm-native-card__head {
   display: flex;
   align-items: center;
-  justify-content: center;
-  padding: 18px;
-  text-align: center;
-  font-size: 0.78rem;
-  color: rgba(255, 255, 255, 0.74);
+  gap: 10px;
+  padding: 12px 14px;
 }
 
-.vs-shade {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background: linear-gradient(180deg, rgba(0, 0, 0, 0.56), transparent 26%, transparent 48%, rgba(8, 12, 16, 0.9));
-}
-
-.vs-device-head,
-.vs-device-foot,
-.vs-social-rail {
-  position: absolute;
-  z-index: 2;
-  pointer-events: none;
-}
-
-.vs-device-head {
-  top: 14px;
-  left: 12px;
-  right: 12px;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  font-weight: 680;
-  font-size: 0.78rem;
-}
-
-.vs-device-head svg,
-.vs-social-rail svg {
-  width: 16px;
-  height: 16px;
-}
-
-.vs-device-foot {
-  bottom: 12px;
-  left: 11px;
-  right: 32px;
-  font-size: 0.69rem;
-}
-
-.vs-mini-avatar {
-  width: 22px;
-  height: 22px;
+.vm-avatar {
+  width: 34px;
+  height: 34px;
   border-radius: 50%;
-  background: var(--vs-emerald);
-  color: #ffffff;
-  font-size: 9px;
+  background: var(--bm-brand);
+  color: var(--bm-brand-text);
+  font-size: 0.74rem;
   font-weight: 700;
   display: inline-flex;
   align-items: center;
@@ -6358,9 +6768,392 @@ onMounted(async () => {
   flex-shrink: 0;
 }
 
-.vs-pcaption {
-  margin: 5px 0 0;
-  line-height: 1.38;
+.vm-avatar--sm {
+  width: 24px;
+  height: 24px;
+  font-size: 0.64rem;
+  background: var(--vm-emerald);
+  color: #ffffff;
+}
+
+.vm-avatar--ig {
+  box-shadow: 0 0 0 2px var(--bm-elevated), 0 0 0 3.5px var(--vm-emerald);
+}
+
+.vm-native-card__author {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.vm-native-card__author strong {
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--bm-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vm-native-card__author small {
+  font-size: 0.72rem;
+  color: var(--bm-text-muted);
+}
+
+.vm-native-card__dots {
+  color: var(--bm-text-muted);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+
+.vm-native-card__text {
+  margin: 0;
+  font-size: 0.83rem;
+  line-height: 1.48;
+  color: var(--bm-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.vm-native-card__text--top {
+  padding: 0 14px 11px;
+}
+
+.vm-native-card__text--bottom {
+  padding: 6px 14px 12px;
+}
+
+.vm-native-card__text--bottom strong {
+  margin-right: 6px;
+}
+
+.vm-native-card__meta {
+  padding: 11px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.vm-native-card__meta strong {
+  font-size: 0.88rem;
+  color: var(--bm-text);
+}
+
+.vm-native-card__meta p {
+  margin: 0;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--bm-text-muted);
+  white-space: pre-wrap;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.vm-native-card__empty {
+  min-height: 220px;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  text-align: center;
+  font-size: 0.8rem;
+  color: var(--bm-text-muted);
+  background: var(--bm-subtle);
+  border-top: 1px solid var(--bm-border-soft);
+  border-bottom: 1px solid var(--bm-border-soft);
+}
+
+/* Native Facebook Multi-Photo Collage Grid (1, 2, 3, 4+ tiles) */
+.vm-fb-media {
+  position: relative;
+  background: #111317;
+}
+
+.vm-fb-video {
+  width: 100%;
+  max-height: 400px;
+  display: block;
+  background: #000000;
+}
+
+.vm-fb-single {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 4 / 5;
+  max-height: 430px;
+  overflow: hidden;
+}
+
+.vm-fb-single img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.vm-fb-collage {
+  display: grid;
+  gap: 2px;
+  background: var(--bm-border-soft);
+  height: 390px;
+}
+
+.vm-native-card--mobile .vm-fb-collage {
+  height: 300px;
+}
+
+.vm-fb-collage--2 {
+  grid-template-columns: 1fr 1fr;
+}
+
+.vm-fb-collage--3 {
+  grid-template-columns: 1.4fr 1fr;
+}
+
+.vm-fb-collage--4 {
+  grid-template-columns: 1.55fr 1fr;
+}
+
+.vm-fb-tile {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #161920;
+  cursor: pointer;
+}
+
+.vm-fb-tile img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.vm-fb-tile-stack {
+  display: grid;
+  grid-template-rows: repeat(2, 1fr);
+  gap: 2px;
+  height: 100%;
+  min-height: 0;
+}
+
+.vm-fb-tile-stack--3 {
+  grid-template-rows: repeat(3, 1fr);
+}
+
+.vm-fb-more {
+  position: absolute;
+  inset: 0;
+  background: rgba(11, 12, 16, 0.56);
+  color: #ffffff;
+  font-size: 1.35rem;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+}
+
+.vm-fb-actions {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  padding: 9px 12px;
+  border-top: 1px solid var(--bm-border-soft);
+  text-align: center;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--bm-text-muted);
+}
+
+/* Native Instagram Carousel Stage */
+.vm-ig-stage {
+  position: relative;
+  width: 100%;
+  background: #12151a;
+  overflow: hidden;
+}
+
+.vm-media-img,
+.vm-media-video {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.vm-media-img {
+  object-fit: cover;
+}
+
+.vm-media-video {
+  object-fit: contain;
+  background: #000000;
+}
+
+.vm-media-placeholder {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 18px;
+  text-align: center;
+  font-size: 0.78rem;
+  color: rgba(255, 255, 255, 0.74);
+}
+
+.vm-ig-counter {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(17, 18, 21, 0.72);
+  color: #ffffff;
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+
+.vm-slide-arrow {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(17, 18, 21, 0.62);
+  color: #ffffff;
+  font-size: 1.15rem;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.vm-slide-arrow:hover {
+  background: rgba(17, 18, 21, 0.85);
+}
+
+.vm-slide-arrow--prev {
+  left: 10px;
+}
+
+.vm-slide-arrow--next {
+  right: 10px;
+}
+
+.vm-ig-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px 4px;
+  color: var(--bm-text);
+}
+
+.vm-ig-bar__left {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.vm-ig-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.vm-ig-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--bm-control-border);
+}
+
+.vm-ig-dot--active {
+  background: var(--vm-emerald);
+  width: 6px;
+  height: 6px;
+}
+
+.vm-first-comment-prev {
+  margin: 0 14px 12px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--bm-subtle);
+  font-size: 0.76rem;
+  color: var(--bm-text);
+  display: flex;
+  gap: 6px;
+}
+
+/* Vertical 9:16 Phone Frame (Reels / Story / Shorts / TikTok) */
+.vm-phone-frame {
+  position: relative;
+  width: min(100%, 272px);
+  border-radius: 24px;
+  background: #12151a;
+  overflow: hidden;
+  border: 5px solid #1e232b;
+  box-shadow: 0 14px 34px rgba(17, 18, 21, 0.28);
+  color: #ffffff;
+  transition: width 180ms ease;
+}
+
+.vm-phone-frame--mobile {
+  width: min(100%, 236px);
+}
+
+.vm-phone-shade {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.56), transparent 24%, transparent 50%, rgba(8, 12, 16, 0.9));
+}
+
+.vm-phone-head,
+.vm-phone-foot,
+.vm-phone-rail {
+  position: absolute;
+  z-index: 2;
+  pointer-events: none;
+}
+
+.vm-phone-head {
+  top: 14px;
+  left: 12px;
+  right: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.vm-phone-rail {
+  bottom: 16px;
+  right: 10px;
+  display: grid;
+  gap: 12px;
+}
+
+.vm-phone-foot {
+  bottom: 14px;
+  left: 12px;
+  right: 38px;
+}
+
+.vm-phone-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.74rem;
+}
+
+.vm-phone-caption {
+  margin: 6px 0 0;
+  font-size: 0.71rem;
+  line-height: 1.4;
   white-space: pre-line;
   display: -webkit-box;
   -webkit-line-clamp: 3;
@@ -6369,127 +7162,31 @@ onMounted(async () => {
   overflow-wrap: anywhere;
 }
 
-.vs-social-rail {
-  bottom: 14px;
-  right: 8px;
-  display: grid;
-  gap: 10px;
-}
-
-.vs-feed-caption {
-  padding: 12px 20px 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.vs-feed-caption strong {
-  font-size: 0.82rem;
-  color: var(--bm-text);
-}
-
-.vs-feed-caption p {
-  margin: 0;
-  font-size: 0.78rem;
-  line-height: 1.45;
-  color: var(--bm-text);
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  white-space: pre-wrap;
-}
-
-.vs-feed-caption small {
-  font-size: 0.72rem;
-  color: var(--bm-text-muted);
-}
-
-.vs-preview-foot {
-  padding: 13px 20px;
-  font-size: 0.76rem;
-  color: var(--bm-text-muted);
-}
-
-.vs-preview-foot svg {
-  width: 14px;
-  height: 14px;
-}
-
-.vs-gallery-nav {
+.vm-prev-meta {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-}
-
-.vs-gallery-nav button {
-  border: 0;
-  background: transparent;
-  color: var(--bm-text);
-  font-size: 1rem;
-  line-height: 1;
-  padding: 2px 6px;
-  border-radius: 4px;
-  cursor: pointer;
-}
-
-.vs-gallery-nav button:hover {
-  background: var(--bm-surface);
-}
-
-.vs-compare {
-  border: 0;
-  border-left: 1px solid var(--bm-border-soft);
-  background: transparent;
-  padding: 2px 0 2px 10px;
-  color: var(--vs-emerald-deep);
-  font-size: 0.76rem;
-  font-weight: 650;
-  cursor: pointer;
-}
-
-:global([data-theme='dark']) .vs-compare {
-  color: var(--vs-emerald);
-}
-
-/* Studio Validation Alerts & Bottom Action Footer */
-.vs-alerts {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.vs-footer {
-  border-top: 1px solid var(--bm-border-soft);
-  padding-top: 16px;
-  padding-bottom: 12px;
-  flex-wrap: wrap;
-}
-
-.vs-when {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  font-size: 0.84rem;
-}
-
-.vs-when svg {
-  color: var(--vs-emerald);
-  width: 18px;
-  height: 18px;
-}
-
-.vs-when small {
-  display: block;
-  font-size: 0.72rem;
+  gap: 7px;
+  font-size: 0.74rem;
   color: var(--bm-text-muted);
 }
 
-.vs-when strong {
-  color: var(--bm-text);
+/* Shared Utilities for AI Assistant & Compare Channels Modals */
+.vs-cap {
+  text-transform: capitalize;
 }
 
-/* Compare Channels Modal Grid */
+.vs-sub {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--bm-text-muted);
+}
+
+.vs-stack {
+  display: grid;
+  gap: 8px;
+  margin: 6px 0;
+}
+
 .vs-multigrid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
@@ -6523,7 +7220,7 @@ onMounted(async () => {
   position: relative;
   width: 100%;
   max-height: 240px;
-  background: var(--vs-stage-bg);
+  background: var(--bm-subtle);
   overflow: hidden;
   display: flex;
   align-items: center;
@@ -6551,40 +7248,36 @@ onMounted(async () => {
   overflow: hidden;
 }
 
-@media (max-width: 960px) {
-  .vs-grid {
-    grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
-    gap: 16px;
+@media (max-width: 1024px) {
+  .vm-split {
+    grid-template-columns: 1fr;
   }
-  .vs-tabs {
-    padding: 0 16px;
-    gap: 14px;
+  .vm-left,
+  .vm-right {
+    max-height: none;
+    min-height: 0;
   }
-  .vs-form,
-  .vs-more {
-    padding-inline: 16px;
+  .vm-left__scroll {
+    overflow: visible;
+  }
+  .vm-left__footer {
+    position: sticky;
+    bottom: 0;
+    z-index: 4;
+  }
+  .vm-mobile-prev {
+    display: inline-flex;
   }
 }
 
-@media (max-width: 760px) {
-  .vs-grid {
-    display: flex;
-    flex-direction: column;
+@media (max-width: 600px) {
+  .vm-left__footer {
+    flex-wrap: wrap;
   }
-  .vs-preview {
-    position: static;
+  .vm-left__footer-right {
     width: 100%;
   }
-  .vs-mobile-prev {
-    display: inline-flex;
-  }
-  .vs-tab svg {
-    display: none;
-  }
-  .vs-footer__actions {
-    width: 100%;
-  }
-  .vs-footer__actions .vs-btn {
+  .vm-left__footer-right .vm-btn {
     flex: 1;
   }
 }
