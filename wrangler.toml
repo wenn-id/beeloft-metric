@@ -2,12 +2,9 @@ name = "beeloft-metric"
 main = "worker/index.ts"
 compatibility_date = "2025-11-01"
 
-routes = [
-  { pattern = "voution.com", custom_domain = true },
-  { pattern = "www.voution.com", custom_domain = true },
-  { pattern = "beeloftmetric.biz.id", custom_domain = true },
-  { pattern = "www.beeloftmetric.biz.id", custom_domain = true }
-]
+# Primary production traffic now runs on the Oracle ARM64 VPS (voution-api.service + SQLite WAL).
+# Keep Worker routes and cron triggers disabled so Cloudflare stays standby without duplicating scheduled jobs.
+routes = []
 
 [assets]
 directory = "./dist"
@@ -28,7 +25,7 @@ PUBLIC_APP_URL = "https://voution.com"
 MEDIA_SERVER_URL = "https://media.voution.com"
 
 [triggers]
-crons = ["*/5 * * * *"]
+crons = []
 
 [ai]
 binding = "AI"
