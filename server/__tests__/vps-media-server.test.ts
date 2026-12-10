@@ -106,6 +106,51 @@ describe('Oracle VPS Self-Hosted Voution Media Server (End-to-End HTTP + Worker 
     expect(ranges.slice(4)).toEqual(['bytes */1024']);
   });
 
+  it('replaces an expired YouTube resumable session on HTTP 404 instead of failing retries permanently', async () => {
+    const mediaRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'voutio-youtube-expired-'));
+    cleanups.push(() => fs.rm(mediaRoot, { recursive: true, force: true }));
+    const secret = 'fixture-secret-only-for-local-tests';
+    let starts = 0;
+    let expireFirstSession = false;
+    const app = http.createServer(async (req, res) => {
+      for await (const _ of req) { /* Drain body */ }
+      if (req.method === 'POST') {
+        starts += 1;
+        res.writeHead(200, { Location: `${base}/mock-session-${starts}` }).end();
+        return;
+      }
+      if (req.url === '/mock-session-1') {
+        if (expireFirstSession) {
+          res.writeHead(404).end('Session expired');
+        } else {
+          res.writeHead(308).end();
+        }
+        return;
+      }
+      res.writeHead(201).end(JSON.stringify({ id: 'recovered-video' }));
+    });
+    await new Promise<void>((resolve) => app.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${(app.address() as AddressInfo).port}`;
+    cleanups.push(() => new Promise<void>((resolve) => app.close(() => resolve())));
+    const daemon = createVoutioMediaServer({ mediaRoot, secret, youtubeUploadBaseUrl: base, disableFfmpeg: true });
+    cleanups.push(() => daemon.stop());
+    await new Promise<void>((resolve) => daemon.server.listen(0, '127.0.0.1', resolve));
+    const mediaBase = `http://127.0.0.1:${(daemon.server.address() as AddressInfo).port}`;
+    await fs.writeFile(path.join(mediaRoot, 'objects', 'med_ytexpired.bin'), Buffer.alloc(1024));
+
+    const upload = () => fetch(`${mediaBase}/internal/youtube/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Voutio-Media-Secret': secret },
+      body: JSON.stringify({ mediaId: 'med_ytexpired', accessToken: 'local-mock-token', uploadKey: 'channel-a/post/rev' })
+    });
+
+    expect((await upload()).status).toBe(502);
+    expireFirstSession = true;
+    expect(await (await upload()).json()).toMatchObject({ ok: true, data: { id: 'recovered-video' } });
+    expect(await (await upload()).json()).toMatchObject({ ok: true, data: { id: 'recovered-video' } });
+    expect(starts).toBe(2);
+  });
+
   it('completes hybrid direct + Worker-proxied multipart MP4 upload, 206 Range streaming, ETag 304, single-shot PDF, and 302 redirect', async () => {
     const mediaSrv = await startTempMediaServer();
     const repo = new MemoryPlatformRepository();

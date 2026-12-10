@@ -52,7 +52,7 @@ export function checkMonthlyPostQuota(params: {
   let used = 0;
   for (const p of params.owner.workspace.plannerPosts) {
     if (params.excludePostId && p.id === params.excludePostId) continue;
-    if (p.status === 'DRAFT') continue;
+    if (p.status === 'DRAFT' || p.receiptCheckpoint) continue;
     const postMonth = resolvePostMonthKey(p.scheduledAt, brandTzById.get(p.blogId) || 'UTC');
     if (postMonth === targetMonth) {
       used += 1;

@@ -400,6 +400,13 @@ export function validatePostDestinationCapabilities(
   return { ok: true, acceptedParts, acceptedAttachmentIds };
 }
 
+export class PublishClaimLostError extends Error {
+  constructor(message = 'The publishing claim expired.') {
+    super(message);
+    this.name = 'PublishClaimLostError';
+  }
+}
+
 export async function publishPostToConnectedNetworks(params: {
   repo: PlatformRepository;
   env?: EdgeEnv;
@@ -420,7 +427,7 @@ export async function publishPostToConnectedNetworks(params: {
   };
   const checkClaim = async () => {
     await renew();
-    if (lostClaim) throw new Error('The publishing claim expired.');
+    if (lostClaim) throw new PublishClaimLostError();
   };
   const heartbeat = setInterval(() => { void renew(); }, 30_000);
   try {
@@ -481,6 +488,13 @@ async function dispatchPostToConnectedNetworks(params: {
     }
     if (existing?.contentRevision === stamped.contentRevision && existing?.threadPartIds && !stamped.threadPartIds) {
       stamped.threadPartIds = existing.threadPartIds;
+    }
+    if (
+      existing?.contentRevision === stamped.contentRevision &&
+      existing?.threadRootAttemptedAt &&
+      !stamped.threadRootAttemptedAt
+    ) {
+      stamped.threadRootAttemptedAt = existing.threadRootAttemptedAt;
     }
     receiptMap.set(stamped.network, stamped);
   };
@@ -641,7 +655,12 @@ async function dispatchPostToConnectedNetworks(params: {
         const parts = effective.threadParts.length > 0 ? effective.threadParts.slice(0, 11) : [effectiveText];
         const delayMs =
           Math.max(0, Math.min(5, Number(override.threadDelaySeconds) || 0)) * 1000;
-        const partIds = [...(receiptMap.get(net)?.threadPartIds ?? [])];
+        const existingThreadReceipt = receiptMap.get(net);
+        const partIds = [...(existingThreadReceipt?.threadPartIds ?? [])];
+        const rootAttemptIso =
+          existingThreadReceipt?.threadRootAttemptedAt ||
+          (partIds.length > 0 ? existingThreadReceipt?.attemptedAt : undefined) ||
+          attemptIso;
         let thErr: string | null = null;
 
         for (let idx = partIds.length; idx < parts.length; idx += 1) {
@@ -694,8 +713,9 @@ async function dispatchPostToConnectedNetworks(params: {
               network: net,
               status: 'FAILED',
               detail: `Published ${partIds.length} of ${parts.length} thread parts`,
-              attemptedAt: attemptIso,
-              threadPartIds: [...partIds]
+              attemptedAt: rootAttemptIso,
+              threadPartIds: [...partIds],
+              threadRootAttemptedAt: rootAttemptIso
             });
             await emitProgress();
           }
@@ -710,9 +730,10 @@ async function dispatchPostToConnectedNetworks(params: {
             network: net,
             status: 'PUBLISHED',
             detail,
-            attemptedAt: attemptIso,
+            attemptedAt: rootAttemptIso,
             providerPostId: partIds[0],
             threadPartIds: partIds,
+            threadRootAttemptedAt: rootAttemptIso,
             acceptedParts: capCheck.acceptedParts,
             ...(capCheck.acceptedAttachmentIds.length
               ? { acceptedAttachmentIds: capCheck.acceptedAttachmentIds }
@@ -1545,6 +1566,7 @@ async function dispatchPostToConnectedNetworks(params: {
           }
 
           if (vpsMediaId) {
+            const channelScope = cred.accountId?.trim() || 'unscoped';
             const streamed = await uploadVpsVideoToYoutube(params.env, {
               mediaId: vpsMediaId,
               accessToken: cred.accessToken,
@@ -1553,7 +1575,7 @@ async function dispatchPostToConnectedNetworks(params: {
               privacyStatus,
               isShort: Boolean(override.isShort),
               categoryId: '22',
-              uploadKey: `${params.post.blogId}/${params.post.id}/${currentContentRevision}`
+              uploadKey: `${params.post.blogId}/${channelScope}/${params.post.id}/${currentContentRevision}`
             });
             if (!streamed.ok) {
               recordFail(streamed.error);
@@ -1896,6 +1918,9 @@ async function dispatchPostToConnectedNetworks(params: {
         }
       }
     } catch (err) {
+      if (err instanceof PublishClaimLostError) {
+        throw err;
+      }
       anyFailure = true;
       const detail = err instanceof Error ? err.message : 'network failure';
       recordReceipt({

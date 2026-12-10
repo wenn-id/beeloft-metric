@@ -53,6 +53,7 @@ import { describeTemplate } from './reportSections.js';
 import {
   dispatchOutboundSocialReply,
   mergeDeliveryResults,
+  PublishClaimLostError,
   publishPostToConnectedNetworks
 } from './socialPublish.js';
 import {
@@ -1079,7 +1080,7 @@ export async function handleMcpJsonRpc(params: {
       const statusFilter = typeof args.status === 'string' ? args.status.trim().toUpperCase() : '';
       const limit = clampInt(args.limit, 50, 1, 200);
       const posts = access.owner.workspace.plannerPosts
-        .filter((p) => p.blogId === access.brand.blogId && (!statusFilter || p.status === statusFilter))
+        .filter((p) => p.blogId === access.brand.blogId && !p.receiptCheckpoint && (!statusFilter || p.status === statusFilter))
         .slice(0, limit);
       await recordAudit({
         repo,
@@ -2089,7 +2090,7 @@ export async function handleMcpJsonRpc(params: {
         const existingPost = found.owner.workspace.plannerPosts.find(
           (p) => p.id === task.postId && p.blogId === task.blogId
         );
-        if (!existingPost) {
+        if (!existingPost || existingPost.receiptCheckpoint) {
           return rpcResult(req.id, toolErr('POST_NOT_FOUND', `Linked post "${task.postId}" no longer exists on brand ${task.blogId}.`), negotiatedProto);
         }
         const liveRevision = await computePlannerPostRevision(postToRevisionInput(existingPost));
@@ -2233,6 +2234,18 @@ export async function handleMcpJsonRpc(params: {
             }),
             negotiatedProto
           );
+        } catch (err) {
+          if (err instanceof PublishClaimLostError) {
+            return rpcResult(
+              req.id,
+              toolErr(
+                'PUBLISH_CLAIM_LOST',
+                'Publishing lock expired while dispatching. Refresh the post to verify delivery status before retrying.'
+              ),
+              negotiatedProto
+            );
+          }
+          throw err;
         } finally {
           await repo.finalizeScheduledPost(existingPost.id, claimToken, finalStatus).catch(() => undefined);
         }

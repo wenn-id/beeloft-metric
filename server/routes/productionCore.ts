@@ -89,6 +89,7 @@ import {
   dispatchOutboundSocialReply,
   mergeDeliveryResults,
   NETWORK_PUBLISH_CAPABILITIES,
+  PublishClaimLostError,
   publishPostToConnectedNetworks
 } from '../services/socialPublish.js';
 import {
@@ -3643,7 +3644,7 @@ export function registerProductionCoreRoutes(
       return { error: access.error };
     }
     const posts = access.owner.workspace.plannerPosts
-      .filter((p) => p.blogId === access.brand.blogId)
+      .filter((p) => p.blogId === access.brand.blogId && !p.receiptCheckpoint)
       .sort((a, b) => {
         const msA = Date.parse(a.scheduledAt);
         const msB = Date.parse(b.scheduledAt);
@@ -3805,6 +3806,12 @@ export function registerProductionCoreRoutes(
       return { error: found.status === 404 ? 'Scheduled post not found.' : found.error };
     }
     const existingPost = found.item;
+    if (existingPost.receiptCheckpoint) {
+      reply.code(409);
+      return {
+        error: 'Internal publish receipt checkpoints cannot be edited, scheduled, or published directly.'
+      };
+    }
 
     let normalizedScheduledAt: string | undefined;
     if (typeof body.scheduledAt === 'string') {
@@ -4012,6 +4019,7 @@ export function registerProductionCoreRoutes(
                       ...draftPost,
                       id: checkpointId,
                       status: 'FAILED',
+                      receiptCheckpoint: true,
                       deliveryResults: partialResults
                     });
                   }
@@ -4034,6 +4042,12 @@ export function registerProductionCoreRoutes(
         publishNotes = draftPost.notes;
         publishDeliveryResults = pubRes.deliveryResults;
       } catch (err) {
+        if (err instanceof PublishClaimLostError) {
+          reply.code(409);
+          return {
+            error: 'Publishing lock expired while dispatching. Refresh the post to verify delivery status before retrying.'
+          };
+        }
         await repo.finalizeScheduledPost(existingPost.id, claimToken, 'FAILED');
         throw err;
       }

@@ -1019,6 +1019,7 @@ export interface PostDeliveryResult {
   acceptedAttachmentIds?: string[];
   unsupportedParts?: string[];
   threadPartIds?: string[];
+  threadRootAttemptedAt?: string;
 }
 
 export interface PlannerMediaItem {
@@ -1109,6 +1110,7 @@ export interface PlannerPost {
   deliveryResults?: PostDeliveryResult[];
   heldByBrandDelete?: boolean;
   approvedRevision?: string;
+  receiptCheckpoint?: boolean;
 }
 
 export interface DeletedPlannerPost extends PlannerPost {

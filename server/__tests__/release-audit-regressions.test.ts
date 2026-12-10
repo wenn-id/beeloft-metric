@@ -2,7 +2,9 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { handleEdgeApiRequest } from '../cloudflare/edgeRouter.js';
 import { runScheduledJobs } from '../jobs/scheduler.js';
+import { hmacSha256Hex } from '../security/crypto.js';
 import { computeNextAutoListRunIso } from '../services/autolistSchedule.js';
+import { handleStripeWebhook } from '../services/billing.js';
 import { buildPostRow } from '../services/postMetrics.js';
 import { publishPostToConnectedNetworks } from '../services/socialPublish.js';
 import { resolveZonedLocalDateTime } from '../services/timezone.js';
@@ -114,7 +116,9 @@ for (const [label, makeRepo] of REPOS) {
   });
 }
 
-it('resumes a Threads chain at the first unsent reply', async () => {
+it('resumes a Threads chain at the first unsent reply and preserves the root publication time', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2026-12-01T23:55:00.000Z'));
   const repo = REPOS[0][1]();
   const h = await workspace(repo, 'threads', 'threads-retry');
   const state = await h.workspace();
@@ -135,9 +139,18 @@ it('resumes a Threads chain at the first unsent reply', async () => {
     return Response.json({ id: text === 'Opening' ? 'root' : 'reply' });
   });
   const first = await publishPostToConnectedNetworks({ repo, workspace: state, post });
-  expect(first.deliveryResults).toMatchObject([{ status: 'FAILED', threadPartIds: ['accepted-root'] }]);
+  expect(first.deliveryResults).toMatchObject([{
+    status: 'FAILED',
+    threadPartIds: ['accepted-root'],
+    threadRootAttemptedAt: '2026-12-01T23:55:00.000Z'
+  }]);
+  vi.setSystemTime(new Date('2026-12-02T00:05:00.000Z'));
   const second = await publishPostToConnectedNetworks({ repo, workspace: state, post });
-  expect(second.deliveryResults).toMatchObject([{ status: 'PUBLISHED', providerPostId: 'accepted-root' }]);
+  expect(second.deliveryResults).toMatchObject([{
+    status: 'PUBLISHED',
+    providerPostId: 'accepted-root',
+    attemptedAt: '2026-12-01T23:55:00.000Z'
+  }]);
   expect(attempted).toEqual([['Opening', null], ['Reply', 'accepted-root'], ['Reply', 'accepted-root']]);
 });
 
@@ -180,6 +193,7 @@ it('offers renewals for finite paid terms and keeps permanent and trial actions 
   expect(planCheckoutAction('STARTER', paid)).toBe('renew');
   expect(planCheckoutAction('STARTER', { ...paid, trialActive: true })).toBe('subscribe');
   expect(planCheckoutAction('STARTER', { ...paid, role: 'ADMIN' })).toBe('current');
+  expect(planCheckoutAction('STARTER', { ...paid, validUntil: '2099-12-31T23:59:59.000Z' })).toBe('current');
   expect(planCheckoutAction('FREE', { ...paid, plan: 'FREE' })).toBe('current');
 });
 
@@ -213,4 +227,192 @@ it('exposes the configured commit revision for release verification', async () =
   appClosers.push(() => app.close());
   const result = await app.inject('/api/v2/system/readiness');
   expect(result.json()).toMatchObject({ ok: true, revision });
+});
+
+it('keeps edited-publish receipt checkpoints hidden from planner listing and rejects direct PATCH publishing', async () => {
+  const repo = REPOS[0][1]();
+  const h = await workspace(repo, 'twitter', 'checkpoint-isolation');
+  await repo.saveOAuthCredential({
+    userId: h.userId, blogId: h.blogId, network: 'facebook', accessToken: 'mock', refreshToken: null,
+    expiresAt: null, accountId: 'page-1', accountName: 'Page 1', updatedAt: new Date().toISOString()
+  });
+  const created = await h.app.inject({
+    method: 'POST',
+    url: '/api/v2/planner/posts',
+    headers: { cookie: h.cookie },
+    payload: {
+      blogId: h.blogId,
+      scheduledAt: new Date().toISOString(),
+      text: 'Original copy',
+      networks: ['twitter', 'facebook'],
+      status: 'DRAFT'
+    }
+  });
+  expect(created.statusCode).toBe(200);
+  const postId = created.json().data.id as string;
+
+  const fbStarted = Promise.withResolvers<void>();
+  const fbRelease = Promise.withResolvers<void>();
+  let fbCalls = 0;
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const url = String(input);
+    if (url.includes('api.twitter.com')) {
+      return Response.json({ data: { id: 'tw-1' } }, { status: 201 });
+    }
+    fbCalls += 1;
+    fbStarted.resolve();
+    await fbRelease.promise;
+    return Response.json({ id: 'fb-1' }, { status: 200 });
+  });
+
+  const publishReq = h.app.inject({
+    method: 'PATCH',
+    url: `/api/v2/planner/posts/${postId}`,
+    headers: { cookie: h.cookie },
+    payload: { text: 'Edited on publish', status: 'PUBLISHED' }
+  });
+  await fbStarted.promise;
+
+  try {
+    const listed = await h.app.inject({
+      method: 'GET',
+      url: `/api/v2/planner/posts?blogId=${h.blogId}`,
+      headers: { cookie: h.cookie }
+    });
+    expect(listed.statusCode).toBe(200);
+    expect(listed.json().data.map((p: PlannerPost) => p.id)).toEqual([postId]);
+
+    const rawPosts = (await h.workspace()).plannerPosts;
+    const checkpoint = rawPosts.find((p) => p.id.startsWith(`${postId}-rev-`));
+    expect(checkpoint?.receiptCheckpoint).toBe(true);
+
+    const directPatch = await h.app.inject({
+      method: 'PATCH',
+      url: `/api/v2/planner/posts/${checkpoint!.id}`,
+      headers: { cookie: h.cookie },
+      payload: { status: 'PUBLISHED' }
+    });
+    expect(directPatch.statusCode).toBe(409);
+    expect(fbCalls).toBe(1);
+  } finally {
+    fbRelease.resolve();
+    const done = await publishReq;
+    expect(done.statusCode).toBe(200);
+  }
+});
+
+it('scopes VPS YouTube uploadKey to the connected channel ID', async () => {
+  const repo = REPOS[0][1]();
+  const h = await workspace(repo, 'youtube', 'yt-channel-scope');
+  const seenKeys: string[] = [];
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+    const parsed = JSON.parse(String(init?.body || '{}')) as { uploadKey?: string };
+    if (parsed.uploadKey) seenKeys.push(parsed.uploadKey);
+    return Response.json({ ok: true, data: { id: `vid-${seenKeys.length}`, title: 'T', privacyStatus: 'private', isShort: false, sizeBytes: 16, chunksUploaded: 1 } });
+  });
+  const env = { MEDIA_SERVER_URL: 'https://media.example.test', MEDIA_SERVER_SECRET: 'fixture-secret-only-for-local-tests' };
+  const basePost: PlannerPost = {
+    ...scheduledPost(h.blogId, 'youtube', 'yt-post'),
+    media: [{ type: 'VIDEO', url: 'https://media.example.test/m/med_abc123' }]
+  };
+
+  for (const channelId of ['UC_CHANNEL_A', 'UC_CHANNEL_B']) {
+    await repo.saveOAuthCredential({
+      userId: h.userId, blogId: h.blogId, network: 'youtube', accessToken: `tok-${channelId}`,
+      refreshToken: null, expiresAt: null, accountId: channelId, accountName: channelId,
+      updatedAt: new Date().toISOString()
+    });
+    await publishPostToConnectedNetworks({
+      repo, env, workspace: await h.workspace(), post: { ...basePost, deliveryResults: undefined }
+    });
+  }
+  expect(seenKeys).toHaveLength(2);
+  expect(seenKeys[0]).toContain('/UC_CHANNEL_A/');
+  expect(seenKeys[1]).toContain('/UC_CHANNEL_B/');
+  expect(seenKeys[0]).not.toBe(seenKeys[1]);
+});
+
+it('retries coupon count synchronization on repeated failure webhooks without releasing paid coupons', async () => {
+  const repo = REPOS[1][1]();
+  const secret = 'whsec_test_retry_coupon_sync';
+  const now = new Date().toISOString();
+  const meta = await repo.getGlobalMeta();
+  meta.coupons.push({
+    code: 'RETRY1', discountPct: 20, active: true, maxRedemptions: 1, redemptions: 1,
+    planTarget: 'ALL', createdAt: now
+  });
+  await repo.saveGlobalMeta(meta);
+  await repo.savePaymentOrder({
+    orderId: 'ord_retry_sync', userId: 1, plan: 'STARTER', provider: 'stripe', providerRef: 'cs_1',
+    amountIdr: 49000, amountUsd: 5, status: 'PENDING', couponCode: 'RETRY1',
+    checkoutUrl: null, createdAt: now, paidAt: null
+  });
+  await repo.reserveCouponRedemption({ orderId: 'ord_retry_sync', userId: 1, code: 'RETRY1', maxRedemptions: 1 });
+
+  const makePayload = (orderId: string) => JSON.stringify({
+    type: 'checkout.session.expired',
+    data: { object: { metadata: { order_id: orderId } } }
+  });
+  const sign = async (rawBody: string) => {
+    const ts = String(Math.floor(Date.now() / 1000));
+    const v1 = await hmacSha256Hex(secret, `${ts}.${rawBody}`);
+    return `t=${ts},v1=${v1}`;
+  };
+
+  // First webhook fails the order and deletes the reservation, then simulates a transient sync failure
+  const saveMetaSpy = vi.spyOn(repo, 'saveGlobalMeta').mockRejectedValueOnce(new Error('transient db write error'));
+  const raw = makePayload('ord_retry_sync');
+  await expect(handleStripeWebhook({
+    repo, env: { STRIPE_WEBHOOK_SECRET: secret }, rawBody: raw, signatureHeader: await sign(raw)
+  })).rejects.toThrow('transient db write error');
+  saveMetaSpy.mockRestore();
+
+  expect((await repo.getPaymentOrder('ord_retry_sync'))?.status).toBe('EXPIRED');
+  expect((await repo.getGlobalMeta()).coupons.find((c) => c.code === 'RETRY1')?.redemptions).toBe(1);
+
+  // Second delivery retries count synchronization even though the order is already EXPIRED
+  const retryRes = await handleStripeWebhook({
+    repo, env: { STRIPE_WEBHOOK_SECRET: secret }, rawBody: raw, signatureHeader: await sign(raw)
+  });
+  expect(retryRes).toEqual({ ok: true });
+  expect((await repo.getGlobalMeta()).coupons.find((c) => c.code === 'RETRY1')?.redemptions).toBe(0);
+});
+
+it('continues processing remaining due posts when a publish claim is lost mid-dispatch', async () => {
+  const repo = REPOS[1][1]();
+  const h = await workspace(repo, 'twitter', 'claim-lost-continue');
+  await repo.saveOAuthCredential({
+    userId: h.userId, blogId: h.blogId, network: 'bluesky', accessToken: 'mock', refreshToken: null,
+    expiresAt: null, accountId: 'did:plc:mock', accountName: 'Mock Bsky', updatedAt: new Date().toISOString()
+  });
+  await h.mutate((state) => {
+    state.plannerPosts.push({
+      ...scheduledPost(h.blogId, 'twitter', 'post-claim-lost'),
+      networks: ['twitter', 'bluesky']
+    });
+    state.plannerPosts.push(scheduledPost(h.blogId, 'twitter', 'post-still-runs'));
+  });
+
+  const renewOrig = repo.renewPublishClaim.bind(repo);
+  let lostCalls = 0;
+  vi.spyOn(repo, 'renewPublishClaim').mockImplementation(async (postId, claimToken) => {
+    if (postId === 'post-claim-lost') {
+      lostCalls += 1;
+      if (lostCalls >= 2) return false;
+    }
+    return renewOrig(postId, claimToken);
+  });
+
+  const calledUrls: string[] = [];
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    calledUrls.push(String(input));
+    return Response.json({ data: { id: `tw-${calledUrls.length}` } }, { status: 201 });
+  });
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+  const summary = await runScheduledJobs(repo, undefined, { onlyUserId: h.userId });
+  expect(summary.publishedCount).toBe(1);
+  expect(calledUrls.some((u) => u.includes('bsky.social'))).toBe(false);
+  const posts = (await h.workspace()).plannerPosts;
+  expect(posts.find((p) => p.id === 'post-still-runs')?.status).toBe('PUBLISHED');
 });

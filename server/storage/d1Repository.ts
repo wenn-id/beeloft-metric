@@ -3656,7 +3656,14 @@ export class D1PlatformRepository implements PlatformRepository {
                  user_id = excluded.user_id,
                  provider_post_id = COALESCE(excluded.provider_post_id, post_inventory.provider_post_id),
                  account_id = COALESCE(excluded.account_id, post_inventory.account_id),
-                 published_time = excluded.published_time,
+                 published_time = CASE
+                   WHEN (COALESCE(json_extract(${storedPayload}, '$.metricsSource'), '') != 'published_not_yet_measured') AND
+                     (json_extract(excluded.payload_json, '$.metricsSource') = 'published_not_yet_measured' OR
+                       COALESCE(json_extract(${storedPayload}, '$.observedAt'), '') >
+                       COALESCE(json_extract(excluded.payload_json, '$.observedAt'), ''))
+                   THEN COALESCE(post_inventory.published_time, excluded.published_time)
+                   ELSE excluded.published_time
+                 END,
                  payload_json = json_patch(
                    CASE
                      WHEN (COALESCE(json_extract(${storedPayload}, '$.metricsSource'), '') != 'published_not_yet_measured') AND

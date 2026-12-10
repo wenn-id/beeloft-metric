@@ -1207,18 +1207,33 @@ export async function readMediaObject(params: {
           })
         : await params.env.MEDIA_BUCKET.get(row.r2Key);
     if (obj?.body) {
+      const actualTotal = obj.size;
+      if (parsedRange !== 'none') {
+        const start = obj.range ? obj.range.offset : parsedRange.start;
+        const maxAvailable = Math.max(0, actualTotal - start);
+        const length = obj.range
+          ? Math.min(obj.range.length, maxAvailable)
+          : Math.min(parsedRange.length, maxAvailable);
+        const end = length > 0 ? start + length - 1 : start;
+        return {
+          __binaryResponse: true,
+          stream: obj.body,
+          contentLength: length,
+          contentType: obj.httpMetadata?.contentType || row.mimeType,
+          cacheControl: 'public, max-age=31536000, immutable',
+          totalSize: actualTotal,
+          rangeStart: start,
+          rangeEnd: end,
+          isPartial: true
+        };
+      }
       return {
         __binaryResponse: true,
         stream: obj.body,
-        contentLength: parsedRange === 'none' ? obj.size : parsedRange.length,
+        contentLength: actualTotal,
         contentType: obj.httpMetadata?.contentType || row.mimeType,
         cacheControl: 'public, max-age=31536000, immutable',
-        totalSize: obj.size,
-        ...(parsedRange === 'none' ? {} : {
-          rangeStart: parsedRange.start,
-          rangeEnd: parsedRange.end,
-          isPartial: true
-        })
+        totalSize: actualTotal
       };
     }
   }

@@ -7,6 +7,7 @@ import { computePlannerPostRevision, postToRevisionInput } from '../services/pla
 import {
   mergeDeliveryResults,
   processPendingFlowDeliveries,
+  PublishClaimLostError,
   publishPostToConnectedNetworks
 } from '../services/socialPublish.js';
 import { mergeSyncedBrandState, syncBrandChannelMetrics } from '../services/socialSync.js';
@@ -305,41 +306,54 @@ export async function runScheduledJobs(
     };
     const dispatchedRevision = await computePlannerPostRevision(postToRevisionInput(dispatchedSnapshot));
 
-    const res = await publishPostToConnectedNetworks({
-      repo,
-      env,
-      workspace: user.workspace,
-      post: dispatchedSnapshot,
-      claimToken,
-      deferPostInventory: true,
-      onDestinationResult: async (partialResults) => {
-        await runAtomicUserMutation(
-          repo,
-          due.userId,
-          async (fresh) => {
-            const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
-            if (targetPost) {
-              const liveRevision = await computePlannerPostRevision(postToRevisionInput(targetPost));
-              if (liveRevision !== dispatchedRevision) {
-                // Do not attach dispatched revision receipts onto a newer concurrent draft
-                return { save: false, value: false };
+    let res: Awaited<ReturnType<typeof publishPostToConnectedNetworks>>;
+    try {
+      res = await publishPostToConnectedNetworks({
+        repo,
+        env,
+        workspace: user.workspace,
+        post: dispatchedSnapshot,
+        claimToken,
+        deferPostInventory: true,
+        onDestinationResult: async (partialResults) => {
+          await runAtomicUserMutation(
+            repo,
+            due.userId,
+            async (fresh) => {
+              const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
+              if (targetPost) {
+                const liveRevision = await computePlannerPostRevision(postToRevisionInput(targetPost));
+                if (liveRevision !== dispatchedRevision) {
+                  // Do not attach dispatched revision receipts onto a newer concurrent draft
+                  return { save: false, value: false };
+                }
+                targetPost.deliveryResults = mergeDeliveryResults(targetPost.deliveryResults, partialResults);
+                return { save: true, value: true };
               }
-              targetPost.deliveryResults = mergeDeliveryResults(targetPost.deliveryResults, partialResults);
-              return { save: true, value: true };
-            }
-            // Post was trashed mid-flight: persist accepted receipts onto the archived record too!
-            const trashedPost = fresh.workspace.deletedPosts.find((p) => p.id === due.postId);
-            if (trashedPost) {
-              trashedPost.deliveryResults = mergeDeliveryResults(trashedPost.deliveryResults, partialResults);
-              return { save: true, value: true };
-            }
-            return { save: false, value: false };
-          },
-          { hydration: { chunks: ['plannerPosts', 'deletedPosts'] } }
-        );
-        estStmts += 12;
+              // Post was trashed mid-flight: persist accepted receipts onto the archived record too!
+              const trashedPost = fresh.workspace.deletedPosts.find((p) => p.id === due.postId);
+              if (trashedPost) {
+                trashedPost.deliveryResults = mergeDeliveryResults(trashedPost.deliveryResults, partialResults);
+                return { save: true, value: true };
+              }
+              return { save: false, value: false };
+            },
+            { hydration: { chunks: ['plannerPosts', 'deletedPosts'] } }
+          );
+          estStmts += 12;
+        }
+      });
+    } catch (err) {
+      if (err instanceof PublishClaimLostError) {
+        console.warn('[scheduler] publish claim lost while dispatching post; skipping finalization:', due.postId);
+        continue;
       }
-    });
+      console.error('[scheduler] unexpected error while dispatching scheduled post:', due.postId, err);
+      await repo.finalizeScheduledPost(due.postId, claimToken, 'FAILED').catch(() => undefined);
+      estStmts += 1;
+      failedCount += 1;
+      continue;
+    }
     estStmts += dispatchedSnapshot.networks.length;
 
     const finalStatus: 'PUBLISHED' | 'FAILED' = res.allSucceeded ? 'PUBLISHED' : 'FAILED';
