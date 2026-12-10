@@ -4796,7 +4796,7 @@ export function registerProductionExtraRoutes(
     const meta = await repo.getGlobalMeta();
     const origin = getRequestOrigin(req).replace(/\/+$/, '');
     const specs: Array<{
-      provider: 'meta' | 'instagram' | 'threads' | 'google' | 'github' | 'tiktok' | 'twitter' | 'linkedin' | 'pinterest' | 'twitch';
+      provider: 'meta' | 'facebook_login' | 'instagram' | 'threads' | 'google' | 'github' | 'tiktok' | 'twitter' | 'linkedin' | 'pinterest' | 'twitch';
       label: string;
       networks: NetworkKey[];
       extraCallbacks?: string[];
@@ -4805,11 +4805,18 @@ export function registerProductionExtraRoutes(
     }> = [
       {
         provider: 'meta',
-        label: 'Meta / Facebook & Instagram Unified Login (Social Sign-In, Facebook Page, Instagram, Meta Ads)',
+        label: 'Meta / Facebook & Instagram Unified Login (Facebook Page, Instagram, Meta Ads - Business App)',
         networks: ['instagram', 'facebook', 'metaAds'],
-        extraCallbacks: [`${origin}/api/v2/auth/oauth/facebook/callback`],
         consoleUrl: 'https://developers.facebook.com/apps/',
         envHint: 'META_APP_ID / META_APP_SECRET / META_IG_CONFIG_ID'
+      },
+      {
+        provider: 'facebook_login',
+        label: 'Facebook Social Sign-In (Dedicated Consumer App with "Authentication and account creation" + email)',
+        networks: [],
+        extraCallbacks: [`${origin}/api/v2/auth/oauth/facebook/callback`],
+        consoleUrl: 'https://developers.facebook.com/apps/create/',
+        envHint: 'FACEBOOK_LOGIN_APP_ID / FACEBOOK_LOGIN_APP_SECRET'
       },
       {
         provider: 'instagram',
@@ -4910,13 +4917,13 @@ export function registerProductionExtraRoutes(
       return { error: 'Administrator privileges required.' };
     }
     const body = (req.body ?? {}) as {
-      provider?: 'meta' | 'instagram' | 'threads' | 'google' | 'github' | 'tiktok' | 'twitter' | 'linkedin' | 'pinterest' | 'twitch';
+      provider?: 'meta' | 'facebook_login' | 'instagram' | 'threads' | 'google' | 'github' | 'tiktok' | 'twitter' | 'linkedin' | 'pinterest' | 'twitch';
       clientId?: string;
       clientSecret?: string;
       configId?: string;
       clear?: boolean;
     };
-    const allowed = ['meta', 'instagram', 'threads', 'google', 'github', 'tiktok', 'twitter', 'linkedin', 'pinterest', 'twitch'];
+    const allowed = ['meta', 'facebook_login', 'instagram', 'threads', 'google', 'github', 'tiktok', 'twitter', 'linkedin', 'pinterest', 'twitch'];
     if (!body.provider || !allowed.includes(body.provider)) {
       reply.code(400);
       return { error: 'Invalid OAuth provider.' };

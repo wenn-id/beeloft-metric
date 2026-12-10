@@ -27,8 +27,10 @@ describe('Social Sign-In (Google, Facebook, GitHub) + Backoffice OAuth Apps', ()
       APP_ENCRYPTION_KEY: 'social_auth_test_key_32_chars_ok',
       GOOGLE_CLIENT_ID: 'goog-id-1',
       GOOGLE_CLIENT_SECRET: 'goog-sec-1',
-      META_APP_ID: 'meta-id-1',
-      META_APP_SECRET: 'meta-sec-1'
+      META_APP_ID: 'meta-biz-id-1',
+      META_APP_SECRET: 'meta-biz-sec-1',
+      FACEBOOK_LOGIN_APP_ID: 'fb-login-id-1',
+      FACEBOOK_LOGIN_APP_SECRET: 'fb-login-sec-1'
     });
 
     const cfg1 = await app.inject({ method: 'GET', url: '/api/v2/auth/config' });
@@ -81,11 +83,11 @@ describe('Social Sign-In (Google, Facebook, GitHub) + Backoffice OAuth Apps', ()
     }>;
     const ghRow = apps.find((a) => a.provider === 'github');
     const googleRow = apps.find((a) => a.provider === 'google');
-    const metaRow = apps.find((a) => a.provider === 'meta');
+    const fbLoginRow = apps.find((a) => a.provider === 'facebook_login');
     expect(ghRow?.source).toBe('admin');
     expect(ghRow?.callbackUrls).toContain('https://voution.com/api/v2/auth/oauth/github/callback');
     expect(googleRow?.callbackUrls).toContain('https://voution.com/api/v2/auth/oauth/google/callback');
-    expect(metaRow?.callbackUrls).toContain('https://voution.com/api/v2/auth/oauth/facebook/callback');
+    expect(fbLoginRow?.callbackUrls).toContain('https://voution.com/api/v2/auth/oauth/facebook/callback');
 
     const cfg2 = await app.inject({ method: 'GET', url: '/api/v2/auth/config' });
     expect(cfg2.json().socialProviders).toEqual({
@@ -199,8 +201,8 @@ describe('Social Sign-In (Google, Facebook, GitHub) + Backoffice OAuth Apps', ()
     const app = await buildApp(repo, {
       PUBLIC_APP_URL: 'https://voution.com',
       APP_ENCRYPTION_KEY: 'social_auth_test_key_32_chars_ok',
-      META_APP_ID: 'fb-app-id',
-      META_APP_SECRET: 'fb-app-secret',
+      FACEBOOK_LOGIN_APP_ID: 'fb-app-id',
+      FACEBOOK_LOGIN_APP_SECRET: 'fb-app-secret',
       GITHUB_CLIENT_ID: 'gh-client-id',
       GITHUB_CLIENT_SECRET: 'gh-client-secret'
     });

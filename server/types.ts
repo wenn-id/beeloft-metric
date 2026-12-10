@@ -19,6 +19,7 @@ export type NetworkKey =
 
 export type OAuthAppProviderKey =
   | 'meta'
+  | 'facebook_login'
   | 'instagram'
   | 'threads'
   | 'google'
@@ -1669,6 +1670,8 @@ export interface EdgeEnv {
   META_APP_ID?: string;
   META_APP_SECRET?: string;
   META_IG_CONFIG_ID?: string;
+  FACEBOOK_LOGIN_APP_ID?: string;
+  FACEBOOK_LOGIN_APP_SECRET?: string;
   META_WEBHOOK_VERIFY_TOKEN?: string;
   META_GRAPH_API_VERSION?: string;
   /** Optional override for graph.instagram.com (Instagram Login); defaults to META_GRAPH_API_VERSION. */
