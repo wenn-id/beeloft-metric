@@ -76,6 +76,7 @@ export function resolveProviderCredentials(
     instagram: [env?.INSTAGRAM_APP_ID, env?.INSTAGRAM_APP_SECRET],
     threads: [env?.THREADS_APP_ID, env?.THREADS_APP_SECRET],
     google: [env?.GOOGLE_CLIENT_ID, env?.GOOGLE_CLIENT_SECRET],
+    github: [env?.GITHUB_CLIENT_ID, env?.GITHUB_CLIENT_SECRET],
     tiktok: [env?.TIKTOK_CLIENT_KEY, env?.TIKTOK_CLIENT_SECRET],
     twitter: [env?.X_CLIENT_ID, env?.X_CLIENT_SECRET],
     linkedin: [env?.LINKEDIN_CLIENT_ID, env?.LINKEDIN_CLIENT_SECRET],

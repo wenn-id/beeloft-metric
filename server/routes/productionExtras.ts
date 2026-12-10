@@ -4796,16 +4796,18 @@ export function registerProductionExtraRoutes(
     const meta = await repo.getGlobalMeta();
     const origin = getRequestOrigin(req).replace(/\/+$/, '');
     const specs: Array<{
-      provider: 'meta' | 'instagram' | 'threads' | 'google' | 'tiktok' | 'twitter' | 'linkedin' | 'pinterest' | 'twitch';
+      provider: 'meta' | 'instagram' | 'threads' | 'google' | 'github' | 'tiktok' | 'twitter' | 'linkedin' | 'pinterest' | 'twitch';
       label: string;
       networks: NetworkKey[];
+      extraCallbacks?: string[];
       consoleUrl: string;
       envHint: string;
     }> = [
       {
         provider: 'meta',
-        label: 'Meta / Facebook & Instagram Unified Login (Facebook Page, Instagram, Meta Ads)',
+        label: 'Meta / Facebook & Instagram Unified Login (Social Sign-In, Facebook Page, Instagram, Meta Ads)',
         networks: ['instagram', 'facebook', 'metaAds'],
+        extraCallbacks: [`${origin}/api/v2/auth/oauth/facebook/callback`],
         consoleUrl: 'https://developers.facebook.com/apps/',
         envHint: 'META_APP_ID / META_APP_SECRET / META_IG_CONFIG_ID'
       },
@@ -4825,10 +4827,19 @@ export function registerProductionExtraRoutes(
       },
       {
         provider: 'google',
-        label: 'Google (YouTube, Google Business Profile, Google Ads)',
+        label: 'Google (Social Sign-In, YouTube, Google Business Profile, Google Ads)',
         networks: ['youtube', 'gmb', 'googleAds'],
+        extraCallbacks: [`${origin}/api/v2/auth/oauth/google/callback`],
         consoleUrl: 'https://console.cloud.google.com/apis/credentials',
         envHint: 'GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET'
+      },
+      {
+        provider: 'github',
+        label: 'GitHub (Social Sign-In)',
+        networks: [],
+        extraCallbacks: [`${origin}/api/v2/auth/oauth/github/callback`],
+        consoleUrl: 'https://github.com/settings/developers',
+        envHint: 'GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET'
       },
       {
         provider: 'tiktok',
@@ -4882,7 +4893,10 @@ export function registerProductionExtraRoutes(
                 configIdSource: igUnified.source
               }
             : {}),
-          callbackUrls: spec.networks.map((n) => `${origin}/api/v2/oauth/${n}/callback`)
+          callbackUrls: [
+            ...(spec.extraCallbacks ?? []),
+            ...spec.networks.map((n) => `${origin}/api/v2/oauth/${n}/callback`)
+          ]
         };
       })
     };
@@ -4896,13 +4910,13 @@ export function registerProductionExtraRoutes(
       return { error: 'Administrator privileges required.' };
     }
     const body = (req.body ?? {}) as {
-      provider?: 'meta' | 'instagram' | 'threads' | 'google' | 'tiktok' | 'twitter' | 'linkedin' | 'pinterest' | 'twitch';
+      provider?: 'meta' | 'instagram' | 'threads' | 'google' | 'github' | 'tiktok' | 'twitter' | 'linkedin' | 'pinterest' | 'twitch';
       clientId?: string;
       clientSecret?: string;
       configId?: string;
       clear?: boolean;
     };
-    const allowed = ['meta', 'instagram', 'threads', 'google', 'tiktok', 'twitter', 'linkedin', 'pinterest', 'twitch'];
+    const allowed = ['meta', 'instagram', 'threads', 'google', 'github', 'tiktok', 'twitter', 'linkedin', 'pinterest', 'twitch'];
     if (!body.provider || !allowed.includes(body.provider)) {
       reply.code(400);
       return { error: 'Invalid OAuth provider.' };

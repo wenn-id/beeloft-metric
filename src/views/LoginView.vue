@@ -129,11 +129,21 @@
       <div v-else class="bm-auth-card">
         <h1>Sign in to Voution</h1>
         <p class="bm-auth-sub">
-          Access your brand analytics, publishing calendar, unified inbox, and SmartLinks.
+          {{
+            oauthTwoFactorToken
+              ? `Enter your 6-digit authenticator code to finish signing in with ${oauthTwoFactorProviderLabel}.`
+              : 'Access your brand analytics, publishing calendar, unified inbox, and SmartLinks.'
+          }}
         </p>
 
+        <SocialAuthButtons
+          v-if="!needsTwoFactor && !oauthTwoFactorToken"
+          mode="login"
+          :next-path="nextRedirectPath"
+        />
+
         <form class="bm-auth-form" @submit.prevent="submitLogin">
-          <template v-if="!needsTwoFactor">
+          <template v-if="!needsTwoFactor && !oauthTwoFactorToken">
             <div>
               <label for="login-email" class="bm-label">Work email</label>
               <input
@@ -184,6 +194,7 @@
           </div>
 
           <TurnstileWidget
+            v-if="!oauthTwoFactorToken"
             ref="loginTurnstileRef"
             v-model="loginTurnstileToken"
             action="login"
@@ -192,7 +203,7 @@
           <p v-if="errorMsg" class="bm-auth-error" role="alert">{{ errorMsg }}</p>
 
           <BmButton type="submit" variant="primary" :loading="submitting">
-            {{ needsTwoFactor ? 'Verify 2FA & sign in' : 'Sign in to workspace' }}
+            {{ needsTwoFactor || oauthTwoFactorToken ? 'Verify 2FA & sign in' : 'Sign in to workspace' }}
           </BmButton>
         </form>
 
@@ -209,6 +220,7 @@
 import { computed, nextTick, onMounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import BrandHeaderPublic from '@/components/common/BrandHeaderPublic.vue';
+import SocialAuthButtons from '@/components/common/SocialAuthButtons.vue';
 import TurnstileWidget from '@/components/common/TurnstileWidget.vue';
 import BmButton from '@/components/common/designSystem/atoms/BmButton.vue';
 import { apiRequest } from '@/services/api';
@@ -224,6 +236,8 @@ const password = ref('');
 const totpCode = ref('');
 const newPassword = ref('');
 const needsTwoFactor = ref(false);
+const oauthTwoFactorToken = ref('');
+const oauthTwoFactorProvider = ref('');
 const inviteNeedsTwoFactor = ref(false);
 const inviteTotpCode = ref('');
 const inviteTotpInput = ref<HTMLInputElement | null>(null);
@@ -245,6 +259,19 @@ const mode = computed(() => {
   return 'login';
 });
 
+const nextRedirectPath = computed(() =>
+  typeof route.query.next === 'string' && route.query.next.startsWith('/') && !route.query.next.startsWith('//')
+    ? route.query.next
+    : ''
+);
+
+const oauthTwoFactorProviderLabel = computed(() => {
+  if (oauthTwoFactorProvider.value === 'google') return 'Google';
+  if (oauthTwoFactorProvider.value === 'facebook') return 'Facebook';
+  if (oauthTwoFactorProvider.value === 'github') return 'GitHub';
+  return 'your social account';
+});
+
 async function setForgotOpen(open: boolean): Promise<void> {
   forgotOpen.value = open;
   errorMsg.value = '';
@@ -255,6 +282,37 @@ async function setForgotOpen(open: boolean): Promise<void> {
 
 async function submitLogin(): Promise<void> {
   errorMsg.value = '';
+  if (oauthTwoFactorToken.value) {
+    submitting.value = true;
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        primaryBlogId?: number;
+        nextPath?: string | null;
+      }>('/api/v2/auth/oauth/complete-2fa', {
+        method: 'POST',
+        body: JSON.stringify({
+          challengeToken: oauthTwoFactorToken.value,
+          totpCode: totpCode.value
+        })
+      });
+      await trackAttributionEvent('login_success', '/evolution/brandSummary');
+      await store.bootstrap();
+      const target =
+        res.nextPath && res.nextPath.startsWith('/') && !res.nextPath.startsWith('//')
+          ? res.nextPath
+          : res.primaryBlogId || store.activeBlogId
+            ? `/evolution/brandSummary?blogId=${res.primaryBlogId || store.activeBlogId}`
+            : '/evolution/brandSummary';
+      await router.push(target);
+    } catch (err) {
+      errorMsg.value = err instanceof Error ? err.message : 'Unable to verify two-factor code.';
+    } finally {
+      submitting.value = false;
+    }
+    return;
+  }
+
   if (loginTurnstileRef.value?.enabled && !loginTurnstileToken.value) {
     errorMsg.value = 'Please complete the human verification challenge before signing in.';
     return;
@@ -382,6 +440,21 @@ async function submitAcceptInvite(): Promise<void> {
 }
 
 onMounted(async () => {
+  if (typeof route.query.oauthError === 'string' && route.query.oauthError.trim()) {
+    errorMsg.value = route.query.oauthError.trim();
+    const cleanedQuery = { ...route.query };
+    delete cleanedQuery.oauthError;
+    router.replace({ query: cleanedQuery }).catch(() => undefined);
+  }
+  if (typeof route.query.oauth2fa === 'string' && route.query.oauth2fa.trim()) {
+    oauthTwoFactorToken.value = route.query.oauth2fa.trim();
+    oauthTwoFactorProvider.value =
+      typeof route.query.provider === 'string' ? route.query.provider.trim().toLowerCase() : '';
+    const cleanedQuery = { ...route.query };
+    delete cleanedQuery.oauth2fa;
+    delete cleanedQuery.provider;
+    router.replace({ query: cleanedQuery }).catch(() => undefined);
+  }
   if (mode.value === 'verify') {
     const token = String(route.query.token || '');
     if (!token) {

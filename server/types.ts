@@ -22,11 +22,22 @@ export type OAuthAppProviderKey =
   | 'instagram'
   | 'threads'
   | 'google'
+  | 'github'
   | 'tiktok'
   | 'twitter'
   | 'linkedin'
   | 'pinterest'
   | 'twitch';
+
+export type SocialAuthProvider = 'google' | 'facebook' | 'github';
+
+export interface LinkedSocialIdentity {
+  provider: SocialAuthProvider;
+  providerUserId: string;
+  email: string;
+  displayName?: string;
+  linkedAt: string;
+}
 
 export interface OAuthAppSecretPair {
   clientId: string;
@@ -304,6 +315,7 @@ export interface UserProfile {
   apiToken: string;
   totpEnabled: boolean;
   approvedMcpScopes: string[];
+  socialIdentities?: LinkedSocialIdentity[];
   notificationPrefs?: {
     weeklyDigest: boolean;
     publishFailure: boolean;
@@ -1685,6 +1697,8 @@ export interface EdgeEnv {
   PINTEREST_APP_SECRET?: string;
   TWITCH_CLIENT_ID?: string;
   TWITCH_CLIENT_SECRET?: string;
+  GITHUB_CLIENT_ID?: string;
+  GITHUB_CLIENT_SECRET?: string;
   YOUTUBE_API_KEY?: string;
   GEMINI_API_KEY?: string;
   GEMINI_MODEL?: string;

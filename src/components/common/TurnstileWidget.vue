@@ -7,6 +7,7 @@
 
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
+import { fetchPublicAuthConfig } from '@/services/authConfig';
 
 interface TurnstileRenderOptions {
   sitekey: string;
@@ -31,25 +32,13 @@ declare global {
 
 const SCRIPT_SRC = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
 
-let cachedConfigPromise: Promise<string | null> | null = null;
 let cachedScriptPromise: Promise<TurnstileGlobal> | null = null;
 
-function resolveSiteKey(): Promise<string | null> {
+async function resolveSiteKey(): Promise<string | null> {
   const buildKey = (import.meta.env.VITE_TURNSTILE_SITE_KEY || '').trim();
-  if (buildKey) return Promise.resolve(buildKey);
-  if (!cachedConfigPromise) {
-    cachedConfigPromise = fetch('/api/v2/auth/config', { credentials: 'same-origin' })
-      .then(async (res) => {
-        if (!res.ok) return null;
-        const json = (await res.json()) as {
-          turnstileEnabled?: boolean;
-          turnstileSiteKey?: string | null;
-        };
-        return json.turnstileEnabled && json.turnstileSiteKey ? json.turnstileSiteKey.trim() : null;
-      })
-      .catch(() => null);
-  }
-  return cachedConfigPromise;
+  if (buildKey) return buildKey;
+  const cfg = await fetchPublicAuthConfig();
+  return cfg.turnstileSiteKey;
 }
 
 function loadTurnstileApi(): Promise<TurnstileGlobal> {

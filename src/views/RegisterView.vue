@@ -12,6 +12,12 @@
           credit card required upfront.
         </p>
 
+        <SocialAuthButtons
+          mode="register"
+          :referral-code="referralCode"
+          :plan="selectedPlan"
+        />
+
         <form class="bm-auth-form" @submit.prevent="submitRegister">
           <div>
             <label for="reg-name" class="bm-label">Full name or organization</label>
@@ -77,9 +83,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import BrandHeaderPublic from '@/components/common/BrandHeaderPublic.vue';
+import SocialAuthButtons from '@/components/common/SocialAuthButtons.vue';
 import TurnstileWidget from '@/components/common/TurnstileWidget.vue';
 import BmButton from '@/components/common/designSystem/atoms/BmButton.vue';
 import { apiRequest } from '@/services/api';
@@ -104,6 +111,15 @@ const selectedPlan = computed(() =>
 const referralCode = computed(() =>
   typeof route.query.ref === 'string' ? route.query.ref : undefined
 );
+
+onMounted(() => {
+  if (typeof route.query.oauthError === 'string' && route.query.oauthError.trim()) {
+    errorMsg.value = route.query.oauthError.trim();
+    const cleanedQuery = { ...route.query };
+    delete cleanedQuery.oauthError;
+    router.replace({ query: cleanedQuery }).catch(() => undefined);
+  }
+});
 
 async function submitRegister(): Promise<void> {
   errorMsg.value = '';

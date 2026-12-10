@@ -59,6 +59,7 @@ import {
   generateTotpSecret,
   hashPassword,
   randomToken,
+  sha256Base64Url,
   sha256Hex,
   timingSafeEqualStr,
   verifyPassword,
@@ -74,6 +75,15 @@ import { resolveEffectiveFeatures } from '../services/featureFlags.js';
 import { sendTransactionalEmail } from '../services/mailer.js';
 import type { BinaryHttpPayload } from '../services/media.js';
 import { verifyAndConnectRealChannel } from '../services/oauthFlow.js';
+import {
+  buildSocialAuthorizeUrl,
+  exchangeSocialAuthCode,
+  getAvailableSocialAuthProviders,
+  parseSocialAuthProvider,
+  resolveSocialAuthCredentials,
+  sanitizePostAuthRedirectPath,
+  type VerifiedSocialProfile
+} from '../services/socialAuth.js';
 import {
   dispatchOutboundSocialReply,
   mergeDeliveryResults,
@@ -503,12 +513,14 @@ export function registerProductionCoreRoutes(
   app.get('/api/admin/healthcheck', async () => true);
 
   app.get('/api/v2/auth/config', async (req, reply) => {
-    reply.header('Cache-Control', 'public, max-age=60');
+    reply.header('Cache-Control', 'no-store');
     const siteKey = req.env?.TURNSTILE_SITE_KEY?.trim() || null;
     const enabled = Boolean(siteKey && req.env?.TURNSTILE_SECRET_KEY?.trim());
+    const meta = await repo.getGlobalMeta();
     return {
       turnstileEnabled: enabled,
-      turnstileSiteKey: enabled ? siteKey : null
+      turnstileSiteKey: enabled ? siteKey : null,
+      socialProviders: getAvailableSocialAuthProviders(req.env, meta)
     };
   });
 
@@ -782,6 +794,470 @@ export function registerProductionCoreRoutes(
   app.post('/api/v2/auth/logout', async (req, reply) => {
     await destroyUserSession({ repo, req, reply });
     return { ok: true };
+  });
+
+  const OAUTH_LOGIN_STATE_COOKIE = '_bm_oauth_login_state';
+  const OAUTH_2FA_COOKIE = '_bm_oauth_2fa';
+
+  const upsertSocialIdentity = (
+    user: UserAccountRow,
+    profile: VerifiedSocialProfile,
+    nowIso: string
+  ) => {
+    const existingList = Array.isArray(user.workspace.user.socialIdentities)
+      ? [...user.workspace.user.socialIdentities]
+      : [];
+    const idx = existingList.findIndex(
+      (item) =>
+        item.provider === profile.provider && item.providerUserId === profile.providerUserId
+    );
+    const nextEntry = {
+      provider: profile.provider,
+      providerUserId: profile.providerUserId,
+      email: profile.email,
+      displayName: profile.name,
+      linkedAt: idx >= 0 ? existingList[idx].linkedAt : nowIso
+    };
+    if (idx >= 0) {
+      existingList[idx] = nextEntry;
+    } else {
+      existingList.push(nextEntry);
+    }
+    user.workspace.user.socialIdentities = existingList;
+  };
+
+  app.get('/api/v2/auth/oauth/:provider/start', async (req, reply) => {
+    const clientIp = getClientIp(req);
+    const rl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:oauth-auth-start:${clientIp}`,
+      maxHits: 30,
+      windowSeconds: 900,
+      message: 'Too many social sign-in attempts. Please wait a few minutes and try again.'
+    });
+    if (rl) return rl;
+
+    const paramsObj = (req.params ?? {}) as { provider?: string };
+    const q = (req.query ?? {}) as Record<string, unknown>;
+    const origin = getRequestOrigin(req);
+    const mode = q.mode === 'register' ? 'register' : 'login';
+    const fallbackRoute = mode === 'register' ? '/register' : '/login';
+    const provider = parseSocialAuthProvider(paramsObj.provider);
+    if (!provider) {
+      return {
+        __redirectResponse: true as const,
+        __redirectUrl: `${origin}${fallbackRoute}?oauthError=${encodeURIComponent('Unsupported sign-in provider.')}`
+      };
+    }
+
+    const meta = await repo.getGlobalMeta();
+    const creds = resolveSocialAuthCredentials(provider, req.env, meta);
+    if (!creds.clientId || !creds.clientSecret) {
+      return {
+        __redirectResponse: true as const,
+        __redirectUrl: `${origin}${fallbackRoute}?oauthError=${encodeURIComponent(`${provider.charAt(0).toUpperCase() + provider.slice(1)} sign-in is not configured yet.`)}`
+      };
+    }
+
+    const state = randomToken('sauth', 24);
+    const codeVerifier = randomToken('pkce', 32);
+    const codeChallenge = await sha256Base64Url(codeVerifier);
+    const safeNext = sanitizePostAuthRedirectPath(q.next);
+    const rawRef = readStringField(q.ref).trim();
+    const safeRef = /^BM\d+$/i.test(rawRef) ? rawRef.toUpperCase() : null;
+    const rawPlan = readStringField(q.plan).trim().toUpperCase();
+    const safePlan =
+      rawPlan === 'STARTER' || rawPlan === 'ADVANCED' || rawPlan === 'ENTERPRISE_CUSTOM'
+        ? rawPlan
+        : null;
+
+    await repo.saveOAuthState({
+      state,
+      userId: 0,
+      blogId: 0,
+      network: `auth_${provider}` as unknown as NetworkKey,
+      codeVerifier: JSON.stringify({
+        cv: codeVerifier,
+        next: safeNext,
+        ref: safeRef,
+        plan: safePlan,
+        mode
+      }),
+      redirectOrigin: origin,
+      createdAt: new Date().toISOString()
+    });
+
+    const stateHash = await sha256Hex(state);
+    reply.setCookie(OAUTH_LOGIN_STATE_COOKIE, stateHash, {
+      path: '/api/v2/auth/oauth',
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: isHttpsRequest(req),
+      maxAge: 600
+    });
+    reply.header('Cache-Control', 'no-store');
+
+    const authorizeUrl = buildSocialAuthorizeUrl({
+      provider,
+      clientId: creds.clientId,
+      origin,
+      state,
+      codeChallenge,
+      env: req.env
+    });
+    return { __redirectResponse: true as const, __redirectUrl: authorizeUrl };
+  });
+
+  app.get('/api/v2/auth/oauth/:provider/callback', async (req, reply) => {
+    const clientIp = getClientIp(req);
+    const rl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:oauth-auth-cb:${clientIp}`,
+      maxHits: 40,
+      windowSeconds: 900,
+      message: 'Too many social sign-in callbacks. Please try again shortly.'
+    });
+    if (rl) return rl;
+
+    const paramsObj = (req.params ?? {}) as { provider?: string };
+    const q = (req.query ?? {}) as Record<string, unknown>;
+    const origin = getRequestOrigin(req);
+    const cookieStateHash = getCookieValue(req, OAUTH_LOGIN_STATE_COOKIE) || '';
+    reply.clearCookie(OAUTH_LOGIN_STATE_COOKIE, {
+      path: '/api/v2/auth/oauth',
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: isHttpsRequest(req)
+    });
+    reply.header('Cache-Control', 'no-store');
+
+    const failRedirect = (message: string, targetPath = '/login') => ({
+      __redirectResponse: true as const,
+      __redirectUrl: `${origin}${targetPath}?oauthError=${encodeURIComponent(message)}`
+    });
+
+    const provider = parseSocialAuthProvider(paramsObj.provider);
+    if (!provider) {
+      return failRedirect('Unsupported sign-in provider.');
+    }
+
+    const providerError = readStringField(q.error_description || q.error).trim();
+    if (providerError) {
+      return failRedirect(
+        providerError === 'access_denied'
+          ? 'Sign-in was cancelled.'
+          : `Provider returned an error: ${providerError.slice(0, 140)}`
+      );
+    }
+
+    const state = readStringField(q.state).trim();
+    const code = readStringField(q.code).trim();
+    if (!state || !code || !cookieStateHash) {
+      return failRedirect('Sign-in session expired or missing. Please try again.');
+    }
+
+    const expectedHash = await sha256Hex(state);
+    if (!timingSafeEqualStr(cookieStateHash, expectedHash)) {
+      return failRedirect('Invalid sign-in state cookie. Please start sign-in again.');
+    }
+
+    const savedState = await repo.consumeOAuthState(state);
+    if (!savedState || String(savedState.network) !== `auth_${provider}`) {
+      return failRedirect('Sign-in link expired or was already used. Please try again.');
+    }
+
+    let stateMeta: {
+      cv?: string;
+      next?: string | null;
+      ref?: string | null;
+      plan?: string | null;
+      mode?: string;
+    } = {};
+    try {
+      stateMeta = JSON.parse(savedState.codeVerifier || '{}') as typeof stateMeta;
+    } catch {
+      stateMeta = {};
+    }
+    const fallbackRoute = stateMeta.mode === 'register' ? '/register' : '/login';
+    const meta = await repo.getGlobalMeta();
+
+    const exchanged = await exchangeSocialAuthCode({
+      provider,
+      code,
+      codeVerifier: stateMeta.cv || '',
+      origin: savedState.redirectOrigin || origin,
+      env: req.env,
+      globalMeta: meta
+    });
+    if (!exchanged.ok) {
+      return failRedirect(exchanged.error, fallbackRoute);
+    }
+
+    const profile = exchanged.profile;
+    const nowIso = new Date().toISOString();
+    const safeNext = sanitizePostAuthRedirectPath(stateMeta.next);
+    const existingUser = await repo.getUserByEmail(profile.email);
+
+    if (existingUser) {
+      if (existingUser.status !== 'ACTIVE') {
+        return failRedirect('This account is currently suspended.', '/login');
+      }
+
+      const primaryBlogId = existingUser.workspace.brands.find((b) => !b.deleted)?.blogId ?? 0;
+
+      // Never bypass TOTP 2FA via social OAuth; hand off to a bound single-use 2FA challenge.
+      if (existingUser.totpEnabled && existingUser.totpSecret) {
+        const challengeToken = randomToken('sauth2fa', 24);
+        await repo.saveOAuthState({
+          state: challengeToken,
+          userId: existingUser.userId,
+          blogId: primaryBlogId,
+          network: `auth2fa_${provider}` as unknown as NetworkKey,
+          codeVerifier: JSON.stringify({
+            next: safeNext,
+            provider,
+            attempts: 0,
+            profile
+          }),
+          redirectOrigin: savedState.redirectOrigin || origin,
+          createdAt: nowIso
+        });
+        reply.setCookie(OAUTH_2FA_COOKIE, await sha256Hex(challengeToken), {
+          path: '/api/v2/auth/oauth',
+          httpOnly: true,
+          sameSite: 'lax',
+          secure: isHttpsRequest(req),
+          maxAge: 300
+        });
+        return {
+          __redirectResponse: true as const,
+          __redirectUrl: `${origin}/login?oauth2fa=${encodeURIComponent(challengeToken)}&provider=${encodeURIComponent(provider)}`
+        };
+      }
+
+      // If an unverified account existed with this email, neutralize any pre-squatted password & sessions.
+      const wasUnverified = !existingUser.emailVerified;
+      const lockedPwd = wasUnverified ? await hashPassword(randomToken('oauth_pwd', 28)) : null;
+
+      await runAtomicUserMutation(
+        repo,
+        existingUser.userId,
+        (fresh) => {
+          upsertSocialIdentity(fresh, profile, nowIso);
+          if (!fresh.emailVerified) {
+            fresh.emailVerified = true;
+            fresh.workspace.user.emailVerified = true;
+            fresh.verificationToken = null;
+            if (lockedPwd) {
+              fresh.passwordHash = lockedPwd.hashHex;
+              fresh.passwordSalt = lockedPwd.saltHex;
+            }
+          }
+          return { save: true, value: true };
+        },
+        { initialUser: existingUser }
+      );
+      if (wasUnverified) {
+        await repo.deleteUserSessions(existingUser.userId);
+      }
+
+      await issueUserSession({ repo, req, reply, userId: existingUser.userId });
+      const dest =
+        safeNext || (primaryBlogId ? `/evolution/brandSummary?blogId=${primaryBlogId}` : '/evolution/brandSummary');
+      return { __redirectResponse: true as const, __redirectUrl: `${origin}${dest}` };
+    }
+
+    // Create a new verified workspace for first-time social sign-in.
+    const regLimit = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:register:${clientIp}`,
+      maxHits: 3,
+      windowSeconds: 3600,
+      message: 'Too many new accounts created from this network. Please wait before trying again.'
+    });
+    if (regLimit) {
+      return failRedirect(regLimit.error, fallbackRoute);
+    }
+
+    const { userId, blogId } = await repo.allocateIds();
+    const { hashHex, saltHex } = await hashPassword(randomToken('oauth_pwd', 28));
+    const apiToken = `bm_live_${userId}_${randomToken('', 12)}`;
+    const initialPlan: UserProfile['plan'] = NEW_USER_TRIAL_PLAN;
+
+    const workspace = createCleanUserWorkspace({
+      userId,
+      blogId,
+      email: profile.email,
+      name: profile.name,
+      apiToken,
+      plan: initialPlan,
+      startTrial: true,
+      isAdmin: false,
+      emailVerified: true,
+      origin: savedState.redirectOrigin || origin
+    });
+
+    const newUser: UserAccountRow = {
+      userId,
+      email: profile.email,
+      name: profile.name,
+      passwordHash: hashHex,
+      passwordSalt: saltHex,
+      apiToken,
+      totpSecret: null,
+      totpEnabled: false,
+      plan: initialPlan,
+      status: 'ACTIVE',
+      emailVerified: true,
+      verificationToken: null,
+      role: 'USER',
+      workspace,
+      createdAt: nowIso,
+      updatedAt: nowIso
+    };
+    upsertSocialIdentity(newUser, profile, nowIso);
+    await repo.saveUser(newUser);
+
+    if (stateMeta.ref && /^BM\d+$/i.test(stateMeta.ref)) {
+      const refUid = Number(stateMeta.ref.slice(2));
+      if (refUid && refUid !== userId) {
+        await runAtomicUserMutation(repo, refUid, (refFresh) => {
+          refFresh.workspace.affiliation.signups += 1;
+          return { save: true, value: true };
+        });
+      }
+    }
+
+    await issueUserSession({ repo, req, reply, userId });
+    const upgradePlan =
+      stateMeta.plan && stateMeta.plan !== 'FREE' && stateMeta.plan !== NEW_USER_TRIAL_PLAN
+        ? stateMeta.plan
+        : null;
+    const dest = upgradePlan
+      ? `/user-settings/plan?blogId=${blogId}&upgrade=${encodeURIComponent(upgradePlan)}`
+      : safeNext || `/evolution/brandSummary?blogId=${blogId}`;
+    return { __redirectResponse: true as const, __redirectUrl: `${origin}${dest}` };
+  });
+
+  app.post('/api/v2/auth/oauth/complete-2fa', async (req, reply) => {
+    const clientIp = getClientIp(req);
+    const rl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:login:${clientIp}`,
+      maxHits: 20,
+      windowSeconds: 900,
+      message: 'Too many sign-in attempts. Please wait 15 minutes before trying again.'
+    });
+    if (rl) return rl;
+
+    if (!assertTrustedBrowserOrigin(req, reply)) {
+      return { error: 'Untrusted request origin.' };
+    }
+
+    const body = (
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}
+    ) as { challengeToken?: unknown; totpCode?: unknown };
+    const challengeToken = readStringField(body.challengeToken).trim();
+    const totpCode = readStringField(body.totpCode).trim();
+    const cookieHash = getCookieValue(req, OAUTH_2FA_COOKIE) || '';
+    if (!challengeToken || !totpCode || !cookieHash) {
+      reply.code(400);
+      return { error: 'Two-factor verification code and active challenge session are required.' };
+    }
+
+    if (!timingSafeEqualStr(cookieHash, await sha256Hex(challengeToken))) {
+      reply.code(401);
+      return { error: 'Your two-factor sign-in challenge expired. Please sign in again.' };
+    }
+
+    const saved = await repo.consumeOAuthState(challengeToken);
+    if (!saved || !String(saved.network).startsWith('auth2fa_')) {
+      reply.code(401);
+      return { error: 'Your two-factor sign-in challenge expired. Please sign in again.' };
+    }
+    const ageMs = Date.now() - Date.parse(saved.createdAt);
+    if (!Number.isFinite(ageMs) || ageMs > 5 * 60 * 1000) {
+      reply.clearCookie(OAUTH_2FA_COOKIE, {
+        path: '/api/v2/auth/oauth',
+        httpOnly: true,
+        sameSite: 'lax',
+        secure: isHttpsRequest(req)
+      });
+      reply.code(401);
+      return { error: 'Your two-factor sign-in challenge expired. Please sign in again.' };
+    }
+
+    let meta2fa: {
+      next?: string | null;
+      provider?: string;
+      attempts?: number;
+      profile?: VerifiedSocialProfile;
+    } = {};
+    try {
+      meta2fa = JSON.parse(saved.codeVerifier || '{}') as typeof meta2fa;
+    } catch {
+      meta2fa = {};
+    }
+
+    const user = await repo.getUserById(saved.userId);
+    if (!user || user.status !== 'ACTIVE' || !user.totpEnabled || !user.totpSecret) {
+      reply.code(401);
+      return { error: 'Unable to complete two-factor sign-in.' };
+    }
+
+    const validOtp = await verifyTotpCode(user.totpSecret, totpCode);
+    if (!validOtp) {
+      const nextAttempts = (Number(meta2fa.attempts) || 0) + 1;
+      if (nextAttempts < 5) {
+        await repo.saveOAuthState({
+          ...saved,
+          codeVerifier: JSON.stringify({ ...meta2fa, attempts: nextAttempts })
+        });
+      } else {
+        reply.clearCookie(OAUTH_2FA_COOKIE, {
+          path: '/api/v2/auth/oauth',
+          httpOnly: true,
+          sameSite: 'lax',
+          secure: isHttpsRequest(req)
+        });
+      }
+      reply.code(401);
+      return { error: 'Invalid two-factor authentication code.' };
+    }
+
+    reply.clearCookie(OAUTH_2FA_COOKIE, {
+      path: '/api/v2/auth/oauth',
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: isHttpsRequest(req)
+    });
+
+    if (meta2fa.profile) {
+      const nowIso = new Date().toISOString();
+      await runAtomicUserMutation(
+        repo,
+        user.userId,
+        (fresh) => {
+          upsertSocialIdentity(fresh, meta2fa.profile!, nowIso);
+          return { save: true, value: true };
+        },
+        { initialUser: user }
+      );
+    }
+
+    await issueUserSession({ repo, req, reply, userId: user.userId });
+    const primaryBlogId = user.workspace.brands.find((b) => !b.deleted)?.blogId ?? 0;
+    const safeNext = sanitizePostAuthRedirectPath(meta2fa.next);
+    return {
+      ok: true,
+      user: presentSafeUserProfile(user.workspace.user),
+      primaryBlogId,
+      nextPath: safeNext
+    };
   });
 
   app.post('/api/v2/auth/verify-email', async (req, reply) => {
