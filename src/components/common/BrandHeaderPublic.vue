@@ -194,7 +194,7 @@
       <div class="bm-announce-bar__inner">
         <span class="bm-announce-pill">NEW</span>
         <p class="bm-announce-text">
-          BeeloftMetric is now Voution: Remote MCP + 6-gate human approval live, Creator plans from $5/mo (Rp49k)
+          Remote MCP + 6-gate human approval live on Voution, Creator plans from $5/mo (Rp49k)
         </p>
         <span class="bm-announce-sep" aria-hidden="true">|</span>
         <router-link to="/docs" class="bm-announce-link">

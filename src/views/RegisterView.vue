@@ -12,12 +12,6 @@
           credit card required upfront.
         </p>
 
-        <SocialAuthButtons
-          mode="register"
-          :referral-code="referralCode"
-          :plan="selectedPlan"
-        />
-
         <form class="bm-auth-form" @submit.prevent="submitRegister">
           <div>
             <label for="reg-name" class="bm-label">Full name or organization</label>
@@ -72,6 +66,12 @@
             Start 7-day free trial
           </BmButton>
         </form>
+
+        <SocialAuthButtons
+          mode="register"
+          :referral-code="referralCode"
+          :plan="selectedPlan"
+        />
 
         <p class="bm-auth-foot">
           Already have an account?

@@ -28,7 +28,7 @@ export function parseSocialAuthProvider(raw: unknown): SocialAuthProvider | null
 }
 
 export function mapSocialAuthToAppProvider(provider: SocialAuthProvider): OAuthAppProviderKey {
-  if (provider === 'facebook') return 'meta';
+  if (provider === 'facebook') return 'facebook_login';
   return provider;
 }
 

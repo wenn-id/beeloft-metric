@@ -73,6 +73,7 @@ export function resolveProviderCredentials(
 ): { clientId: string; clientSecret: string; configId?: string; source: 'env' | 'admin' | 'none' } {
   const envMap: Record<OAuthAppProviderKey, [string | undefined, string | undefined]> = {
     meta: [env?.META_APP_ID, env?.META_APP_SECRET],
+    facebook_login: [env?.FACEBOOK_LOGIN_APP_ID, env?.FACEBOOK_LOGIN_APP_SECRET],
     instagram: [env?.INSTAGRAM_APP_ID, env?.INSTAGRAM_APP_SECRET],
     threads: [env?.THREADS_APP_ID, env?.THREADS_APP_SECRET],
     google: [env?.GOOGLE_CLIENT_ID, env?.GOOGLE_CLIENT_SECRET],
