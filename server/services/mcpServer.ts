@@ -45,7 +45,7 @@ import {
   evaluateBrandAlerts,
   recordAlertsInWorkspace,
   resolveBrandAlertConfig,
-  validateBrandAlertConfigInput,
+  validateBrandAlertConfigInputAsync,
   type GeneratedAlert
 } from './proactiveAlerts.js';
 import { resolveReportingInterval } from './reportingInterval.js';
@@ -1615,7 +1615,7 @@ export async function handleMcpJsonRpc(params: {
         await recordAudit({ repo, userId: user.userId, tool: toolName, scope: 'mcp:alerts:write', blogId: argBlogId, status: 'denied', authMethod: auth.authMethod, detail: access.error });
         return rpcResult(req.id, toolErr('ACCESS_DENIED', access.error), negotiatedProto);
       }
-      const parsed = validateBrandAlertConfigInput(
+      const parsed = await validateBrandAlertConfigInputAsync(
         (args.config && typeof args.config === 'object' ? args.config : {}) as Record<string, unknown>
       );
       if (!parsed.ok) {

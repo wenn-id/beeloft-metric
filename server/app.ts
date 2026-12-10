@@ -5,7 +5,11 @@ import cors from '@fastify/cors';
 import cookie from '@fastify/cookie';
 import { getCanonicalHostRedirect, rewriteSpaHtmlForRoute } from './cloudflare/seoHtml.js';
 import { resolveBrandOrigin } from './config/brand.js';
-import { isTrustedOrigin, resolveTrustedHostOrigin } from './security/authGuard.js';
+import {
+  DEFAULT_CONTENT_SECURITY_POLICY,
+  isTrustedOrigin,
+  resolveTrustedHostOrigin
+} from './security/authGuard.js';
 import { isBinaryHttpPayload } from './services/media.js';
 import { isRedirectHttpPayload, registerProductionExtraRoutes } from './routes/productionExtras.js';
 import { registerProductionCoreRoutes } from './routes/productionCore.js';
@@ -76,6 +80,7 @@ export function envFromNodeProcess(overrides?: EdgeEnv): EdgeEnv {
     MIDTRANS_IS_PRODUCTION: p.MIDTRANS_IS_PRODUCTION,
     STRIPE_SECRET_KEY: p.STRIPE_SECRET_KEY,
     STRIPE_WEBHOOK_SECRET: p.STRIPE_WEBHOOK_SECRET,
+    TURNSTILE_SECRET_KEY: p.TURNSTILE_SECRET_KEY,
     ...overrides
   };
 }
@@ -194,6 +199,9 @@ export async function buildApp(
     if (!reply.getHeader('x-frame-options')) {
       reply.header('X-Frame-Options', 'SAMEORIGIN');
     }
+    if (!reply.getHeader('content-security-policy')) {
+      reply.header('Content-Security-Policy', DEFAULT_CONTENT_SECURITY_POLICY);
+    }
     const xfProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
     if (xfProto === 'https' && !reply.getHeader('strict-transport-security')) {
       reply.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
@@ -240,8 +248,10 @@ export async function buildApp(
     }
     try {
       done(null, JSON.parse(raw));
-    } catch (err) {
-      done(err as Error, undefined);
+    } catch {
+      const badJsonErr = new Error('Invalid JSON request body.') as Error & { statusCode: number };
+      badJsonErr.statusCode = 400;
+      done(badJsonErr, undefined);
     }
   });
 

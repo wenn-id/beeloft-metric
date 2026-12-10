@@ -1,4 +1,8 @@
-import { fetchWithTimeout, sanitizePublicHttpsUrl } from '../security/authGuard.js';
+import {
+  fetchWithTimeout,
+  sanitizePublicHttpsUrl,
+  verifyPublicHttpsUrlDns
+} from '../security/authGuard.js';
 import type {
   BeeloftDatabase,
   Brand,
@@ -144,6 +148,19 @@ export function validateBrandAlertConfigInput(
       updatedAt: new Date().toISOString()
     }
   };
+}
+
+export async function validateBrandAlertConfigInputAsync(
+  body: Record<string, unknown>
+): Promise<{ ok: true; config: BrandAlertConfig } | { ok: false; error: string }> {
+  const syncRes = validateBrandAlertConfigInput(body);
+  if (!syncRes.ok) return syncRes;
+  if (syncRes.config.webhookUrl) {
+    const dnsRes = await verifyPublicHttpsUrlDns(syncRes.config.webhookUrl);
+    if (!dnsRes.ok) return { ok: false, error: dnsRes.error };
+    syncRes.config.webhookUrl = dnsRes.url;
+  }
+  return syncRes;
 }
 
 function isoWeekKey(dateStr: string): string {
@@ -425,14 +442,15 @@ export async function dispatchExternalAlerts(params: {
   }
 
   if (config.webhookUrl) {
-    const safeUrl = sanitizePublicHttpsUrl(config.webhookUrl);
-    if (!safeUrl) {
-      result.webhookError = 'Webhook URL blocked by SSRF policy.';
+    const dnsCheck = await verifyPublicHttpsUrlDns(config.webhookUrl);
+    if (!dnsCheck.ok) {
+      result.webhookError = `Webhook URL blocked by SSRF policy (${dnsCheck.error})`;
     } else {
       const textPayload = `Voution alerts for ${brand.name}:\n${summaryLines}`;
       try {
-        const res = await fetchWithTimeout(safeUrl, {
+        const res = await fetchWithTimeout(dnsCheck.url, {
           method: 'POST',
+          redirect: 'error',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             source: 'Voution',

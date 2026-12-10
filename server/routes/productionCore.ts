@@ -9,17 +9,22 @@ import {
 } from '../services/postInventory.js';
 import { presentPostRows } from '../services/postMetrics.js';
 import {
+  assertTrustedBrowserOrigin,
   destroyUserSession,
   enforceRateLimit,
   escapeHtml,
+  fetchWithTimeout,
   getClientIp,
   getCookieValue,
   getRequestOrigin,
   isHttpsRequest,
   issueUserSession,
+  presentSafeUserProfile,
+  readStringField,
   requireAuthContext,
   requireUser,
   resolveAuthenticatedUser,
+  sanitizeDisplayName,
   sanitizeExternalUrl
 } from '../security/authGuard.js';
 import {
@@ -110,7 +115,7 @@ import {
   evaluateBrandAlerts,
   recordAlertsInWorkspace,
   resolveBrandAlertConfig,
-  validateBrandAlertConfigInput,
+  validateBrandAlertConfigInputAsync,
   type GeneratedAlert
 } from '../services/proactiveAlerts.js';
 import { describeTemplate, resolveReportSections } from '../services/reportSections.js';
@@ -498,6 +503,13 @@ export function registerProductionCoreRoutes(
   app.get('/api/admin/healthcheck', async () => true);
 
   app.get('/api/v2/system/readiness', async (req) => {
+    const caller = await resolveAuthenticatedUser(req, repo, { chunks: 'none' });
+    if (caller?.role !== 'ADMIN') {
+      return {
+        ok: true,
+        domain: 'voution.com'
+      };
+    }
     const env = req.env;
     const meta = await repo.getGlobalMeta();
     return {
@@ -522,7 +534,7 @@ export function registerProductionCoreRoutes(
 
     const meta = await repo.getGlobalMeta();
     const accessibleBrands = await listAccessibleBrands(repo, user);
-    const { passwordHash: _ignored, ...safeUser } = user.workspace.user;
+    const safeUser = presentSafeUserProfile(user.workspace.user);
     return {
       ...safeUser,
       emailVerified: user.emailVerified,
@@ -539,38 +551,84 @@ export function registerProductionCoreRoutes(
   });
 
   app.post('/api/v2/auth/register', async (req, reply) => {
+    const clientIp = getClientIp(req);
     const rl = await enforceRateLimit({
       repo,
       reply,
-      bucketKey: `rl:register:${getClientIp(req)}`,
-      maxHits: 10,
-      windowSeconds: 900,
-      message: 'Too many registration attempts from this network. Please wait a few minutes.'
+      bucketKey: `rl:register:${clientIp}`,
+      maxHits: 3,
+      windowSeconds: 3600,
+      message: 'Too many registration attempts from this network. Please wait before trying again.'
     });
     if (rl) return rl;
 
-    const body = (req.body ?? {}) as {
-      name?: string;
-      email?: string;
-      password?: string;
-      plan?: UserProfile['plan'];
-      referralCode?: string;
+    const body = (
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}
+    ) as {
+      name?: unknown;
+      email?: unknown;
+      password?: unknown;
+      plan?: unknown;
+      referralCode?: unknown;
+      cfTurnstileToken?: unknown;
     };
-    const email = (body.email || '').trim().toLowerCase();
-    const name = (body.name || '').trim();
-    const password = body.password || '';
-
-    if (!name || name.length < 2) {
+    const checkedName = sanitizeDisplayName(body.name, {
+      minLen: 2,
+      maxLen: 80,
+      label: 'Full name'
+    });
+    if (!checkedName.ok) {
       reply.code(400);
-      return { error: 'Full name must contain at least 2 characters.' };
+      return { error: checkedName.error };
     }
-    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    const name = checkedName.value;
+    const rawEmail = readStringField(body.email);
+    if (/[\x00-\x1f\x7f]/.test(rawEmail)) {
+      reply.code(400);
+      return { error: 'Please provide a valid email address.' };
+    }
+    const email = rawEmail.trim().toLowerCase();
+    const password = readStringField(body.password);
+
+    if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       reply.code(400);
       return { error: 'Please provide a valid email address.' };
     }
     if (password.length < 6) {
       reply.code(400);
       return { error: 'Password must contain at least 6 characters.' };
+    }
+
+    if (req.env?.TURNSTILE_SECRET_KEY) {
+      const turnstileToken = readStringField(body.cfTurnstileToken).trim();
+      if (!turnstileToken) {
+        reply.code(400);
+        return { error: 'Please complete the human verification challenge.' };
+      }
+      try {
+        const tsForm = new URLSearchParams({
+          secret: req.env.TURNSTILE_SECRET_KEY,
+          response: turnstileToken
+        });
+        if (clientIp && clientIp !== 'unknown') tsForm.set('remoteip', clientIp);
+        const tsRes = await fetchWithTimeout(
+          'https://challenges.cloudflare.com/turnstile/v0/siteverify',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: tsForm.toString()
+          },
+          6000
+        );
+        const tsJson = (await tsRes.json().catch(() => ({}))) as { success?: boolean };
+        if (!tsRes.ok || !tsJson.success) {
+          reply.code(403);
+          return { error: 'Human verification failed. Please retry.' };
+        }
+      } catch {
+        reply.code(503);
+        return { error: 'Verification service temporarily unavailable. Please retry shortly.' };
+      }
     }
 
     const existing = await repo.getUserByEmail(email);
@@ -585,7 +643,7 @@ export function registerProductionCoreRoutes(
     const verificationToken = randomToken('vrf', 18);
     const origin = getRequestOrigin(req);
 
-    // Public signup always creates a standard unverified USER on a 7-day Starter free trial
+    // Public signup always creates a standard unverified USER on the configured free trial
     const initialPlan: UserProfile['plan'] = NEW_USER_TRIAL_PLAN;
 
     const workspace = createCleanUserWorkspace({
@@ -600,6 +658,16 @@ export function registerProductionCoreRoutes(
       emailVerified: false,
       origin
     });
+
+    // Record referral attribution but credit the referrer only once the new user verifies their email
+    const rawReferral = readStringField(body.referralCode).trim();
+    if (rawReferral && /^BM\d+$/i.test(rawReferral)) {
+      const refUid = Number(rawReferral.slice(2));
+      if (refUid && refUid !== userId) {
+        workspace.affiliation.pendingReferrerUserId = refUid;
+        workspace.affiliation.referralCredited = false;
+      }
+    }
 
     const nowIso = new Date().toISOString();
     const newUser: UserAccountRow = {
@@ -623,18 +691,6 @@ export function registerProductionCoreRoutes(
 
     await repo.saveUser(newUser);
 
-    // Credit affiliate signup if referral code matches BM<id>
-    if (body.referralCode && /^BM\d+$/i.test(body.referralCode.trim())) {
-      const refUid = Number(body.referralCode.trim().slice(2));
-      if (refUid && refUid !== userId) {
-        const refOwner = await repo.getUserById(refUid);
-        if (refOwner) {
-          refOwner.workspace.affiliation.signups += 1;
-          await repo.saveUser(refOwner);
-        }
-      }
-    }
-
     const verifyUrl = `${origin}/activate-user?token=${encodeURIComponent(verificationToken)}`;
     const safeName = escapeHtml(name);
     const emailDelivery = await sendTransactionalEmail(req.env, {
@@ -645,14 +701,17 @@ export function registerProductionCoreRoutes(
     });
 
     await issueUserSession({ repo, req, reply, userId });
-    const { passwordHash: _ignored, ...safeUser } = workspace.user;
+    const safeUser = presentSafeUserProfile(workspace.user);
+    const requestedPlan = readStringField(body.plan);
     return {
       ok: true,
       user: safeUser,
       primaryBlogId: blogId,
       requestedUpgradePlan:
-        body.plan && body.plan !== 'FREE' && body.plan !== NEW_USER_TRIAL_PLAN ? body.plan : null,
-      emailDelivery
+        requestedPlan && requestedPlan !== 'FREE' && requestedPlan !== NEW_USER_TRIAL_PLAN
+          ? requestedPlan
+          : null,
+      verificationEmailSent: emailDelivery.delivered
     };
   });
 
@@ -667,9 +726,12 @@ export function registerProductionCoreRoutes(
     });
     if (rl) return rl;
 
-    const body = (req.body ?? {}) as { email?: string; password?: string; totpCode?: string };
-    const email = (body.email || '').trim().toLowerCase();
-    const password = body.password || '';
+    const body = (
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}
+    ) as { email?: unknown; password?: unknown; totpCode?: unknown };
+    const email = readStringField(body.email).trim().toLowerCase();
+    const password = readStringField(body.password);
+    const totpCode = readStringField(body.totpCode);
 
     if (!email || !password) {
       reply.code(400);
@@ -693,10 +755,10 @@ export function registerProductionCoreRoutes(
     }
 
     if (user.totpEnabled && user.totpSecret) {
-      if (!body.totpCode) {
+      if (!totpCode) {
         return { ok: false, requiresTwoFactor: true };
       }
-      const validOtp = await verifyTotpCode(user.totpSecret, body.totpCode);
+      const validOtp = await verifyTotpCode(user.totpSecret, totpCode);
       if (!validOtp) {
         reply.code(401);
         return { error: 'Invalid two-factor authentication code.' };
@@ -705,7 +767,7 @@ export function registerProductionCoreRoutes(
 
     await issueUserSession({ repo, req, reply, userId: user.userId });
     const primaryBlogId = user.workspace.brands.find((b) => !b.deleted)?.blogId ?? 0;
-    const { passwordHash: _ignored, ...safeUser } = user.workspace.user;
+    const safeUser = presentSafeUserProfile(user.workspace.user);
     return { ok: true, user: safeUser, primaryBlogId };
   });
 
@@ -725,19 +787,39 @@ export function registerProductionCoreRoutes(
     });
     if (rl) return rl;
 
-    const body = (req.body ?? {}) as { token?: string };
-    if (!body.token?.trim()) {
+    const body = (
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}
+    ) as { token?: unknown };
+    const verifyToken = readStringField(body.token).trim();
+    if (!verifyToken) {
       reply.code(400);
       return { error: 'Verification token is required.' };
     }
-    const user = await repo.getUserByVerificationToken(body.token.trim());
+    const user = await repo.getUserByVerificationToken(verifyToken);
     if (!user) {
       reply.code(400);
       return { error: 'Invalid or already used verification link.' };
     }
+    const pendingRefUid =
+      !user.workspace.affiliation?.referralCredited &&
+      typeof user.workspace.affiliation?.pendingReferrerUserId === 'number' &&
+      user.workspace.affiliation.pendingReferrerUserId !== user.userId
+        ? user.workspace.affiliation.pendingReferrerUserId
+        : null;
     user.emailVerified = true;
+    user.workspace.user.emailVerified = true;
     user.verificationToken = null;
+    if (pendingRefUid && user.workspace.affiliation) {
+      user.workspace.affiliation.referralCredited = true;
+      user.workspace.affiliation.pendingReferrerUserId = null;
+    }
     await repo.saveUser(user);
+    if (pendingRefUid) {
+      await runAtomicUserMutation(repo, pendingRefUid, (refFresh) => {
+        refFresh.workspace.affiliation.signups += 1;
+        return { save: true, value: true };
+      });
+    }
     return { ok: true, email: user.email };
   });
 
@@ -823,8 +905,10 @@ export function registerProductionCoreRoutes(
     });
     if (rl) return rl;
 
-    const body = (req.body ?? {}) as { email?: string };
-    const email = (body.email || '').trim().toLowerCase();
+    const body = (
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}
+    ) as { email?: unknown };
+    const email = readStringField(body.email).trim().toLowerCase();
     if (!email || !email.includes('@')) {
       reply.code(400);
       return { error: 'Please enter a valid email address.' };
@@ -851,7 +935,7 @@ export function registerProductionCoreRoutes(
 
     const origin = getRequestOrigin(req);
     const resetUrl = `${origin}/new-password?token=${encodeURIComponent(rawToken)}`;
-    const delivery = await sendTransactionalEmail(req.env, {
+    await sendTransactionalEmail(req.env, {
       to: user.email,
       subject: 'Reset your Voution password',
       text: `Reset your password within 60 minutes:\n${resetUrl}`,
@@ -860,8 +944,6 @@ export function registerProductionCoreRoutes(
 
     return {
       ok: true,
-      emailDelivered: delivery.delivered,
-      provider: delivery.provider,
       message: 'If an account matches that email, a reset link has been dispatched.'
     };
   });
@@ -877,13 +959,17 @@ export function registerProductionCoreRoutes(
     });
     if (rl) return rl;
 
-    const body = (req.body ?? {}) as { token?: string; newPassword?: string };
-    if (!body.token?.trim() || !body.newPassword || body.newPassword.length < 6) {
+    const body = (
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}
+    ) as { token?: unknown; newPassword?: unknown };
+    const resetToken = readStringField(body.token).trim();
+    const nextPassword = readStringField(body.newPassword);
+    if (!resetToken || !nextPassword || nextPassword.length < 6) {
       reply.code(400);
       return { error: 'Valid reset token and a new password (min 6 characters) are required.' };
     }
 
-    const tokenHash = await sha256Hex(body.token.trim());
+    const tokenHash = await sha256Hex(resetToken);
     const resetRow = await repo.getPasswordReset(tokenHash);
     if (!resetRow || resetRow.used || resetRow.expiresAt <= new Date().toISOString()) {
       reply.code(400);
@@ -896,7 +982,7 @@ export function registerProductionCoreRoutes(
       return { error: 'Account not found.' };
     }
 
-    const { hashHex, saltHex } = await hashPassword(body.newPassword);
+    const { hashHex, saltHex } = await hashPassword(nextPassword);
     user.passwordHash = hashHex;
     user.passwordSalt = saltHex;
     await repo.saveUser(user);
@@ -917,13 +1003,18 @@ export function registerProductionCoreRoutes(
     });
     if (rl) return rl;
 
-    const body = (req.body ?? {}) as { token?: string; password?: string; totpCode?: string };
-    if (!body.token?.trim() || !body.password || body.password.length < 6) {
+    const body = (
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}
+    ) as { token?: unknown; password?: unknown; totpCode?: unknown };
+    const inviteToken = readStringField(body.token).trim();
+    const invitePassword = readStringField(body.password);
+    const inviteTotpCode = readStringField(body.totpCode).trim();
+    if (!inviteToken || !invitePassword || invitePassword.length < 6) {
       reply.code(400);
       return { error: 'Invitation token and password (min 6 characters) are required.' };
     }
 
-    const inv = await repo.getInvitation(body.token.trim());
+    const inv = await repo.getInvitation(inviteToken);
     if (!inv || inv.status === 'ACCEPTED' || inv.status === 'REVOKED') {
       reply.code(400);
       return { error: 'Invitation token is invalid, revoked, or has already been accepted.' };
@@ -948,7 +1039,7 @@ export function registerProductionCoreRoutes(
         return { error: 'This existing account is currently suspended.' };
       }
       const validExistingPwd = await verifyPassword(
-        body.password,
+        invitePassword,
         collaborator.passwordHash,
         collaborator.passwordSalt
       );
@@ -960,14 +1051,14 @@ export function registerProductionCoreRoutes(
         };
       }
       if (collaborator.totpEnabled && collaborator.totpSecret) {
-        if (!body.totpCode?.trim()) {
+        if (!inviteTotpCode) {
           return {
             ok: false,
             requiresTwoFactor: true,
             message: 'Two-factor authentication code required for your existing account.'
           };
         }
-        const totpOk = await verifyTotpCode(collaborator.totpSecret, body.totpCode.trim());
+        const totpOk = await verifyTotpCode(collaborator.totpSecret, inviteTotpCode);
         if (!totpOk) {
           reply.code(401);
           return { error: 'Invalid 6-digit TOTP verification code.' };
@@ -997,7 +1088,7 @@ export function registerProductionCoreRoutes(
       let freshVerificationToken: string | null = null;
       if (!collaborator) {
         const { userId, blogId } = await repo.allocateIds();
-        const { hashHex, saltHex } = await hashPassword(body.password);
+        const { hashHex, saltHex } = await hashPassword(invitePassword);
         const apiToken = `bm_live_${userId}_${randomToken('', 12)}`;
         freshVerificationToken = randomToken('vrf', 18);
         const workspace = createCleanUserWorkspace({
@@ -1119,29 +1210,47 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo, { chunks: 'none' });
     if (!user) return { error: 'Authentication required.' };
 
-    const body = (req.body ?? {}) as {
-      name?: string;
-      email?: string;
-      currentPassword?: string;
-      newPassword?: string;
+    const body = (
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}
+    ) as {
+      name?: unknown;
+      email?: unknown;
+      currentPassword?: unknown;
+      newPassword?: unknown;
       notificationPrefs?: { weeklyDigest?: boolean; publishFailure?: boolean };
     };
-    if (typeof body.name === 'string' && body.name.trim().length >= 2) {
-      user.name = body.name.trim();
+    if (body.name !== undefined) {
+      const checkedName = sanitizeDisplayName(body.name, {
+        minLen: 2,
+        maxLen: 80,
+        label: 'Full name'
+      });
+      if (!checkedName.ok) {
+        reply.code(400);
+        return { error: checkedName.error };
+      }
+      user.name = checkedName.value;
       user.workspace.user.name = user.name;
     }
 
     let emailChanged = false;
     let freshVerificationToken: string | null = null;
-    if (typeof body.email === 'string' && body.email.includes('@')) {
-      const nextEmail = body.email.trim().toLowerCase();
+    const rawEmail = readStringField(body.email);
+    const currentPassword = readStringField(body.currentPassword);
+    const newPassword = readStringField(body.newPassword);
+    if (rawEmail && rawEmail.includes('@')) {
+      if (/[\x00-\x1f\x7f]/.test(rawEmail)) {
+        reply.code(400);
+        return { error: 'Please provide a valid email address.' };
+      }
+      const nextEmail = rawEmail.trim().toLowerCase();
       if (nextEmail !== user.email) {
-        if (!body.currentPassword) {
+        if (!currentPassword) {
           reply.code(400);
           return { error: 'Current password is required to change your email address.' };
         }
         const validCurrentPwd = await verifyPassword(
-          body.currentPassword,
+          currentPassword,
           user.passwordHash,
           user.passwordSalt
         );
@@ -1177,21 +1286,21 @@ export function registerProductionCoreRoutes(
     }
 
     let passwordRotated = false;
-    if (body.newPassword) {
-      if (!body.currentPassword) {
+    if (newPassword) {
+      if (!currentPassword) {
         reply.code(400);
         return { error: 'Current password is required to set a new password.' };
       }
-      const valid = await verifyPassword(body.currentPassword, user.passwordHash, user.passwordSalt);
+      const valid = await verifyPassword(currentPassword, user.passwordHash, user.passwordSalt);
       if (!valid) {
         reply.code(401);
         return { error: 'Current password is incorrect.' };
       }
-      if (body.newPassword.length < 6) {
+      if (newPassword.length < 6) {
         reply.code(400);
         return { error: 'New password must be at least 6 characters.' };
       }
-      const { hashHex, saltHex } = await hashPassword(body.newPassword);
+      const { hashHex, saltHex } = await hashPassword(newPassword);
       user.passwordHash = hashHex;
       user.passwordSalt = saltHex;
       passwordRotated = true;
@@ -1212,7 +1321,7 @@ export function registerProductionCoreRoutes(
       await repo.deleteUserSessions(user.userId);
       await issueUserSession({ repo, req, reply, userId: user.userId });
     }
-    const { passwordHash: _ignored, ...safeUser } = user.workspace.user;
+    const safeUser = presentSafeUserProfile(user.workspace.user);
     return { data: safeUser, emailVerificationRequired: emailChanged };
   });
 
@@ -1277,12 +1386,21 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
 
-    const body = (req.body ?? {}) as { name?: string; timezone?: string; currency?: string };
-    const name = body.name?.trim();
-    if (!name) {
+    const body = (
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}
+    ) as { name?: unknown; timezone?: unknown; currency?: unknown };
+    const checkedName = sanitizeDisplayName(body.name, {
+      minLen: 1,
+      maxLen: 80,
+      label: 'Brand name'
+    });
+    if (!checkedName.ok) {
       reply.code(400);
-      return { error: 'Brand name is required.' };
+      return { error: checkedName.error };
     }
+    const name = checkedName.value;
+    const timezone = readStringField(body.timezone).trim() || 'Asia/Jakarta';
+    const currency = readStringField(body.currency).trim() || 'IDR';
 
     const quota = PLAN_QUOTAS[user.plan];
     const activeCount = user.workspace.brands.filter((b) => !b.deleted).length;
@@ -1298,8 +1416,8 @@ export function registerProductionCoreRoutes(
       blogId,
       userId: user.userId,
       name,
-      timezone: body.timezone || 'Asia/Jakarta',
-      currency: body.currency || 'IDR'
+      timezone,
+      currency
     });
     user.workspace.brands.push(created);
     await repo.saveUser(user);
@@ -1315,7 +1433,23 @@ export function registerProductionCoreRoutes(
       reply.code(access.status);
       return { error: access.error };
     }
-    const body = (req.body ?? {}) as { name?: string; timezone?: string; currency?: string; websiteDomain?: string };
+    const body = (
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}
+    ) as { name?: unknown; timezone?: unknown; currency?: unknown; websiteDomain?: unknown };
+
+    let nextBrandName: string | null = null;
+    if (body.name !== undefined) {
+      const checkedName = sanitizeDisplayName(body.name, {
+        minLen: 1,
+        maxLen: 80,
+        label: 'Brand name'
+      });
+      if (!checkedName.ok) {
+        reply.code(400);
+        return { error: checkedName.error };
+      }
+      nextBrandName = checkedName.value;
+    }
 
     const updated = await runAtomicUserMutation(
       repo,
@@ -1325,7 +1459,7 @@ export function registerProductionCoreRoutes(
           (b) => b.blogId === access.brand.blogId && !b.deleted
         );
         if (!brand) return { save: false, value: null };
-        if (typeof body.name === 'string' && body.name.trim()) brand.name = body.name.trim();
+        if (nextBrandName !== null) brand.name = nextBrandName;
         if (typeof body.timezone === 'string' && body.timezone.trim()) brand.timezone = body.timezone.trim();
         if (typeof body.currency === 'string' && body.currency.trim()) brand.currency = body.currency.trim();
         if (typeof body.websiteDomain === 'string') brand.websiteDomain = body.websiteDomain.trim();
@@ -1461,7 +1595,9 @@ export function registerProductionCoreRoutes(
       reply.code(access.status);
       return { error: access.error };
     }
-    const parsed = validateBrandAlertConfigInput((req.body ?? {}) as Record<string, unknown>);
+    const parsed = await validateBrandAlertConfigInputAsync(
+      (req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>
+    );
     if (!parsed.ok) {
       reply.code(400);
       return { error: parsed.error };
@@ -4958,16 +5094,21 @@ export function registerProductionCoreRoutes(
         error: 'Approving an OAuth 2.1 AI client requires a signed-in human browser session (API tokens cannot self-authorize).'
       };
     }
-    const body = (req.body ?? {}) as {
+    if (!assertTrustedBrowserOrigin(req, reply)) {
+      return { error: 'Untrusted request origin for OAuth consent approval.' };
+    }
+    const body = (
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}
+    ) as {
       decision?: 'approve' | 'deny';
-      client_id?: string;
-      redirect_uri?: string;
-      response_type?: string;
-      code_challenge?: string;
-      code_challenge_method?: string;
-      scope?: string;
-      state?: string;
-      resource?: string;
+      client_id?: unknown;
+      redirect_uri?: unknown;
+      response_type?: unknown;
+      code_challenge?: unknown;
+      code_challenge_method?: unknown;
+      scope?: unknown;
+      state?: unknown;
+      resource?: unknown;
       scopes?: unknown;
       allowedBrandIds?: unknown;
     };

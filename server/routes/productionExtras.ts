@@ -4,6 +4,7 @@ import { isCalendarDate } from '../services/reportingInterval.js';
 import { localDateOf, shiftIsoDate } from '../services/reportingDay.js';
 import { runScheduledJobs } from '../jobs/scheduler.js';
 import {
+  assertTrustedBrowserOrigin,
   enforceRateLimit,
   escapeHtml,
   fetchWithTimeout,
@@ -4103,8 +4104,16 @@ export function registerProductionExtraRoutes(
   // 9. API Tokens, RFC 6238 TOTP 2FA, Team, Billing & Admin Backoffice
   // ==========================================
   app.get('/api/v2/settings/users/tokens/current', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    if (auth.authMethod === 'api_token') {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Viewing your static API token requires a signed-in human browser session.'
+      };
+    }
+    const user = auth.user;
     return {
       data: {
         token: user.apiToken,
@@ -4124,6 +4133,9 @@ export function registerProductionExtraRoutes(
         code: 'HUMAN_SESSION_REQUIRED',
         error: 'Rotating the API token requires a signed-in human browser session.'
       };
+    }
+    if (!assertTrustedBrowserOrigin(req, reply)) {
+      return { error: 'Untrusted request origin.' };
     }
     const user = auth.user;
     const limited = await enforceRateLimit({
@@ -4167,6 +4179,9 @@ export function registerProductionExtraRoutes(
         code: 'HUMAN_SESSION_REQUIRED',
         error: 'Changing AI Agent MCP scopes requires a signed-in human browser session. Agents cannot self-escalate scopes.'
       };
+    }
+    if (!assertTrustedBrowserOrigin(req, reply)) {
+      return { error: 'Untrusted request origin.' };
     }
     const user = auth.user;
     const body = (req.body ?? {}) as { scopes?: unknown };

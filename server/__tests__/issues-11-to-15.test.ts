@@ -245,12 +245,13 @@ describe('Audit Remediation Issues #11 through #15 (Real SQLite D1 + API + Worke
     const repo = new D1PlatformRepository(db);
     const app = await buildApp(repo);
 
-    // Register 4 idle users + 1 user with a due post
+    // Register 4 idle users + 1 user with a due post (distinct client IPs per tenant)
     const users: Array<{ cookie: string; blogId: number; userId: number }> = [];
     for (let i = 1; i <= 5; i += 1) {
       const reg = await app.inject({
         method: 'POST',
         url: '/api/v2/auth/register',
+        headers: { 'cf-connecting-ip': `198.51.100.${i}` },
         payload: {
           name: `Tenant ${i}`,
           email: `tenant12_${i}@beeloft.test`,

@@ -109,7 +109,7 @@ export function isAllowedOAuthRedirectUri(raw: unknown): raw is string {
   }
   if (proto === 'https:') {
     if (!host || !host.includes('.')) return false;
-    // Block raw IPv4/IPv6 literals and private/internal DNS suffixes (except loopback handled cleanly)
+    // Block raw IPv4/IPv6 literals, DNS rebinding wildcard domains, and private/internal DNS suffixes
     if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')) return false;
     if (
       host === 'localhost' ||
@@ -117,7 +117,19 @@ export function isAllowedOAuthRedirectUri(raw: unknown): raw is string {
       host.endsWith('.local') ||
       host.endsWith('.internal') ||
       host.endsWith('.home.arpa') ||
-      host === 'metadata.google.internal'
+      host === 'metadata.google.internal' ||
+      host === 'nip.io' ||
+      host.endsWith('.nip.io') ||
+      host === 'sslip.io' ||
+      host.endsWith('.sslip.io') ||
+      host === 'xip.io' ||
+      host.endsWith('.xip.io') ||
+      host === 'localtest.me' ||
+      host.endsWith('.localtest.me') ||
+      host === 'lvh.me' ||
+      host.endsWith('.lvh.me') ||
+      host === 'vcap.me' ||
+      host.endsWith('.vcap.me')
     ) {
       return false;
     }
@@ -366,11 +378,11 @@ export async function verifyRegisteredOAuthClient(
   }
 }
 
-export function parseRequestedOAuthScopes(rawScope: string | undefined): {
+export function parseRequestedOAuthScopes(rawScope: unknown): {
   valid: McpScopeId[];
   ignored: string[];
 } {
-  if (!rawScope || !rawScope.trim()) {
+  if (typeof rawScope !== 'string' || !rawScope.trim()) {
     return { valid: [...DEFAULT_OAUTH_SCOPES], ignored: [] };
   }
   const parts = rawScope.trim().split(/[\s,]+/).filter(Boolean);
@@ -396,7 +408,7 @@ export function parseRequestedOAuthScopes(rawScope: string | undefined): {
 
 export async function validateAuthorizeRequestParams(
   env: EdgeEnv | undefined,
-  params: Record<string, string | undefined>
+  params: Record<string, unknown>
 ): Promise<
   | {
       ok: true;
@@ -417,7 +429,8 @@ export async function validateAuthorizeRequestParams(
       state?: string | null;
     }
 > {
-  const client = await verifyRegisteredOAuthClient(env, params.client_id);
+  const clientIdParam = typeof params.client_id === 'string' ? params.client_id : undefined;
+  const client = await verifyRegisteredOAuthClient(env, clientIdParam);
   if (!client) {
     return {
       ok: false,
@@ -427,7 +440,8 @@ export async function validateAuthorizeRequestParams(
     };
   }
 
-  const redirectUri = params.redirect_uri || (client.redirectUris.length === 1 ? client.redirectUris[0] : '');
+  const redirectUriParam = typeof params.redirect_uri === 'string' ? params.redirect_uri : '';
+  const redirectUri = redirectUriParam || (client.redirectUris.length === 1 ? client.redirectUris[0] : '');
   if (!redirectUri || !client.redirectUris.includes(redirectUri)) {
     return {
       ok: false,
@@ -450,7 +464,7 @@ export async function validateAuthorizeRequestParams(
     };
   }
 
-  const method = params.code_challenge_method || '';
+  const method = typeof params.code_challenge_method === 'string' ? params.code_challenge_method : '';
   if (method !== 'S256') {
     return {
       ok: false,
@@ -462,13 +476,24 @@ export async function validateAuthorizeRequestParams(
     };
   }
 
-  const codeChallenge = params.code_challenge || '';
+  const codeChallenge = typeof params.code_challenge === 'string' ? params.code_challenge : '';
   if (!PKCE_CHALLENGE_RE.test(codeChallenge)) {
     return {
       ok: false,
       status: 400,
       error: 'invalid_request',
       errorDescription: 'Valid base64url PKCE code_challenge (43-128 characters) is required.',
+      safeRedirectUri: redirectUri,
+      state
+    };
+  }
+
+  if (params.scope !== undefined && typeof params.scope !== 'string') {
+    return {
+      ok: false,
+      status: 400,
+      error: 'invalid_request',
+      errorDescription: 'scope must be a space-delimited string.',
       safeRedirectUri: redirectUri,
       state
     };

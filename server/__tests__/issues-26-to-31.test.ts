@@ -116,15 +116,22 @@ describe('Issues #26-#31 Final Hardening, Modularity & Scale Suite', () => {
       X_CLIENT_SECRET: 'x-client-secret'
     };
 
-    // 1. Register and inspect readiness directly through Cloudflare Worker fetch handler with D1 bound
+    // 1. Unauthenticated readiness returns minimal status (no internal infra leak)
     const readinessRes = await workerEntry.fetch(
       new Request('https://beeloftmetric.biz.id/api/v2/system/readiness'),
       env
     );
     expect(readinessRes.status).toBe(200);
-    const readiness = (await readinessRes.json()) as { d1Bound: boolean; storageDriver: string };
-    expect(readiness.d1Bound).toBe(true);
-    expect(readiness.storageDriver).toBe('d1');
+    const readiness = (await readinessRes.json()) as {
+      ok: boolean;
+      domain: string;
+      d1Bound?: boolean;
+      storageDriver?: string;
+    };
+    expect(readiness.ok).toBe(true);
+    expect(readiness.domain).toBe('voution.com');
+    expect(readiness.d1Bound).toBeUndefined();
+    expect(readiness.storageDriver).toBeUndefined();
 
     const regRes = await workerEntry.fetch(
       new Request('https://beeloftmetric.biz.id/api/v2/auth/register', {

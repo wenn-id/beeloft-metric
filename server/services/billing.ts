@@ -84,14 +84,12 @@ export async function createSubscriptionCheckout(params: {
   if (amountIdr > 0 && params.targetPlan !== 'FREE') {
     if (params.provider === 'midtrans' && !params.env?.MIDTRANS_SERVER_KEY) {
       return {
-        error:
-          'MIDTRANS_SERVER_KEY is not configured in Cloudflare environment variables yet. Add your Midtrans Server Key to process IDR payments.'
+        error: 'IDR checkout is temporarily unavailable. Please try again later or contact support.'
       };
     }
     if (params.provider === 'stripe' && !params.env?.STRIPE_SECRET_KEY) {
       return {
-        error:
-          'STRIPE_SECRET_KEY is not configured in Cloudflare environment variables yet. Add your Stripe Secret Key or use Midtrans.'
+        error: 'Card checkout is temporarily unavailable. Please try again later or contact support.'
       };
     }
   }
@@ -402,7 +400,7 @@ export async function handleMidtransWebhook(params: {
   payload: Record<string, unknown>;
 }): Promise<{ ok: boolean; error?: string }> {
   const serverKey = params.env?.MIDTRANS_SERVER_KEY;
-  if (!serverKey) return { ok: false, error: 'MIDTRANS_SERVER_KEY not configured.' };
+  if (!serverKey) return { ok: false, error: 'Payment gateway is temporarily unavailable.' };
 
   const orderId = String(params.payload.order_id || '');
   const statusCode = String(params.payload.status_code || '');

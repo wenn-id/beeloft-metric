@@ -1,5 +1,9 @@
 import { runScheduledJobs } from '../jobs/scheduler.js';
-import { isTrustedOrigin, parseCookieHeader } from '../security/authGuard.js';
+import {
+  DEFAULT_CONTENT_SECURITY_POLICY,
+  isTrustedOrigin,
+  parseCookieHeader
+} from '../security/authGuard.js';
 import { isBinaryHttpPayload } from '../services/media.js';
 import { isRedirectHttpPayload, registerProductionExtraRoutes } from '../routes/productionExtras.js';
 import { registerProductionCoreRoutes } from '../routes/productionCore.js';
@@ -156,6 +160,9 @@ export function applySecurityHeaders(headers: Headers, isHttps: boolean): void {
   }
   if (!headers.has('X-Frame-Options')) {
     headers.set('X-Frame-Options', 'SAMEORIGIN');
+  }
+  if (!headers.has('Content-Security-Policy')) {
+    headers.set('Content-Security-Policy', DEFAULT_CONTENT_SECURITY_POLICY);
   }
   if (isHttps && !headers.has('Strict-Transport-Security')) {
     headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
@@ -359,6 +366,17 @@ export async function handleEdgeApiRequest(
             formObj[k] = v;
           });
           parsedBody = formObj;
+        } else if (reqContentType.includes('application/json')) {
+          try {
+            parsedBody = JSON.parse(rawBody);
+          } catch {
+            const badJsonHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
+            applySecurityHeaders(badJsonHeaders, isHttps);
+            return new Response(JSON.stringify({ error: 'Invalid JSON request body.' }), {
+              status: 400,
+              headers: badJsonHeaders
+            });
+          }
         } else {
           try {
             parsedBody = JSON.parse(rawBody);

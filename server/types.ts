@@ -1475,6 +1475,8 @@ export interface AffiliationState {
     amountUsd: number;
     status: 'PAID' | 'SCHEDULED';
   }>;
+  pendingReferrerUserId?: number | null;
+  referralCredited?: boolean;
 }
 
 export interface CouponItem {
@@ -1699,6 +1701,7 @@ export interface EdgeEnv {
   MIDTRANS_IS_PRODUCTION?: string;
   STRIPE_SECRET_KEY?: string;
   STRIPE_WEBHOOK_SECRET?: string;
+  TURNSTILE_SECRET_KEY?: string;
 }
 
 export class WorkspaceConflictError extends Error {
