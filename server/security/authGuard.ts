@@ -460,14 +460,23 @@ export function resolveTurnstileAllowedHostnames(env?: EdgeEnv): Set<string> {
   return out;
 }
 
+export function getTurnstileConfig(env?: EdgeEnv) {
+  const siteKey = env?.TURNSTILE_SITE_KEY?.trim() || null;
+  const secretKey = env?.TURNSTILE_SECRET_KEY?.trim() || null;
+  return { siteKey, secretKey, misconfigured: Boolean(siteKey) !== Boolean(secretKey) };
+}
+
 export async function verifyTurnstileToken(params: {
   env?: EdgeEnv;
   token: unknown;
   expectedAction: string;
   clientIp?: string;
 }): Promise<{ ok: true; skipped?: boolean } | { ok: false; status: number; error: string }> {
-  const secret = params.env?.TURNSTILE_SECRET_KEY?.trim();
-  if (!secret) {
+  const { secretKey, misconfigured } = getTurnstileConfig(params.env);
+  if (misconfigured) {
+    return { ok: false, status: 503, error: 'Human verification is temporarily unavailable.' };
+  }
+  if (!secretKey) {
     return { ok: true, skipped: true };
   }
 
@@ -489,7 +498,7 @@ export async function verifyTurnstileToken(params: {
   };
   try {
     const form = new URLSearchParams({
-      secret,
+      secret: secretKey,
       response: token
     });
     const ip = params.clientIp?.trim();

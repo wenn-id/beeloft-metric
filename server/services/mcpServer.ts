@@ -2154,6 +2154,7 @@ export async function handleMcpJsonRpc(params: {
             env,
             workspace: freshOwner.workspace,
             post: draftPost,
+            claimToken,
             onDestinationResult: async (receipts) => {
               await runAtomicUserMutation(repo, found.owner.userId, async (fresh) => {
                 const post = [...fresh.workspace.plannerPosts, ...fresh.workspace.deletedPosts]

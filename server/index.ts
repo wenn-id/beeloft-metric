@@ -43,42 +43,35 @@ async function start() {
     `[voution-api] listening at http://${HOST}:${PORT} (driver=${repo.driver}${SQLITE_DB_PATH ? ` path=${SQLITE_DB_PATH}` : ''}${serveSpaDistDir ? ` spa=${serveSpaDistDir}` : ''})`
   );
 
-  let cronTimer: ReturnType<typeof setInterval> | null = null;
-  let initialTimer: ReturnType<typeof setTimeout> | null = null;
-  let cronInFlight = false;
+  let cronTimer: ReturnType<typeof setTimeout> | null = null;
+  let shuttingDown = false;
 
   if (ENABLE_CRON && SQLITE_DB_PATH) {
     const runTick = async () => {
-      if (cronInFlight) return;
-      cronInFlight = true;
+      let delay = CRON_INTERVAL_MS;
       try {
-        const summary = await runScheduledJobs(repo, env, { pruneExpired: true });
-        if (summary.publishedCount > 0 || summary.failedCount > 0 || (summary.deliveredFlowReplies ?? 0) > 0) {
-          console.log('[voution-api] cron tick:', JSON.stringify(summary));
-        }
+        const summary = await runScheduledJobs(repo, env, { pruneExpired: true, runtime: 'vps' });
+        if (summary.hasDuePostBacklog) delay = 1_000;
+        console.log('[voution-api] cron tick completed:', summary.executedAt,
+          'published', summary.publishedCount, 'failed', summary.failedCount);
       } catch (err) {
         console.error('[voution-api] cron error:', err);
       } finally {
-        cronInFlight = false;
+        if (!shuttingDown) {
+          cronTimer = setTimeout(runTick, delay);
+          cronTimer.unref();
+        }
       }
     };
-    initialTimer = setTimeout(() => {
-      void runTick();
-    }, 15_000);
-    initialTimer.unref();
-    cronTimer = setInterval(() => {
-      void runTick();
-    }, CRON_INTERVAL_MS);
+    cronTimer = setTimeout(runTick, 15_000);
     cronTimer.unref();
   }
 
-  let shuttingDown = false;
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[voution-api] received ${signal}, shutting down cleanly...`);
-    if (initialTimer) clearTimeout(initialTimer);
-    if (cronTimer) clearInterval(cronTimer);
+    if (cronTimer) clearTimeout(cronTimer);
     try {
       await app.close();
     } catch (err) {

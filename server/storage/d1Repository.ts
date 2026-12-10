@@ -3595,6 +3595,7 @@ export class D1PlatformRepository implements PlatformRepository {
 
     const nowIso = new Date().toISOString();
     const writeStmts: ReturnType<D1DatabaseLike['prepare']>[] = [];
+    const storedPayload = "(CASE WHEN json_valid(post_inventory.payload_json) THEN post_inventory.payload_json ELSE '{}' END)";
 
     for (const group of groups.values()) {
       const keys = Array.from(group.byKey.keys());
@@ -3656,7 +3657,23 @@ export class D1PlatformRepository implements PlatformRepository {
                  provider_post_id = COALESCE(excluded.provider_post_id, post_inventory.provider_post_id),
                  account_id = COALESCE(excluded.account_id, post_inventory.account_id),
                  published_time = excluded.published_time,
-                 payload_json = excluded.payload_json,
+                 payload_json = json_patch(
+                   CASE
+                     WHEN (COALESCE(json_extract(${storedPayload}, '$.metricsSource'), '') != 'published_not_yet_measured') AND
+                       (json_extract(excluded.payload_json, '$.metricsSource') = 'published_not_yet_measured' OR
+                         COALESCE(json_extract(${storedPayload}, '$.observedAt'), '') >
+                         COALESCE(json_extract(excluded.payload_json, '$.observedAt'), ''))
+                     THEN ${storedPayload} ELSE excluded.payload_json
+                   END,
+                   json_patch('{}', json_object(
+                     'plannerPostId', COALESCE(json_extract(excluded.payload_json, '$.plannerPostId'),
+                       json_extract(${storedPayload}, '$.plannerPostId')),
+                     'accountId', COALESCE(excluded.account_id, post_inventory.account_id),
+                     'providerPostId', COALESCE(excluded.provider_post_id, post_inventory.provider_post_id),
+                     'publishedTime', COALESCE(json_extract(excluded.payload_json, '$.publishedTime'),
+                       json_extract(${storedPayload}, '$.publishedTime'))
+                   ))
+                 ),
                  updated_at = excluded.updated_at`
             )
             .bind(...binds)
@@ -4085,6 +4102,16 @@ export class D1PlatformRepository implements PlatformRepository {
 
     const checkRes = results[1] as { results?: Array<{ claim_token?: string }> } | undefined;
     return String(checkRes?.results?.[0]?.claim_token || '') === claimToken ? claimToken : null;
+  }
+
+  async renewPublishClaim(postId: string, claimToken: string): Promise<boolean> {
+    await this.ensureReady();
+    const nowIso = new Date().toISOString();
+    const updated = await this.db.prepare(
+      `UPDATE scheduled_posts SET claimed_at = ?, updated_at = ?
+       WHERE post_id = ? AND claim_token = ? AND status = 'PUBLISHING' RETURNING post_id`
+    ).bind(nowIso, nowIso, postId, claimToken).first();
+    return Boolean(updated);
   }
 
   async claimManualPostPublish(params: {
@@ -4922,8 +4949,28 @@ export class D1PlatformRepository implements PlatformRepository {
       this.db
         .prepare("UPDATE payment_orders SET status = 'PAID', paid_at = ? WHERE order_id = ?")
         .bind(paidAt, orderId),
+      this.db.prepare(
+        `INSERT OR IGNORE INTO coupon_redemptions (order_id, coupon_code, user_id, created_at)
+         SELECT order_id, coupon_code, user_id, ? FROM payment_orders
+         WHERE order_id = ? AND coupon_code IS NOT NULL`
+      ).bind(paidAt, orderId),
       this.db.prepare('DELETE FROM billing_fulfillment_locks WHERE order_id = ?').bind(orderId)
     ]);
+  }
+
+  async failPendingPaymentOrder(orderId: string, status: 'FAILED' | 'EXPIRED'): Promise<string | null> {
+    await this.ensureReady();
+    const pending = `order_id = ? AND status = 'PENDING'
+      AND NOT EXISTS (SELECT 1 FROM billing_fulfillment_locks WHERE order_id = payment_orders.order_id)`;
+    const [, update] = await this.db.batch([
+      this.db.prepare(
+        `DELETE FROM coupon_redemptions WHERE order_id IN (SELECT order_id FROM payment_orders WHERE ${pending})`
+      ).bind(orderId),
+      this.db.prepare(
+        `UPDATE payment_orders SET status = ? WHERE ${pending} RETURNING coupon_code`
+      ).bind(status, orderId)
+    ]);
+    return (update as { results?: Array<{ coupon_code: string | null }> }).results?.[0]?.coupon_code ?? null;
   }
 
   async releasePaymentOrderFulfillment(orderId: string): Promise<void> {

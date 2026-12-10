@@ -44,6 +44,12 @@ export function hasExplicitTimezoneOffset(raw: string): boolean {
   return EXPLICIT_OFFSET_RE.test(raw.trim());
 }
 
+export function isCalendarDate(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const ms = Date.parse(`${value}T00:00:00.000Z`);
+  return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === value;
+}
+
 function zonedPartsFormatterFor(timeZone: string): Intl.DateTimeFormat {
   let fmt = ZONED_PARTS_FORMATTERS.get(timeZone);
   if (!fmt) {
@@ -116,6 +122,9 @@ export function resolveZonedLocalDateTime(
 
   const tz = resolveSafeTimeZone(timeZone);
   if (hasExplicitTimezoneOffset(trimmed)) {
+    if (!isCalendarDate(trimmed.slice(0, 10))) {
+      return { ok: false, reason: 'invalid_format', error: 'Invalid schedule date/time format.' };
+    }
     const parsedMs = Date.parse(trimmed);
     if (!Number.isFinite(parsedMs)) {
       return { ok: false, reason: 'invalid_format', error: 'Invalid schedule date/time format.' };

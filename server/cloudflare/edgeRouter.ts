@@ -454,7 +454,7 @@ export async function handleEdgeApiRequest(
       if (!responseHeaders.has('Cache-Control')) {
         responseHeaders.set('Cache-Control', result.cacheControl);
       }
-      return new Response(result.bytes as BodyInit, { status: statusCode, headers: responseHeaders });
+      return new Response((result.stream ?? result.bytes) as BodyInit, { status: statusCode, headers: responseHeaders });
     }
 
     if ((statusCode === 202 || statusCode === 204) && (result === '' || result === null || result === undefined)) {

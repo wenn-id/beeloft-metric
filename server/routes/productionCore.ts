@@ -25,7 +25,8 @@ import {
   resolveAuthenticatedUser,
   sanitizeDisplayName,
   sanitizeExternalUrl,
-  verifyTurnstileToken
+  verifyTurnstileToken,
+  getTurnstileConfig
 } from '../security/authGuard.js';
 import {
   computeActionPayloadHash,
@@ -514,8 +515,12 @@ export function registerProductionCoreRoutes(
 
   app.get('/api/v2/auth/config', async (req, reply) => {
     reply.header('Cache-Control', 'no-store');
-    const siteKey = req.env?.TURNSTILE_SITE_KEY?.trim() || null;
-    const enabled = Boolean(siteKey && req.env?.TURNSTILE_SECRET_KEY?.trim());
+    const { siteKey, secretKey, misconfigured } = getTurnstileConfig(req.env);
+    if (misconfigured) {
+      reply.code(503);
+      return { error: 'Human verification is temporarily unavailable.' };
+    }
+    const enabled = Boolean(siteKey && secretKey);
     const meta = await repo.getGlobalMeta();
     return {
       turnstileEnabled: enabled,
@@ -525,11 +530,14 @@ export function registerProductionCoreRoutes(
   });
 
   app.get('/api/v2/system/readiness', async (req) => {
+    const declaredRevision = req.env?.APP_REVISION?.trim();
+    const revision = declaredRevision && /^[a-f0-9]{40}$/i.test(declaredRevision) ? declaredRevision : null;
     const caller = await resolveAuthenticatedUser(req, repo, { chunks: 'none' });
     if (caller?.role !== 'ADMIN') {
       return {
         ok: true,
-        domain: 'voution.com'
+        domain: 'voution.com',
+        ...(revision ? { revision } : {})
       };
     }
     const env = req.env;
@@ -537,6 +545,8 @@ export function registerProductionCoreRoutes(
     return {
       ok: true,
       domain: 'voution.com',
+      revision,
+      turnstileConfigOk: !getTurnstileConfig(env).misconfigured,
       storageDriver: repo.driver,
       d1Bound: Boolean(env?.DB),
       r2Bound: Boolean(env?.MEDIA_BUCKET),
@@ -3987,6 +3997,7 @@ export function registerProductionCoreRoutes(
           env: req.env,
           workspace: found.owner.workspace,
           post: draftPost,
+          claimToken,
           onDestinationResult: async (partialResults) => {
             await runAtomicUserMutation(repo, found.owner.userId, async (fresh) => {
               const target = fresh.workspace.plannerPosts.find((p) => p.id === id);

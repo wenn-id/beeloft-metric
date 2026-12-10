@@ -35,8 +35,6 @@ const SCRIPT_SRC = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render
 let cachedScriptPromise: Promise<TurnstileGlobal> | null = null;
 
 async function resolveSiteKey(): Promise<string | null> {
-  const buildKey = (import.meta.env.VITE_TURNSTILE_SITE_KEY || '').trim();
-  if (buildKey) return buildKey;
   const cfg = await fetchPublicAuthConfig();
   return cfg.turnstileSiteKey;
 }

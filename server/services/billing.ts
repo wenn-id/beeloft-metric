@@ -387,6 +387,7 @@ export async function fulfillPaidOrder(
       order.orderId
     );
     await repo.completePaymentOrderFulfillment(order.orderId, new Date().toISOString());
+    await syncCouponRedemptionCount(repo, order.couponCode);
     return { ok: true };
   } catch (err) {
     await repo.releasePaymentOrderFulfillment(order.orderId);
@@ -427,14 +428,8 @@ export async function handleMidtransWebhook(params: {
     const res = await fulfillPaidOrder(params.repo, order);
     if (!res.ok) return { ok: false, error: res.error };
   } else if (txStatus === 'cancel' || txStatus === 'deny' || txStatus === 'expire') {
-    if (order.status !== 'PAID') {
-      order.status = txStatus === 'expire' ? 'EXPIRED' : 'FAILED';
-      await params.repo.savePaymentOrder(order);
-      if (order.couponCode) {
-        await params.repo.releaseCouponRedemption(order.orderId);
-        await syncCouponRedemptionCount(params.repo, order.couponCode);
-      }
-    }
+    const coupon = await params.repo.failPendingPaymentOrder(orderId, txStatus === 'expire' ? 'EXPIRED' : 'FAILED');
+    await syncCouponRedemptionCount(params.repo, coupon);
   }
 
   return { ok: true };
@@ -540,15 +535,9 @@ export async function handleStripeWebhook(params: {
     event.type === 'checkout.session.async_payment_failed' ||
     event.type === 'checkout.session.expired'
   ) {
-    const order = await params.repo.getPaymentOrder(orderId);
-    if (order && order.status !== 'PAID') {
-      order.status = event.type === 'checkout.session.expired' ? 'EXPIRED' : 'FAILED';
-      await params.repo.savePaymentOrder(order);
-      if (order.couponCode) {
-        await params.repo.releaseCouponRedemption(order.orderId);
-        await syncCouponRedemptionCount(params.repo, order.couponCode);
-      }
-    }
+    const coupon = await params.repo.failPendingPaymentOrder(orderId,
+      event.type === 'checkout.session.expired' ? 'EXPIRED' : 'FAILED');
+    await syncCouponRedemptionCount(params.repo, coupon);
   }
 
   return { ok: true };

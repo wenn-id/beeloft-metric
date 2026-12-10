@@ -34,6 +34,7 @@ export interface SchedulerRunSummary {
   maintenance?: MaintenanceStepSummary;
   prunedRecords?: PruneSummary;
   executedAt: string;
+  hasDuePostBacklog?: boolean;
 }
 
 export interface SchedulerRunOptions {
@@ -41,6 +42,7 @@ export interface SchedulerRunOptions {
   pruneExpired?: boolean;
   /** Override background channel sync (defaults to enabled on global cron when env is bound). */
   autoSyncStaleChannels?: boolean;
+  runtime?: 'vps';
 }
 
 const DEFAULT_INVOCATION_STMT_BUDGET = 44;
@@ -56,7 +58,8 @@ export async function runScheduledJobs(
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const isGlobalCron = typeof options.onlyUserId !== 'number';
-  const stmtBudget = isGlobalCron ? DEFAULT_INVOCATION_STMT_BUDGET : 80;
+  const isVpsCron = isGlobalCron && options.runtime === 'vps';
+  const stmtBudget = isVpsCron ? 600 : isGlobalCron ? DEFAULT_INVOCATION_STMT_BUDGET : 80;
   let estStmts = 0;
 
   let publishedCount = 0;
@@ -212,12 +215,11 @@ export async function runScheduledJobs(
     }
   }
 
-  // 2. Query ONLY due scheduled posts within the remaining invocation D1 budget; remaining due items
-  //    stay safely in scheduled_posts and are picked up automatically on subsequent cron ticks.
+  // Keep global batches bounded. The VPS can request a follow-up tick when work remains.
   const PER_POST_STMT_COST = 18;
   const flowReserve = 4;
   const maxDuePostsThisTick = isGlobalCron
-    ? Math.max(0, Math.floor((stmtBudget - estStmts - flowReserve - 1) / PER_POST_STMT_COST))
+    ? Math.max(0, Math.min(20, Math.floor((stmtBudget - estStmts - flowReserve - 1) / PER_POST_STMT_COST)))
     : 50;
   const duePosts =
     maxDuePostsThisTick > 0
@@ -229,8 +231,12 @@ export async function runScheduledJobs(
       : [];
   if (maxDuePostsThisTick > 0) estStmts += 1;
 
+  let stoppedWithDuePosts = false;
   for (const due of duePosts) {
-    if (isGlobalCron && estStmts + PER_POST_STMT_COST + flowReserve > stmtBudget) break;
+    if (isGlobalCron && estStmts + PER_POST_STMT_COST + flowReserve > stmtBudget) {
+      stoppedWithDuePosts = true;
+      break;
+    }
     const claimToken = await repo.claimScheduledPost(due.postId, 120);
     estStmts += 2;
     if (!claimToken) continue;
@@ -297,6 +303,8 @@ export async function runScheduledJobs(
       env,
       workspace: user.workspace,
       post: dispatchedSnapshot,
+      claimToken,
+      deferPostInventory: true,
       onDestinationResult: async (partialResults) => {
         await runAtomicUserMutation(
           repo,
@@ -570,6 +578,7 @@ export async function runScheduledJobs(
     deliveredFlowReplies: flowSummary.delivered,
     failedFlowReplies: flowSummary.failed,
     syncedChannelsCount,
+    ...(isVpsCron ? { hasDuePostBacklog: stoppedWithDuePosts || duePosts.length >= maxDuePostsThisTick } : {}),
     maintenance,
     prunedRecords,
     executedAt: nowIso

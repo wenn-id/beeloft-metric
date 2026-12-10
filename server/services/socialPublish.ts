@@ -186,10 +186,12 @@ async function loadMediaBytesForUpload(
       if ('redirectUrl' in obj) {
         url = obj.redirectUrl;
       } else {
-        if (obj.bytes.byteLength > maxBytes) {
+        if ((obj.stream ? obj.contentLength : obj.bytes.byteLength) > maxBytes) {
+          await obj.stream?.cancel();
           return { error: `Media asset exceeds ${Math.round(maxBytes / (1024 * 1024))} MB direct transfer cap` };
         }
-        return { bytes: obj.bytes, contentType: obj.contentType };
+        const bytes = obj.bytes ?? new Uint8Array(await new Response(obj.stream).arrayBuffer());
+        return { bytes, contentType: obj.contentType };
       }
     }
   }
@@ -404,6 +406,38 @@ export async function publishPostToConnectedNetworks(params: {
   workspace: BeeloftDatabase;
   post: PlannerPost;
   onDestinationResult?: (partialResults: PostDeliveryResult[]) => Promise<void>;
+  claimToken?: string;
+  deferPostInventory?: boolean;
+}): Promise<{ allSucceeded: boolean; summaryNote: string; deliveryResults: PostDeliveryResult[] }> {
+  const { claimToken, post, repo } = params;
+  if (!claimToken) return dispatchPostToConnectedNetworks(params);
+
+  let lostClaim = false;
+  const renew = async () => {
+    if (!lostClaim) {
+      lostClaim = !await repo.renewPublishClaim(post.id, claimToken).catch(() => false) || lostClaim;
+    }
+  };
+  const checkClaim = async () => {
+    await renew();
+    if (lostClaim) throw new Error('The publishing claim expired.');
+  };
+  const heartbeat = setInterval(() => { void renew(); }, 30_000);
+  try {
+    return await dispatchPostToConnectedNetworks({ ...params, checkClaim });
+  } finally {
+    clearInterval(heartbeat);
+  }
+}
+
+async function dispatchPostToConnectedNetworks(params: {
+  repo: PlatformRepository;
+  env?: EdgeEnv;
+  workspace: BeeloftDatabase;
+  post: PlannerPost;
+  onDestinationResult?: (partialResults: PostDeliveryResult[]) => Promise<void>;
+  checkClaim?: () => Promise<void>;
+  deferPostInventory?: boolean;
 }): Promise<{ allSucceeded: boolean; summaryNote: string; deliveryResults: PostDeliveryResult[] }> {
   const results: string[] = [];
   let anyFailure = params.post.networks.length === 0;
@@ -444,6 +478,9 @@ export async function publishPostToConnectedNetworks(params: {
       stamped.status !== 'PUBLISHED'
     ) {
       return;
+    }
+    if (existing?.contentRevision === stamped.contentRevision && existing?.threadPartIds && !stamped.threadPartIds) {
+      stamped.threadPartIds = existing.threadPartIds;
     }
     receiptMap.set(stamped.network, stamped);
   };
@@ -518,6 +555,7 @@ export async function publishPostToConnectedNetworks(params: {
       env: params.env,
       cred: storedCred
     });
+    await params.checkClaim?.();
 
     const attemptIso = new Date().toISOString();
     const effective = resolveEffectiveNetworkPayload(params.post, net);
@@ -603,14 +641,14 @@ export async function publishPostToConnectedNetworks(params: {
         const parts = effective.threadParts.length > 0 ? effective.threadParts.slice(0, 11) : [effectiveText];
         const delayMs =
           Math.max(0, Math.min(5, Number(override.threadDelaySeconds) || 0)) * 1000;
-        let prevPublishedId: string | null = null;
-        let rootPublishedId: string | null = null;
+        const partIds = [...(receiptMap.get(net)?.threadPartIds ?? [])];
         let thErr: string | null = null;
 
-        for (let idx = 0; idx < parts.length; idx += 1) {
+        for (let idx = partIds.length; idx < parts.length; idx += 1) {
           if (idx > 0 && delayMs > 0) {
             await sleepMs(delayMs);
           }
+          if (idx > 0) await params.checkClaim?.();
           const partText = parts[idx];
           const qs = new URLSearchParams();
           if (idx === 0 && videoItems.length > 0) {
@@ -623,8 +661,8 @@ export async function publishPostToConnectedNetworks(params: {
             qs.set('media_type', 'TEXT');
           }
           qs.set('text', partText);
-          if (prevPublishedId) {
-            qs.set('reply_to_id', prevPublishedId);
+          if (idx > 0) {
+            qs.set('reply_to_id', partIds[idx - 1]);
           }
           qs.set('access_token', cred.accessToken);
 
@@ -650,8 +688,17 @@ export async function publishPostToConnectedNetworks(params: {
               : `publish HTTP ${pRes.status}`;
             break;
           }
-          prevPublishedId = pj.id || cj.id;
-          if (!rootPublishedId) rootPublishedId = prevPublishedId;
+          partIds.push(pj.id || cj.id);
+          if (partIds.length < parts.length) {
+            recordReceipt({
+              network: net,
+              status: 'FAILED',
+              detail: `Published ${partIds.length} of ${parts.length} thread parts`,
+              attemptedAt: attemptIso,
+              threadPartIds: [...partIds]
+            });
+            await emitProgress();
+          }
         }
 
         if (thErr) {
@@ -664,7 +711,8 @@ export async function publishPostToConnectedNetworks(params: {
             status: 'PUBLISHED',
             detail,
             attemptedAt: attemptIso,
-            providerPostId: rootPublishedId || undefined,
+            providerPostId: partIds[0],
+            threadPartIds: partIds,
             acceptedParts: capCheck.acceptedParts,
             ...(capCheck.acceptedAttachmentIds.length
               ? { acceptedAttachmentIds: capCheck.acceptedAttachmentIds }
@@ -1504,7 +1552,8 @@ export async function publishPostToConnectedNetworks(params: {
               description: rawDesc.slice(0, 5000),
               privacyStatus,
               isShort: Boolean(override.isShort),
-              categoryId: '22'
+              categoryId: '22',
+              uploadKey: `${params.post.blogId}/${params.post.id}/${currentContentRevision}`
             });
             if (!streamed.ok) {
               recordFail(streamed.error);
@@ -1857,7 +1906,9 @@ export async function publishPostToConnectedNetworks(params: {
       results.push(`${net}: ${detail}`);
     }
 
-    await emitProgress();
+    if (!params.deferPostInventory || netIdx < params.post.networks.length - 1) {
+      await emitProgress();
+    }
   }
 
   const deliveryResults = snapshotReceipts();
@@ -1867,16 +1918,16 @@ export async function publishPostToConnectedNetworks(params: {
   params.post.status = allSucceeded ? 'PUBLISHED' : 'FAILED';
   params.post.deliveryResults = deliveryResults;
   params.post.notes = summaryNote;
-  const publishedRows = recordPublishedDeliveries(params.workspace, {
-    blogId: params.post.blogId,
-    plannerPostId: params.post.id,
-    rowIdStem: `tp-${params.post.id}`,
-    text: params.post.text,
-    media: params.post.media,
-    deliveries: publishedDestinations,
-    fallbackIso: nowIso
-  });
-  if (publishedRows.length > 0) {
+  if (!params.deferPostInventory && publishedDestinations.length > 0) {
+    const publishedRows = recordPublishedDeliveries(params.workspace, {
+      blogId: params.post.blogId,
+      plannerPostId: params.post.id,
+      rowIdStem: `tp-${params.post.id}`,
+      text: params.post.text,
+      media: params.post.media,
+      deliveries: publishedDestinations,
+      fallbackIso: nowIso
+    });
     const ownerUserId = params.workspace.brands.find((b) => b.blogId === params.post.blogId)?.userId;
     if (ownerUserId) {
       await params.repo.upsertPostInventory(ownerUserId, publishedRows).catch((error: unknown) => {

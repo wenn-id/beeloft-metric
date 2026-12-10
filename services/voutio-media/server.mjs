@@ -361,6 +361,8 @@ export function createVoutioMediaServer(options) {
   // Serial FIFO queue so at most 1 ffmpeg transcode runs at once (keeps CPU/RAM polite for sibling services)
   let activeFfmpegJobs = 0;
   const ffmpegQueue = [];
+  const pendingVideoJobs = new Map();
+  const pendingYoutubeUploads = new Map();
 
   async function writeMetaAtomic(metaPath, data) {
     const tmpPath = path.join(
@@ -448,7 +450,31 @@ export function createVoutioMediaServer(options) {
     };
   }
 
-  async function processVideoObject(id, opts = {}) {
+  function processVideoObject(id, opts = {}) {
+    const pending = pendingVideoJobs.get(id);
+    if (pending) return pending;
+    const job = processVideoObjectOnce(id, opts).finally(() => pendingVideoJobs.delete(id));
+    pendingVideoJobs.set(id, job);
+    return job;
+  }
+
+  async function recoverVideoJobs() {
+    if (!autoProcessVideos) return;
+    const entries = await fsp.readdir(objectsDir);
+    for (const entry of entries) {
+      if (!entry.endsWith('.json')) continue;
+      const id = entry.slice(0, -5);
+      if (!MEDIA_ID_RE.test(id)) continue;
+      const meta = await readMetaJson(path.join(objectsDir, entry));
+      if (meta?.processingStatus === 'queued' || meta?.processingStatus === 'processing') {
+        void processVideoObject(id).catch((error) => {
+          console.error('[voutio-media] failed to recover video job:', id, error?.message);
+        });
+      }
+    }
+  }
+
+  async function processVideoObjectOnce(id, opts = {}) {
     const hasFf = await ffmpegReadyPromise;
     const binPath = path.join(objectsDir, `${id}.bin`);
     const metaPath = path.join(objectsDir, `${id}.json`);
@@ -535,7 +561,7 @@ export function createVoutioMediaServer(options) {
               current.probe = await probeVideo(binPath).catch(() => initialProbe);
               await scanUsage(true);
             } else {
-              await fsp.rm(outTmp, { force: true }).catch(() => {});
+              throw new Error('Transcode output is empty or exceeds the file limit.');
             }
           } catch (txErr) {
             await fsp.rm(outTmp, { force: true }).catch(() => {});
@@ -594,7 +620,20 @@ export function createVoutioMediaServer(options) {
     });
   }
 
-  async function streamUploadToYoutube(params) {
+  function streamUploadToYoutube(params) {
+    const key = typeof params.uploadKey === 'string' && params.uploadKey.length <= 256
+      ? params.uploadKey.trim() : '';
+    if (!key) return uploadToYoutubeSession(params);
+    const id = crypto.createHash('sha256').update(key).digest('hex');
+    const pending = pendingYoutubeUploads.get(id);
+    if (pending) return pending;
+    const statePath = path.join(tmpDir, `youtube-${id}.json`);
+    const job = uploadToYoutubeSession(params, statePath).finally(() => pendingYoutubeUploads.delete(id));
+    pendingYoutubeUploads.set(id, job);
+    return job;
+  }
+
+  async function uploadToYoutubeSession(params, statePath) {
     const mediaId = String(params.mediaId || '').trim();
     const accessToken = String(params.accessToken || '').trim();
     if (!MEDIA_ID_RE.test(mediaId)) {
@@ -603,12 +642,17 @@ export function createVoutioMediaServer(options) {
     if (!accessToken) {
       throw Object.assign(new Error('YouTube OAuth accessToken is required.'), { statusCode: 400 });
     }
+    const saved = statePath ? await readMetaJson(statePath) : null;
+    if (saved?.mediaId === mediaId && saved.result?.id) return saved.result;
 
     const binPath = path.join(objectsDir, `${mediaId}.bin`);
     const metaPath = path.join(objectsDir, `${mediaId}.json`);
     const st = await fsp.stat(binPath).catch(() => null);
     if (!st || !st.isFile() || st.size === 0) {
       throw Object.assign(new Error('Video asset not found on media server.'), { statusCode: 404 });
+    }
+    if (saved && (saved.mediaId !== mediaId || saved.size !== st.size || saved.mtimeMs !== st.mtimeMs)) {
+      throw Object.assign(new Error('Media changed during a previous YouTube upload.'), { statusCode: 409 });
     }
     const meta = (await readMetaJson(metaPath, {})) || {};
     const contentType = String(meta.mimeType || '').startsWith('video/')
@@ -630,32 +674,40 @@ export function createVoutioMediaServer(options) {
         : 'private';
     const categoryId = String(params.categoryId || '22').replace(/[^0-9]/g, '') || '22';
 
-    const initUrl = `${youtubeUploadBaseUrl}/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status`;
-    const initRes = await fetch(initUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json; charset=UTF-8',
-        'X-Upload-Content-Type': contentType,
-        'X-Upload-Content-Length': String(st.size)
-      },
-      body: JSON.stringify({
-        snippet: { title, description, categoryId },
-        status: { privacyStatus, selfDeclaredMadeForKids: false }
-      })
-    });
-    const sessionUrl = initRes.headers.get('location');
-    if (!initRes.ok || !sessionUrl) {
-      const errBody = await initRes.text().catch(() => '');
-      throw Object.assign(
-        new Error(`YouTube resumable init HTTP ${initRes.status}${errBody ? `: ${errBody.slice(0, 180)}` : ''}`),
-        { statusCode: 502 }
-      );
+    let sessionUrl = saved?.sessionUrl;
+    if (!sessionUrl) {
+      const initUrl = `${youtubeUploadBaseUrl}/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status`;
+      const initRes = await fetch(initUrl, {
+        method: 'POST',
+        redirect: 'error',
+        signal: AbortSignal.timeout(30_000),
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json; charset=UTF-8',
+          'X-Upload-Content-Type': contentType,
+          'X-Upload-Content-Length': String(st.size)
+        },
+        body: JSON.stringify({
+          snippet: { title, description, categoryId },
+          status: { privacyStatus, selfDeclaredMadeForKids: false }
+        })
+      });
+      sessionUrl = initRes.headers.get('location');
+      if (!initRes.ok || !sessionUrl) {
+        const errBody = await initRes.text().catch(() => '');
+        throw Object.assign(
+          new Error(`YouTube resumable init HTTP ${initRes.status}${errBody ? `: ${errBody.slice(0, 180)}` : ''}`),
+          { statusCode: 502 }
+        );
+      }
     }
     if (!isAllowedYoutubeSessionUrl(sessionUrl, customYoutubeOrigin)) {
       throw Object.assign(new Error('Rejected unsafe YouTube resumable session redirect URL.'), {
         statusCode: 502
       });
+    }
+    if (statePath && !saved) {
+      await writeMetaAtomic(statePath, { mediaId, size: st.size, mtimeMs: st.mtimeMs, sessionUrl });
     }
 
     // Stream directly from disk in 8 MiB chunks (zero full-file RAM buffering up to 1 GB!)
@@ -664,43 +716,60 @@ export function createVoutioMediaServer(options) {
     const fh = await fsp.open(binPath, 'r');
     let offset = 0;
     let chunksUploaded = 0;
-    let finalJson = {};
+    let videoId;
+    let noProgress = 0;
+    let checkStatus = Boolean(saved);
+    let furthestOffset = 0;
     try {
-      while (offset < totalSize) {
-        const toRead = Math.min(chunkBuf.length, totalSize - offset);
-        const { bytesRead } = await fh.read(chunkBuf, 0, toRead, offset);
-        if (bytesRead <= 0) break;
-        const start = offset;
-        const end = offset + bytesRead - 1;
-        const slice = bytesRead === chunkBuf.length ? chunkBuf : chunkBuf.subarray(0, bytesRead);
-
+      const opened = await fh.stat();
+      if (opened.size !== totalSize || opened.mtimeMs !== st.mtimeMs) {
+        throw Object.assign(new Error('Media changed before the upload could read it.'), { statusCode: 409 });
+      }
+      while (noProgress < 4) {
+        const probe = checkStatus || offset >= totalSize;
+        const bytesRead = probe ? 0 : (await fh.read(
+          chunkBuf, 0, Math.min(chunkBuf.length, totalSize - offset), offset
+        )).bytesRead;
+        if (!probe && bytesRead <= 0) break;
         const putRes = await fetch(sessionUrl, {
           method: 'PUT',
+          redirect: 'manual',
+          signal: AbortSignal.timeout(30_000),
           headers: {
             Authorization: `Bearer ${accessToken}`,
             'Content-Type': contentType,
             'Content-Length': String(bytesRead),
-            'Content-Range': `bytes ${start}-${end}/${totalSize}`
+            'Content-Range': probe ? `bytes */${totalSize}` : `bytes ${offset}-${offset + bytesRead - 1}/${totalSize}`
           },
-          body: slice
-        });
-        chunksUploaded += 1;
+          body: probe ? undefined : chunkBuf.subarray(0, bytesRead)
+        }).catch(() => null);
+        if (!probe) chunksUploaded += 1;
 
+        if (!putRes || putRes.status >= 500) {
+          await putRes?.body?.cancel().catch(() => {});
+          checkStatus = true;
+          noProgress += 1;
+          continue;
+        }
         if (putRes.status === 308) {
-          const rangeHdr = putRes.headers.get('range');
-          const m = rangeHdr ? rangeHdr.match(/bytes=0-(\d+)/i) : null;
-          offset = m ? Number(m[1]) + 1 : end + 1;
+          const range = /^bytes=0-(\d+)$/i.exec(putRes.headers.get('range') || '');
+          const acknowledged = range ? Number(range[1]) + 1 : 0;
+          if (!Number.isSafeInteger(acknowledged) || acknowledged > totalSize) break;
+          noProgress = acknowledged > furthestOffset ? 0 : noProgress + 1;
+          furthestOffset = Math.max(furthestOffset, acknowledged);
+          offset = acknowledged;
+          checkStatus = false;
           continue;
         }
         if (putRes.ok) {
-          finalJson = await putRes.json().catch(() => ({}));
-          offset = totalSize;
+          const result = await putRes.json().catch(() => ({}));
+          videoId = typeof result?.id === 'string' ? result.id.trim() : '';
           break;
         }
         const errText = await putRes.text().catch(() => '');
         throw Object.assign(
           new Error(
-            `YouTube chunk upload failed at byte ${start} (HTTP ${putRes.status})${errText ? `: ${errText.slice(0, 160)}` : ''}`
+            `YouTube chunk upload failed at byte ${offset} (HTTP ${putRes.status})${errText ? `: ${errText.slice(0, 160)}` : ''}`
           ),
           { statusCode: 502 }
         );
@@ -708,15 +777,22 @@ export function createVoutioMediaServer(options) {
     } finally {
       await fh.close().catch(() => {});
     }
+    if (!videoId) {
+      throw Object.assign(new Error('YouTube did not confirm the upload with a video ID.'), { statusCode: 502 });
+    }
 
-    return {
-      id: finalJson.id || null,
+    const result = {
+      id: videoId,
       title,
       privacyStatus,
       isShort,
       sizeBytes: totalSize,
       chunksUploaded
     };
+    if (statePath) {
+      await writeMetaAtomic(statePath, { mediaId, size: st.size, mtimeMs: st.mtimeMs, result });
+    }
+    return result;
   }
 
   async function scanUsage(force = false) {
@@ -783,6 +859,10 @@ export function createVoutioMediaServer(options) {
       } else if (st.isFile() && name.startsWith('med_') && (name.includes('-transcode-') || name.includes('-thumb-'))) {
         await fsp.rm(entryPath, { force: true }).catch(() => {});
         removedTmpDirs += 1;
+      } else if (st.isFile() && /^youtube-[a-f0-9]{64}\.json$/.test(name) &&
+          now - st.mtimeMs > 30 * 24 * 60 * 60 * 1000 &&
+          !pendingYoutubeUploads.has(name.slice(8, -5))) {
+        await fsp.rm(entryPath, { force: true }).catch(() => {});
       }
     }
 
@@ -904,7 +984,7 @@ export function createVoutioMediaServer(options) {
         applyCommonHeaders(res, origin, true);
         res.setHeader('Content-Type', 'image/jpeg');
         res.setHeader('Content-Length', String(tst.size));
-        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        res.setHeader('Cache-Control', 'public, no-cache');
         res.writeHead(200);
         if (method === 'HEAD') {
           res.end();
@@ -937,7 +1017,7 @@ export function createVoutioMediaServer(options) {
 
         applyCommonHeaders(res, origin, true);
         res.setHeader('Content-Type', mimeType);
-        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        res.setHeader('Cache-Control', 'public, no-cache');
         res.setHeader('Accept-Ranges', 'bytes');
         res.setHeader('ETag', etag);
 
@@ -1433,6 +1513,9 @@ export function createVoutioMediaServer(options) {
 
   server.requestTimeout = 600_000;
   server.headersTimeout = 30_000;
+  void recoverVideoJobs().catch((error) => {
+    console.error('[voutio-media] failed to scan unfinished video jobs:', error?.message);
+  });
 
   const sweepTimer = setInterval(() => {
     sweepStale().catch((err) => console.error('[voutio-media] sweep failed:', err?.message || err));

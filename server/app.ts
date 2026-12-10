@@ -1,12 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import Fastify, { type FastifyInstance } from 'fastify';
-import cors from '@fastify/cors';
+import cors, { type FastifyCorsOptionsDelegateCallback } from '@fastify/cors';
 import cookie from '@fastify/cookie';
 import { getCanonicalHostRedirect, rewriteSpaHtmlForRoute } from './cloudflare/seoHtml.js';
 import { resolveBrandOrigin } from './config/brand.js';
 import {
   DEFAULT_CONTENT_SECURITY_POLICY,
+  getTurnstileConfig,
   isTrustedOrigin,
   resolveTrustedHostOrigin
 } from './security/authGuard.js';
@@ -85,6 +86,7 @@ export function envFromNodeProcess(overrides?: EdgeEnv): EdgeEnv {
     TURNSTILE_SITE_KEY: p.TURNSTILE_SITE_KEY,
     TURNSTILE_SECRET_KEY: p.TURNSTILE_SECRET_KEY,
     TURNSTILE_HOSTNAMES: p.TURNSTILE_HOSTNAMES,
+    APP_REVISION: p.APP_REVISION,
     ...overrides
   };
 }
@@ -136,16 +138,18 @@ export async function buildApp(
   envOverride?: EdgeEnv,
   options?: BuildAppOptions
 ): Promise<FastifyInstance> {
-  await repo.ensureReady();
-
   const mergedEnv = envFromNodeProcess(envOverride);
+  if (getTurnstileConfig(mergedEnv).misconfigured) {
+    throw new Error('Configure TURNSTILE_SITE_KEY and TURNSTILE_SECRET_KEY together.');
+  }
+  await repo.ensureReady();
 
   const app = Fastify({
     logger: false,
     bodyLimit: 17 * 1024 * 1024
   });
 
-  await app.register(cors, () => (req, cb) => {
+  await app.register(cors, (): FastifyCorsOptionsDelegateCallback => (req, cb) => {
     const pathOnly = (req.url || '').split('?')[0];
     if (
       pathOnly === '/s/collect' ||
@@ -334,7 +338,7 @@ export async function buildApp(
         if (!fReply.getHeader('cache-control') && res.cacheControl) {
           fReply.header('Cache-Control', res.cacheControl);
         }
-        return fReply.send(Buffer.from(res.bytes));
+        return fReply.send(res.stream ?? Buffer.from(res.bytes!));
       }
       return res;
     });

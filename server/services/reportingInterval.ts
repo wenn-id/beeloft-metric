@@ -1,4 +1,6 @@
 import { localDateOf, shiftIsoDate } from './reportingDay.js';
+import { isCalendarDate } from './timezone.js';
+export { isCalendarDate } from './timezone.js';
 
 /**
  * One interval parser for every analytics read (Evolution summary, CSV export, report generation).
@@ -11,15 +13,6 @@ import { localDateOf, shiftIsoDate } from './reportingDay.js';
 export const DEFAULT_REPORTING_DAYS = 30;
 /** Longest interval any analytics read accepts, in inclusive calendar days (a leap year). */
 export const MAX_REPORTING_DAYS = 366;
-
-const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-
-/** True for a `YYYY-MM-DD` string that names a day that exists (2026-02-30 does not). */
-export function isCalendarDate(value: unknown): value is string {
-  if (typeof value !== 'string' || !ISO_DATE_RE.test(value)) return false;
-  const ms = Date.parse(`${value}T00:00:00.000Z`);
-  return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === value;
-}
 
 /** Inclusive number of calendar days between two valid dates (`to >= from`). */
 export function inclusiveDayCount(dateFrom: string, dateTo: string): number {

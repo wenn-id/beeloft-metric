@@ -1,8 +1,8 @@
-# Panduan Deploy Produksi Voution ke `voution.com` (Cloudflare)
+# Panduan deploy Worker cadangan Voution
 
-Zona domain `voution.com` sudah aktif di Cloudflare DNS. Seluruh infrastruktur aplikasi ini telah dikonfigurasi agar langsung berjalan secara real-time di Cloudflare Workers + D1 + R2 + Cron Triggers.
+Produksi utama menggunakan VPS Oracle dan SQLite, dengan `voution-api.service` sebagai proses API dan scheduler. Ikuti [runbook rilis VPS](./docs/VPS_RELEASE.md) untuk rilis produksi utama. Konfigurasi Worker cadangan menyimpan `routes = []` dan `crons = []` selama VPS aktif.
 
-## 1. Deploy Langsung ke `https://voution.com` (2 Perintah)
+## 1. Deploy Worker cadangan
 
 Buka terminal di folder proyek ini, lalu jalankan:
 
@@ -16,7 +16,7 @@ Apa yang dilakukan `npm run cf:deploy` secara otomatis:
 2. Membuat database **Cloudflare D1** bernama `beeloft-metric-db` dan menuliskan `database_id` ke `wrangler.toml`.
 3. Menjalankan skema tabel produksi (`migrations/0001_production_schema.sql` hingga `migrations/0010_post_inventory.sql`) ke D1 remote.
 4. Membuat bucket **Cloudflare R2** `beeloft-metric-media` (jika R2 sudah diaktifkan di akun Cloudflare Anda via Dashboard -> R2 -> Enable R2; lalu uncomment `[[r2_buckets]]` di `wrangler.toml` untuk mengaktifkan upload multipart video hingga 1 GB & PDF carousel. Jika belum, upload media `<= 1 MB` / `<= 1.4 MB` base64 tetap berjalan otomatis memakai tabel D1 agar aman di bawah batas baris 2 MB D1).
-5. Mem-build bundle produksi frontend ke `dist/` dan men-deploy Worker beserta custom domain `voution.com` serta `www.voution.com` dan jadwal Cron tiap 5 menit (`*/5 * * * *`).
+5. Mem-build bundle produksi frontend ke `dist/` dan men-deploy Worker dengan pengaturan rute dan Cron di `wrangler.toml`.
 
 > **Catatan Provisioning Admin Awal & Free Trial 14 Hari**: Pendaftaran publik di `https://voution.com/register` **selalu** membuat akun standar (`USER`, belum terverifikasi email) dengan **Free Trial 14 hari** pada paket Growth (`ADVANCED`, hingga 8 brand, unlimited jadwal post, dan ekspor laporan), lalu otomatis beralih ke paket `FREE` (1 brand, 20 post/bulan) saat masa 14 hari berakhir jika belum upgrade berbayar. Untuk mempromosikan akun admin pertama pada deployment baru secara aman: (1) daftar akun operator lalu verifikasi emailnya lewat `/activate-user`, (2) set secret sementara minimal 24 karakter `npx wrangler secret put ADMIN_BOOTSTRAP_TOKEN`, (3) panggil `POST https://voution.com/api/v2/auth/bootstrap-admin` dengan header `X-Bootstrap-Token` dan body `{"email":"admin@domain.com"}`, lalu (4) hapus secret sementara dengan `npx wrangler secret delete ADMIN_BOOTSTRAP_TOKEN`.
 
@@ -87,4 +87,4 @@ Workflow `.github/workflows/deploy-cloudflare.yml` sudah disiapkan. Tambahkan re
 - `CLOUDFLARE_API_TOKEN`
 - `CLOUDFLARE_ACCOUNT_ID`
 
-Setiap `git push origin main` akan otomatis menjalankan tes produksi dan men-deploy pembaruan ke `https://voution.com`.
+Setiap `git push origin main` menjalankan tes dan build. Jika kredensial Cloudflare tersedia, workflow juga memperbarui Worker cadangan. Verifikasi rilis VPS secara terpisah melalui runbook.

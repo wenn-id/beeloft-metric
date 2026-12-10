@@ -100,14 +100,18 @@ function createMockR2Bucket(): {
             options.range.offset + options.range.length
           )
         : found.bytes;
-      const ab = slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength);
       return {
-        body: null,
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(slice);
+            controller.close();
+          }
+        }),
         size: found.bytes.byteLength,
         httpMetadata: found.contentType ? { contentType: found.contentType } : undefined,
         range: options?.range,
         async arrayBuffer() {
-          return ab;
+          throw new Error('R2 responses must stream the body');
         }
       };
     },
