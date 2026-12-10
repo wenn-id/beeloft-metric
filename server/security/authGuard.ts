@@ -27,6 +27,8 @@ export const DEFAULT_CONTENT_SECURITY_POLICY = [
   "font-src 'self' data: https://fonts.gstatic.com",
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   "script-src 'self' https://challenges.cloudflare.com",
+  "frame-src 'self' https://challenges.cloudflare.com",
+  "child-src 'self' https://challenges.cloudflare.com",
   "connect-src 'self' https://media.voution.com https://challenges.cloudflare.com"
 ].join('; ');
 
@@ -427,6 +429,114 @@ export async function fetchWithTimeout(
   } finally {
     clearTimeout(timer);
   }
+}
+
+export function resolveTurnstileAllowedHostnames(env?: EdgeEnv): Set<string> {
+  const out = new Set<string>();
+  const configured = env?.TURNSTILE_HOSTNAMES?.trim();
+  if (configured) {
+    for (const part of configured.split(',')) {
+      const h = part.trim().toLowerCase();
+      if (h) out.add(h);
+    }
+    return out;
+  }
+  const appUrl = parseConfiguredOrigin(env?.PUBLIC_APP_URL);
+  if (appUrl) {
+    try {
+      const host = new URL(appUrl).hostname.toLowerCase();
+      if (host && host !== 'localhost' && host !== '127.0.0.1') {
+        out.add(host);
+        if (!host.startsWith('www.')) out.add(`www.${host}`);
+      }
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  if (out.size === 0) {
+    out.add('voution.com');
+    out.add('www.voution.com');
+  }
+  return out;
+}
+
+export async function verifyTurnstileToken(params: {
+  env?: EdgeEnv;
+  token: unknown;
+  expectedAction: string;
+  clientIp?: string;
+}): Promise<{ ok: true; skipped?: boolean } | { ok: false; status: number; error: string }> {
+  const secret = params.env?.TURNSTILE_SECRET_KEY?.trim();
+  if (!secret) {
+    return { ok: true, skipped: true };
+  }
+
+  const token = typeof params.token === 'string' ? params.token.trim() : '';
+  const allowedHostnames = resolveTurnstileAllowedHostnames(params.env);
+  if (!token || token.length > 2048 || allowedHostnames.size === 0) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Please complete the human verification challenge before continuing.'
+    };
+  }
+
+  let result: {
+    success?: boolean;
+    action?: string;
+    hostname?: string;
+    'error-codes'?: string[];
+  };
+  try {
+    const form = new URLSearchParams({
+      secret,
+      response: token
+    });
+    const ip = params.clientIp?.trim();
+    if (ip && ip !== 'unknown') {
+      form.set('remoteip', ip);
+    }
+    const res = await fetchWithTimeout(
+      'https://challenges.cloudflare.com/turnstile/v0/siteverify',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: form.toString()
+      },
+      10_000
+    );
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Human verification failed. Please refresh the challenge and try again.'
+      };
+    }
+    result = (await res.json()) as typeof result;
+  } catch {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Human verification failed. Please refresh the challenge and try again.'
+    };
+  }
+
+  const returnedHost = typeof result.hostname === 'string' ? result.hostname.trim().toLowerCase() : '';
+  const returnedAction = typeof result.action === 'string' ? result.action.trim() : '';
+
+  if (
+    result.success !== true ||
+    returnedAction !== params.expectedAction ||
+    !allowedHostnames.has(returnedHost)
+  ) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Human verification failed or expired. Please try again.'
+    };
+  }
+
+  return { ok: true };
 }
 
 export function parseCookieHeader(cookieHeader?: string): Record<string, string> {

@@ -13,7 +13,6 @@ import {
   destroyUserSession,
   enforceRateLimit,
   escapeHtml,
-  fetchWithTimeout,
   getClientIp,
   getCookieValue,
   getRequestOrigin,
@@ -25,7 +24,8 @@ import {
   requireUser,
   resolveAuthenticatedUser,
   sanitizeDisplayName,
-  sanitizeExternalUrl
+  sanitizeExternalUrl,
+  verifyTurnstileToken
 } from '../security/authGuard.js';
 import {
   computeActionPayloadHash,
@@ -502,6 +502,16 @@ export function registerProductionCoreRoutes(
   // ==========================================
   app.get('/api/admin/healthcheck', async () => true);
 
+  app.get('/api/v2/auth/config', async (req, reply) => {
+    reply.header('Cache-Control', 'public, max-age=60');
+    const siteKey = req.env?.TURNSTILE_SITE_KEY?.trim() || null;
+    const enabled = Boolean(siteKey && req.env?.TURNSTILE_SECRET_KEY?.trim());
+    return {
+      turnstileEnabled: enabled,
+      turnstileSiteKey: enabled ? siteKey : null
+    };
+  });
+
   app.get('/api/v2/system/readiness', async (req) => {
     const caller = await resolveAuthenticatedUser(req, repo, { chunks: 'none' });
     if (caller?.role !== 'ADMIN') {
@@ -571,6 +581,7 @@ export function registerProductionCoreRoutes(
       plan?: unknown;
       referralCode?: unknown;
       cfTurnstileToken?: unknown;
+      'cf-turnstile-response'?: unknown;
     };
     const checkedName = sanitizeDisplayName(body.name, {
       minLen: 2,
@@ -599,36 +610,15 @@ export function registerProductionCoreRoutes(
       return { error: 'Password must contain at least 6 characters.' };
     }
 
-    if (req.env?.TURNSTILE_SECRET_KEY) {
-      const turnstileToken = readStringField(body.cfTurnstileToken).trim();
-      if (!turnstileToken) {
-        reply.code(400);
-        return { error: 'Please complete the human verification challenge.' };
-      }
-      try {
-        const tsForm = new URLSearchParams({
-          secret: req.env.TURNSTILE_SECRET_KEY,
-          response: turnstileToken
-        });
-        if (clientIp && clientIp !== 'unknown') tsForm.set('remoteip', clientIp);
-        const tsRes = await fetchWithTimeout(
-          'https://challenges.cloudflare.com/turnstile/v0/siteverify',
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: tsForm.toString()
-          },
-          6000
-        );
-        const tsJson = (await tsRes.json().catch(() => ({}))) as { success?: boolean };
-        if (!tsRes.ok || !tsJson.success) {
-          reply.code(403);
-          return { error: 'Human verification failed. Please retry.' };
-        }
-      } catch {
-        reply.code(503);
-        return { error: 'Verification service temporarily unavailable. Please retry shortly.' };
-      }
+    const turnstileCheck = await verifyTurnstileToken({
+      env: req.env,
+      token: body['cf-turnstile-response'] ?? body.cfTurnstileToken,
+      expectedAction: 'signup',
+      clientIp
+    });
+    if (!turnstileCheck.ok) {
+      reply.code(turnstileCheck.status);
+      return { error: turnstileCheck.error };
     }
 
     const existing = await repo.getUserByEmail(email);
@@ -716,10 +706,11 @@ export function registerProductionCoreRoutes(
   });
 
   app.post('/api/v2/auth/login', async (req, reply) => {
+    const clientIp = getClientIp(req);
     const rl = await enforceRateLimit({
       repo,
       reply,
-      bucketKey: `rl:login:${getClientIp(req)}`,
+      bucketKey: `rl:login:${clientIp}`,
       maxHits: 20,
       windowSeconds: 900,
       message: 'Too many sign-in attempts. Please wait 15 minutes before trying again.'
@@ -728,7 +719,13 @@ export function registerProductionCoreRoutes(
 
     const body = (
       req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}
-    ) as { email?: unknown; password?: unknown; totpCode?: unknown };
+    ) as {
+      email?: unknown;
+      password?: unknown;
+      totpCode?: unknown;
+      cfTurnstileToken?: unknown;
+      'cf-turnstile-response'?: unknown;
+    };
     const email = readStringField(body.email).trim().toLowerCase();
     const password = readStringField(body.password);
     const totpCode = readStringField(body.totpCode);
@@ -736,6 +733,17 @@ export function registerProductionCoreRoutes(
     if (!email || !password) {
       reply.code(400);
       return { error: 'Email and password are required.' };
+    }
+
+    const turnstileCheck = await verifyTurnstileToken({
+      env: req.env,
+      token: body['cf-turnstile-response'] ?? body.cfTurnstileToken,
+      expectedAction: 'login',
+      clientIp
+    });
+    if (!turnstileCheck.ok) {
+      reply.code(turnstileCheck.status);
+      return { error: turnstileCheck.error };
     }
 
     const user = await repo.getUserByEmail(email);
@@ -895,10 +903,11 @@ export function registerProductionCoreRoutes(
   });
 
   app.post('/api/v2/auth/forgot-password', async (req, reply) => {
+    const clientIp = getClientIp(req);
     const rl = await enforceRateLimit({
       repo,
       reply,
-      bucketKey: `rl:forgot:${getClientIp(req)}`,
+      bucketKey: `rl:forgot:${clientIp}`,
       maxHits: 5,
       windowSeconds: 900,
       message: 'Too many password reset requests. Please try again later.'
@@ -907,11 +916,26 @@ export function registerProductionCoreRoutes(
 
     const body = (
       req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}
-    ) as { email?: unknown };
+    ) as {
+      email?: unknown;
+      cfTurnstileToken?: unknown;
+      'cf-turnstile-response'?: unknown;
+    };
     const email = readStringField(body.email).trim().toLowerCase();
     if (!email || !email.includes('@')) {
       reply.code(400);
       return { error: 'Please enter a valid email address.' };
+    }
+
+    const turnstileCheck = await verifyTurnstileToken({
+      env: req.env,
+      token: body['cf-turnstile-response'] ?? body.cfTurnstileToken,
+      expectedAction: 'forgot_password',
+      clientIp
+    });
+    if (!turnstileCheck.ok) {
+      reply.code(turnstileCheck.status);
+      return { error: turnstileCheck.error };
     }
 
     const user = await repo.getUserByEmail(email);

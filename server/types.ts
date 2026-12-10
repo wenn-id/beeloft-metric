@@ -1701,7 +1701,9 @@ export interface EdgeEnv {
   MIDTRANS_IS_PRODUCTION?: string;
   STRIPE_SECRET_KEY?: string;
   STRIPE_WEBHOOK_SECRET?: string;
+  TURNSTILE_SITE_KEY?: string;
   TURNSTILE_SECRET_KEY?: string;
+  TURNSTILE_HOSTNAMES?: string;
 }
 
 export class WorkspaceConflictError extends Error {

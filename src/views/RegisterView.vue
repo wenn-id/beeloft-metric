@@ -58,6 +58,8 @@
             <template v-else>Continue to plan settings after creating your workspace.</template>
           </p>
 
+          <TurnstileWidget ref="turnstileRef" v-model="turnstileToken" action="signup" />
+
           <p v-if="errorMsg" class="bm-auth-error" role="alert">{{ errorMsg }}</p>
 
           <BmButton type="submit" variant="primary" :loading="submitting">
@@ -78,6 +80,7 @@
 import { computed, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import BrandHeaderPublic from '@/components/common/BrandHeaderPublic.vue';
+import TurnstileWidget from '@/components/common/TurnstileWidget.vue';
 import BmButton from '@/components/common/designSystem/atoms/BmButton.vue';
 import { apiRequest } from '@/services/api';
 import { trackAttributionEvent } from '@/services/attribution';
@@ -90,6 +93,8 @@ const store = useAppStore();
 const name = ref('');
 const email = ref('');
 const password = ref('');
+const turnstileToken = ref('');
+const turnstileRef = ref<{ reset: () => void; enabled: boolean } | null>(null);
 const errorMsg = ref('');
 const submitting = ref(false);
 
@@ -101,8 +106,12 @@ const referralCode = computed(() =>
 );
 
 async function submitRegister(): Promise<void> {
-  submitting.value = true;
   errorMsg.value = '';
+  if (turnstileRef.value?.enabled && !turnstileToken.value) {
+    errorMsg.value = 'Please complete the human verification challenge before continuing.';
+    return;
+  }
+  submitting.value = true;
   try {
     const res = await apiRequest<{
       ok: boolean;
@@ -115,7 +124,8 @@ async function submitRegister(): Promise<void> {
         email: email.value,
         password: password.value,
         plan: selectedPlan.value,
-        referralCode: referralCode.value
+        referralCode: referralCode.value,
+        'cf-turnstile-response': turnstileToken.value || undefined
       })
     });
     await trackAttributionEvent('register_success', '/evolution/brandSummary');
@@ -127,6 +137,7 @@ async function submitRegister(): Promise<void> {
       await router.push(`/evolution/brandSummary?blogId=${res.primaryBlogId}`);
     }
   } catch (err) {
+    turnstileRef.value?.reset();
     errorMsg.value = err instanceof Error ? err.message : 'Unable to register account.';
   } finally {
     submitting.value = false;

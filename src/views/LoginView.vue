@@ -107,6 +107,11 @@
               required
             />
           </div>
+          <TurnstileWidget
+            ref="forgotTurnstileRef"
+            v-model="forgotTurnstileToken"
+            action="forgot_password"
+          />
           <p v-if="statusBanner" class="bm-auth-ok" role="status">{{ statusBanner }}</p>
           <p v-if="errorMsg" class="bm-auth-error" role="alert">{{ errorMsg }}</p>
           <BmButton type="submit" variant="primary" :loading="submitting">
@@ -178,6 +183,12 @@
             />
           </div>
 
+          <TurnstileWidget
+            ref="loginTurnstileRef"
+            v-model="loginTurnstileToken"
+            action="login"
+          />
+
           <p v-if="errorMsg" class="bm-auth-error" role="alert">{{ errorMsg }}</p>
 
           <BmButton type="submit" variant="primary" :loading="submitting">
@@ -198,6 +209,7 @@
 import { computed, nextTick, onMounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import BrandHeaderPublic from '@/components/common/BrandHeaderPublic.vue';
+import TurnstileWidget from '@/components/common/TurnstileWidget.vue';
 import BmButton from '@/components/common/designSystem/atoms/BmButton.vue';
 import { apiRequest } from '@/services/api';
 import { trackAttributionEvent } from '@/services/attribution';
@@ -218,6 +230,10 @@ const inviteTotpInput = ref<HTMLInputElement | null>(null);
 const forgotOpen = ref(false);
 const forgotEmail = ref<HTMLInputElement | null>(null);
 const loginEmail = ref<HTMLInputElement | null>(null);
+const loginTurnstileToken = ref('');
+const loginTurnstileRef = ref<{ reset: () => void; enabled: boolean } | null>(null);
+const forgotTurnstileToken = ref('');
+const forgotTurnstileRef = ref<{ reset: () => void; enabled: boolean } | null>(null);
 const errorMsg = ref('');
 const statusBanner = ref('');
 const submitting = ref(false);
@@ -238,8 +254,12 @@ async function setForgotOpen(open: boolean): Promise<void> {
 }
 
 async function submitLogin(): Promise<void> {
-  submitting.value = true;
   errorMsg.value = '';
+  if (loginTurnstileRef.value?.enabled && !loginTurnstileToken.value) {
+    errorMsg.value = 'Please complete the human verification challenge before signing in.';
+    return;
+  }
+  submitting.value = true;
   try {
     const res = await apiRequest<{
       ok: boolean;
@@ -250,12 +270,14 @@ async function submitLogin(): Promise<void> {
       body: JSON.stringify({
         email: email.value,
         password: password.value,
-        totpCode: needsTwoFactor.value ? totpCode.value : undefined
+        totpCode: needsTwoFactor.value ? totpCode.value : undefined,
+        'cf-turnstile-response': loginTurnstileToken.value || undefined
       })
     });
 
     if (res.requiresTwoFactor) {
       needsTwoFactor.value = true;
+      loginTurnstileRef.value?.reset();
       return;
     }
 
@@ -271,6 +293,7 @@ async function submitLogin(): Promise<void> {
       );
     }
   } catch (err) {
+    loginTurnstileRef.value?.reset();
     errorMsg.value = err instanceof Error ? err.message : 'Unable to sign in.';
   } finally {
     submitting.value = false;
@@ -278,13 +301,20 @@ async function submitLogin(): Promise<void> {
 }
 
 async function submitForgotPassword(): Promise<void> {
-  submitting.value = true;
   errorMsg.value = '';
   statusBanner.value = '';
+  if (forgotTurnstileRef.value?.enabled && !forgotTurnstileToken.value) {
+    errorMsg.value = 'Please complete the human verification challenge first.';
+    return;
+  }
+  submitting.value = true;
   try {
     const res = await apiRequest<{ message: string; emailDelivered?: boolean }>('/api/v2/auth/forgot-password', {
       method: 'POST',
-      body: JSON.stringify({ email: email.value })
+      body: JSON.stringify({
+        email: email.value,
+        'cf-turnstile-response': forgotTurnstileToken.value || undefined
+      })
     });
     if (res.emailDelivered === false) {
       errorMsg.value =
@@ -295,6 +325,7 @@ async function submitForgotPassword(): Promise<void> {
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : 'Unable to process reset request.';
   } finally {
+    forgotTurnstileRef.value?.reset();
     submitting.value = false;
   }
 }
