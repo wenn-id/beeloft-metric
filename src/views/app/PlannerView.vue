@@ -920,13 +920,28 @@
                   </div>
 
                   <div v-if="previewSpecFor(activeDevicePreviewNet).layout === 'story'" class="bm-story-bars" aria-hidden="true">
-                    <span class="bm-story-bar bm-story-bar--active"></span>
+                    <span
+                      v-for="barIdx in Math.max(1, Math.min(10, postForm.media.length))"
+                      :key="`story-bar-${barIdx}`"
+                      class="bm-story-bar"
+                      :class="{ 'bm-story-bar--active': barIdx - 1 <= previewSlideIndex }"
+                    ></span>
                   </div>
+
+                  <template v-if="previewSpecFor(activeDevicePreviewNet).layout === 'story' && postForm.media.length > 1">
+                    <button type="button" class="vm-slide-arrow vm-slide-arrow--prev" aria-label="Previous story slide" @click="stepPreviewSlide(-1)">&lsaquo;</button>
+                    <button type="button" class="vm-slide-arrow vm-slide-arrow--next" aria-label="Next story slide" @click="stepPreviewSlide(1)">&rsaquo;</button>
+                  </template>
 
                   <div class="vm-phone-shade" aria-hidden="true"></div>
 
                   <div class="vm-phone-head">
-                    <span>{{ previewSpecFor(activeDevicePreviewNet).shortFormat }}</span>
+                    <span>
+                      {{ previewSpecFor(activeDevicePreviewNet).shortFormat }}
+                      <template v-if="previewSpecFor(activeDevicePreviewNet).layout === 'story' && postForm.media.length > 1">
+                        · {{ previewSlideIndex + 1 }}/{{ Math.min(10, postForm.media.length) }}
+                      </template>
+                    </span>
                     <NetworkBadge :network="activeDevicePreviewNet" />
                   </div>
 
@@ -2714,10 +2729,11 @@ function previewSpecFor(net: NetworkKey): NetworkPreviewSpec {
   const mediaCount = postForm.value.media.length;
 
   if ((net === 'instagram' || net === 'facebook') && fmt === 'STORY') {
+    const slideCount = Math.min(10, mediaCount);
     return {
       layout: 'story',
       aspectClass: 'bm-ar--9-16',
-      badge: 'Story 9:16',
+      badge: slideCount > 1 ? `Story 9:16 · ${slideCount} slides` : 'Story 9:16',
       shortFormat: 'Story',
       ratioLabel: '9:16 · Portrait'
     };

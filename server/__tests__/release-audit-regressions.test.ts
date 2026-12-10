@@ -416,3 +416,142 @@ it('continues processing remaining due posts when a publish claim is lost mid-di
   const posts = (await h.workspace()).plannerPosts;
   expect(posts.find((p) => p.id === 'post-still-runs')?.status).toBe('PUBLISHED');
 });
+
+it('publishes multi-slide Instagram Stories sequentially and resumes from the failed slide without duplicates', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2026-12-10T09:30:00.000Z'));
+  const repo = REPOS[0][1]();
+  const h = await workspace(repo, 'instagram', 'ig-multi-story');
+  const state = await h.workspace();
+  const post: PlannerPost = {
+    ...scheduledPost(h.blogId, 'instagram', 'ig-story-3'),
+    media: [
+      { id: 'm1', type: 'IMAGE', url: 'https://media.example.test/m/slide1.jpg' },
+      { id: 'm2', type: 'VIDEO', url: 'https://media.example.test/m/slide2.mp4' },
+      { id: 'm3', type: 'IMAGE', url: 'https://media.example.test/m/slide3.jpg' }
+    ],
+    networkOverrides: { instagram: { igPlacement: 'STORY', postFormat: 'STORY' } }
+  };
+
+  const createdMedia: Array<{ mediaType: unknown; url: unknown }> = [];
+  const publishedCreationIds: string[] = [];
+  let slide3Attempts = 0;
+
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const url = String(input);
+    if (url.includes('/media_publish')) {
+      const body = JSON.parse(String(init?.body || '{}')) as { creation_id?: string };
+      publishedCreationIds.push(body.creation_id || '');
+      return Response.json({ id: `pub-${body.creation_id}` });
+    }
+    if (url.includes('fields=status_code')) {
+      return Response.json({ status_code: 'FINISHED' });
+    }
+    if (url.includes('/media')) {
+      const body = JSON.parse(String(init?.body || '{}')) as { media_type?: string; image_url?: string; video_url?: string };
+      const assetUrl = body.image_url || body.video_url;
+      createdMedia.push({ mediaType: body.media_type, url: assetUrl });
+      if (assetUrl === 'https://media.example.test/m/slide3.jpg' && ++slide3Attempts === 1) {
+        return Response.json({ error: 'transient' }, { status: 503 });
+      }
+      const idx = assetUrl?.includes('slide1') ? '1' : assetUrl?.includes('slide2') ? '2' : '3';
+      return Response.json({ id: `ct-${idx}` });
+    }
+    return Response.json({}, { status: 404 });
+  });
+
+  const first = await publishPostToConnectedNetworks({ repo, workspace: state, post });
+  expect(first.allSucceeded).toBe(false);
+  expect(first.deliveryResults).toMatchObject([{
+    network: 'instagram',
+    status: 'FAILED',
+    storySlideIds: ['pub-ct-1', 'pub-ct-2'],
+    storyRootAttemptedAt: '2026-12-10T09:30:00.000Z'
+  }]);
+
+  vi.setSystemTime(new Date('2026-12-10T09:35:00.000Z'));
+  const second = await publishPostToConnectedNetworks({ repo, workspace: state, post });
+  expect(second.allSucceeded).toBe(true);
+  expect(second.deliveryResults).toMatchObject([{
+    network: 'instagram',
+    status: 'PUBLISHED',
+    detail: 'Posted live (3-slide Story)',
+    providerPostId: 'pub-ct-1',
+    storySlideIds: ['pub-ct-1', 'pub-ct-2', 'pub-ct-3'],
+    attemptedAt: '2026-12-10T09:30:00.000Z'
+  }]);
+  expect(publishedCreationIds).toEqual(['ct-1', 'ct-2', 'ct-3']);
+  expect(createdMedia).toEqual([
+    { mediaType: 'STORIES', url: 'https://media.example.test/m/slide1.jpg' },
+    { mediaType: 'STORIES', url: 'https://media.example.test/m/slide2.mp4' },
+    { mediaType: 'STORIES', url: 'https://media.example.test/m/slide3.jpg' },
+    { mediaType: 'STORIES', url: 'https://media.example.test/m/slide3.jpg' }
+  ]);
+});
+
+it('publishes multi-slide Facebook Stories sequentially (mixed images/videos) and resumes on retry', async () => {
+  const repo = REPOS[0][1]();
+  const h = await workspace(repo, 'facebook', 'fb-multi-story');
+  const state = await h.workspace();
+  const post: PlannerPost = {
+    ...scheduledPost(h.blogId, 'facebook', 'fb-story-3'),
+    media: [
+      { id: 'f1', type: 'IMAGE', url: 'https://media.example.test/m/fb1.jpg' },
+      { id: 'f2', type: 'VIDEO', url: 'https://media.example.test/m/fb2.mp4' },
+      { id: 'f3', type: 'IMAGE', url: 'https://media.example.test/m/fb3.jpg' }
+    ],
+    networkOverrides: { facebook: { fbPlacement: 'STORY', postFormat: 'STORY' } }
+  };
+
+  const publishedSlides: string[] = [];
+  let slide3Attempts = 0;
+
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const url = String(input);
+    if (url.endsWith('/photos')) {
+      const body = JSON.parse(String(init?.body || '{}')) as { url?: string };
+      if (body.url?.includes('fb3.jpg') && ++slide3Attempts === 1) {
+        return Response.json({}, { status: 503 });
+      }
+      return Response.json({ id: body.url?.includes('fb1') ? 'ph-1' : 'ph-3' });
+    }
+    if (url.endsWith('/photo_stories')) {
+      const body = JSON.parse(String(init?.body || '{}')) as { photo_id?: string };
+      const id = `story-${body.photo_id}`;
+      publishedSlides.push(id);
+      return Response.json({ post_id: id });
+    }
+    if (url.endsWith('/video_stories')) {
+      const body = JSON.parse(String(init?.body || '{}')) as { upload_phase?: string; video_id?: string };
+      if (body.upload_phase === 'start') {
+        return Response.json({ video_id: 'vid-2', upload_url: 'https://rupload.facebook.com/mock-upload' });
+      }
+      const id = `story-${body.video_id}`;
+      publishedSlides.push(id);
+      return Response.json({ post_id: id, success: true });
+    }
+    if (url.includes('rupload.facebook.com')) {
+      return Response.json({ success: true });
+    }
+    return Response.json({}, { status: 404 });
+  });
+
+  const first = await publishPostToConnectedNetworks({ repo, workspace: state, post });
+  expect(first.allSucceeded).toBe(false);
+  expect(first.deliveryResults).toMatchObject([{
+    network: 'facebook',
+    status: 'FAILED',
+    storySlideIds: ['story-ph-1', 'story-vid-2']
+  }]);
+
+  const second = await publishPostToConnectedNetworks({ repo, workspace: state, post });
+  expect(second.allSucceeded).toBe(true);
+  expect(second.deliveryResults).toMatchObject([{
+    network: 'facebook',
+    status: 'PUBLISHED',
+    detail: 'Posted live (3-slide Facebook Story)',
+    providerPostId: 'story-ph-1',
+    storySlideIds: ['story-ph-1', 'story-vid-2', 'story-ph-3']
+  }]);
+  expect(publishedSlides).toEqual(['story-ph-1', 'story-vid-2', 'story-ph-3']);
+});

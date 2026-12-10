@@ -496,6 +496,20 @@ async function dispatchPostToConnectedNetworks(params: {
     ) {
       stamped.threadRootAttemptedAt = existing.threadRootAttemptedAt;
     }
+    if (
+      existing?.contentRevision === stamped.contentRevision &&
+      existing?.storySlideIds &&
+      !stamped.storySlideIds
+    ) {
+      stamped.storySlideIds = existing.storySlideIds;
+    }
+    if (
+      existing?.contentRevision === stamped.contentRevision &&
+      existing?.storyRootAttemptedAt &&
+      !stamped.storyRootAttemptedAt
+    ) {
+      stamped.storyRootAttemptedAt = existing.storyRootAttemptedAt;
+    }
     receiptMap.set(stamped.network, stamped);
   };
 
@@ -748,6 +762,8 @@ async function dispatchPostToConnectedNetworks(params: {
           let fbPostId: string | undefined;
           let fbErr: string | null = null;
           let fbDetail = 'Posted live';
+          let fbStorySlideIds: string[] | undefined;
+          let fbAttemptIso = attemptIso;
           const pageNode = encodeURIComponent(cred.accountId);
           const fbPlacement =
             override.fbPlacement ||
@@ -758,32 +774,54 @@ async function dispatchPostToConnectedNetworks(params: {
                 : 'FEED');
 
           if (fbPlacement === 'STORY') {
-            if (videoItems.length > 0) {
-              const startRes = await fetchWithTimeout(metaGraphUrl(`${pageNode}/video_stories`, params.env), {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  upload_phase: 'start',
-                  access_token: cred.accessToken
-                })
-              });
-              const startJson = (await startRes.json().catch(() => ({}))) as {
-                video_id?: string;
-                upload_url?: string;
-              };
-              if (!startRes.ok || !startJson.video_id || !startJson.upload_url) {
-                fbErr = `video story start HTTP ${startRes.status}`;
-              } else {
-                const upRes = await fetchWithTimeout(startJson.upload_url, {
-                  method: 'POST',
-                  headers: {
-                    Authorization: `OAuth ${cred.accessToken}`,
-                    file_url: videoItems[0].url
+            const fbStoryItems = effective.media
+              .filter((m) => (m.type === 'IMAGE' || m.type === 'VIDEO') && Boolean(m.url))
+              .slice(0, 10);
+            if (fbStoryItems.length === 0) {
+              fbErr = 'Facebook Story requires an image or video attachment';
+            } else {
+              const existingFbReceipt = receiptMap.get(net);
+              const slideIds = [...(existingFbReceipt?.storySlideIds ?? [])];
+              const rootAttemptIso =
+                existingFbReceipt?.storyRootAttemptedAt ||
+                (slideIds.length > 0 ? existingFbReceipt?.attemptedAt : undefined) ||
+                attemptIso;
+              fbAttemptIso = rootAttemptIso;
+
+              for (let idx = slideIds.length; idx < fbStoryItems.length; idx += 1) {
+                if (idx > 0) await params.checkClaim?.();
+                const slideItem = fbStoryItems[idx];
+                const slideLabel = fbStoryItems.length > 1 ? `slide ${idx + 1}/${fbStoryItems.length} ` : '';
+                let slideId: string | undefined;
+
+                if (slideItem.type === 'VIDEO') {
+                  const startRes = await fetchWithTimeout(metaGraphUrl(`${pageNode}/video_stories`, params.env), {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      upload_phase: 'start',
+                      access_token: cred.accessToken
+                    })
+                  });
+                  const startJson = (await startRes.json().catch(() => ({}))) as {
+                    video_id?: string;
+                    upload_url?: string;
+                  };
+                  if (!startRes.ok || !startJson.video_id || !startJson.upload_url) {
+                    fbErr = `${slideLabel}video story start HTTP ${startRes.status}`;
+                    break;
                   }
-                });
-                if (!upRes.ok) {
-                  fbErr = `video story upload HTTP ${upRes.status}`;
-                } else {
+                  const upRes = await fetchWithTimeout(startJson.upload_url, {
+                    method: 'POST',
+                    headers: {
+                      Authorization: `OAuth ${cred.accessToken}`,
+                      file_url: slideItem.url
+                    }
+                  });
+                  if (!upRes.ok) {
+                    fbErr = `${slideLabel}video story upload HTTP ${upRes.status}`;
+                    break;
+                  }
                   const finRes = await fetchWithTimeout(
                     metaGraphUrl(`${pageNode}/video_stories`, params.env),
                     {
@@ -800,47 +838,69 @@ async function dispatchPostToConnectedNetworks(params: {
                     post_id?: string;
                     success?: boolean;
                   };
-                  if (!finRes.ok) fbErr = `video story finish HTTP ${finRes.status}`;
-                  else {
-                    fbPostId = finJson.post_id || startJson.video_id;
-                    fbDetail = 'Posted live (Facebook Video Story)';
+                  if (!finRes.ok) {
+                    fbErr = `${slideLabel}video story finish HTTP ${finRes.status}`;
+                    break;
                   }
-                }
-              }
-            } else if (imageItems.length > 0) {
-              const pRes = await fetchWithTimeout(metaGraphUrl(`${pageNode}/photos`, params.env), {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  url: imageItems[0].url,
-                  published: false,
-                  access_token: cred.accessToken
-                })
-              });
-              const pBody = (await pRes.json().catch(() => ({}))) as { id?: string };
-              if (!pRes.ok || !pBody.id) {
-                fbErr = `story photo HTTP ${pRes.status}`;
-              } else {
-                const sRes = await fetchWithTimeout(
-                  metaGraphUrl(`${pageNode}/photo_stories`, params.env),
-                  {
+                  slideId = finJson.post_id || startJson.video_id;
+                } else {
+                  const pRes = await fetchWithTimeout(metaGraphUrl(`${pageNode}/photos`, params.env), {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
-                      photo_id: pBody.id,
+                      url: slideItem.url,
+                      published: false,
                       access_token: cred.accessToken
                     })
+                  });
+                  const pBody = (await pRes.json().catch(() => ({}))) as { id?: string };
+                  if (!pRes.ok || !pBody.id) {
+                    fbErr = `${slideLabel}story photo HTTP ${pRes.status}`;
+                    break;
                   }
-                );
-                const sBody = (await sRes.json().catch(() => ({}))) as { post_id?: string; id?: string };
-                if (!sRes.ok) fbErr = `photo story HTTP ${sRes.status}`;
-                else {
-                  fbPostId = sBody.post_id || sBody.id || pBody.id;
-                  fbDetail = 'Posted live (Facebook Photo Story)';
+                  const sRes = await fetchWithTimeout(
+                    metaGraphUrl(`${pageNode}/photo_stories`, params.env),
+                    {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        photo_id: pBody.id,
+                        access_token: cred.accessToken
+                      })
+                    }
+                  );
+                  const sBody = (await sRes.json().catch(() => ({}))) as { post_id?: string; id?: string };
+                  if (!sRes.ok) {
+                    fbErr = `${slideLabel}photo story HTTP ${sRes.status}`;
+                    break;
+                  }
+                  slideId = sBody.post_id || sBody.id || pBody.id;
+                }
+
+                slideIds.push(slideId || `fb-story-${idx + 1}`);
+                if (slideIds.length < fbStoryItems.length) {
+                  recordReceipt({
+                    network: net,
+                    status: 'FAILED',
+                    detail: `Published ${slideIds.length} of ${fbStoryItems.length} Facebook Story slides`,
+                    attemptedAt: rootAttemptIso,
+                    storySlideIds: [...slideIds],
+                    storyRootAttemptedAt: rootAttemptIso
+                  });
+                  await emitProgress();
                 }
               }
-            } else {
-              fbErr = 'Facebook Story requires an image or video attachment';
+
+              if (!fbErr) {
+                fbPostId = slideIds[0];
+                fbStorySlideIds = slideIds;
+                fbDetail =
+                  fbStoryItems.length > 1
+                    ? `Posted live (${fbStoryItems.length}-slide Facebook Story)`
+                    : fbStoryItems[0].type === 'VIDEO'
+                      ? 'Posted live (Facebook Video Story)'
+                      : 'Posted live (Facebook Photo Story)';
+              }
             }
           } else if (fbPlacement === 'REELS') {
             if (videoItems.length === 0) {
@@ -1003,14 +1063,19 @@ async function dispatchPostToConnectedNetworks(params: {
               network: net,
               status: 'PUBLISHED',
               detail: fbDetail,
-              attemptedAt: attemptIso,
+              attemptedAt: fbAttemptIso,
               providerPostId: fbPostId,
+              ...(fbStorySlideIds ? { storySlideIds: fbStorySlideIds, storyRootAttemptedAt: fbAttemptIso } : {}),
               acceptedParts: capCheck.acceptedParts,
               ...(capCheck.acceptedAttachmentIds.length
                 ? { acceptedAttachmentIds: capCheck.acceptedAttachmentIds }
                 : {})
             });
-            results.push('facebook: posted live');
+            results.push(
+              fbStorySlideIds && fbStorySlideIds.length > 1
+                ? `facebook: posted ${fbStorySlideIds.length}-slide story`
+                : 'facebook: posted live'
+            );
           }
         }
       } else if (net === 'instagram') {
@@ -1026,8 +1091,8 @@ async function dispatchPostToConnectedNetworks(params: {
                   ? 'REELS'
                   : 'FEED');
         const collaborators = override.collaborators?.slice(0, 3);
-        const orderedCarouselItems = (params.post.media ?? []).filter(
-          (m) => m.type === 'IMAGE' || m.type === 'VIDEO'
+        const orderedCarouselItems = effective.media.filter(
+          (m) => (m.type === 'IMAGE' || m.type === 'VIDEO') && Boolean(m.url)
         );
         const totalMedia = orderedCarouselItems.length;
 
@@ -1035,24 +1100,29 @@ async function dispatchPostToConnectedNetworks(params: {
           recordFail('Connected Instagram credential is missing Business Account ID');
         } else if (totalMedia === 0) {
           recordFail('media attachment required by Instagram Graph API');
-        } else {
+        } else if (placement === 'STORY') {
           const { rawToken, graphBase, targetNode } = resolveInstagramGraphContext(cred, params.env);
-          let creationId: string | null = null;
-          let igError: string | null = null;
-          let needsVideoPoll = false;
-          let successDetail = 'Posted live';
+          const storyItems = orderedCarouselItems.slice(0, 10);
+          const existingIgReceipt = receiptMap.get(net);
+          const slideIds = [...(existingIgReceipt?.storySlideIds ?? [])];
+          const rootAttemptIso =
+            existingIgReceipt?.storyRootAttemptedAt ||
+            (slideIds.length > 0 ? existingIgReceipt?.attemptedAt : undefined) ||
+            attemptIso;
+          let igStoryErr: string | null = null;
 
-          if (placement === 'STORY') {
-            const firstItem = orderedCarouselItems[0];
+          for (let idx = slideIds.length; idx < storyItems.length; idx += 1) {
+            if (idx > 0) await params.checkClaim?.();
+            const slideItem = storyItems[idx];
+            const slideLabel = storyItems.length > 1 ? `slide ${idx + 1}/${storyItems.length} ` : '';
             const storyBody: Record<string, unknown> = {
               media_type: 'STORIES',
               access_token: rawToken
             };
-            if (firstItem.type === 'VIDEO') {
-              storyBody.video_url = firstItem.url;
-              needsVideoPoll = true;
+            if (slideItem.type === 'VIDEO') {
+              storyBody.video_url = slideItem.url;
             } else {
-              storyBody.image_url = firstItem.url;
+              storyBody.image_url = slideItem.url;
             }
             const containerRes = await fetchWithTimeout(`${graphBase}/${targetNode}/media`, {
               method: 'POST',
@@ -1061,12 +1131,79 @@ async function dispatchPostToConnectedNetworks(params: {
             });
             const containerJson = (await containerRes.json().catch(() => ({}))) as { id?: string };
             if (!containerRes.ok || !containerJson.id) {
-              igError = `story container error HTTP ${containerRes.status}`;
-            } else {
-              creationId = containerJson.id;
-              successDetail = 'Posted live (Story)';
+              igStoryErr = `${slideLabel}story container error HTTP ${containerRes.status}`;
+              break;
             }
-          } else if (placement === 'FEED' && totalMedia >= 2) {
+            if (slideItem.type === 'VIDEO') {
+              const poll = await pollInstagramVideoContainer({
+                graphBase,
+                creationId: containerJson.id,
+                rawToken
+              });
+              if (!poll.ok) {
+                igStoryErr = `${slideLabel}${poll.detail}`;
+                break;
+              }
+            }
+            const pubRes = await fetchWithTimeout(`${graphBase}/${targetNode}/media_publish`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                creation_id: containerJson.id,
+                access_token: rawToken
+              })
+            });
+            const pubJson = (await pubRes.json().catch(() => ({}))) as { id?: string };
+            if (!pubRes.ok) {
+              igStoryErr = `${slideLabel}publish HTTP ${pubRes.status}`;
+              break;
+            }
+            slideIds.push(pubJson.id || containerJson.id);
+            if (slideIds.length < storyItems.length) {
+              recordReceipt({
+                network: net,
+                status: 'FAILED',
+                detail: `Published ${slideIds.length} of ${storyItems.length} Instagram Story slides`,
+                attemptedAt: rootAttemptIso,
+                storySlideIds: [...slideIds],
+                storyRootAttemptedAt: rootAttemptIso
+              });
+              await emitProgress();
+            }
+          }
+
+          if (igStoryErr) {
+            recordFail(igStoryErr);
+          } else {
+            const successDetail =
+              storyItems.length > 1 ? `Posted live (${storyItems.length}-slide Story)` : 'Posted live (Story)';
+            recordReceipt({
+              network: net,
+              status: 'PUBLISHED',
+              detail: successDetail,
+              attemptedAt: rootAttemptIso,
+              providerPostId: slideIds[0],
+              storySlideIds: slideIds,
+              storyRootAttemptedAt: rootAttemptIso,
+              acceptedParts: capCheck.acceptedParts,
+              ...(capCheck.acceptedAttachmentIds.length
+                ? { acceptedAttachmentIds: capCheck.acceptedAttachmentIds }
+                : {})
+            });
+            results.push(
+              storyItems.length > 1
+                ? `instagram: posted ${storyItems.length}-slide story`
+                : 'instagram: posted live'
+            );
+          }
+        } else {
+          const { rawToken, graphBase, targetNode } = resolveInstagramGraphContext(cred, params.env);
+          let creationId: string | null = null;
+          let igError: string | null = null;
+          let needsVideoPoll = false;
+          let successDetail = 'Posted live';
+
+          if (placement === 'FEED' && totalMedia >= 2) {
             // Real Instagram Carousel flow (2-10 images and/or videos): child containers -> CAROUSEL parent -> media_publish
             const childIds: string[] = [];
             const cappedItems = orderedCarouselItems.slice(0, 10);
@@ -1250,7 +1387,7 @@ async function dispatchPostToConnectedNetworks(params: {
               recordFail(`publish HTTP ${pubRes.status}`);
             } else {
               const publishedId = pubJson.id || creationId;
-              if (effectiveFirstComment && placement !== 'STORY' && publishedId) {
+              if (effectiveFirstComment && publishedId) {
                 const fcRes = await fetchWithTimeout(
                   `${graphBase}/${encodeURIComponent(publishedId)}/comments`,
                   {

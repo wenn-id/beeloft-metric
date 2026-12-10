@@ -1020,6 +1020,8 @@ export interface PostDeliveryResult {
   unsupportedParts?: string[];
   threadPartIds?: string[];
   threadRootAttemptedAt?: string;
+  storySlideIds?: string[];
+  storyRootAttemptedAt?: string;
 }
 
 export interface PlannerMediaItem {
