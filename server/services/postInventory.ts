@@ -182,7 +182,11 @@ export function mergePostRowPair(prev: EvolutionPostRow, incoming: EvolutionPost
     providerPostId: incoming.providerPostId ?? prev.providerPostId,
     publishedTime: incoming.publishedTime ?? prev.publishedTime
   };
-  const base = isUnmeasuredReceipt(incoming) && !isUnmeasuredReceipt(prev) ? prev : incoming;
+  const priorMeasured = !isUnmeasuredReceipt(prev);
+  const incomingMeasured = !isUnmeasuredReceipt(incoming);
+  const base = priorMeasured && (!incomingMeasured || (prev.observedAt ?? '') > (incoming.observedAt ?? ''))
+    ? prev
+    : incoming;
   const merged: EvolutionPostRow = { ...base };
   for (const [field, value] of Object.entries(carried)) {
     if (value !== undefined) (merged as unknown as Record<string, unknown>)[field] = value;

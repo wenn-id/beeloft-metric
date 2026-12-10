@@ -7,6 +7,7 @@ import { computePlannerPostRevision, postToRevisionInput } from '../services/pla
 import {
   mergeDeliveryResults,
   processPendingFlowDeliveries,
+  PublishClaimLostError,
   publishPostToConnectedNetworks
 } from '../services/socialPublish.js';
 import { mergeSyncedBrandState, syncBrandChannelMetrics } from '../services/socialSync.js';
@@ -34,6 +35,7 @@ export interface SchedulerRunSummary {
   maintenance?: MaintenanceStepSummary;
   prunedRecords?: PruneSummary;
   executedAt: string;
+  hasDuePostBacklog?: boolean;
 }
 
 export interface SchedulerRunOptions {
@@ -41,6 +43,7 @@ export interface SchedulerRunOptions {
   pruneExpired?: boolean;
   /** Override background channel sync (defaults to enabled on global cron when env is bound). */
   autoSyncStaleChannels?: boolean;
+  runtime?: 'vps';
 }
 
 const DEFAULT_INVOCATION_STMT_BUDGET = 44;
@@ -56,7 +59,8 @@ export async function runScheduledJobs(
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const isGlobalCron = typeof options.onlyUserId !== 'number';
-  const stmtBudget = isGlobalCron ? DEFAULT_INVOCATION_STMT_BUDGET : 80;
+  const isVpsCron = isGlobalCron && options.runtime === 'vps';
+  const stmtBudget = isVpsCron ? 600 : isGlobalCron ? DEFAULT_INVOCATION_STMT_BUDGET : 80;
   let estStmts = 0;
 
   let publishedCount = 0;
@@ -212,12 +216,11 @@ export async function runScheduledJobs(
     }
   }
 
-  // 2. Query ONLY due scheduled posts within the remaining invocation D1 budget; remaining due items
-  //    stay safely in scheduled_posts and are picked up automatically on subsequent cron ticks.
+  // Keep global batches bounded. The VPS can request a follow-up tick when work remains.
   const PER_POST_STMT_COST = 18;
   const flowReserve = 4;
   const maxDuePostsThisTick = isGlobalCron
-    ? Math.max(0, Math.floor((stmtBudget - estStmts - flowReserve - 1) / PER_POST_STMT_COST))
+    ? Math.max(0, Math.min(20, Math.floor((stmtBudget - estStmts - flowReserve - 1) / PER_POST_STMT_COST)))
     : 50;
   const duePosts =
     maxDuePostsThisTick > 0
@@ -229,8 +232,12 @@ export async function runScheduledJobs(
       : [];
   if (maxDuePostsThisTick > 0) estStmts += 1;
 
+  let stoppedWithDuePosts = false;
   for (const due of duePosts) {
-    if (isGlobalCron && estStmts + PER_POST_STMT_COST + flowReserve > stmtBudget) break;
+    if (isGlobalCron && estStmts + PER_POST_STMT_COST + flowReserve > stmtBudget) {
+      stoppedWithDuePosts = true;
+      break;
+    }
     const claimToken = await repo.claimScheduledPost(due.postId, 120);
     estStmts += 2;
     if (!claimToken) continue;
@@ -278,7 +285,14 @@ export async function runScheduledJobs(
 
     const normalizedIso = zonedLocalToUtcIso(post.scheduledAt, brand.timezone || 'UTC');
     const dueMs = normalizedIso ? Date.parse(normalizedIso) : Number.NaN;
-    if (!Number.isFinite(dueMs) || dueMs > nowMs) {
+    if (!normalizedIso || !Number.isFinite(dueMs)) {
+      await repo.finalizeScheduledPost(due.postId, claimToken, 'FAILED');
+      estStmts += 1;
+      continue;
+    }
+    if (dueMs > nowMs) {
+      await repo.finalizeScheduledPost(due.postId, claimToken, 'SCHEDULED', normalizedIso);
+      estStmts += 1;
       continue;
     }
 
@@ -292,39 +306,54 @@ export async function runScheduledJobs(
     };
     const dispatchedRevision = await computePlannerPostRevision(postToRevisionInput(dispatchedSnapshot));
 
-    const res = await publishPostToConnectedNetworks({
-      repo,
-      env,
-      workspace: user.workspace,
-      post: dispatchedSnapshot,
-      onDestinationResult: async (partialResults) => {
-        await runAtomicUserMutation(
-          repo,
-          due.userId,
-          async (fresh) => {
-            const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
-            if (targetPost) {
-              const liveRevision = await computePlannerPostRevision(postToRevisionInput(targetPost));
-              if (liveRevision !== dispatchedRevision) {
-                // Do not attach dispatched revision receipts onto a newer concurrent draft
-                return { save: false, value: false };
+    let res: Awaited<ReturnType<typeof publishPostToConnectedNetworks>>;
+    try {
+      res = await publishPostToConnectedNetworks({
+        repo,
+        env,
+        workspace: user.workspace,
+        post: dispatchedSnapshot,
+        claimToken,
+        deferPostInventory: true,
+        onDestinationResult: async (partialResults) => {
+          await runAtomicUserMutation(
+            repo,
+            due.userId,
+            async (fresh) => {
+              const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
+              if (targetPost) {
+                const liveRevision = await computePlannerPostRevision(postToRevisionInput(targetPost));
+                if (liveRevision !== dispatchedRevision) {
+                  // Do not attach dispatched revision receipts onto a newer concurrent draft
+                  return { save: false, value: false };
+                }
+                targetPost.deliveryResults = mergeDeliveryResults(targetPost.deliveryResults, partialResults);
+                return { save: true, value: true };
               }
-              targetPost.deliveryResults = mergeDeliveryResults(targetPost.deliveryResults, partialResults);
-              return { save: true, value: true };
-            }
-            // Post was trashed mid-flight: persist accepted receipts onto the archived record too!
-            const trashedPost = fresh.workspace.deletedPosts.find((p) => p.id === due.postId);
-            if (trashedPost) {
-              trashedPost.deliveryResults = mergeDeliveryResults(trashedPost.deliveryResults, partialResults);
-              return { save: true, value: true };
-            }
-            return { save: false, value: false };
-          },
-          { hydration: { chunks: ['plannerPosts', 'deletedPosts'] } }
-        );
-        estStmts += 12;
+              // Post was trashed mid-flight: persist accepted receipts onto the archived record too!
+              const trashedPost = fresh.workspace.deletedPosts.find((p) => p.id === due.postId);
+              if (trashedPost) {
+                trashedPost.deliveryResults = mergeDeliveryResults(trashedPost.deliveryResults, partialResults);
+                return { save: true, value: true };
+              }
+              return { save: false, value: false };
+            },
+            { hydration: { chunks: ['plannerPosts', 'deletedPosts'] } }
+          );
+          estStmts += 12;
+        }
+      });
+    } catch (err) {
+      if (err instanceof PublishClaimLostError) {
+        console.warn('[scheduler] publish claim lost while dispatching post; skipping finalization:', due.postId);
+        continue;
       }
-    });
+      console.error('[scheduler] unexpected error while dispatching scheduled post:', due.postId, err);
+      await repo.finalizeScheduledPost(due.postId, claimToken, 'FAILED').catch(() => undefined);
+      estStmts += 1;
+      failedCount += 1;
+      continue;
+    }
     estStmts += dispatchedSnapshot.networks.length;
 
     const finalStatus: 'PUBLISHED' | 'FAILED' = res.allSucceeded ? 'PUBLISHED' : 'FAILED';
@@ -444,11 +473,6 @@ export async function runScheduledJobs(
     );
     estStmts += 13;
 
-    if (persisted?.value?.publishedRows && persisted.value.publishedRows.length > 0) {
-      await repo.upsertPostInventory(due.userId, persisted.value.publishedRows);
-      estStmts += 2;
-    }
-
     const rescheduleAtIso = persisted?.value?.rescheduleAtIso ?? null;
     if (rescheduleAtIso) {
       await repo.finalizeScheduledPost(due.postId, claimToken, 'SCHEDULED', rescheduleAtIso);
@@ -456,6 +480,13 @@ export async function runScheduledJobs(
       await repo.finalizeScheduledPost(due.postId, claimToken, finalStatus);
     }
     estStmts += 1;
+
+    if (persisted?.value?.publishedRows.length) {
+      await repo.upsertPostInventory(due.userId, persisted.value.publishedRows).catch((error: unknown) => {
+        console.error('Could not update post inventory from scheduled publish receipts', due.postId, error);
+      });
+      estStmts += 2;
+    }
 
     if (res.allSucceeded) publishedCount += 1;
     else failedCount += 1;
@@ -568,6 +599,7 @@ export async function runScheduledJobs(
     deliveredFlowReplies: flowSummary.delivered,
     failedFlowReplies: flowSummary.failed,
     syncedChannelsCount,
+    ...(isVpsCron ? { hasDuePostBacklog: stoppedWithDuePosts || duePosts.length >= maxDuePostsThisTick } : {}),
     maintenance,
     prunedRecords,
     executedAt: nowIso

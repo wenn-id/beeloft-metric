@@ -118,7 +118,7 @@ try {
 console.log('6. Building production frontend bundle (dist/)...');
 run('npm run build');
 
-console.log('7. Deploying Worker + Static Assets + Cron to voution.com...');
+console.log('7. Deploying the standby Worker with routes and triggers from wrangler.toml...');
 run('npx wrangler deploy');
 
-console.log('\nDeployment complete: https://voution.com');
+console.log('\nStandby Worker deployment complete. Use docs/VPS_RELEASE.md for the primary VPS release.');

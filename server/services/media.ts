@@ -220,12 +220,13 @@ export async function uploadVpsVideoToYoutube(
     privacyStatus: 'public' | 'unlisted' | 'private';
     isShort?: boolean;
     categoryId?: string;
+    uploadKey?: string;
   }
 ): Promise<
   | {
       ok: true;
       data: {
-        id: string | null;
+        id: string;
         title: string;
         privacyStatus: string;
         isShort: boolean;
@@ -255,7 +256,8 @@ export async function uploadVpsVideoToYoutube(
           description: params.description,
           privacyStatus: params.privacyStatus,
           isShort: Boolean(params.isShort),
-          categoryId: params.categoryId || '22'
+          categoryId: params.categoryId || '22',
+          uploadKey: params.uploadKey
         })
       },
       300_000
@@ -272,14 +274,14 @@ export async function uploadVpsVideoToYoutube(
       };
       error?: string;
     };
-    if (!res.ok || !json.data) {
+    if (!res.ok || !json.data || typeof json.data.id !== 'string' || !json.data.id.trim()) {
       return {
         ok: false,
         status: res.status >= 400 && res.status < 600 ? res.status : 502,
         error: json.error || `VPS YouTube streaming upload failed (HTTP ${res.status}).`
       };
     }
-    return { ok: true, data: json.data };
+    return { ok: true, data: { ...json.data, id: json.data.id } };
   } catch (err) {
     return {
       ok: false,
@@ -337,16 +339,19 @@ function base64UrlToString(b64u: string): string | null {
   }
 }
 
-export interface BinaryHttpPayload {
+export type BinaryHttpPayload = {
   __binaryResponse: true;
-  bytes: Uint8Array;
   contentType: string;
   cacheControl: string;
   totalSize?: number;
   rangeStart?: number;
   rangeEnd?: number;
   isPartial?: boolean;
-}
+} & ({ bytes: Uint8Array; stream?: never } | {
+  stream: ReadableStream<Uint8Array>;
+  contentLength: number;
+  bytes?: never;
+});
 
 export interface MediaCapabilitiesSummary {
   backend: 'r2' | 'vps' | 'database';
@@ -1201,32 +1206,34 @@ export async function readMediaObject(params: {
             range: { offset: parsedRange.start, length: parsedRange.length }
           })
         : await params.env.MEDIA_BUCKET.get(row.r2Key);
-    if (obj) {
-      const ab = await obj.arrayBuffer();
-      const totalSize = obj.size || row.sizeBytes || ab.byteLength;
+    if (obj?.body) {
+      const actualTotal = obj.size;
       if (parsedRange !== 'none') {
-        const raw = new Uint8Array(ab);
-        const sliced =
-          raw.byteLength === parsedRange.length
-            ? raw
-            : raw.subarray(parsedRange.start, parsedRange.end + 1);
+        const start = obj.range ? obj.range.offset : parsedRange.start;
+        const maxAvailable = Math.max(0, actualTotal - start);
+        const length = obj.range
+          ? Math.min(obj.range.length, maxAvailable)
+          : Math.min(parsedRange.length, maxAvailable);
+        const end = length > 0 ? start + length - 1 : start;
         return {
           __binaryResponse: true,
-          bytes: sliced,
+          stream: obj.body,
+          contentLength: length,
           contentType: obj.httpMetadata?.contentType || row.mimeType,
           cacheControl: 'public, max-age=31536000, immutable',
-          totalSize,
-          rangeStart: parsedRange.start,
-          rangeEnd: parsedRange.end,
+          totalSize: actualTotal,
+          rangeStart: start,
+          rangeEnd: end,
           isPartial: true
         };
       }
       return {
         __binaryResponse: true,
-        bytes: new Uint8Array(ab),
+        stream: obj.body,
+        contentLength: actualTotal,
         contentType: obj.httpMetadata?.contentType || row.mimeType,
         cacheControl: 'public, max-age=31536000, immutable',
-        totalSize
+        totalSize: actualTotal
       };
     }
   }

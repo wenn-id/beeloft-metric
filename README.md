@@ -76,7 +76,7 @@ Multi-tenant social media analytics, **11-platform live publishing**, Cloudflare
 - **Edge Worker (`worker/index.ts`, `server/`):** Cloudflare Workers + Static Assets (`wrangler.toml`) + cached universal route matcher (`server/cloudflare/edgeRouter.ts`) with security headers and allowlisted CORS.
 - **Database (`DB`):** Cloudflare D1 SQLite (`migrations/0001_production_schema.sql` through `migrations/0010_post_inventory.sql`) with AES-256-GCM (`enc:v1:`) credential encryption.
 - **Media (`MEDIA_SERVER_URL` or `MEDIA_BUCKET`):** Live self-hosted Oracle VPS media origin (`services/voutio-media`, 97 GiB ext4 block volume, Caddy Let's Encrypt TLS, `ffmpeg` auto-transcode, thumbnails, 8 MiB chunked YouTube streaming uploader) or optional Cloudflare R2 multipart.
-- **Scheduler:** Cloudflare Cron Trigger `*/5 * * * *` (`server/jobs/scheduler.ts`).
+- **Scheduler:** The primary VPS runs the scheduler in `voution-api.service`. Worker triggers stay disabled while the VPS handles production traffic.
 - **AI:** Cloudflare Workers AI (`env.AI`), Gemini, or OpenAI fallback.
 
 ---
@@ -91,7 +91,11 @@ npx vite build       # Production SPA build
 npm test             # Full Vitest suite (D1 SQLite, OAuth, billing, MCP, publishing, R2)
 ```
 
-## Deploy to Cloudflare Edge
+## Release to production
+
+The primary deployment uses Node and SQLite on the VPS. Follow the [VPS release and rollback runbook](./docs/VPS_RELEASE.md) and verify the public revision and a completed scheduler tick.
+
+## Deploy the standby Cloudflare Worker
 
 ```bash
 npx wrangler login

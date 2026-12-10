@@ -918,7 +918,7 @@ export function registerProductionExtraRoutes(
     reply.header('Content-Type', payload.contentType);
     reply.header('Cache-Control', payload.cacheControl);
     reply.header('Accept-Ranges', 'bytes');
-    reply.header('Content-Length', String(payload.bytes.byteLength));
+    reply.header('Content-Length', String(payload.stream ? payload.contentLength : payload.bytes.byteLength));
     reply.header('Content-Security-Policy', "default-src 'none'; sandbox");
     reply.header('Cross-Origin-Resource-Policy', 'cross-origin');
     if (payload.isPartial && payload.totalSize !== undefined && payload.rangeStart !== undefined && payload.rangeEnd !== undefined) {

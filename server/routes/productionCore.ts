@@ -25,7 +25,8 @@ import {
   resolveAuthenticatedUser,
   sanitizeDisplayName,
   sanitizeExternalUrl,
-  verifyTurnstileToken
+  verifyTurnstileToken,
+  getTurnstileConfig
 } from '../security/authGuard.js';
 import {
   computeActionPayloadHash,
@@ -88,6 +89,7 @@ import {
   dispatchOutboundSocialReply,
   mergeDeliveryResults,
   NETWORK_PUBLISH_CAPABILITIES,
+  PublishClaimLostError,
   publishPostToConnectedNetworks
 } from '../services/socialPublish.js';
 import {
@@ -514,8 +516,12 @@ export function registerProductionCoreRoutes(
 
   app.get('/api/v2/auth/config', async (req, reply) => {
     reply.header('Cache-Control', 'no-store');
-    const siteKey = req.env?.TURNSTILE_SITE_KEY?.trim() || null;
-    const enabled = Boolean(siteKey && req.env?.TURNSTILE_SECRET_KEY?.trim());
+    const { siteKey, secretKey, misconfigured } = getTurnstileConfig(req.env);
+    if (misconfigured) {
+      reply.code(503);
+      return { error: 'Human verification is temporarily unavailable.' };
+    }
+    const enabled = Boolean(siteKey && secretKey);
     const meta = await repo.getGlobalMeta();
     return {
       turnstileEnabled: enabled,
@@ -525,11 +531,14 @@ export function registerProductionCoreRoutes(
   });
 
   app.get('/api/v2/system/readiness', async (req) => {
+    const declaredRevision = req.env?.APP_REVISION?.trim();
+    const revision = declaredRevision && /^[a-f0-9]{40}$/i.test(declaredRevision) ? declaredRevision : null;
     const caller = await resolveAuthenticatedUser(req, repo, { chunks: 'none' });
     if (caller?.role !== 'ADMIN') {
       return {
         ok: true,
-        domain: 'voution.com'
+        domain: 'voution.com',
+        ...(revision ? { revision } : {})
       };
     }
     const env = req.env;
@@ -537,6 +546,8 @@ export function registerProductionCoreRoutes(
     return {
       ok: true,
       domain: 'voution.com',
+      revision,
+      turnstileConfigOk: !getTurnstileConfig(env).misconfigured,
       storageDriver: repo.driver,
       d1Bound: Boolean(env?.DB),
       r2Bound: Boolean(env?.MEDIA_BUCKET),
@@ -3633,7 +3644,7 @@ export function registerProductionCoreRoutes(
       return { error: access.error };
     }
     const posts = access.owner.workspace.plannerPosts
-      .filter((p) => p.blogId === access.brand.blogId)
+      .filter((p) => p.blogId === access.brand.blogId && !p.receiptCheckpoint)
       .sort((a, b) => {
         const msA = Date.parse(a.scheduledAt);
         const msB = Date.parse(b.scheduledAt);
@@ -3795,6 +3806,12 @@ export function registerProductionCoreRoutes(
       return { error: found.status === 404 ? 'Scheduled post not found.' : found.error };
     }
     const existingPost = found.item;
+    if (existingPost.receiptCheckpoint) {
+      reply.code(409);
+      return {
+        error: 'Internal publish receipt checkpoints cannot be edited, scheduled, or published directly.'
+      };
+    }
 
     let normalizedScheduledAt: string | undefined;
     if (typeof body.scheduledAt === 'string') {
@@ -3976,23 +3993,39 @@ export function registerProductionCoreRoutes(
           media: draftPost.media.map((m) => ({ ...m }))
         };
         dispatchedPublishRevision = await computePlannerPostRevision(postToRevisionInput(dispatchedPublishSnapshot));
+        const checkpointId = `${id}-rev-${dispatchedPublishRevision.slice(0, 8)}`;
+        if (editedOnPublish) {
+          const checkpoint = found.owner.workspace.plannerPosts.find((post) => post.id === checkpointId);
+          draftPost.deliveryResults = checkpoint?.deliveryResults;
+        }
 
         const pubRes = await publishPostToConnectedNetworks({
           repo,
           env: req.env,
           workspace: found.owner.workspace,
           post: draftPost,
+          claimToken,
           onDestinationResult: async (partialResults) => {
             await runAtomicUserMutation(repo, found.owner.userId, async (fresh) => {
               const target = fresh.workspace.plannerPosts.find((p) => p.id === id);
               if (target) {
                 const liveRev = await computePlannerPostRevision(postToRevisionInput(target));
-                if (prePublishBaseRevision && liveRev !== prePublishBaseRevision) {
-                  return { save: false, value: false };
+                if (editedOnPublish || liveRev !== prePublishBaseRevision) {
+                  const checkpoint = fresh.workspace.plannerPosts.find((p) => p.id === checkpointId);
+                  if (checkpoint) {
+                    checkpoint.deliveryResults = mergeDeliveryResults(checkpoint.deliveryResults, partialResults);
+                  } else {
+                    fresh.workspace.plannerPosts.push({
+                      ...draftPost,
+                      id: checkpointId,
+                      status: 'FAILED',
+                      receiptCheckpoint: true,
+                      deliveryResults: partialResults
+                    });
+                  }
+                  return { save: true, value: true };
                 }
-                target.deliveryResults = editedOnPublish
-                  ? partialResults.map((r) => ({ ...r }))
-                  : mergeDeliveryResults(target.deliveryResults, partialResults);
+                target.deliveryResults = mergeDeliveryResults(target.deliveryResults, partialResults);
                 return { save: true, value: true };
               }
               const trashed = fresh.workspace.deletedPosts.find((p) => p.id === id);
@@ -4009,6 +4042,12 @@ export function registerProductionCoreRoutes(
         publishNotes = draftPost.notes;
         publishDeliveryResults = pubRes.deliveryResults;
       } catch (err) {
+        if (err instanceof PublishClaimLostError) {
+          reply.code(409);
+          return {
+            error: 'Publishing lock expired while dispatching. Refresh the post to verify delivery status before retrying.'
+          };
+        }
         await repo.finalizeScheduledPost(existingPost.id, claimToken, 'FAILED');
         throw err;
       }
@@ -4199,6 +4238,10 @@ export function registerProductionCoreRoutes(
           const nextContentRevision = await computePlannerContentRevision(post);
           const contentChanged = nextRevision !== prevRevision;
           const outboundPayloadChanged = nextContentRevision !== prevContentRevision;
+          if (publishedNow && dispatchedPublishRevision && contentChanged) {
+            const checkpointId = `${id}-rev-${dispatchedPublishRevision.slice(0, 8)}`;
+            fresh.workspace.plannerPosts = fresh.workspace.plannerPosts.filter((item) => item.id !== checkpointId);
+          }
 
           // If a partially published post's outbound copy/media/firstComment changed, move its
           // earlier PUBLISHED receipts to a separate historical revision record and clear deliveryResults

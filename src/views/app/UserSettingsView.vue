@@ -124,26 +124,21 @@
             <div class="bm-plan-card__head">
               <h2>{{ p.label }}</h2>
               <BmBadge v-if="store.user?.plan === p.id && store.user?.trialActive" tone="warning">
-                7-day trial
+                14-day trial
               </BmBadge>
               <BmBadge v-else-if="store.user?.plan === p.id" tone="accent">Active plan</BmBadge>
             </div>
             <p class="bm-plan-price">{{ p.price }}</p>
             <p class="bm-plan-desc">{{ p.desc }}</p>
+            <p v-if="planCheckoutAction(p.id, store.user) === 'renew'" class="bm-plan-desc">
+              Access through {{ store.user?.validUntil?.slice(0, 16).replace('T', ' ') }} UTC
+            </p>
             <BmButton
-              :variant="isPermanentActivePlan(p.id) ? 'secondary' : 'primary'"
-              :disabled="isPermanentActivePlan(p.id) || saving"
+              :variant="planCheckoutAction(p.id, store.user) === 'current' ? 'secondary' : 'primary'"
+              :disabled="planCheckoutAction(p.id, store.user) === 'current' || saving"
               @click="startCheckout(p.id)"
             >
-              {{
-                isPermanentActivePlan(p.id)
-                  ? 'Current tier'
-                  : p.id === 'FREE'
-                    ? 'Switch to Free'
-                    : store.user?.plan === p.id && store.user?.trialActive
-                      ? `Subscribe to ${p.label}`
-                      : `Checkout ${p.label}`
-              }}
+              {{ checkoutLabel(p.id, p.label) }}
             </BmButton>
           </article>
         </section>
@@ -595,7 +590,8 @@ import BmModal from '@/components/common/designSystem/atoms/BmModal.vue';
 import BmTabs from '@/components/common/designSystem/atoms/BmTabs.vue';
 import { useAppStore } from '@/stores/appStore';
 import { apiRequest } from '@/services/api';
-import type { McpAuditEntry, McpOAuthGrantSummary, McpScopeDefinition } from '@/types/api';
+import { planCheckoutAction } from '@/utils/planCheckout';
+import type { McpAuditEntry, McpOAuthGrantSummary, McpScopeDefinition, UserStatus } from '@/types/api';
 
 const route = useRoute();
 const router = useRouter();
@@ -779,10 +775,13 @@ const plans = [
   }
 ] as const;
 
-function isPermanentActivePlan(planId: string): boolean {
-  if (store.user?.plan !== planId) return false;
-  if (store.user?.trialActive && planId !== 'FREE') return false;
-  return true;
+function checkoutLabel(planId: UserStatus['plan'], label: string): string {
+  const action = planCheckoutAction(planId, store.user);
+  if (action === 'current') return 'Current tier';
+  if (action === 'switch-to-free') return 'Switch to Free';
+  if (action === 'subscribe') return `Subscribe to ${label}`;
+  if (action === 'renew') return `Renew ${label}`;
+  return `Checkout ${label}`;
 }
 
 async function syncInputs(): Promise<void> {

@@ -1,7 +1,10 @@
-name: Deploy Voution to Cloudflare (voution.com)
+name: Verify Voution and deploy the standby Worker
 
 on:
   push:
+    branches:
+      - main
+  pull_request:
     branches:
       - main
   workflow_dispatch:
@@ -31,7 +34,8 @@ jobs:
       - name: Build production SPA bundle
         run: npm run build
 
-      - name: Apply D1 Migrations & Deploy Worker to Cloudflare (when CLOUDFLARE_API_TOKEN secret is configured)
+      - name: Apply D1 migrations and deploy the standby Worker
+        if: github.event_name != 'pull_request'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

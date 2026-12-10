@@ -1018,6 +1018,8 @@ export interface PostDeliveryResult {
   acceptedParts?: string[];
   acceptedAttachmentIds?: string[];
   unsupportedParts?: string[];
+  threadPartIds?: string[];
+  threadRootAttemptedAt?: string;
 }
 
 export interface PlannerMediaItem {
@@ -1108,6 +1110,7 @@ export interface PlannerPost {
   deliveryResults?: PostDeliveryResult[];
   heldByBrandDelete?: boolean;
   approvedRevision?: string;
+  receiptCheckpoint?: boolean;
 }
 
 export interface DeletedPlannerPost extends PlannerPost {
@@ -1721,6 +1724,7 @@ export interface EdgeEnv {
   TURNSTILE_SITE_KEY?: string;
   TURNSTILE_SECRET_KEY?: string;
   TURNSTILE_HOSTNAMES?: string;
+  APP_REVISION?: string;
 }
 
 export class WorkspaceConflictError extends Error {
@@ -2137,6 +2141,7 @@ export interface PlatformRepository {
     options?: { onlyUserId?: number; staleSeconds?: number; limit?: number }
   ): Promise<ScheduledPostIndexRow[]>;
   claimScheduledPost(postId: string, staleSeconds?: number): Promise<string | null>;
+  renewPublishClaim(postId: string, claimToken: string): Promise<boolean>;
   claimManualPostPublish(params: {
     postId: string;
     userId: number;
@@ -2252,6 +2257,7 @@ export interface PlatformRepository {
     staleSeconds?: number
   ): Promise<'claimed' | 'already_paid' | 'in_progress' | 'not_found'>;
   completePaymentOrderFulfillment(orderId: string, paidAt: string): Promise<void>;
+  failPendingPaymentOrder(orderId: string, status: 'FAILED' | 'EXPIRED'): Promise<string | null>;
   releasePaymentOrderFulfillment(orderId: string): Promise<void>;
   reserveCouponRedemption(params: {
     code: string;

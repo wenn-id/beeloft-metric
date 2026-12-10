@@ -958,6 +958,17 @@ export class MemoryPlatformRepository implements PlatformRepository {
     return claimToken;
   }
 
+  async renewPublishClaim(postId: string, claimToken: string): Promise<boolean> {
+    await this.ensureReady();
+    const row = this.data.scheduledPosts?.find((post) =>
+      post.postId === postId && post.claimToken === claimToken && post.status === 'PUBLISHING'
+    );
+    if (!row) return false;
+    row.claimedAt = row.updatedAt = new Date().toISOString();
+    await this.flush();
+    return true;
+  }
+
   async claimManualPostPublish(params: {
     postId: string;
     userId: number;
@@ -1503,6 +1514,10 @@ export class MemoryPlatformRepository implements PlatformRepository {
     if (order) {
       order.status = 'PAID';
       order.paidAt = paidAt;
+      const redemptions = this.data.couponRedemptions ??= [];
+      if (order.couponCode && !redemptions.some((item) => item.orderId === orderId)) {
+        redemptions.push({ orderId, couponCode: order.couponCode, userId: order.userId, createdAt: paidAt });
+      }
     }
     if (this.data.billingFulfillmentLocks) {
       this.data.billingFulfillmentLocks = this.data.billingFulfillmentLocks.filter(
@@ -1510,6 +1525,18 @@ export class MemoryPlatformRepository implements PlatformRepository {
       );
     }
     await this.flush();
+  }
+
+  async failPendingPaymentOrder(orderId: string, status: 'FAILED' | 'EXPIRED'): Promise<string | null> {
+    await this.ensureReady();
+    const order = this.data.paymentOrders.find((item) => item.orderId === orderId);
+    if (order?.status !== 'PENDING' || this.data.billingFulfillmentLocks?.some((item) => item.orderId === orderId)) {
+      return null;
+    }
+    order.status = status;
+    this.data.couponRedemptions = (this.data.couponRedemptions ?? []).filter((item) => item.orderId !== orderId);
+    await this.flush();
+    return order.couponCode;
   }
 
   async releasePaymentOrderFulfillment(orderId: string): Promise<void> {

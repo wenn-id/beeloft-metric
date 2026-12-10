@@ -1,4 +1,5 @@
-import { utcIsoToZonedLocal, zonedLocalToUtcIso } from './timezone.js';
+import { zonedLocalToUtcIso } from './timezone.js';
+import { localDateOf, shiftIsoDate } from './reportingDay.js';
 
 const WEEKDAY_MAP: Record<string, number> = {
   sun: 0,
@@ -88,10 +89,9 @@ export function computeNextAutoListRunIso(
       : afterMs;
 
   // Scan up to 8 days ahead in brand local calendar to find the first matching slot strictly after floorMs
+  const startingDate = localDateOf(floorMs, timeZone);
   for (let dayOffset = 0; dayOffset <= 8; dayOffset += 1) {
-    const probeIso = new Date(floorMs + dayOffset * 86_400_000).toISOString();
-    const localProbe = utcIsoToZonedLocal(probeIso, timeZone);
-    const localDate = localProbe.slice(0, 10);
+    const localDate = shiftIsoDate(startingDate, dayOffset);
     const candidateUtcIso = zonedLocalToUtcIso(`${localDate}T${hhmm}`, timeZone, {
       dstGapPolicy: 'shift-forward'
     });

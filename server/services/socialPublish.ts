@@ -186,10 +186,12 @@ async function loadMediaBytesForUpload(
       if ('redirectUrl' in obj) {
         url = obj.redirectUrl;
       } else {
-        if (obj.bytes.byteLength > maxBytes) {
+        if ((obj.stream ? obj.contentLength : obj.bytes.byteLength) > maxBytes) {
+          await obj.stream?.cancel();
           return { error: `Media asset exceeds ${Math.round(maxBytes / (1024 * 1024))} MB direct transfer cap` };
         }
-        return { bytes: obj.bytes, contentType: obj.contentType };
+        const bytes = obj.bytes ?? new Uint8Array(await new Response(obj.stream).arrayBuffer());
+        return { bytes, contentType: obj.contentType };
       }
     }
   }
@@ -398,12 +400,51 @@ export function validatePostDestinationCapabilities(
   return { ok: true, acceptedParts, acceptedAttachmentIds };
 }
 
+export class PublishClaimLostError extends Error {
+  constructor(message = 'The publishing claim expired.') {
+    super(message);
+    this.name = 'PublishClaimLostError';
+  }
+}
+
 export async function publishPostToConnectedNetworks(params: {
   repo: PlatformRepository;
   env?: EdgeEnv;
   workspace: BeeloftDatabase;
   post: PlannerPost;
   onDestinationResult?: (partialResults: PostDeliveryResult[]) => Promise<void>;
+  claimToken?: string;
+  deferPostInventory?: boolean;
+}): Promise<{ allSucceeded: boolean; summaryNote: string; deliveryResults: PostDeliveryResult[] }> {
+  const { claimToken, post, repo } = params;
+  if (!claimToken) return dispatchPostToConnectedNetworks(params);
+
+  let lostClaim = false;
+  const renew = async () => {
+    if (!lostClaim) {
+      lostClaim = !await repo.renewPublishClaim(post.id, claimToken).catch(() => false) || lostClaim;
+    }
+  };
+  const checkClaim = async () => {
+    await renew();
+    if (lostClaim) throw new PublishClaimLostError();
+  };
+  const heartbeat = setInterval(() => { void renew(); }, 30_000);
+  try {
+    return await dispatchPostToConnectedNetworks({ ...params, checkClaim });
+  } finally {
+    clearInterval(heartbeat);
+  }
+}
+
+async function dispatchPostToConnectedNetworks(params: {
+  repo: PlatformRepository;
+  env?: EdgeEnv;
+  workspace: BeeloftDatabase;
+  post: PlannerPost;
+  onDestinationResult?: (partialResults: PostDeliveryResult[]) => Promise<void>;
+  checkClaim?: () => Promise<void>;
+  deferPostInventory?: boolean;
 }): Promise<{ allSucceeded: boolean; summaryNote: string; deliveryResults: PostDeliveryResult[] }> {
   const results: string[] = [];
   let anyFailure = params.post.networks.length === 0;
@@ -444,6 +485,16 @@ export async function publishPostToConnectedNetworks(params: {
       stamped.status !== 'PUBLISHED'
     ) {
       return;
+    }
+    if (existing?.contentRevision === stamped.contentRevision && existing?.threadPartIds && !stamped.threadPartIds) {
+      stamped.threadPartIds = existing.threadPartIds;
+    }
+    if (
+      existing?.contentRevision === stamped.contentRevision &&
+      existing?.threadRootAttemptedAt &&
+      !stamped.threadRootAttemptedAt
+    ) {
+      stamped.threadRootAttemptedAt = existing.threadRootAttemptedAt;
     }
     receiptMap.set(stamped.network, stamped);
   };
@@ -518,6 +569,7 @@ export async function publishPostToConnectedNetworks(params: {
       env: params.env,
       cred: storedCred
     });
+    await params.checkClaim?.();
 
     const attemptIso = new Date().toISOString();
     const effective = resolveEffectiveNetworkPayload(params.post, net);
@@ -603,14 +655,19 @@ export async function publishPostToConnectedNetworks(params: {
         const parts = effective.threadParts.length > 0 ? effective.threadParts.slice(0, 11) : [effectiveText];
         const delayMs =
           Math.max(0, Math.min(5, Number(override.threadDelaySeconds) || 0)) * 1000;
-        let prevPublishedId: string | null = null;
-        let rootPublishedId: string | null = null;
+        const existingThreadReceipt = receiptMap.get(net);
+        const partIds = [...(existingThreadReceipt?.threadPartIds ?? [])];
+        const rootAttemptIso =
+          existingThreadReceipt?.threadRootAttemptedAt ||
+          (partIds.length > 0 ? existingThreadReceipt?.attemptedAt : undefined) ||
+          attemptIso;
         let thErr: string | null = null;
 
-        for (let idx = 0; idx < parts.length; idx += 1) {
+        for (let idx = partIds.length; idx < parts.length; idx += 1) {
           if (idx > 0 && delayMs > 0) {
             await sleepMs(delayMs);
           }
+          if (idx > 0) await params.checkClaim?.();
           const partText = parts[idx];
           const qs = new URLSearchParams();
           if (idx === 0 && videoItems.length > 0) {
@@ -623,8 +680,8 @@ export async function publishPostToConnectedNetworks(params: {
             qs.set('media_type', 'TEXT');
           }
           qs.set('text', partText);
-          if (prevPublishedId) {
-            qs.set('reply_to_id', prevPublishedId);
+          if (idx > 0) {
+            qs.set('reply_to_id', partIds[idx - 1]);
           }
           qs.set('access_token', cred.accessToken);
 
@@ -650,8 +707,18 @@ export async function publishPostToConnectedNetworks(params: {
               : `publish HTTP ${pRes.status}`;
             break;
           }
-          prevPublishedId = pj.id || cj.id;
-          if (!rootPublishedId) rootPublishedId = prevPublishedId;
+          partIds.push(pj.id || cj.id);
+          if (partIds.length < parts.length) {
+            recordReceipt({
+              network: net,
+              status: 'FAILED',
+              detail: `Published ${partIds.length} of ${parts.length} thread parts`,
+              attemptedAt: rootAttemptIso,
+              threadPartIds: [...partIds],
+              threadRootAttemptedAt: rootAttemptIso
+            });
+            await emitProgress();
+          }
         }
 
         if (thErr) {
@@ -663,8 +730,10 @@ export async function publishPostToConnectedNetworks(params: {
             network: net,
             status: 'PUBLISHED',
             detail,
-            attemptedAt: attemptIso,
-            providerPostId: rootPublishedId || undefined,
+            attemptedAt: rootAttemptIso,
+            providerPostId: partIds[0],
+            threadPartIds: partIds,
+            threadRootAttemptedAt: rootAttemptIso,
             acceptedParts: capCheck.acceptedParts,
             ...(capCheck.acceptedAttachmentIds.length
               ? { acceptedAttachmentIds: capCheck.acceptedAttachmentIds }
@@ -1497,6 +1566,7 @@ export async function publishPostToConnectedNetworks(params: {
           }
 
           if (vpsMediaId) {
+            const channelScope = cred.accountId?.trim() || 'unscoped';
             const streamed = await uploadVpsVideoToYoutube(params.env, {
               mediaId: vpsMediaId,
               accessToken: cred.accessToken,
@@ -1504,7 +1574,8 @@ export async function publishPostToConnectedNetworks(params: {
               description: rawDesc.slice(0, 5000),
               privacyStatus,
               isShort: Boolean(override.isShort),
-              categoryId: '22'
+              categoryId: '22',
+              uploadKey: `${params.post.blogId}/${channelScope}/${params.post.id}/${currentContentRevision}`
             });
             if (!streamed.ok) {
               recordFail(streamed.error);
@@ -1602,6 +1673,8 @@ export async function publishPostToConnectedNetworks(params: {
                 const putJson = (await putRes.json().catch(() => ({}))) as { id?: string };
                 if (!putRes.ok) {
                   recordFail(`video upload HTTP ${putRes.status}`);
+                } else if (typeof putJson.id !== 'string' || !putJson.id.trim()) {
+                  recordFail('YouTube did not confirm the upload with a video ID.');
                 } else {
                   let detail = override.isShort
                     ? `Uploaded YouTube Short (${privacyStatus})`
@@ -1845,6 +1918,9 @@ export async function publishPostToConnectedNetworks(params: {
         }
       }
     } catch (err) {
+      if (err instanceof PublishClaimLostError) {
+        throw err;
+      }
       anyFailure = true;
       const detail = err instanceof Error ? err.message : 'network failure';
       recordReceipt({
@@ -1857,37 +1933,36 @@ export async function publishPostToConnectedNetworks(params: {
       results.push(`${net}: ${detail}`);
     }
 
-    // Checkpoint after any intermediate external provider attempt so a mid-flight Worker crash
-    // before the final destination never loses earlier confirmed receipts, while skipping redundant
-    // checkpoints on single-destination posts or pre-HTTP missing-credential/capability rejections.
-    if (netIdx < params.post.networks.length - 1) {
+    if (!params.deferPostInventory || netIdx < params.post.networks.length - 1) {
       await emitProgress();
     }
   }
 
   const deliveryResults = snapshotReceipts();
   const publishedDestinations = deliveryResults.filter((d) => d.status === 'PUBLISHED');
-  const publishedRows = recordPublishedDeliveries(params.workspace, {
-    blogId: params.post.blogId,
-    plannerPostId: params.post.id,
-    rowIdStem: `tp-${params.post.id}`,
-    text: params.post.text,
-    media: params.post.media,
-    deliveries: publishedDestinations,
-    fallbackIso: nowIso
-  });
-  if (publishedRows.length > 0) {
+  const allSucceeded = !anyFailure && publishedDestinations.length > 0;
+  const summaryNote = results.join('; ') || 'No target network succeeded';
+  params.post.status = allSucceeded ? 'PUBLISHED' : 'FAILED';
+  params.post.deliveryResults = deliveryResults;
+  params.post.notes = summaryNote;
+  if (!params.deferPostInventory && publishedDestinations.length > 0) {
+    const publishedRows = recordPublishedDeliveries(params.workspace, {
+      blogId: params.post.blogId,
+      plannerPostId: params.post.id,
+      rowIdStem: `tp-${params.post.id}`,
+      text: params.post.text,
+      media: params.post.media,
+      deliveries: publishedDestinations,
+      fallbackIso: nowIso
+    });
     const ownerUserId = params.workspace.brands.find((b) => b.blogId === params.post.blogId)?.userId;
     if (ownerUserId) {
-      await params.repo.upsertPostInventory(ownerUserId, publishedRows);
+      await params.repo.upsertPostInventory(ownerUserId, publishedRows).catch((error: unknown) => {
+        console.error('Could not update post inventory from publish receipts', params.post.id, error);
+      });
     }
   }
 
-  const allSucceeded = !anyFailure && publishedDestinations.length > 0;
-  params.post.status = allSucceeded ? 'PUBLISHED' : 'FAILED';
-  params.post.deliveryResults = deliveryResults;
-  const summaryNote = results.join('; ') || 'No target network succeeded';
-  params.post.notes = summaryNote;
   return { allSucceeded, summaryNote, deliveryResults };
 }
 
