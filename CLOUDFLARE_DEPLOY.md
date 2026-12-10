@@ -83,7 +83,7 @@ Setel Redirect URI di portal developer masing-masing platform ke `https://voutio
 ---
 
 ## 3. Auto-Deploy dari GitHub Actions (CI/CD)
-Workflow `.github/workflows/deploy-cloudflare.yml` sudah disiapkan. Tambahkan repository secrets berikut di GitHub (`wenn-id/beeloft-metric` -> Settings -> Secrets and variables -> Actions):
+Workflow `.github/workflows/deploy-cloudflare.yml` sudah disiapkan. Tambahkan repository secrets berikut di GitHub (`wenn-id/voution` -> Settings -> Secrets and variables -> Actions):
 - `CLOUDFLARE_API_TOKEN`
 - `CLOUDFLARE_ACCOUNT_ID`
 

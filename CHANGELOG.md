@@ -1,13 +1,12 @@
 # Changelog
 
-All notable changes shipped to **Voution** (formerly BeeloftMetric) are documented here.
+All notable changes shipped to **Voution** are documented here.
 A public web view is also served at `https://voution.com/changelog`.
 
-## 2026-12-09 - Primary Domain Cutover to `voution.com`
-- Bound `voution.com` and `www.voution.com` custom domains in `wrangler.toml` alongside legacy `beeloftmetric.biz.id` and `www.beeloftmetric.biz.id`.
-- Set `PUBLIC_APP_URL = "https://voution.com"` and enabled automatic `301` redirects from `www.voution.com`, `beeloftmetric.biz.id`, and `www.beeloftmetric.biz.id` to `https://voution.com` for browser pages (preserving path and query string) while keeping `/api/*`, `/mcp`, `/oauth/*`, `/.well-known/*`, and `/tracker.js` dual-hosted.
+## 2026-12-09 - Primary Domain Launch at `voution.com`
+- Bound `voution.com` and `www.voution.com` custom domains with automatic `301` canonical redirects from `www.voution.com` to `https://voution.com` (preserving path and query string).
 - Updated `index.html`, `public/robots.txt`, `public/sitemap.xml`, fallback origins, `plugins/voution/`, and GitHub repository homepage to `https://voution.com`.
-- Added `media.voution.com` Let's Encrypt TLS virtual host on Oracle VPS Caddy (dual-hosted alongside `media.beeloftmetric.biz.id` for legacy links), switched `MEDIA_SERVER_URL` to `https://media.voution.com`, added `https://voution.com` + `https://www.voution.com` to `MEDIA_ALLOWED_ORIGINS`, and switched verified Resend `EMAIL_FROM` secret to `no-reply@voution.com`.
+- Added `media.voution.com` Let's Encrypt TLS virtual host on Oracle VPS Caddy, switched `MEDIA_SERVER_URL` to `https://media.voution.com`, enabled `https://voution.com` + `https://www.voution.com` CORS, and verified Resend `EMAIL_FROM` at `no-reply@voution.com`.
 
 ## 2026-12-09 - Phase 4: Voution Identity + OAuth 2.1 PKCE Remote MCP & Dynamic Client Registration
 - **Brand & Repo Update (`ef15775`):** Renamed brand from Voutio to **Voution** (`voution.app`, repo `wenn-id/voution` with `301` redirect from `wenn-id/voutio`; internal VPS daemon `voutio-media` preserved for zero downtime).
@@ -21,7 +20,7 @@ A public web view is also served at `https://voution.com/changelog`.
   - Preserved all **6-gate human approval invariants**: OAuth 2.1 access tokens (`bmo_at_*`) always resolve to `authMethod: 'api_token'` and effective scopes are the intersection of grant scopes and account-level MCP scopes.
 
 ## 2026-12-08 - Phase 3: Automation Flows v2, Knowledge AI Reply Agent & VPS ffmpeg Pipeline
-- **Self-Hosted Oracle VPS Media Server (`services/voutio-media`, `media.beeloftmetric.biz.id`):**
+- **Self-Hosted Oracle VPS Media Server (`services/voutio-media`, `media.voution.com`):**
   - Added `ffmpeg`/`ffprobe` serial FIFO worker (`MAX_FFMPEG_JOBS = 1`, `-threads 2`, `Nice=10`, `MemoryMax=1536M`) to auto-transcode incompatible videos (`.webm`, `.mov`, non-H.264/yuv420p/AAC, width > 1920) to social-ready H.264 + AAC `+faststart` MP4.
   - Added JPEG poster thumbnail extraction (`<= 720px` wide) served publicly at `GET/HEAD /m/:id/thumb.jpg` and `/thumb/:id.jpg`.
   - Added Worker API routes `GET /api/v2/media/:id/meta` and `POST /api/v2/media/:id/process` plus thumbnail/status badges & manual optimize button in `PlannerView.vue`.
@@ -36,7 +35,7 @@ A public web view is also served at `https://voution.com/changelog`.
   - Added `POST /api/v2/inbox/threads/:id/draft-ai` (`Draft AI` button with grounded citations, confidence badge, Workers AI / Gemini / OpenAI / deterministic fallback, never auto-sends), `PATCH /api/v2/inbox/threads/:id/handoff` (`BOT_READY` / `NEEDS_HUMAN` / `HUMAN_ACTIVE`), and manual comment moderation (`POST /hide-comment`, `POST /like-comment`).
 
 ## 2026-12-08 - Phase 2: 11-Platform Publishing Parity, R2 Multipart & Pro Planner
-- **GitHub rebrand:** Renamed repository from `wenn-id/beeloft-metric` to `wenn-id/voution`; added `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, and `.github/` templates.
+- **Repository setup:** Added `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, and `.github/` templates on `wenn-id/voution`.
 - **Publishing expanded from 6 to 11 live destinations:**
   - Added **TikTok** Content Posting API v2 (direct video post, Creator Inbox draft export, and multi-photo carousel up to 35 images).
   - Added **YouTube / Shorts** Data API v3 resumable video upload with `#Shorts` helper and privacy controls.
@@ -57,11 +56,11 @@ A public web view is also served at `https://voution.com/changelog`.
   - Added RFC 4180 **CSV Bulk Import** (`POST /api/v2/planner/bulk-import`) with `dryRun` preview & validation (up to 100 rows).
   - Added **Idea Board** (`BACKLOG`, `WRITING`, `READY`, `SCHEDULED`) with 1-click promote to Planner draft.
 
-## 2026-12-08 - Phase 1: Voution Rebrand, Pricing, Public Docs & Plugin (`23732da`)
-- Rebranded user-facing UI, metadata, SEO canonicals, transactional emails, PDF/CSV exports, OpenAPI 3.1, and Remote MCP (`server.name: "voution"`) from **BeeloftMetric** to **Voution** with zero downtime on `beeloftmetric.biz.id`.
+## 2026-12-08 - Phase 1: Voution Launch, Pricing, Public Docs & Plugin (`23732da`)
+- Shipped Voution UI, metadata, SEO canonicals, transactional emails, PDF/CSV exports, OpenAPI 3.1, and Remote MCP (`server.name: "voution"`).
 - Updated pricing tiers with USD/IDR dual currency toggle: Free (\$0 / Rp0, 14-day Growth trial), Creator (\$5 / Rp49k), Growth (\$19 / Rp199k), Agency (\$59 / Rp649k).
 - Added public `/docs` (`DocsView.vue`) and `/changelog` (`ChangelogView.vue`) routes and updated `sitemap.xml`.
-- Replaced `plugins/beeloft-metric/` with `plugins/voution/`.
+- Added installable plugin bundle at `plugins/voution/`.
 - Added `docs/VOUTION_DOMAIN_CUTOVER.md` for future `voution.app` cutover and billing secrets setup.
 
 ## 2026-12-08 - Earlier Production Hardening

@@ -394,7 +394,7 @@ function launchPopup(net: NetworkKey, method?: 'instagram' | 'facebook'): void {
 
   popupRef = window.open(
     authUrl,
-    'beeloft_oauth_popup',
+    'voution_oauth_popup',
     `width=${width},height=${height},left=${left},top=${top},menubar=no,toolbar=no,status=no,scrollbars=yes,resizable=yes`
   );
 

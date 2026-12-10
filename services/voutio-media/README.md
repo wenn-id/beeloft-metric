@@ -18,12 +18,12 @@ MEDIA_ROOT=/mnt/voutio-media
 MEDIA_SERVER_SECRET=<64-hex-random-secret>
 MEDIA_MAX_STORAGE_BYTES=91268055040
 MEDIA_RETENTION_DAYS=0
-MEDIA_ALLOWED_ORIGINS=https://beeloftmetric.biz.id,https://www.beeloftmetric.biz.id,https://voutio.app,https://www.voutio.app
+MEDIA_ALLOWED_ORIGINS=https://voution.com,https://www.voution.com
 ```
 
 Configure the matching secret and public URL on the Cloudflare Worker:
 ```powershell
 npx wrangler secret put MEDIA_SERVER_SECRET
 # wrangler.toml [vars]:
-# MEDIA_SERVER_URL = "https://media.beeloftmetric.biz.id"
+# MEDIA_SERVER_URL = "https://media.voution.com"
 ```

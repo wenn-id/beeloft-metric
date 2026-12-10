@@ -216,7 +216,7 @@
         </div>
 
         <div class="bm-account-summary bm-card">
-          <p class="bm-account-summary__name">{{ store.user?.name || 'Beeloft Operator' }}</p>
+          <p class="bm-account-summary__name">{{ store.user?.name || 'Voution Operator' }}</p>
           <p class="bm-account-summary__email">{{ store.user?.email }}</p>
           <div class="bm-account-summary__tags">
             <BmBadge tone="accent">{{ formattedPlan }}</BmBadge>

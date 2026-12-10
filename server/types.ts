@@ -1432,7 +1432,7 @@ export interface AdKeyword {
   clicks: number | null;
   conversions: number | null;
   qualityScore: number | null;
-  /** 'local' = created in Beeloft, no provider metrics. 'provider' = metrics from a keyword report. */
+  /** 'local' = created in Voution, no provider metrics. 'provider' = metrics from a keyword report. */
   metricsSource?: 'local' | 'provider';
   observedAt?: string;
   /** Legacy field (pre audit #120): the user-entered bid, formerly shown as "Avg CPC". */

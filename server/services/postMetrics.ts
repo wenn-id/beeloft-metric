@@ -113,7 +113,7 @@ export function buildPostRow(
   };
 }
 
-/** A post Beeloft just published: nothing has been measured yet. */
+/** A post Voution just published: nothing has been measured yet. */
 export function buildUnmeasuredPostRow(
   base: Pick<EvolutionPostRow, 'id' | 'blogId' | 'network' | 'title' | 'publishedAt' | 'format'>,
   observedAt: string

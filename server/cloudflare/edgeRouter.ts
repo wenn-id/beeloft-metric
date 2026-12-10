@@ -481,7 +481,7 @@ export async function handleEdgeApiRequest(
         headers: conflictHeaders
       });
     }
-    console.error('[beeloft-edge] Unhandled route error:', url.pathname, err);
+    console.error('[voution-edge] Unhandled route error:', url.pathname, err);
     const errHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
     applySecurityHeaders(errHeaders, isHttps);
     return new Response(

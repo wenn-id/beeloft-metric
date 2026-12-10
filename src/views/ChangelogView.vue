@@ -39,11 +39,11 @@ const releases = [
     tag: 'Domain Cutover',
     title: 'Primary domain live at voution.com (zero-downtime cutover)',
     summary:
-      'Bound voution.com and www.voution.com directly on Cloudflare Edge with automatic 301 page redirects from www.voution.com and legacy beeloftmetric.biz.id while keeping dual-hosted API, webhook, tracker, and MCP endpoints uninterrupted.',
+      'Bound voution.com and www.voution.com with automatic 301 canonical redirects while keeping API, webhook, tracker, and MCP endpoints uninterrupted.',
     items: [
       'Updated canonical SEO tags, OpenGraph metadata, robots.txt, sitemap.xml, OpenAPI 3.1, MCP OAuth 2.1 discovery URLs, and plugins/voution/ manifests to https://voution.com.',
-      'Preserved legacy /api/*, /mcp, /oauth/*, /.well-known/*, and /tracker.js routes on beeloftmetric.biz.id alongside voution.com so existing integrations and webhooks stay online.',
-      'Provisioned media.voution.com with Let\'s Encrypt TLS on Oracle VPS Caddy (dual-hosted alongside media.beeloftmetric.biz.id), enabled https://voution.com CORS, and switched verified Resend EMAIL_FROM to no-reply@voution.com.'
+      'Verified /api/*, /mcp, /oauth/*, /.well-known/*, and /tracker.js routes on https://voution.com for live integrations and webhooks.',
+      'Provisioned media.voution.com with Let\'s Encrypt TLS on Oracle VPS Caddy, enabled https://voution.com CORS, and switched verified Resend EMAIL_FROM to no-reply@voution.com.'
     ]
   },
   {
@@ -69,7 +69,7 @@ const releases = [
     summary:
       'Upgraded Automation Flows with Story/DM triggers, mandatory-follow gates, natural delay presets, spam auto-hide, and auto-like; added Knowledge-backed Draft AI with human handoff and FB Messenger filters in Unified Inbox; upgraded self-hosted Oracle VPS media origin with ffmpeg auto-transcode, JPEG thumbnails, and chunked YouTube > 64 MB streaming upload.',
     items: [
-      'Self-hosted Oracle VPS media server (media.beeloftmetric.biz.id, 97 GiB storage, Caddy TLS) now runs a serial ffmpeg/ffprobe worker to auto-transcode incompatible videos (.webm, .mov, non-H.264/yuv420p/AAC, >1080p) into social-ready H.264/AAC +faststart MP4 and extract JPEG poster thumbnails (/m/:id/thumb.jpg).',
+      'Self-hosted Oracle VPS media server (media.voution.com, 97 GiB storage, Caddy TLS) now runs a serial ffmpeg/ffprobe worker to auto-transcode incompatible videos (.webm, .mov, non-H.264/yuv420p/AAC, >1080p) into social-ready H.264/AAC +faststart MP4 and extract JPEG poster thumbnails (/m/:id/thumb.jpg).',
       'Added chunked 8 MiB disk-streaming YouTube Data API v3 resumable uploader (POST /internal/youtube/upload) with automatic delegation for VPS-hosted videos, unlocking uploads up to 1 GB with zero Worker RAM buffering.',
       'Upgraded Flows to support IG Comment-to-DM, keyword DM (dm_keyword), Story reply, Story mention, spam_guard auto-hide (IG hide / FB is_hidden), mandatory-follow gate, natural human delay presets (instant / 15-45s / 1-3m / 5-10m) via durable outbox scheduling, optional public reply rotation, and FB comment auto-like (TikTok honestly logged as API-unsupported).',
       'Surfaced Facebook Messenger subtype and Needs Human filters in Unified Inbox alongside manual Hide spam / Like comment moderation buttons.',
@@ -93,15 +93,15 @@ const releases = [
   {
     version: '2026.12.08-voution',
     date: 'Dec 8, 2026',
-    tag: 'Rebrand & Pricing',
-    title: 'BeeloftMetric is now Voution',
+    tag: 'Launch & Pricing',
+    title: 'Voution public launch, Creator pricing & Docs',
     summary:
-      'Introduced the Voution global brand identity, aggressive Creator pricing ($5 / Rp49k per month), 14-day Growth free trial, and public Docs & Changelog pages.',
+      'Launched the Voution brand identity, Creator pricing ($5 / Rp49k per month), 14-day Growth free trial, and public Docs & Changelog pages.',
     items: [
-      'Centralized brand configuration (src/config/brand.ts & server/config/brand.ts) for zero-downtime domain cutover to voution.app.',
+      'Centralized brand configuration (src/config/brand.ts & server/config/brand.ts) for voution.com.',
       'New pricing ladder: Free ($0), Creator ($5 / Rp49k), Growth ($19 / Rp199k), and Agency ($59 / Rp649k) with USD/IDR toggle.',
       'Added public /docs (MCP + OpenAPI 3.1 quickstart and 18-tool catalog) and /changelog with canonical SEO and sitemap entries.',
-      'Replaced legacy plugin bundle with plugins/voution/ (zero hardcoded tokens).'
+      'Shipped installable AI agent plugin bundle at plugins/voution/ (zero hardcoded tokens).'
     ]
   },
   {

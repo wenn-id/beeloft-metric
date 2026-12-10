@@ -4731,8 +4731,8 @@ export function registerProductionExtraRoutes(
           quotaPerDay: 100000
         },
         buildInfo: {
-          version: 'beeloft-2.1.0-production',
-          referenceBuild: 'beeloft-edge-2026',
+          version: 'voution-2.1.0-production',
+          referenceBuild: 'voution-2026',
           runtime: req.env?.DB
             ? 'Cloudflare Workers + D1 Edge SQLite'
             : nodeVer

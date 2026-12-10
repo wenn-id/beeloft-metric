@@ -10,7 +10,7 @@
 
 Multi-tenant social media analytics, **11-platform live publishing**, Cloudflare R2 chunked multipart media, 3D real-time web telemetry, Unified Inbox, SmartLinks (`/bio/:slug`), binary PDF/CSV reporting, and a **Remote MCP + OpenAPI 3.1 AI Agent Connector** protected by **6-gate SHA-256 human-in-the-loop approval** on Cloudflare Edge.
 
-- **Live Production App:** [voution.com](https://voution.com) *(legacy `beeloftmetric.biz.id` 301-redirects page routes)*
+- **Live Production App:** [voution.com](https://voution.com)
 - **Public API & MCP Docs:** [voution.com/docs](https://voution.com/docs)
 - **Public Changelog:** [voution.com/changelog](https://voution.com/changelog)
 - **Remote MCP Endpoint:** `https://voution.com/mcp`
@@ -104,8 +104,6 @@ npm run cf:deploy
 - 5-Phase product roadmap spec: [docs/superpowers/specs/2026-12-08-voutio-rebrand-and-roadmap-design.md](./docs/superpowers/specs/2026-12-08-voutio-rebrand-and-roadmap-design.md)
 - Security policy & vulnerability disclosure: [SECURITY.md](./SECURITY.md)
 - Release history: [CHANGELOG.md](./CHANGELOG.md)
-
-> Zero-downtime note: Internal Cloudflare Worker (`beeloft-metric`), D1 binding (`beeloft-metric-db`), and token prefixes (`bm_live_`, `bm_trk_`) remain intentionally stable across the Voution rebrand.
 
 ## License
 

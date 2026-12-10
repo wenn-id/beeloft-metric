@@ -12,7 +12,7 @@ Universal connector bundle for connecting AI Agents to your live **Voution** wor
 - **Tools:** 18 tools (10 Read, 4 Safe Write, 3 Approval Queue, 1 6-Gate Executor)
 - **Prompts:** 3 built-in prompts (`weekly-umkm-review`, `mirror-audit`, `draft-week-content`)
 
-> Zero secrets are committed in this plugin bundle. Always supply your token via the `VOUTION_API_TOKEN` environment variable. Primary live endpoint is `https://voution.com` (legacy `beeloftmetric.biz.id` links 301-redirect for pages; API/MCP paths remain dual-hosted during transition).
+> Zero secrets are committed in this plugin bundle. Always supply your token via the `VOUTION_API_TOKEN` environment variable. Primary live endpoint is `https://voution.com`.
 
 ## Prerequisites
 

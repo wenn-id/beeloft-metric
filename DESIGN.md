@@ -1,9 +1,9 @@
-# Steep Style Reference (Adopted for BeeloftMetric)
+# Steep Style Reference (Adopted for Voution)
 > serif analytics on warm paper
 
 **Theme:** light (default Steep editorial system)
 
-BeeloftMetric adopts the Steep visual system: Signifier-style serif headlines (`Source Serif 4` regular weight `400`, Georgia fallback) float over a near-monochrome Paper White (`#ffffff`) and Mist Gray (`#f2f2f3`) canvas, while a single Blush Peach (`#fbe1d1`) and Sienna Brown (`#5d2a1a`) accent pair punctuates the 97% achromatic interface.
+Voution adopts the Steep visual system: Signifier-style serif headlines (`Source Serif 4` regular weight `400`, Georgia fallback) float over a near-monochrome Paper White (`#ffffff`) and Mist Gray (`#f2f2f3`) canvas, while a single Blush Peach (`#fbe1d1`) and Sienna Brown (`#5d2a1a`) accent pair punctuates the 97% achromatic interface.
 
 ## Tokens - Colors
 - `--color-ink-black`: `#17191c` (primary text, filled pill CTAs, nav logo; 17.61:1 on `#ffffff`)
