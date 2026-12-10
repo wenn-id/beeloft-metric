@@ -1,5 +1,9 @@
 <template>
   <div v-if="activeProviders.length > 0" class="bm-social-auth">
+    <div class="bm-social-auth-divider" role="separator">
+      <span>or</span>
+    </div>
+
     <div class="bm-social-auth-list">
       <a
         v-for="p in activeProviders"
@@ -48,10 +52,6 @@
         </span>
         <span>{{ verb }} with {{ p.label }}</span>
       </a>
-    </div>
-
-    <div class="bm-social-auth-divider" role="separator">
-      <span>or continue with email</span>
     </div>
   </div>
 </template>
@@ -112,7 +112,7 @@ onMounted(async () => {
 
 <style scoped>
 .bm-social-auth {
-  margin-top: 22px;
+  margin-top: 20px;
 }
 
 .bm-social-auth-list {
@@ -159,7 +159,7 @@ onMounted(async () => {
   display: flex;
   align-items: center;
   gap: 12px;
-  margin-top: 18px;
+  margin-bottom: 16px;
   color: var(--bm-text-muted);
   font-size: 12px;
 }

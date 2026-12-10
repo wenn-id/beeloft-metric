@@ -136,12 +136,6 @@
           }}
         </p>
 
-        <SocialAuthButtons
-          v-if="!needsTwoFactor && !oauthTwoFactorToken"
-          mode="login"
-          :next-path="nextRedirectPath"
-        />
-
         <form class="bm-auth-form" @submit.prevent="submitLogin">
           <template v-if="!needsTwoFactor && !oauthTwoFactorToken">
             <div>
@@ -206,6 +200,12 @@
             {{ needsTwoFactor || oauthTwoFactorToken ? 'Verify 2FA & sign in' : 'Sign in to workspace' }}
           </BmButton>
         </form>
+
+        <SocialAuthButtons
+          v-if="!needsTwoFactor && !oauthTwoFactorToken"
+          mode="login"
+          :next-path="nextRedirectPath"
+        />
 
         <p class="bm-auth-foot">
           New to Voution?
