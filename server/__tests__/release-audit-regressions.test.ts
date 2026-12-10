@@ -159,6 +159,22 @@ it('drains ten due publications in one VPS scheduler tick', async () => {
   expect(send).toHaveBeenCalledTimes(10);
 });
 
+it('requires a video ID for the direct YouTube upload path', async () => {
+  const repo = REPOS[0][1]();
+  const h = await workspace(repo, 'youtube', 'direct-youtube-receipt');
+  const post: PlannerPost = {
+    ...scheduledPost(h.blogId, 'youtube', 'direct-upload'),
+    media: [{ type: 'VIDEO', url: 'https://example.test/sample.mp4' }]
+  };
+  vi.spyOn(globalThis, 'fetch')
+    .mockImplementationOnce(async () => new Response(new Uint8Array(16), { headers: { 'Content-Type': 'video/mp4' } }))
+    .mockImplementationOnce(async () => new Response(null, { headers: { Location: 'https://www.googleapis.com/mock-session' } }))
+    .mockImplementationOnce(async () => Response.json({}));
+  const result = await publishPostToConnectedNetworks({ repo, workspace: await h.workspace(), post });
+  expect(result.allSucceeded).toBe(false);
+  expect(result.deliveryResults).toMatchObject([{ status: 'FAILED', detail: expect.stringContaining('video ID') }]);
+});
+
 it('offers renewals for finite paid terms and keeps permanent and trial actions distinct', () => {
   const paid = { plan: 'STARTER' as const, brandLimit: 2, validUntil: '2026-12-31T00:00:00Z' };
   expect(planCheckoutAction('STARTER', paid)).toBe('renew');

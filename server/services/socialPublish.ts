@@ -1651,6 +1651,8 @@ async function dispatchPostToConnectedNetworks(params: {
                 const putJson = (await putRes.json().catch(() => ({}))) as { id?: string };
                 if (!putRes.ok) {
                   recordFail(`video upload HTTP ${putRes.status}`);
+                } else if (typeof putJson.id !== 'string' || !putJson.id.trim()) {
+                  recordFail('YouTube did not confirm the upload with a video ID.');
                 } else {
                   let detail = override.isShort
                     ? `Uploaded YouTube Short (${privacyStatus})`

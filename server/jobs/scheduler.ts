@@ -284,7 +284,14 @@ export async function runScheduledJobs(
 
     const normalizedIso = zonedLocalToUtcIso(post.scheduledAt, brand.timezone || 'UTC');
     const dueMs = normalizedIso ? Date.parse(normalizedIso) : Number.NaN;
-    if (!Number.isFinite(dueMs) || dueMs > nowMs) {
+    if (!normalizedIso || !Number.isFinite(dueMs)) {
+      await repo.finalizeScheduledPost(due.postId, claimToken, 'FAILED');
+      estStmts += 1;
+      continue;
+    }
+    if (dueMs > nowMs) {
+      await repo.finalizeScheduledPost(due.postId, claimToken, 'SCHEDULED', normalizedIso);
+      estStmts += 1;
       continue;
     }
 
