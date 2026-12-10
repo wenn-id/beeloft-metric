@@ -87,4 +87,4 @@ Workflow `.github/workflows/deploy-cloudflare.yml` sudah disiapkan. Tambahkan re
 - `CLOUDFLARE_API_TOKEN`
 - `CLOUDFLARE_ACCOUNT_ID`
 
-Setiap `git push origin main` menjalankan tes dan build. Jika kredensial Cloudflare tersedia, workflow juga memperbarui Worker cadangan. Verifikasi rilis VPS secara terpisah melalui runbook.
+Pull request ke `main` menjalankan tes dan build. Push ke `main` juga dapat memperbarui Worker cadangan jika kredensial Cloudflare tersedia. Verifikasi rilis VPS secara terpisah melalui runbook.
