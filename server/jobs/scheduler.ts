@@ -444,11 +444,6 @@ export async function runScheduledJobs(
     );
     estStmts += 13;
 
-    if (persisted?.value?.publishedRows && persisted.value.publishedRows.length > 0) {
-      await repo.upsertPostInventory(due.userId, persisted.value.publishedRows);
-      estStmts += 2;
-    }
-
     const rescheduleAtIso = persisted?.value?.rescheduleAtIso ?? null;
     if (rescheduleAtIso) {
       await repo.finalizeScheduledPost(due.postId, claimToken, 'SCHEDULED', rescheduleAtIso);
@@ -456,6 +451,13 @@ export async function runScheduledJobs(
       await repo.finalizeScheduledPost(due.postId, claimToken, finalStatus);
     }
     estStmts += 1;
+
+    if (persisted?.value?.publishedRows.length) {
+      await repo.upsertPostInventory(due.userId, persisted.value.publishedRows).catch((error: unknown) => {
+        console.error('Could not update post inventory from scheduled publish receipts', due.postId, error);
+      });
+      estStmts += 2;
+    }
 
     if (res.allSucceeded) publishedCount += 1;
     else failedCount += 1;

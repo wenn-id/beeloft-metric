@@ -2153,7 +2153,18 @@ export async function handleMcpJsonRpc(params: {
             repo,
             env,
             workspace: freshOwner.workspace,
-            post: draftPost
+            post: draftPost,
+            onDestinationResult: async (receipts) => {
+              await runAtomicUserMutation(repo, found.owner.userId, async (fresh) => {
+                const post = [...fresh.workspace.plannerPosts, ...fresh.workspace.deletedPosts]
+                  .find((item) => item.id === draftPost.id && item.blogId === draftPost.blogId);
+                if (!post || await computePlannerPostRevision(postToRevisionInput(post)) !== freshRev) {
+                  return { save: false, value: false };
+                }
+                post.deliveryResults = mergeDeliveryResults(post.deliveryResults, receipts);
+                return { save: true, value: true };
+              });
+            }
           });
           const anyPublished =
             draftPost.status === 'PUBLISHED' || pubRes.deliveryResults.some((d) => d.status === 'PUBLISHED');

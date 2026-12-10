@@ -36,6 +36,62 @@ describe('Audit 6 P1 Release-Priority Findings (#98-#103 / Audit6 #1-#6)', () =>
     vi.restoreAllMocks();
   });
 
+  it('persists the final delivery receipt before attempting the inventory update', async () => {
+    const { db } = createSqliteD1Adapter();
+    const repo = new D1PlatformRepository(db);
+    const app = await buildApp(repo);
+    try {
+      const owner = await registerUser(app, 'receipt-inventory@example.test', 'Receipt Owner');
+      const now = new Date().toISOString();
+      await repo.saveOAuthCredential({
+        blogId: owner.blogId,
+        userId: owner.userId,
+        network: 'twitter',
+        accessToken: 'mock-token',
+        refreshToken: null,
+        expiresAt: null,
+        accountId: 'mock-account',
+        accountName: 'Mock Account',
+        updatedAt: now
+      });
+      const create = await app.inject({
+        method: 'POST',
+        url: '/api/v2/planner/posts',
+        headers: { cookie: owner.cookie },
+        payload: {
+          blogId: owner.blogId,
+          scheduledAt: now,
+          text: 'Scheduled update',
+          networks: ['twitter'],
+          status: 'SCHEDULED'
+        }
+      });
+      expect(create.statusCode).toBe(200);
+      const postId = create.json().data.id;
+      const send = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        Response.json({ data: { id: 'provider-receipt' } }, { status: 201 })
+      );
+      const seenReceipts: Array<string | undefined> = [];
+      const writeInventory = vi.spyOn(repo, 'upsertPostInventory').mockImplementation(async () => {
+        const stored = (await repo.getUserById(owner.userId))!.workspace.plannerPosts
+          .find((post) => post.id === postId);
+        seenReceipts.push(stored?.deliveryResults?.[0]?.providerPostId);
+        throw new Error('Inventory unavailable');
+      });
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      await runScheduledJobs(repo, undefined, { onlyUserId: owner.userId });
+      await runScheduledJobs(repo, undefined, { onlyUserId: owner.userId });
+      expect(writeInventory).toHaveBeenCalled();
+      expect(seenReceipts).toEqual(seenReceipts.map(() => 'provider-receipt'));
+      expect(send).toHaveBeenCalledTimes(1);
+      const stored = (await repo.getUserById(owner.userId))!.workspace.plannerPosts
+        .find((post) => post.id === postId);
+      expect(stored?.status).toBe('PUBLISHED');
+    } finally {
+      await app.close();
+    }
+  });
+
   it('Audit6 #1 (#98): fails closed on Meta Ads budget writes when currency is unknown and lookup returns 503, and does not fabricate import currency from brand settings', async () => {
     const { db } = createSqliteD1Adapter();
     const repo = new D1PlatformRepository(db);

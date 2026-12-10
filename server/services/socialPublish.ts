@@ -1857,16 +1857,16 @@ export async function publishPostToConnectedNetworks(params: {
       results.push(`${net}: ${detail}`);
     }
 
-    // Checkpoint after any intermediate external provider attempt so a mid-flight Worker crash
-    // before the final destination never loses earlier confirmed receipts, while skipping redundant
-    // checkpoints on single-destination posts or pre-HTTP missing-credential/capability rejections.
-    if (netIdx < params.post.networks.length - 1) {
-      await emitProgress();
-    }
+    await emitProgress();
   }
 
   const deliveryResults = snapshotReceipts();
   const publishedDestinations = deliveryResults.filter((d) => d.status === 'PUBLISHED');
+  const allSucceeded = !anyFailure && publishedDestinations.length > 0;
+  const summaryNote = results.join('; ') || 'No target network succeeded';
+  params.post.status = allSucceeded ? 'PUBLISHED' : 'FAILED';
+  params.post.deliveryResults = deliveryResults;
+  params.post.notes = summaryNote;
   const publishedRows = recordPublishedDeliveries(params.workspace, {
     blogId: params.post.blogId,
     plannerPostId: params.post.id,
@@ -1879,15 +1879,12 @@ export async function publishPostToConnectedNetworks(params: {
   if (publishedRows.length > 0) {
     const ownerUserId = params.workspace.brands.find((b) => b.blogId === params.post.blogId)?.userId;
     if (ownerUserId) {
-      await params.repo.upsertPostInventory(ownerUserId, publishedRows);
+      await params.repo.upsertPostInventory(ownerUserId, publishedRows).catch((error: unknown) => {
+        console.error('Could not update post inventory from publish receipts', params.post.id, error);
+      });
     }
   }
 
-  const allSucceeded = !anyFailure && publishedDestinations.length > 0;
-  params.post.status = allSucceeded ? 'PUBLISHED' : 'FAILED';
-  params.post.deliveryResults = deliveryResults;
-  const summaryNote = results.join('; ') || 'No target network succeeded';
-  params.post.notes = summaryNote;
   return { allSucceeded, summaryNote, deliveryResults };
 }
 

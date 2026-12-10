@@ -3976,6 +3976,11 @@ export function registerProductionCoreRoutes(
           media: draftPost.media.map((m) => ({ ...m }))
         };
         dispatchedPublishRevision = await computePlannerPostRevision(postToRevisionInput(dispatchedPublishSnapshot));
+        const checkpointId = `${id}-rev-${dispatchedPublishRevision.slice(0, 8)}`;
+        if (editedOnPublish) {
+          const checkpoint = found.owner.workspace.plannerPosts.find((post) => post.id === checkpointId);
+          draftPost.deliveryResults = checkpoint?.deliveryResults;
+        }
 
         const pubRes = await publishPostToConnectedNetworks({
           repo,
@@ -3987,12 +3992,21 @@ export function registerProductionCoreRoutes(
               const target = fresh.workspace.plannerPosts.find((p) => p.id === id);
               if (target) {
                 const liveRev = await computePlannerPostRevision(postToRevisionInput(target));
-                if (prePublishBaseRevision && liveRev !== prePublishBaseRevision) {
-                  return { save: false, value: false };
+                if (editedOnPublish || liveRev !== prePublishBaseRevision) {
+                  const checkpoint = fresh.workspace.plannerPosts.find((p) => p.id === checkpointId);
+                  if (checkpoint) {
+                    checkpoint.deliveryResults = mergeDeliveryResults(checkpoint.deliveryResults, partialResults);
+                  } else {
+                    fresh.workspace.plannerPosts.push({
+                      ...draftPost,
+                      id: checkpointId,
+                      status: 'FAILED',
+                      deliveryResults: partialResults
+                    });
+                  }
+                  return { save: true, value: true };
                 }
-                target.deliveryResults = editedOnPublish
-                  ? partialResults.map((r) => ({ ...r }))
-                  : mergeDeliveryResults(target.deliveryResults, partialResults);
+                target.deliveryResults = mergeDeliveryResults(target.deliveryResults, partialResults);
                 return { save: true, value: true };
               }
               const trashed = fresh.workspace.deletedPosts.find((p) => p.id === id);
@@ -4199,6 +4213,10 @@ export function registerProductionCoreRoutes(
           const nextContentRevision = await computePlannerContentRevision(post);
           const contentChanged = nextRevision !== prevRevision;
           const outboundPayloadChanged = nextContentRevision !== prevContentRevision;
+          if (publishedNow && dispatchedPublishRevision && contentChanged) {
+            const checkpointId = `${id}-rev-${dispatchedPublishRevision.slice(0, 8)}`;
+            fresh.workspace.plannerPosts = fresh.workspace.plannerPosts.filter((item) => item.id !== checkpointId);
+          }
 
           // If a partially published post's outbound copy/media/firstComment changed, move its
           // earlier PUBLISHED receipts to a separate historical revision record and clear deliveryResults
