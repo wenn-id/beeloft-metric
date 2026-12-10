@@ -1,7 +1,7 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./public/brand/voution-lockup-dark.svg" />
-  <source media="(prefers-color-scheme: light)" srcset="./public/brand/voution-lockup-light.svg" />
-  <img alt="Voution" src="./public/brand/voution-lockup-light.svg" height="44" />
+  <source media="(prefers-color-scheme: dark)" srcset="./public/brand/voution-letter-wave-loop-dark.gif" />
+  <source media="(prefers-color-scheme: light)" srcset="./public/brand/voution-letter-wave-loop.gif" />
+  <img alt="Voution" src="./public/brand/voution-letter-wave-loop.gif" height="84" />
 </picture>
 
 # Voution

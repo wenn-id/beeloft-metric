@@ -73,7 +73,7 @@ import {
   resolveBrandAccess
 } from '../security/brandAccess.js';
 import { resolveEffectiveFeatures } from '../services/featureFlags.js';
-import { sendTransactionalEmail } from '../services/mailer.js';
+import { renderBrandedEmailHtml, sendTransactionalEmail } from '../services/mailer.js';
 import type { BinaryHttpPayload } from '../services/media.js';
 import { verifyAndConnectRealChannel } from '../services/oauthFlow.js';
 import {
@@ -710,7 +710,14 @@ export function registerProductionCoreRoutes(
       to: email,
       subject: 'Verify your Voution account (14-day Growth free trial active)',
       text: `Welcome to Voution, ${name}.\n\nYour 14-day Growth free trial is now active.\nVerify your email address by opening:\n${verifyUrl}`,
-      html: `<p>Welcome to <strong>Voution</strong>, ${safeName}. Your <strong>14-day Growth free trial</strong> is now active.</p><p><a href="${escapeHtml(verifyUrl)}">Verify your email address</a> to confirm account ownership.</p>`
+      html: renderBrandedEmailHtml({
+        origin,
+        heading: 'Welcome to Voution',
+        bodyHtml: `<p style="margin:0 0 10px;">Welcome to <strong>Voution</strong>, ${safeName}. Your <strong>14-day Growth free trial</strong> is now active.</p><p style="margin:0;">Confirm your email address below to unlock verified account ownership across your workspace.</p>`,
+        ctaLabel: 'Verify your email address',
+        ctaUrl: verifyUrl,
+        footerNote: 'You received this email because a new Voution workspace was created with this address.'
+      })
     });
 
     await issueUserSession({ repo, req, reply, userId });
@@ -1450,7 +1457,14 @@ export function registerProductionCoreRoutes(
       to: user.email,
       subject: 'Reset your Voution password',
       text: `Reset your password within 60 minutes:\n${resetUrl}`,
-      html: `<p>A password reset was requested for your Voution account.</p><p><a href="${resetUrl}">Set a new password</a> (valid for 60 minutes).</p>`
+      html: renderBrandedEmailHtml({
+        origin,
+        heading: 'Reset your password',
+        bodyHtml: '<p style="margin:0;">A password reset was requested for your Voution account. Use the button below to choose a new password within the next 60 minutes.</p>',
+        ctaLabel: 'Set a new password',
+        ctaUrl: resetUrl,
+        footerNote: 'If you did not request this reset, you can safely ignore this email.'
+      })
     });
 
     return {
@@ -1691,12 +1705,19 @@ export function registerProductionCoreRoutes(
           ? collaborator.verificationToken
           : null);
       if (tokenToVerify) {
-        const verifyUrl = `${getRequestOrigin(req)}/activate-user?token=${encodeURIComponent(tokenToVerify)}`;
+        const origin = getRequestOrigin(req);
+        const verifyUrl = `${origin}/activate-user?token=${encodeURIComponent(tokenToVerify)}`;
         const mailRes = await sendTransactionalEmail(req.env, {
           to: collaborator.email,
           subject: 'Verify your Voution email address',
           text: `Welcome to Voution, ${collaborator.name}.\nConfirm control of your email address by opening:\n${verifyUrl}`,
-          html: `<p>Welcome to Voution, <strong>${escapeHtml(collaborator.name)}</strong>.</p><p><a href="${escapeHtml(verifyUrl)}">Verify your email address</a></p>`
+          html: renderBrandedEmailHtml({
+            origin,
+            heading: 'Verify your email address',
+            bodyHtml: `<p style="margin:0;">Welcome to Voution, <strong>${escapeHtml(collaborator.name)}</strong>. Confirm control of your email address to complete your collaborator setup.</p>`,
+            ctaLabel: 'Verify your email address',
+            ctaUrl: verifyUrl
+          })
         });
         verificationEmailSent = mailRes.delivered;
       }

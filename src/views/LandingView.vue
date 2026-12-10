@@ -10,7 +10,8 @@
 
         <div class="bm-ag-hero__content" :style="heroLiftStyle">
           <div class="bm-ag-hero__lockup" :class="{ 'bm-is-visible': heroTyped }">
-            <VoutionLogo variant="lockup" :height="28" />
+            <VoutionMotionLogo v-if="heroTyped" mode="once" :height="32" />
+            <VoutionLogo v-else variant="lockup" :height="32" />
           </div>
 
           <h1 id="landing-title" class="bm-ag-hero__title">
@@ -536,6 +537,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import BrandHeaderPublic from '@/components/common/BrandHeaderPublic.vue';
 import VoutionLogo from '@/components/common/VoutionLogo.vue';
+import VoutionMotionLogo from '@/components/common/VoutionMotionLogo.vue';
 import FloatingIconWave from '@/components/common/motion/FloatingIconWave.vue';
 import HeroSignalField from '@/components/common/motion/HeroSignalField.vue';
 import InteractiveMetricChart from '@/components/common/motion/InteractiveMetricChart.vue';

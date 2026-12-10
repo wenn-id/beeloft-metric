@@ -26,7 +26,7 @@
         aria-hidden="true"
       >
         <div class="bm-cinema__wordmark">
-          <VoutionLogo variant="lockup" :height="52" decorative class="bm-cinema__brand-lockup" />
+          <VoutionMotionLogo mode="loop" force-theme="dark" :height="52" decorative class="bm-cinema__brand-lockup" />
           <span class="bm-cinema__brand-sub" :style="{ opacity: subtitleOpacity }">
             Cloudflare Edge analytics, AI publishing &amp; attribution
           </span>
@@ -483,6 +483,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import VoutionLogo from '@/components/common/VoutionLogo.vue';
+import VoutionMotionLogo from '@/components/common/VoutionMotionLogo.vue';
 
 defineOptions({ name: 'ProductDemoReel' });
 

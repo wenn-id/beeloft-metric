@@ -158,7 +158,11 @@
     </div>
 
     <main id="main-content" class="bm-main">
-      <slot />
+      <div v-if="store.loading && !store.user" class="bm-workspace-boot" role="status" aria-live="polite">
+        <VoutionMotionLogo mode="loop" :height="38" decorative />
+        <p class="bm-workspace-boot__label">Loading your workspace...</p>
+      </div>
+      <slot v-else />
     </main>
 
     <!-- Notifications Drawer -->
@@ -308,6 +312,7 @@ import BmModal from '@/components/common/designSystem/atoms/BmModal.vue';
 import BmTabs from '@/components/common/designSystem/atoms/BmTabs.vue';
 import CommandPalette from '@/components/common/CommandPalette.vue';
 import VoutionLogo from '@/components/common/VoutionLogo.vue';
+import VoutionMotionLogo from '@/components/common/VoutionMotionLogo.vue';
 
 const route = useRoute();
 const router = useRouter();
@@ -457,6 +462,23 @@ onUnmounted(() => {
   flex-direction: column;
   background: var(--bm-bg);
   color: var(--bm-text);
+}
+
+.bm-workspace-boot {
+  min-height: 62vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 20px;
+  padding: 48px 16px;
+}
+
+.bm-workspace-boot__label {
+  margin: 0;
+  font-size: 13px;
+  color: var(--bm-text-muted);
+  letter-spacing: 0.01em;
 }
 
 .bm-topbar {
