@@ -179,7 +179,8 @@ function outboundCoverFields(m: {
 }): { coverUrl?: string; coverOffsetMs?: number } {
   // Truthiness, not `=== true`: the publisher sends the cover whenever `customThumbnail` is truthy, and
   // media from the API is not runtime-validated, so a non-boolean value must be hashed the same way.
-  const coverUrl = m.customThumbnail ? String(m.thumbnailUrl ?? '').trim() : '';
+  // Hash the raw string without trimming so whitespace-prefixed mutations invalidate prior approval.
+  const coverUrl = m.customThumbnail && m.thumbnailUrl != null ? String(m.thumbnailUrl) : '';
   const offset =
     typeof m.coverOffsetMs === 'number' && Number.isFinite(m.coverOffsetMs) && m.coverOffsetMs >= 0
       ? Math.round(m.coverOffsetMs)

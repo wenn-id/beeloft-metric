@@ -1275,12 +1275,12 @@ async function dispatchPostToConnectedNetworks(params: {
               access_token: rawToken,
               ...(collaborators?.length ? { collaborators } : {})
             };
-            if (
-              leadVideo.customThumbnail &&
-              leadVideo.thumbnailUrl &&
-              /^https:\/\//i.test(leadVideo.thumbnailUrl)
-            ) {
-              reelBody.cover_url = leadVideo.thumbnailUrl;
+            const reelCoverUrl =
+              leadVideo.customThumbnail && typeof leadVideo.thumbnailUrl === 'string'
+                ? leadVideo.thumbnailUrl.trim()
+                : '';
+            if (reelCoverUrl && /^https:\/\//i.test(reelCoverUrl)) {
+              reelBody.cover_url = reelCoverUrl;
             } else if (
               typeof leadVideo.coverOffsetMs === 'number' &&
               Number.isFinite(leadVideo.coverOffsetMs) &&
@@ -1720,9 +1720,13 @@ async function dispatchPostToConnectedNetworks(params: {
               let detail = override.isShort
                 ? `Stream-uploaded YouTube Short via VPS (${privacyStatus}, ${streamed.data.chunksUploaded} chunks)`
                 : `Stream-uploaded YouTube video via VPS (${privacyStatus}, ${streamed.data.chunksUploaded} chunks)`;
-              if (streamed.data.id && videoItems[0].customThumbnail && videoItems[0].thumbnailUrl) {
+              const ytStreamThumbUrl =
+                videoItems[0].customThumbnail && typeof videoItems[0].thumbnailUrl === 'string'
+                  ? videoItems[0].thumbnailUrl.trim()
+                  : '';
+              if (streamed.data.id && ytStreamThumbUrl) {
                 const thumbLoaded = await loadMediaBytesForUpload(
-                  videoItems[0].thumbnailUrl,
+                  ytStreamThumbUrl,
                   params.repo,
                   params.env,
                   2 * 1024 * 1024
@@ -1816,9 +1820,13 @@ async function dispatchPostToConnectedNetworks(params: {
                   let detail = override.isShort
                     ? `Uploaded YouTube Short (${privacyStatus})`
                     : `Uploaded YouTube video (${privacyStatus})`;
-                  if (putJson.id && videoItems[0].customThumbnail && videoItems[0].thumbnailUrl) {
+                  const ytDirectThumbUrl =
+                    videoItems[0].customThumbnail && typeof videoItems[0].thumbnailUrl === 'string'
+                      ? videoItems[0].thumbnailUrl.trim()
+                      : '';
+                  if (putJson.id && ytDirectThumbUrl) {
                     const thumbLoaded = await loadMediaBytesForUpload(
-                      videoItems[0].thumbnailUrl,
+                      ytDirectThumbUrl,
                       params.repo,
                       params.env,
                       2 * 1024 * 1024

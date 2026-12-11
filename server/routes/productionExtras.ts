@@ -101,7 +101,7 @@ import {
   computePlannerPostRevision,
   postToRevisionInput
 } from '../services/plannerRevision.js';
-import { TOKEN_SCHEDULE_HOLD_NOTE } from '../services/publishApproval.js';
+import { TOKEN_SCHEDULE_HOLD_ERROR, TOKEN_SCHEDULE_HOLD_NOTE } from '../services/publishApproval.js';
 import { resolveZonedLocalDateTime, zonedLocalToUtcIso, type DstGapPolicy } from '../services/timezone.js';
 import { computeRealtimeAnalytics } from '../services/trackerScript.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
@@ -2147,8 +2147,9 @@ export function registerProductionExtraRoutes(
   });
 
   app.post('/api/v2/planner/deleted/:id/restore', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    const user = auth.user;
     const { id } = req.params as { id: string };
     const found = await findWorkspaceOwnerForItem(
       repo,
@@ -2173,6 +2174,7 @@ export function registerProductionExtraRoutes(
         if (idx === -1) return { save: false, value: null };
         const [restored] = fresh.workspace.deletedPosts.splice(idx, 1);
         const { deletedAt: _ignored, ...activePost } = restored;
+        let heldForApproval = false;
 
         const brand = fresh.workspace.brands.find((b) => b.blogId === activePost.blogId && !b.deleted);
         const currentContentRevision = await computePlannerContentRevision(activePost);
@@ -2241,6 +2243,13 @@ export function registerProductionExtraRoutes(
             delete activePost.approvedRevision;
             activePost.notes =
               'Restored from trash as DRAFT because its review approval was rejected or invalidated.';
+          } else if (auth.authMethod === 'api_token') {
+            // An API token cannot un-trash a previously scheduled post directly back into the live queue.
+            activePost.status = 'DRAFT';
+            delete activePost.approvedRevision;
+            activePost.notes = TOKEN_SCHEDULE_HOLD_NOTE;
+            activePost.lastEditedVia = 'api_token';
+            heldForApproval = true;
           } else {
             const normalizedUtc =
               zonedLocalToUtcIso(activePost.scheduledAt, brand.timezone || 'UTC') || activePost.scheduledAt;
@@ -2270,7 +2279,7 @@ export function registerProductionExtraRoutes(
         }
 
         fresh.workspace.plannerPosts.push(activePost);
-        return { save: true, value: { status: 200 as const, post: activePost } };
+        return { save: true, value: { status: 200 as const, post: activePost, heldForApproval } };
       },
       { initialUser: found.owner }
     );
@@ -2283,7 +2292,12 @@ export function registerProductionExtraRoutes(
       reply.code(403);
       return { error: updated.value.error };
     }
-    return { data: updated.value.post };
+    return {
+      data: updated.value.post,
+      ...('heldForApproval' in updated.value && updated.value.heldForApproval
+        ? { approvalRequired: true, approvalDetail: TOKEN_SCHEDULE_HOLD_ERROR }
+        : {})
+    };
   });
 
   app.get('/api/v2/flows', async (req, reply) => {

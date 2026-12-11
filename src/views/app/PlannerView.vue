@@ -1435,7 +1435,9 @@
                     <small class="bm-al-entry__held">
                       Added by an API token or AI agent. It only creates drafts until you approve it.
                       <template v-if="entry.firstComment"> First comment: {{ entry.firstComment }}</template>
-                      <template v-for="(m, mi) in entry.media ?? []" :key="mi"> {{ m.type }}: {{ m.url }}</template>
+                      <template v-for="(m, mi) in entry.media ?? []" :key="mi">
+                        {{ ' ' }}{{ m.type }}: {{ m.url }}<template v-if="m.customThumbnail && m.thumbnailUrl"> · Custom cover: {{ m.thumbnailUrl }}</template><template v-if="typeof m.coverOffsetMs === 'number' && Number.isFinite(m.coverOffsetMs) && m.coverOffsetMs >= 0"> · Cover offset: {{ Math.round(m.coverOffsetMs) }}ms</template>
+                      </template>
                     </small>
                   </template>
                 </span>

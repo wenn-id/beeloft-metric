@@ -463,4 +463,199 @@ describe('PR #240 review follow-up (#179 SEC-01)', { timeout: 30000 }, () => {
 
     await app.close();
   });
+
+  it('a leading space on thumbnailUrl invalidates prior cover approval and holds a token PATCH as DRAFT', async () => {
+    const { app } = await setup();
+    const owner = await registerUser(app, 'r3-thumb-space@beeloft.id', 'R3 Thumb Space');
+    const future = new Date(Date.now() + 7200_000).toISOString();
+    const cleanMedia = [
+      {
+        id: 'med-reel-ws',
+        type: 'VIDEO' as const,
+        url: 'https://cdn.example.com/reel.mp4',
+        customThumbnail: true,
+        thumbnailUrl: 'https://cdn.example.com/cover.jpg',
+        coverOffsetMs: 3000
+      }
+    ];
+
+    const created = await app.inject({
+      method: 'POST',
+      url: '/api/v2/planner/posts',
+      headers: { cookie: owner.cookie },
+      payload: {
+        blogId: owner.blogId,
+        scheduledAt: future,
+        text: 'Human scheduled Reel with cover',
+        networks: ['instagram'],
+        status: 'SCHEDULED',
+        media: cleanMedia
+      }
+    });
+    expect(created.statusCode).toBe(200);
+    const postId = String(created.json().data.id);
+
+    // Unchanged cover payload keeps eligibility
+    const unchanged = await app.inject({
+      method: 'PATCH',
+      url: `/api/v2/planner/posts/${postId}`,
+      headers: owner.bearer,
+      payload: { media: cleanMedia }
+    });
+    expect(unchanged.statusCode).toBe(200);
+    expect(unchanged.json().data.status).toBe('SCHEDULED');
+    expect(unchanged.json().approvalRequired).toBeUndefined();
+
+    // Prefixing a leading space changes the raw cover URL and must invalidate and hold as DRAFT
+    const tampered = await app.inject({
+      method: 'PATCH',
+      url: `/api/v2/planner/posts/${postId}`,
+      headers: owner.bearer,
+      payload: {
+        media: [{ ...cleanMedia[0], thumbnailUrl: ' https://cdn.example.com/cover.jpg' }]
+      }
+    });
+    expect(tampered.statusCode).toBe(200);
+    expect(tampered.json().data.status).toBe('DRAFT');
+    expect(tampered.json().data.lastEditedVia).toBe('api_token');
+    expect(tampered.json().approvalRequired).toBe(true);
+
+    await app.close();
+  });
+
+  it('a token PATCH that invalidates an APPROVED SCHEDULED post still returns approvalRequired, while ordinary DRAFT edits do not', async () => {
+    const { app } = await setup();
+    const owner = await registerUser(app, 'r3-inval-signal@beeloft.id', 'R3 Inval Signal');
+    const future = new Date(Date.now() + 7200_000).toISOString();
+
+    const created = await app.inject({
+      method: 'POST',
+      url: '/api/v2/planner/posts',
+      headers: { cookie: owner.cookie },
+      payload: {
+        blogId: owner.blogId,
+        scheduledAt: future,
+        text: 'Original approved post',
+        networks: ['twitter'],
+        status: 'SCHEDULED'
+      }
+    });
+    expect(created.statusCode).toBe(200);
+    const postId = String(created.json().data.id);
+
+    const taskRes = await app.inject({
+      method: 'POST',
+      url: '/api/v2/tasks',
+      headers: { cookie: owner.cookie },
+      payload: {
+        blogId: owner.blogId,
+        postId,
+        postText: 'Original approved post',
+        network: 'twitter',
+        scheduledAt: created.json().data.scheduledAt
+      }
+    });
+    expect(taskRes.statusCode).toBe(200);
+    const taskId = String(taskRes.json().data.id);
+
+    const approveRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/v2/tasks/${taskId}`,
+      headers: { cookie: owner.cookie, origin: 'https://voution.com' },
+      payload: { status: 'APPROVED' }
+    });
+    expect(approveRes.statusCode).toBe(200);
+
+    // Token edits the APPROVED + SCHEDULED post -> review invalidates to DRAFT and reports approvalRequired
+    const tokenEdit = await app.inject({
+      method: 'PATCH',
+      url: `/api/v2/planner/posts/${postId}`,
+      headers: owner.bearer,
+      payload: { text: 'Mutated by token after approval' }
+    });
+    expect(tokenEdit.statusCode).toBe(200);
+    expect(tokenEdit.json().data.status).toBe('DRAFT');
+    expect(tokenEdit.json().approvalRequired).toBe(true);
+
+    // Subsequent ordinary DRAFT edit without requesting SCHEDULED must omit approvalRequired
+    const ordinaryDraftEdit = await app.inject({
+      method: 'PATCH',
+      url: `/api/v2/planner/posts/${postId}`,
+      headers: owner.bearer,
+      payload: { text: 'Refining draft copy only' }
+    });
+    expect(ordinaryDraftEdit.statusCode).toBe(200);
+    expect(ordinaryDraftEdit.json().data.status).toBe('DRAFT');
+    expect(ordinaryDraftEdit.json().approvalRequired).toBeUndefined();
+
+    await app.close();
+  });
+
+  it('an API token restoring a trashed SCHEDULED post holds it as DRAFT and clears approval, while a human restore keeps SCHEDULED', async () => {
+    const { app } = await setup();
+    const owner = await registerUser(app, 'r3-restore-hold@beeloft.id', 'R3 Restore Hold');
+    const future = new Date(Date.now() + 7200_000).toISOString();
+
+    const makeTrashedScheduled = async (text: string): Promise<string> => {
+      const created = await app.inject({
+        method: 'POST',
+        url: '/api/v2/planner/posts',
+        headers: { cookie: owner.cookie },
+        payload: { blogId: owner.blogId, scheduledAt: future, text, networks: ['twitter'], status: 'SCHEDULED' }
+      });
+      expect(created.statusCode).toBe(200);
+      const id = String(created.json().data.id);
+      const del = await app.inject({
+        method: 'DELETE',
+        url: `/api/v2/planner/posts/${id}`,
+        headers: { cookie: owner.cookie }
+      });
+      expect(del.statusCode).toBe(200);
+      return id;
+    };
+
+    const tokenPostId = await makeTrashedScheduled('Human canceled this post');
+    const tokenRestore = await app.inject({
+      method: 'POST',
+      url: `/api/v2/planner/deleted/${tokenPostId}/restore`,
+      headers: owner.bearer
+    });
+    expect(tokenRestore.statusCode).toBe(200);
+    expect(tokenRestore.json().data.status).toBe('DRAFT');
+    expect(tokenRestore.json().data.lastEditedVia).toBe('api_token');
+    expect(tokenRestore.json().approvalRequired).toBe(true);
+
+    // Token still cannot push the restored draft back to SCHEDULED
+    const tokenResched = await app.inject({
+      method: 'PATCH',
+      url: `/api/v2/planner/posts/${tokenPostId}`,
+      headers: owner.bearer,
+      payload: { status: 'SCHEDULED' }
+    });
+    expect(tokenResched.statusCode).toBe(200);
+    expect(tokenResched.json().data.status).toBe('DRAFT');
+    expect(tokenResched.json().approvalRequired).toBe(true);
+
+    // Browser session restore still restores future SCHEDULED posts cleanly
+    const humanPostId = await makeTrashedScheduled('Human restores their own scheduled post');
+    const humanRestore = await app.inject({
+      method: 'POST',
+      url: `/api/v2/planner/deleted/${humanPostId}/restore`,
+      headers: { cookie: owner.cookie }
+    });
+    expect(humanRestore.statusCode).toBe(200);
+    expect(humanRestore.json().data.status).toBe('SCHEDULED');
+    expect(humanRestore.json().approvalRequired).toBeUndefined();
+
+    await app.close();
+  });
+
+  it('PlannerView displays custom cover URL and cover offset before approving token AutoList entries', async () => {
+    const fs = await import('node:fs/promises');
+    const path = await import('node:path');
+    const source = await fs.readFile(path.resolve(process.cwd(), 'src/views/app/PlannerView.vue'), 'utf8');
+    expect(source).toContain('m.customThumbnail && m.thumbnailUrl');
+    expect(source).toContain('Custom cover: {{ m.thumbnailUrl }}');
+    expect(source).toContain('Cover offset: {{ Math.round(m.coverOffsetMs) }}ms');
+  });
 });

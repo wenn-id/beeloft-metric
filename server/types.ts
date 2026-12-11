@@ -1304,7 +1304,14 @@ export interface AutoListEntry {
   id: string;
   text: string;
   firstComment?: string;
-  media?: Array<{ url: string; type: 'IMAGE' | 'VIDEO' | 'DOCUMENT'; title?: string }>;
+  media?: Array<{
+    url: string;
+    type: 'IMAGE' | 'VIDEO' | 'DOCUMENT';
+    title?: string;
+    thumbnailUrl?: string;
+    coverOffsetMs?: number;
+    customThumbnail?: boolean;
+  }>;
   /** Set when the entry was added or rewritten with an API token; such entries are enqueued as DRAFT. */
   addedVia?: 'api_token';
 }

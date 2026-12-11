@@ -4391,6 +4391,9 @@ export function registerProductionCoreRoutes(
             if (contentChanged && hadApprovedTask && post.status === 'SCHEDULED') {
               post.status = 'DRAFT';
               post.notes = 'Returned to DRAFT because content changed after approval; re-approval required.';
+              if (auth.authMethod === 'api_token') {
+                heldForApproval = true;
+              }
             }
             // An API token / AI agent can never put a post into the scheduler queue, or change one that
             // is already queued, unless a human session approved exactly this revision.
