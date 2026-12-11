@@ -330,13 +330,23 @@ export function bucketRateLimitIp(rawIp: string): string {
   return ip;
 }
 
+function canonicalizeIpLiteral(raw: string | undefined | null): string {
+  const ip = normalizeIpLiteral(raw);
+  if (!ip) return '';
+  const hextets = expandIpv6ToHextets(ip);
+  if (hextets) {
+    return hextets.join(':');
+  }
+  return ip;
+}
+
 export function isTrustedProxyAddress(rawIp: string | undefined, env?: EdgeEnv): boolean {
-  const ip = normalizeIpLiteral(rawIp);
+  const ip = canonicalizeIpLiteral(rawIp);
   if (!ip) return false;
-  if (ip === '127.0.0.1' || ip === '::1') return true;
+  if (ip === '127.0.0.1' || ip === '0000:0000:0000:0000:0000:0000:0000:0001') return true;
   const extra = (env?.TRUSTED_PROXY_IPS || '')
     .split(',')
-    .map((s) => normalizeIpLiteral(s))
+    .map((s) => canonicalizeIpLiteral(s))
     .filter(Boolean);
   return extra.includes(ip);
 }
@@ -941,32 +951,37 @@ export async function resolveAuthContext(
           }
           return timingSafeEqualStr(cleanStored, apiToken);
         };
-        const touched = await runAtomicUserMutation(
-          repo,
-          user.userId,
-          (fresh) => {
-            if (
-              fresh.status !== 'ACTIVE' ||
-              !fresh.emailVerified ||
-              !matchesPersistedToken(fresh.apiToken) ||
-              isTokenExpiredAt(fresh, Date.now())
-            ) {
-              return { save: false, value: 'INVALID' as const };
-            }
-            const freshPrev = fresh.workspace.user.apiTokenLastUsedAt;
-            const freshPrevMs = freshPrev ? Date.parse(freshPrev) : NaN;
-            if (
-              Number.isFinite(freshPrevMs) &&
-              (nowMs <= freshPrevMs || nowMs - freshPrevMs < API_TOKEN_LAST_USED_TOUCH_INTERVAL_MS)
-            ) {
-              return { save: false, value: 'SKIP' as const };
-            }
-            fresh.workspace.user.apiTokenLastUsedAt = nowIso;
-            return { save: true, value: 'UPDATED' as const };
-          },
-          { hydration: { chunks: 'none' } }
-        ).catch(() => null);
-        if (touched?.value === 'INVALID') {
+        let touched: { user: UserAccountRow; value: 'INVALID' | 'SKIP' | 'UPDATED' } | null;
+        try {
+          touched = await runAtomicUserMutation(
+            repo,
+            user.userId,
+            (fresh) => {
+              if (
+                fresh.status !== 'ACTIVE' ||
+                !fresh.emailVerified ||
+                !matchesPersistedToken(fresh.apiToken) ||
+                isTokenExpiredAt(fresh, Date.now())
+              ) {
+                return { save: false, value: 'INVALID' as const };
+              }
+              const freshPrev = fresh.workspace.user.apiTokenLastUsedAt;
+              const freshPrevMs = freshPrev ? Date.parse(freshPrev) : NaN;
+              if (
+                Number.isFinite(freshPrevMs) &&
+                (nowMs <= freshPrevMs || nowMs - freshPrevMs < API_TOKEN_LAST_USED_TOUCH_INTERVAL_MS)
+              ) {
+                return { save: false, value: 'SKIP' as const };
+              }
+              fresh.workspace.user.apiTokenLastUsedAt = nowIso;
+              return { save: true, value: 'UPDATED' as const };
+            },
+            { hydration: { chunks: 'none' } }
+          );
+        } catch {
+          throw new TransientServiceError('Unable to validate API token state. Please retry.');
+        }
+        if (!touched || touched.value === 'INVALID') {
           return null;
         }
         // Reload on BOTH UPDATED and SKIP so concurrent requests that lost the last-use touch race

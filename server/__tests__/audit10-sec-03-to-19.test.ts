@@ -12,6 +12,7 @@ import {
   resolveSqliteEncryptionStartup,
   sha256Hex
 } from '../security/crypto.js';
+import { isTrustedProxyAddress } from '../security/authGuard.js';
 import { sendTransactionalEmail } from '../services/mailer.js';
 import { buildOAuthPopupBridgeHtml } from '../services/oauthFlow.js';
 import {
@@ -1812,7 +1813,8 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
     expect(fbCalls).toBe(fbCallsBefore);
     expect(fbCalls).toBe(0);
 
-    // 3. M10: Legacy pre-upgrade custom-cover receipt is recognized on unchanged retry (skips duplicate Twitter!)
+    // 3. M10 + R4-M12: Legacy pre-upgrade custom-cover receipt requires immutable checkpoint cover
+    // evidence (`trustedLegacyCoverNetworks`) before upgrading; unverified embedded receipt MUST NOT skip.
     const coverPost = {
       id: 'pln_legacy_cover',
       blogId: owner.blogId,
@@ -1835,9 +1837,11 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
     const legacyDigest = await computeLegacyPlannerContentRevision(coverPost);
     const v2Digest = await computePlannerContentRevision(coverPost);
     expect(legacyDigest).not.toBe(v2Digest);
-    const retryRes = await publishPostToConnectedNetworks({
+    // With verified checkpoint cover evidence -> upgrades receipt and skips duplicate Twitter dispatch.
+    const verifiedRetryRes = await publishPostToConnectedNetworks({
       repo,
       workspace: afterSched.workspace,
+      trustedLegacyCoverNetworks: new Set(['twitter']),
       post: {
         ...coverPost,
         deliveryResults: [
@@ -1852,9 +1856,36 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
         ]
       }
     });
-    expect(retryRes.allSucceeded).toBe(true);
-    expect(tweetCalls).toBe(1); // zero duplicate tweets!
-    expect(retryRes.deliveryResults[0].contentRevision).toBe(v2Digest);
+    expect(verifiedRetryRes.allSucceeded).toBe(true);
+    expect(tweetCalls).toBe(1); // zero duplicate tweets when cover checkpoint verified!
+    expect(verifiedRetryRes.deliveryResults[0].contentRevision).toBe(v2Digest);
+
+    // Without verified checkpoint cover evidence -> MUST NOT falsely upgrade or skip dispatch
+    // (attempts live dispatch and fails because Twitter was disconnected above, never returning PUBLISHED).
+    const unverifiedRetryRes = await publishPostToConnectedNetworks({
+      repo,
+      workspace: afterSched.workspace,
+      post: {
+        ...coverPost,
+        deliveryResults: [
+          {
+            network: 'twitter',
+            status: 'PUBLISHED',
+            detail: 'Unverified legacy cover receipt',
+            attemptedAt: dueTime,
+            contentRevision: legacyDigest,
+            acceptedParts: ['text']
+          }
+        ]
+      }
+    });
+    expect(unverifiedRetryRes.allSucceeded).toBe(false);
+    expect(unverifiedRetryRes.deliveryResults[0].status).not.toBe('PUBLISHED');
+    expect(
+      unverifiedRetryRes.deliveryResults.some(
+        (d) => d.status === 'PUBLISHED' && d.contentRevision === v2Digest
+      )
+    ).toBe(false);
 
     // 4. M11: MemoryPlatformRepository.saveUser validates CAS version AFTER async token hashing
     const memRepo = new MemoryPlatformRepository();
@@ -3051,7 +3082,8 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
       payload: { status: 'PUBLISHED' }
     });
     expect(sentAuthHeaders).toEqual(['Bearer tw_tok_A']);
-    // Switch Twitter connection to account B, edit caption (archives A's receipt), revert caption, publish again
+    // R4-m3: Seed a checkpoint under the EXACT retry revision key for Account B (carrying Account A's
+    // receipt!) so the test genuinely exercises the accountId filter, plus a same-account control for A.
     const uSwitch = (await repo.getUserById(owner.userId))!;
     uSwitch.workspace.brands[0].connections.twitter.accountId = 'tw_acct_B';
     await repo.saveUser(uSwitch);
@@ -3078,6 +3110,29 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
       headers: browserHeaders(verifiedCookie),
       payload: { text: 'Original caption', networks: ['twitter'] }
     });
+    const uBeforeB = (await repo.getUserById(owner.userId))!;
+    const retryPostB = uBeforeB.workspace.plannerPosts.find((p) => p.id === partialId)!;
+    const retryBrandB = uBeforeB.workspace.brands[0];
+    const retryRevB = await computePlannerPostRevision(postToRevisionInput(retryPostB, retryBrandB));
+    const retryContentRev = await computePlannerContentRevision(retryPostB);
+    uBeforeB.workspace.plannerPosts.push({
+      ...retryPostB,
+      id: `${partialId}-rev-${retryRevB.slice(0, 8)}`,
+      status: 'FAILED',
+      receiptCheckpoint: true,
+      deliveryResults: [
+        {
+          network: 'twitter',
+          status: 'PUBLISHED',
+          detail: 'Checkpoint stamped for account A',
+          attemptedAt: new Date().toISOString(),
+          accountId: 'tw_acct_A',
+          contentRevision: retryContentRev,
+          acceptedParts: ['text']
+        }
+      ]
+    });
+    await repo.saveUser(uBeforeB);
     const pubOnB = await app.inject({
       method: 'PATCH',
       url: `/api/v2/planner/posts/${partialId}`,
@@ -3085,10 +3140,56 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
       payload: { status: 'PUBLISHED' }
     });
     expect(pubOnB.statusCode).toBe(200);
-    // MUST have dispatched live to Account B (never falsely skipped using Account A's archived receipt!)
+    // MUST have dispatched live to Account B (accountId filter rejected Account A's checkpoint receipt!)
     expect(sentAuthHeaders).toEqual(['Bearer tw_tok_A', 'Bearer tw_tok_B']);
 
-    // 4. R3-M7: Public OAuth refresh without client_id succeeds across APP_ENCRYPTION_KEY rotation AND after retiring APP_ENCRYPTION_KEY_PREVIOUS
+    // Same-account control: checkpoint stamped for Account B under exact retry revision IS reused without dispatching.
+    const controlPostRes = await app.inject({
+      method: 'POST',
+      url: '/api/v2/planner/posts',
+      headers: browserHeaders(verifiedCookie),
+      payload: {
+        blogId: owner.blogId,
+        text: 'Same-account checkpoint control',
+        scheduledAt: new Date(Date.now() - 60_000).toISOString(),
+        networks: ['twitter'],
+        status: 'DRAFT'
+      }
+    });
+    const controlPostId = String(controlPostRes.json().data.id);
+    const uCtrl = (await repo.getUserById(owner.userId))!;
+    const ctrlPost = uCtrl.workspace.plannerPosts.find((p) => p.id === controlPostId)!;
+    const ctrlRev = await computePlannerPostRevision(postToRevisionInput(ctrlPost, uCtrl.workspace.brands[0]));
+    const ctrlContentRev = await computePlannerContentRevision(ctrlPost);
+    uCtrl.workspace.plannerPosts.push({
+      ...ctrlPost,
+      id: `${controlPostId}-rev-${ctrlRev.slice(0, 8)}`,
+      status: 'FAILED',
+      receiptCheckpoint: true,
+      deliveryResults: [
+        {
+          network: 'twitter',
+          status: 'PUBLISHED',
+          detail: 'Checkpoint stamped for account B',
+          attemptedAt: new Date().toISOString(),
+          accountId: 'tw_acct_B',
+          contentRevision: ctrlContentRev,
+          acceptedParts: ['text']
+        }
+      ]
+    });
+    await repo.saveUser(uCtrl);
+    const pubCtrl = await app.inject({
+      method: 'PATCH',
+      url: `/api/v2/planner/posts/${controlPostId}`,
+      headers: browserHeaders(verifiedCookie),
+      payload: { status: 'PUBLISHED' }
+    });
+    expect(pubCtrl.statusCode).toBe(200);
+    // Same-account receipt reused -> NO extra dispatch!
+    expect(sentAuthHeaders).toEqual(['Bearer tw_tok_A', 'Bearer tw_tok_B']);
+
+    // 4. R3-M7 + R4-m1: Public OAuth refresh without client_id succeeds across APP_ENCRYPTION_KEY rotation AND after retiring APP_ENCRYPTION_KEY_PREVIOUS
     const grantPub = await mintOAuthGrant({
       app,
       cookie: verifiedCookie,
@@ -3104,6 +3205,7 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
     const rotatedKey = 'audit10_rotated_new_key_32chars_v2!!';
     const rotatedApp = await buildApp(repo, {
       APP_ENCRYPTION_KEY: rotatedKey,
+      APP_ENCRYPTION_KEY_PREVIOUS: '',
       PUBLIC_APP_URL: ORIGIN
     });
     // Even after APP_ENCRYPTION_KEY_PREVIOUS is removed, public refresh without client_id still succeeds
@@ -3193,6 +3295,476 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
     expect(trailingBeacon.headers.get('access-control-allow-origin')).toBe('*');
 
     await app.close();
+  });
+
+  it('CodeRabbit Round 4 regressions: trusted IPv6 proxy buckets, pre-rollout TOTP reverification, social email binding, retained-draft claim finalization, legacy task fail-closed, authGuard storage 503, operator reservation release, unconditional key rotation guard, atomic D1 drain, and Memory scrub/rollback isolation', async () => {
+    // 1. R4-M1 + R4-m2: Canonical IPv6 trusted proxy equality & separate registration buckets behind trusted Cloudflare proxy
+    expect(
+      isTrustedProxyAddress('2001:0db8:0:0:0:0:0:1', { TRUSTED_PROXY_IPS: '2001:db8::1' })
+    ).toBe(true);
+    expect(
+      isTrustedProxyAddress('2001:db8::2', { TRUSTED_PROXY_IPS: '2001:db8::1' })
+    ).toBe(false);
+
+    const { db, sqlite } = createSqliteD1Adapter();
+    const repo = new D1PlatformRepository(db, { encryptionKey: ENC_KEY });
+    const proxyApp = await buildApp(repo, {
+      APP_ENCRYPTION_KEY: ENC_KEY,
+      PUBLIC_APP_URL: ORIGIN,
+      TRUST_CF_CONNECTING_IP: 'true',
+      GOOGLE_CLIENT_ID: 'gid',
+      GOOGLE_CLIENT_SECRET: 'gsec'
+    });
+    // Exhaust all 3 registration attempts for visitor network A (203.0.113.10)
+    for (let i = 0; i < 3; i += 1) {
+      const rA = await proxyApp.inject({
+        method: 'POST',
+        url: '/api/v2/auth/register',
+        headers: { 'cf-connecting-ip': '203.0.113.10' },
+        payload: { name: `VisA ${i}`, email: `visa-${i}@voution.test`, password: 'StrongPassword1!' }
+      });
+      expect(rA.statusCode).toBe(200);
+    }
+    const rA4 = await proxyApp.inject({
+      method: 'POST',
+      url: '/api/v2/auth/register',
+      headers: { 'cf-connecting-ip': '203.0.113.10' },
+      payload: { name: 'VisA 4', email: 'visa-4@voution.test', password: 'StrongPassword1!' }
+    });
+    expect(rA4.statusCode).toBe(429);
+    // Visitor from distinct network B (198.51.100.20) MUST get its own registration bucket!
+    const rB1 = await proxyApp.inject({
+      method: 'POST',
+      url: '/api/v2/auth/register',
+      headers: { 'cf-connecting-ip': '198.51.100.20' },
+      payload: { name: 'VisB 1', email: 'visb-1@voution.test', password: 'StrongPassword1!' }
+    });
+    expect(rB1.statusCode).toBe(200);
+
+    // 2. R4-M2 + R4-M3: Pre-rollout TOTP account reverifying email (emailEverVerified=undefined) preserves TOTP & binds social verification to current email
+    const preRollout = await registerVerifiedUser(proxyApp, 'prerollout-a@voution.test');
+    const preRow = (await repo.getUserById(preRollout.userId))!;
+    preRow.emailVerified = false;
+    preRow.workspace.user.emailVerified = false;
+    delete preRow.workspace.user.emailEverVerified;
+    preRow.totpEnabled = true;
+    preRow.totpSecret = 'JBSWY3DPEHPK3PXP';
+    preRow.verificationToken = 'vrf_pre_rollout_tok';
+    await repo.saveUser(preRow);
+
+    const startSocial = await proxyApp.inject({ method: 'GET', url: '/api/v2/auth/oauth/google/start' });
+    const socialState = new URL(String(startSocial.headers.location)).searchParams.get('state')!;
+    const socialCookie = extractCookie(startSocial.headers['set-cookie']);
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes('oauth2.googleapis.com/token')) {
+        return new Response(JSON.stringify({ access_token: 'g_pre', token_type: 'Bearer' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      if (u.includes('openidconnect.googleapis.com/v1/userinfo')) {
+        return new Response(
+          JSON.stringify({
+            sub: 'g-prerollout-1',
+            email: 'prerollout-a@voution.test',
+            email_verified: true,
+            name: 'Pre Rollout'
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    const cbRes = await proxyApp.inject({
+      method: 'GET',
+      url: `/api/v2/auth/oauth/google/callback?code=c1&state=${encodeURIComponent(socialState)}`,
+      headers: { cookie: socialCookie }
+    });
+    expect(cbRes.statusCode).toBe(302);
+    const cbLoc = new URL(String(cbRes.headers.location));
+    expect(cbLoc.searchParams.get('oauth2fa')).toBeTruthy();
+    const challengeToken = cbLoc.searchParams.get('oauth2fa')!;
+    const challengeCookie = extractCookie(cbRes.headers['set-cookie']);
+    const afterCb = (await repo.getUserById(preRollout.userId))!;
+    expect(afterCb.totpEnabled).toBe(true);
+    expect(afterCb.totpSecret).toBe('JBSWY3DPEHPK3PXP');
+
+    // Change account email from A -> B before completing the 2FA challenge (R4-M3): B MUST stay unverified!
+    afterCb.email = 'prerollout-b@voution.test';
+    afterCb.workspace.user.email = 'prerollout-b@voution.test';
+    afterCb.emailVerified = false;
+    afterCb.workspace.user.emailVerified = false;
+    afterCb.verificationToken = 'vrf_for_email_b_only';
+    await repo.saveUser(afterCb);
+
+    const otpNow = await generateCurrentTotpCode('JBSWY3DPEHPK3PXP');
+    const compRes = await proxyApp.inject({
+      method: 'POST',
+      url: '/api/v2/auth/oauth/complete-2fa',
+      headers: browserHeaders(challengeCookie),
+      payload: { challengeToken, totpCode: otpNow }
+    });
+    expect(compRes.statusCode).toBe(200);
+    const after2fa = (await repo.getUserById(preRollout.userId))!;
+    expect(after2fa.email).toBe('prerollout-b@voution.test');
+    expect(after2fa.emailVerified).toBe(false);
+    expect(after2fa.verificationToken).toBeTruthy();
+    vi.restoreAllMocks();
+
+    // 3. R4-M5: Archiving a mid-publish delivery while brand switches A -> B leaves retained DRAFT publishable (no 409)
+    const owner = await registerVerifiedUser(proxyApp, 'r4-owner@voution.test');
+    const ownerRow = (await repo.getUserById(owner.userId))!;
+    ownerRow.workspace.brands[0].connections.twitter.connected = true;
+    ownerRow.workspace.brands[0].connections.twitter.accountId = 'tw_r4_A';
+    ownerRow.workspace.brands[0].connections.twitter.accountHandle = '@r4A';
+    await repo.saveUser(ownerRow);
+    await repo.saveOAuthCredential({
+      blogId: owner.blogId,
+      userId: owner.userId,
+      network: 'twitter',
+      accessToken: 'tok_r4_A',
+      refreshToken: null,
+      expiresAt: new Date(Date.now() + 86400_000).toISOString(),
+      accountId: 'tw_r4_A',
+      accountHandle: '@r4A',
+      updatedAt: new Date().toISOString()
+    });
+    const draftRes = await proxyApp.inject({
+      method: 'POST',
+      url: '/api/v2/planner/posts',
+      headers: browserHeaders(owner.cookie),
+      payload: {
+        blogId: owner.blogId,
+        text: 'Draft switched mid-flight',
+        scheduledAt: new Date(Date.now() + 3600_000).toISOString(),
+        networks: ['twitter'],
+        status: 'DRAFT'
+      }
+    });
+    const draftId = String(draftRes.json().data.id);
+    let switchedMidFlight = false;
+    const dispatchedTokens: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes('api.x.com/2/tweets') || u.includes('api.twitter.com/2/tweets')) {
+        const authHdr = new Headers(init?.headers).get('authorization') || '';
+        dispatchedTokens.push(authHdr);
+        if (!switchedMidFlight) {
+          switchedMidFlight = true;
+          const mid = (await repo.getUserById(owner.userId))!;
+          mid.workspace.brands[0].connections.twitter.accountId = 'tw_r4_B';
+          await repo.saveUser(mid);
+          await repo.saveOAuthCredential({
+            blogId: owner.blogId,
+            userId: owner.userId,
+            network: 'twitter',
+            accessToken: 'tok_r4_B',
+            refreshToken: null,
+            expiresAt: new Date(Date.now() + 86400_000).toISOString(),
+            accountId: 'tw_r4_B',
+            accountHandle: '@r4B',
+            updatedAt: new Date().toISOString()
+          });
+        }
+        return new Response(JSON.stringify({ data: { id: `tw_${dispatchedTokens.length}` } }), {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    const firstPub = await proxyApp.inject({
+      method: 'PATCH',
+      url: `/api/v2/planner/posts/${draftId}`,
+      headers: browserHeaders(owner.cookie),
+      payload: { status: 'PUBLISHED' }
+    });
+    expect(firstPub.statusCode).toBe(200);
+    expect(firstPub.json().data.status).toBe('DRAFT');
+    // Immediately publishing the retained draft for Account B MUST succeed with 200 (not 409!)
+    const secondPub = await proxyApp.inject({
+      method: 'PATCH',
+      url: `/api/v2/planner/posts/${draftId}`,
+      headers: browserHeaders(owner.cookie),
+      payload: { status: 'PUBLISHED' }
+    });
+    expect(secondPub.statusCode).toBe(200);
+    expect(secondPub.json().data.status).toBe('PUBLISHED');
+    expect(dispatchedTokens).toEqual(['Bearer tok_r4_A', 'Bearer tok_r4_B']);
+    vi.restoreAllMocks();
+
+    // 4. R4-M8: Legacy post-linked task without contentRevision fails closed even when text/network/schedule match
+    const legacyPostRes = await proxyApp.inject({
+      method: 'POST',
+      url: '/api/v2/planner/posts',
+      headers: browserHeaders(owner.cookie),
+      payload: {
+        blogId: owner.blogId,
+        text: 'Exact legacy text',
+        scheduledAt: new Date(Date.now() + 7200_000).toISOString(),
+        networks: ['twitter'],
+        status: 'DRAFT'
+      }
+    });
+    const legacyPost = legacyPostRes.json().data;
+    const uLeg = (await repo.getUserById(owner.userId))!;
+    uLeg.workspace.reviewTasks.unshift({
+      id: 'tsk_r4_legacy_no_rev',
+      blogId: owner.blogId,
+      postId: legacyPost.id,
+      postText: 'Exact legacy text',
+      network: 'twitter',
+      networks: ['twitter'],
+      scheduledAt: legacyPost.scheduledAt,
+      requesterEmail: owner.email,
+      assigneeEmail: owner.email,
+      direction: 'received',
+      status: 'PENDING',
+      reviewerNote: '',
+      createdAt: new Date().toISOString()
+    });
+    await repo.saveUser(uLeg);
+    const legApprove = await proxyApp.inject({
+      method: 'PATCH',
+      url: '/api/v2/tasks/tsk_r4_legacy_no_rev',
+      headers: browserHeaders(owner.cookie),
+      payload: { status: 'APPROVED' }
+    });
+    expect(legApprove.statusCode).toBe(409);
+    expect(legApprove.json().code).toBe('STALE_REVIEW_REVISION');
+    const afterLeg = (await repo.getUserById(owner.userId))!;
+    const afterLegPost = afterLeg.workspace.plannerPosts.find((p) => p.id === legacyPost.id)!;
+    expect(afterLegPost.status).toBe('DRAFT');
+    expect(afterLegPost.approvedRevision).toBeUndefined();
+
+    // 5. R4-M7: Operator reconciliation releases unfinished pre-dispatch reservation & cleans pendingOpToken, but refuses ambiguous/executed tasks and API tokens
+    const uRec = (await repo.getUserById(owner.userId))!;
+    uRec.workspace.adCampaigns.push({
+      id: 'cmp_r4_rec',
+      blogId: owner.blogId,
+      name: 'R4 Meta Campaign',
+      platform: 'metaAds',
+      status: 'ACTIVE',
+      dailyBudget: 100,
+      spend: 0,
+      impressions: 0,
+      clicks: 0,
+      conversions: 0,
+      roas: 0,
+      source: 'imported',
+      activeStatusOps: ['op_stale_r4', 'op_other_live'],
+      statusOverlapDetected: true
+    });
+    uRec.workspace.reviewTasks.unshift(
+      {
+        id: 'tsk_r4_reserved',
+        blogId: owner.blogId,
+        postId: '',
+        postText: 'Pause campaign',
+        network: 'metaAds',
+        scheduledAt: new Date().toISOString(),
+        requesterEmail: owner.email,
+        assigneeEmail: owner.email,
+        direction: 'received',
+        status: 'APPROVED',
+        approvedVia: 'human_session',
+        actionKind: 'ad_campaign_update',
+        actionPayload: { campaignId: 'cmp_r4_rec', nextStatus: 'PAUSED' },
+        consumedAt: new Date().toISOString(),
+        pendingOpToken: 'op_stale_r4',
+        executionDetail: 'Reserved for REST ad campaign update.',
+        reviewerNote: '',
+        createdAt: new Date().toISOString()
+      },
+      {
+        id: 'tsk_r4_ambiguous',
+        blogId: owner.blogId,
+        postId: '',
+        postText: 'Ambiguous campaign update',
+        network: 'metaAds',
+        scheduledAt: new Date().toISOString(),
+        requesterEmail: owner.email,
+        assigneeEmail: owner.email,
+        direction: 'received',
+        status: 'APPROVED',
+        approvedVia: 'human_session',
+        actionKind: 'ad_campaign_update',
+        consumedAt: new Date().toISOString(),
+        executionDetail: 'Unconfirmed upstream Meta Ads outcome (PROVIDER_UNREACHABLE); reconcile live campaign state before retrying.',
+        reviewerNote: '',
+        createdAt: new Date().toISOString()
+      }
+    );
+    await repo.saveUser(uRec);
+
+    const apiToken = owner.apiToken;
+    const apiReleaseBlocked = await proxyApp.inject({
+      method: 'PATCH',
+      url: '/api/v2/tasks/tsk_r4_reserved',
+      headers: { authorization: `Bearer ${apiToken}` },
+      payload: { status: 'APPROVED', releaseUnfinishedReservation: true }
+    });
+    expect(apiReleaseBlocked.statusCode).toBe(403);
+    expect(apiReleaseBlocked.json().code).toBe('HUMAN_SESSION_REQUIRED');
+
+    const ambigBlocked = await proxyApp.inject({
+      method: 'PATCH',
+      url: '/api/v2/tasks/tsk_r4_ambiguous',
+      headers: browserHeaders(owner.cookie),
+      payload: { status: 'APPROVED', releaseUnfinishedReservation: true }
+    });
+    expect(ambigBlocked.statusCode).toBe(409);
+    expect(ambigBlocked.json().code).toBe('TASK_ALREADY_EXECUTED');
+
+    const humanReleaseOk = await proxyApp.inject({
+      method: 'PATCH',
+      url: '/api/v2/tasks/tsk_r4_reserved',
+      headers: browserHeaders(owner.cookie),
+      payload: { status: 'APPROVED', releaseUnfinishedReservation: true }
+    });
+    expect(humanReleaseOk.statusCode).toBe(200);
+    expect(humanReleaseOk.json().reservationReleased).toBe(true);
+    const afterRec = (await repo.getUserById(owner.userId))!;
+    const recTask = afterRec.workspace.reviewTasks.find((t) => t.id === 'tsk_r4_reserved')!;
+    expect(recTask.consumedAt).toBeUndefined();
+    expect(recTask.pendingOpToken).toBeUndefined();
+    const recCmp = afterRec.workspace.adCampaigns.find((c) => c.id === 'cmp_r4_rec')!;
+    expect(recCmp.activeStatusOps).toEqual(['op_other_live']);
+    expect(recCmp.statusOverlapDetected).toBe(false);
+
+    // 6. R4-M9: API-token revalidation storage failure returns 503 (never falls back to initial snapshot), and missing account returns 401
+    const origGetById = repo.getUserById.bind(repo);
+    const uStaleTouch = (await repo.getUserById(owner.userId))!;
+    uStaleTouch.workspace.user.apiTokenLastUsedAt = new Date(Date.now() - 3600_000).toISOString();
+    await repo.saveUser(uStaleTouch);
+    const getByIdSpy = vi.spyOn(repo, 'getUserById').mockRejectedValueOnce(new Error('D1 read timeout'));
+    const statusErr = await proxyApp.inject({
+      method: 'GET',
+      url: '/api/admin/userstatus',
+      headers: { authorization: `Bearer ${apiToken}` }
+    });
+    expect(statusErr.statusCode).toBe(503);
+    getByIdSpy.mockRestore();
+
+    const missingSpy = vi.spyOn(repo, 'getUserById').mockResolvedValueOnce(null);
+    const statusMissing = await proxyApp.inject({
+      method: 'GET',
+      url: '/api/admin/userstatus',
+      headers: { authorization: `Bearer ${apiToken}` }
+    });
+    expect(statusMissing.statusCode).toBe(401);
+    missingSpy.mockRestore();
+    void origGetById;
+
+    // 7. R4-m5: reencryptStoredCredentials rejects short key unconditionally even when requireEncryptionKey=false on an empty DB
+    const { db: emptyDb } = createSqliteD1Adapter();
+    const optOutRepo = new D1PlatformRepository(emptyDb, { requireEncryptionKey: false });
+    await expect(optOutRepo.reencryptStoredCredentials('short-key')).rejects.toThrow(/at least 32 characters/i);
+
+    // 8. R4-M13: Atomic verification token drain inserts & bumps user_revisions for legacy accounts missing a revision row
+    const legDrain = await registerVerifiedUser(proxyApp, 'r4-drain@voution.test');
+    const drainTok = 'vrf_r4_atomic_drain_tok';
+    const legDrainRow = (await repo.getUserById(legDrain.userId))!;
+    legDrainRow.emailVerified = false;
+    legDrainRow.verificationToken = drainTok;
+    await repo.saveUser(legDrainRow);
+    // Simulate legacy account with no user_revisions row yet
+    sqlite.prepare('DELETE FROM user_revisions WHERE user_id = ?').run(legDrain.userId);
+    const preDrainSnap = (await repo.getUserById(legDrain.userId))!;
+    expect(preDrainSnap.version).toBe(0);
+    sqlite
+      .prepare(
+        `INSERT INTO web_events (id, blog_id, visitor_id, session_id, event_type, path, event_name, referrer, country_code, country_name, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        'wev_r4_drain',
+        legDrain.blogId,
+        'vis_d',
+        'ses_d',
+        'pageview',
+        `/activate-user?token=${drainTok}`,
+        'pageview',
+        '',
+        'ID',
+        'Indonesia',
+        new Date().toISOString()
+      );
+    const scrubOut = await repo.scrubHistoricalTelemetry();
+    expect(scrubOut.invalidatedTokens).toBeGreaterThanOrEqual(1);
+    // Stale pre-drain snapshot (version 0) MUST fail CAS with WorkspaceConflictError
+    await expect(repo.saveUser(preDrainSnap)).rejects.toBeInstanceOf(WorkspaceConflictError);
+    // Fresh post-drain snapshot observes verificationToken=null and saves cleanly
+    const postDrainSnap = (await repo.getUserById(legDrain.userId))!;
+    expect(postDrainSnap.verificationToken).toBeNull();
+    expect(postDrainSnap.version).toBeGreaterThanOrEqual(1);
+    await expect(repo.saveUser(postDrainSnap)).resolves.toBeUndefined();
+
+    // 9. R4-M14 + R4-M15: MemoryPlatformRepository rolls back atomic upsertOAuthCredential on flush error, and scrub never flushes redacted URL while token is still valid
+    let blockFlush = false;
+    let observedInconsistentScrub = false;
+    const memSnapRepo = new MemoryPlatformRepository(undefined, async (snap) => {
+      if (blockFlush) throw new Error('disk write failed');
+      for (const ev of snap.webEvents) {
+        if (ev.id === 'ev_scrub_r4' && !ev.path.includes('vrf_mem_scrub_r4')) {
+          const u = snap.users.find((x) => x.email === 'mem-scrub@voution.test');
+          if (u && u.verificationToken !== null) {
+            observedInconsistentScrub = true;
+          }
+        }
+      }
+    });
+    const memApp = await buildApp(memSnapRepo, { APP_ENCRYPTION_KEY: ENC_KEY, PUBLIC_APP_URL: ORIGIN });
+    const mUser = await registerVerifiedUser(memApp, 'mem-scrub@voution.test');
+    const mRow = (await memSnapRepo.getUserById(mUser.userId))!;
+    mRow.verificationToken = 'vrf_mem_scrub_r4';
+    await memSnapRepo.saveUser(mRow);
+    // Seed raw event directly through private snapshot access via saveWebEvent + direct path test
+    (memSnapRepo as unknown as { data: { webEvents: Array<Record<string, unknown>> } }).data.webEvents.push({
+      id: 'ev_scrub_r4',
+      blogId: mUser.blogId,
+      visitorId: 'v1',
+      sessionId: 's1',
+      eventType: 'pageview',
+      path: '/activate-user?token=vrf_mem_scrub_r4',
+      referrer: '',
+      device: 'desktop',
+      country: 'ID',
+      createdAt: new Date().toISOString()
+    });
+    const memScrub = await memSnapRepo.scrubHistoricalTelemetry();
+    expect(memScrub.invalidatedTokens).toBe(1);
+    expect(observedInconsistentScrub).toBe(false);
+
+    // Atomic upsertOAuthCredential rollback on flush failure
+    const mRow2 = (await memSnapRepo.getUserById(mUser.userId))!;
+    mRow2.workspace.brands[0].connections.twitter.accountId = 'tw_atomic_fail';
+    blockFlush = true;
+    await expect(
+      memSnapRepo.saveUser(mRow2, {
+        upsertOAuthCredential: {
+          blogId: mUser.blogId,
+          userId: mUser.userId,
+          network: 'twitter',
+          accessToken: 'atomic_fail_tok',
+          refreshToken: null,
+          expiresAt: null,
+          accountId: 'tw_atomic_fail',
+          accountHandle: '@fail',
+          updatedAt: new Date().toISOString()
+        }
+      })
+    ).rejects.toThrow('disk write failed');
+    blockFlush = false;
+    expect(await memSnapRepo.getOAuthCredential(mUser.blogId, 'twitter')).toBeNull();
+    const afterFailRow = (await memSnapRepo.getUserById(mUser.userId))!;
+    expect(afterFailRow.workspace.brands[0].connections.twitter.accountId).not.toBe('tw_atomic_fail');
+
+    await memApp.close();
+    await proxyApp.close();
   });
 });
 

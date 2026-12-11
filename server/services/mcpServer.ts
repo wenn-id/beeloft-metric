@@ -61,9 +61,9 @@ import {
   publishPostToConnectedNetworks
 } from './socialPublish.js';
 import {
-  clearPendingNoWriteAdRelease,
-  getPendingNoWriteAdReleaseClaim,
-  recordPendingNoWriteAdRelease
+  clearPendingNoWriteApprovalRelease,
+  getPendingNoWriteApprovalRelease,
+  recordPendingNoWriteApprovalRelease
 } from './sync/remoteAdCampaigns.js';
 import {
   getProviderManageUrl,
@@ -2177,10 +2177,27 @@ export async function handleMcpJsonRpc(params: {
         );
       }
 
-      // Gate 6: Single-use consumption check
+      // Gate 6: Single-use consumption check (permit ONLY an exact same-process confirmed no-write
+      // recovery claim to proceed to the atomic reservation check in Branch B/C).
       if (task.consumedAt) {
-        await recordAudit({ repo, userId: user.userId, tool: toolName, scope: requiredScope, blogId: task.blogId, status: 'denied', authMethod: auth.authMethod, detail: `Replay blocked for ${task.id}` });
-        return rpcResult(req.id, toolErr('APPROVAL_ALREADY_CONSUMED', `Task ${task.id} was already executed at ${task.consumedAt}. Submit a new approval request if another action is needed.`), negotiatedProto);
+        const pendingRelease = getPendingNoWriteApprovalRelease(found.owner.userId, task.id);
+        const expectedMcpReservationDetail =
+          inferredKind === 'ad_campaign_update'
+            ? 'Reserved for MCP ad campaign update.'
+            : inferredKind === 'inbox_reply'
+              ? 'Reserved for MCP inbox reply dispatch.'
+              : null;
+        const recoverableNoWrite = Boolean(
+          pendingRelease &&
+            expectedMcpReservationDetail &&
+            task.consumedAt === pendingRelease.claimIso &&
+            task.executionDetail === expectedMcpReservationDetail &&
+            pendingRelease.reservationDetail === expectedMcpReservationDetail
+        );
+        if (!recoverableNoWrite) {
+          await recordAudit({ repo, userId: user.userId, tool: toolName, scope: requiredScope, blogId: task.blogId, status: 'denied', authMethod: auth.authMethod, detail: `Replay blocked for ${task.id}` });
+          return rpcResult(req.id, toolErr('APPROVAL_ALREADY_CONSUMED', `Task ${task.id} was already executed at ${task.consumedAt}. Submit a new approval request if another action is needed.`), negotiatedProto);
+        }
       }
 
       // Gate 3: Status must be APPROVED
@@ -2424,19 +2441,37 @@ export async function handleMcpJsonRpc(params: {
           return rpcResult(req.id, toolErr('APPROVAL_STALE_REVISION', 'Inbox reply payload hash does not match the approved snapshot.'), negotiatedProto);
         }
         // Atomically reserve single-use execution slot BEFORE calling upstream social API.
+        let healedMcpInboxClaim = false;
         const claimed = await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
           const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
           const thread = fresh.workspace.inboxThreads.find((x) => x.id === threadId && x.blogId === task.blogId);
-          if (!t || t.consumedAt) return { save: false, value: { ok: false as const, code: 'APPROVAL_ALREADY_CONSUMED' } };
+          if (!t) return { save: false, value: { ok: false as const, code: 'APPROVAL_ALREADY_CONSUMED' } };
+          if (t.consumedAt) {
+            const pending = getPendingNoWriteApprovalRelease(found.owner.userId, t.id);
+            const recoverable = Boolean(
+              pending &&
+                t.consumedAt === pending.claimIso &&
+                t.executionDetail === 'Reserved for MCP inbox reply dispatch.' &&
+                pending.reservationDetail === 'Reserved for MCP inbox reply dispatch.'
+            );
+            if (!recoverable) {
+              return { save: false, value: { ok: false as const, code: 'APPROVAL_ALREADY_CONSUMED' } };
+            }
+            healedMcpInboxClaim = true;
+          }
           if (t.status !== 'APPROVED' || t.approvedVia !== 'human_session' || t.stale || t.actionPayloadHash !== expectedHash) {
             return { save: false, value: { ok: false as const, code: 'APPROVAL_STALE_REVISION' } };
           }
           if (!thread) return { save: false, value: { ok: false as const, code: 'THREAD_NOT_FOUND' } };
           t.consumedAt = nowIso;
+          t.executionDetail = 'Reserved for MCP inbox reply dispatch.';
           return { save: true, value: { ok: true as const, threadSnapshot: structuredClone(thread) } };
         });
         if (!claimed?.value.ok) {
           return rpcResult(req.id, toolErr(claimed?.value.code || 'CLAIM_FAILED', 'Could not reserve inbox reply approval task.'), negotiatedProto);
+        }
+        if (healedMcpInboxClaim) {
+          clearPendingNoWriteApprovalRelease(found.owner.userId, task.id);
         }
         const threadSnap = claimed.value.threadSnapshot;
         const isDm = threadSnap.channelType === 'DM';
@@ -2455,14 +2490,40 @@ export async function handleMcpJsonRpc(params: {
           });
         } catch (err) {
           if (err instanceof PreDispatchReplyError) {
-            await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
-              const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
-              if (t) {
-                delete t.consumedAt;
-                t.executionDetail = `Released after pre-dispatch credential error: ${err.message}`;
+            let releaseSaved = false;
+            for (let attempt = 0; attempt < 3; attempt += 1) {
+              try {
+                await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
+                  const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
+                  if (t) {
+                    delete t.consumedAt;
+                    t.executionDetail = `Released after pre-dispatch credential error: ${err.message}`;
+                  }
+                  return { save: true, value: true };
+                });
+                releaseSaved = true;
+                break;
+              } catch {
+                if (attempt < 2) {
+                  await new Promise((r) => setTimeout(r, 30 * (attempt + 1)));
+                }
               }
-              return { save: true, value: true };
-            }).catch(() => undefined);
+            }
+            if (!releaseSaved) {
+              recordPendingNoWriteApprovalRelease(found.owner.userId, task.id, {
+                claimIso: nowIso,
+                reservationDetail: 'Reserved for MCP inbox reply dispatch.'
+              });
+              return rpcResult(
+                req.id,
+                toolErr(
+                  'APPROVAL_RELEASE_PENDING',
+                  'No inbox reply was sent, but releasing the approval reservation failed transiently. Retry on this instance once storage recovers; if the service restarts first, a human operator can release the unfinished reservation via PATCH /api/v2/tasks/:id with releaseUnfinishedReservation=true.',
+                  { confirmedNoWrite: true, taskId: task.id }
+                ),
+                negotiatedProto
+              );
+            }
             throw err.causeErr;
           }
           throw err;
@@ -2479,34 +2540,66 @@ export async function handleMcpJsonRpc(params: {
         };
         const execDetail = `Inbox reply ${delivery.status}: ${delivery.detail || 'dispatched'}`;
         const releasedPreDispatch = delivery.status === 'FAILED' && delivery.noDispatch === true;
-        await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
-          const thread = fresh.workspace.inboxThreads.find((x) => x.id === threadId && x.blogId === task.blogId);
-          if (thread && !releasedPreDispatch) {
-            thread.messages.push(msg);
-            if (delivery.status === 'SENT') thread.status = 'PENDING';
-            thread.updatedAt = nowIso;
-          }
-          const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
-          if (t) {
-            if (releasedPreDispatch) {
-              delete t.consumedAt;
-              t.executionDetail = `Released (not dispatched): ${delivery.detail}`;
-            } else {
-              t.executionDetail = execDetail;
+        const saveAttempts = releasedPreDispatch ? 3 : 1;
+        let finalSaved = false;
+        let lastSaveErr: unknown;
+        for (let attempt = 0; attempt < saveAttempts; attempt += 1) {
+          try {
+            await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
+              const thread = fresh.workspace.inboxThreads.find((x) => x.id === threadId && x.blogId === task.blogId);
+              if (thread && !releasedPreDispatch) {
+                thread.messages.push(msg);
+                if (delivery.status === 'SENT') thread.status = 'PENDING';
+                thread.updatedAt = nowIso;
+              }
+              const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
+              if (t) {
+                if (releasedPreDispatch) {
+                  delete t.consumedAt;
+                  t.executionDetail = `Released (not dispatched): ${delivery.detail}`;
+                } else {
+                  t.executionDetail = execDetail;
+                }
+              }
+              if (fresh.userId === user.userId) {
+                appendMcpAuditEntry(fresh.workspace, {
+                  tool: toolName,
+                  scope: requiredScope,
+                  blogId: task.blogId,
+                  status: delivery.status === 'SENT' ? 'ok' : 'error',
+                  authMethod: auth.authMethod,
+                  detail: `Executed inbox reply task ${task.id} (${delivery.status})`
+                });
+              }
+              return { save: true, value: true };
+            });
+            finalSaved = true;
+            break;
+          } catch (saveErr) {
+            lastSaveErr = saveErr;
+            if (attempt < saveAttempts - 1) {
+              await new Promise((r) => setTimeout(r, 30 * (attempt + 1)));
             }
           }
-          if (fresh.userId === user.userId) {
-            appendMcpAuditEntry(fresh.workspace, {
-              tool: toolName,
-              scope: requiredScope,
-              blogId: task.blogId,
-              status: delivery.status === 'SENT' ? 'ok' : 'error',
-              authMethod: auth.authMethod,
-              detail: `Executed inbox reply task ${task.id} (${delivery.status})`
+        }
+        if (!finalSaved) {
+          if (releasedPreDispatch) {
+            recordPendingNoWriteApprovalRelease(found.owner.userId, task.id, {
+              claimIso: nowIso,
+              reservationDetail: 'Reserved for MCP inbox reply dispatch.'
             });
+            return rpcResult(
+              req.id,
+              toolErr(
+                'APPROVAL_RELEASE_PENDING',
+                'No inbox reply was sent, but releasing the approval reservation failed transiently. Retry on this instance once storage recovers; if the service restarts first, a human operator can release the unfinished reservation via PATCH /api/v2/tasks/:id with releaseUnfinishedReservation=true.',
+                { confirmedNoWrite: true, taskId: task.id }
+              ),
+              negotiatedProto
+            );
           }
-          return { save: true, value: true };
-        });
+          throw lastSaveErr;
+        }
         if (found.owner.userId !== user.userId) {
           await recordAudit({ repo, userId: user.userId, tool: toolName, scope: requiredScope, blogId: task.blogId, status: delivery.status === 'SENT' ? 'ok' : 'error', authMethod: auth.authMethod, detail: `Executed inbox reply task ${task.id} (${delivery.status})` });
         }
@@ -2550,11 +2643,12 @@ export async function handleMcpJsonRpc(params: {
         const cmp = fresh.workspace.adCampaigns.find((x) => x.id === campaignId && x.blogId === task.blogId);
         if (!t) return { save: false, value: { ok: false as const, code: 'APPROVAL_ALREADY_CONSUMED' } };
         if (t.consumedAt) {
-          const pendingClaim = getPendingNoWriteAdReleaseClaim(found.owner.userId, t.id);
+          const pending = getPendingNoWriteApprovalRelease(found.owner.userId, t.id);
           const recoverable = Boolean(
-            pendingClaim &&
-              t.consumedAt === pendingClaim &&
-              t.executionDetail === 'Reserved for MCP ad campaign update.'
+            pending &&
+              t.consumedAt === pending.claimIso &&
+              t.executionDetail === 'Reserved for MCP ad campaign update.' &&
+              pending.reservationDetail === 'Reserved for MCP ad campaign update.'
           );
           if (!recoverable) {
             return { save: false, value: { ok: false as const, code: 'APPROVAL_ALREADY_CONSUMED' } };
@@ -2573,7 +2667,7 @@ export async function handleMcpJsonRpc(params: {
         return rpcResult(req.id, toolErr(claimedAd?.value.code || 'CLAIM_FAILED', 'Could not reserve ad campaign approval task.'), negotiatedProto);
       }
       if (healedMcpAdClaim) {
-        clearPendingNoWriteAdRelease(found.owner.userId, task.id);
+        clearPendingNoWriteApprovalRelease(found.owner.userId, task.id);
       }
 
       const cmpSnap = claimedAd.value.campaign;
@@ -2612,12 +2706,15 @@ export async function handleMcpJsonRpc(params: {
             }
           }
           if (!cleanupSaved && remote.confirmedNoWrite) {
-            recordPendingNoWriteAdRelease(found.owner.userId, task.id, nowIso);
+            recordPendingNoWriteApprovalRelease(found.owner.userId, task.id, {
+              claimIso: nowIso,
+              reservationDetail: 'Reserved for MCP ad campaign update.'
+            });
             return rpcResult(
               req.id,
               toolErr(
                 'APPROVAL_RELEASE_PENDING',
-                'No provider update was sent, but releasing the approval reservation failed transiently. Retry once storage recovers.',
+                'No provider update was sent, but releasing the approval reservation failed transiently. Retry on this instance once storage recovers; if the service restarts before retrying, a human operator can release the unfinished reservation via PATCH /api/v2/tasks/:id with releaseUnfinishedReservation=true.',
                 { confirmedNoWrite: true, taskId: task.id, providerManageUrl: remote.providerManageUrl }
               ),
               negotiatedProto

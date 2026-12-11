@@ -432,6 +432,12 @@ export async function publishPostToConnectedNetworks(params: {
   expectedDestinationAccountIds?: Partial<Record<NetworkKey, string>>;
   /** When true (approval-gated dispatch), hold/fail any destination whose account ID was not pinned at approval. */
   requirePinnedDestinationAccounts?: boolean;
+  /**
+   * Networks whose legacy (pre-cover-digest) PUBLISHED receipt is backed by an immutable dispatch
+   * checkpoint carrying the exact current cover-aware media. Legacy receipts for custom-cover posts
+   * are NEVER upgraded or treated as proving the current cover without this evidence.
+   */
+  trustedLegacyCoverNetworks?: ReadonlySet<NetworkKey>;
 }): Promise<{ allSucceeded: boolean; summaryNote: string; deliveryResults: PostDeliveryResult[] }> {
   const { claimToken, post, repo } = params;
   if (!claimToken) return dispatchPostToConnectedNetworks(params);
@@ -464,6 +470,7 @@ async function dispatchPostToConnectedNetworks(params: {
   deferPostInventory?: boolean;
   expectedDestinationAccountIds?: Partial<Record<NetworkKey, string>>;
   requirePinnedDestinationAccounts?: boolean;
+  trustedLegacyCoverNetworks?: ReadonlySet<NetworkKey>;
 }): Promise<{ allSucceeded: boolean; summaryNote: string; deliveryResults: PostDeliveryResult[] }> {
   const results: string[] = [];
   let anyFailure = params.post.networks.length === 0;
@@ -487,18 +494,20 @@ async function dispatchPostToConnectedNetworks(params: {
 
   // Seed durable receipt map ONLY with prior receipts that match this exact outbound content revision
   // so editing a partially published post can NEVER inherit a PUBLISHED receipt for copy never sent.
+  // For posts carrying custom cover fields, require explicit checkpoint-backed cover evidence
+  // (`trustedLegacyCoverNetworks`) before upgrading a pre-upgrade legacy receipt.
   const receiptMap = new Map<NetworkKey, PostDeliveryResult>();
   const priorPublished = new Map<NetworkKey, PostDeliveryResult>();
   for (const prev of params.post.deliveryResults ?? []) {
-    const sameContent =
-      !prev.contentRevision ||
-      prev.contentRevision === currentContentRevision ||
-      (legacyContentRevision !== null && prev.contentRevision === legacyContentRevision);
-    if (!sameContent) continue;
-    const upgradedRevision =
-      legacyContentRevision !== null && prev.contentRevision === legacyContentRevision
-        ? currentContentRevision
-        : prev.contentRevision ?? currentContentRevision;
+    const exactMatch = !prev.contentRevision || prev.contentRevision === currentContentRevision;
+    const verifiedLegacyCoverMatch =
+      legacyContentRevision !== null &&
+      prev.contentRevision === legacyContentRevision &&
+      Boolean(params.trustedLegacyCoverNetworks?.has(prev.network));
+    if (!exactMatch && !verifiedLegacyCoverMatch) continue;
+    const upgradedRevision = verifiedLegacyCoverMatch
+      ? currentContentRevision
+      : prev.contentRevision ?? currentContentRevision;
     receiptMap.set(prev.network, { ...prev, contentRevision: upgradedRevision });
     if (prev.status === 'PUBLISHED') {
       priorPublished.set(prev.network, {

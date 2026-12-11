@@ -586,6 +586,10 @@ async function mapUserRow(
   const totpSecret = rawTotp
     ? await decryptAtRest(rawTotp, encryptionKey, previousEncryptionKeys)
     : null;
+  const emailVerified = Boolean(raw.email_verified);
+  if (emailVerified) {
+    workspace.user.emailEverVerified = true;
+  }
   return {
     userId: Number(raw.user_id),
     email: String(raw.email),
@@ -597,7 +601,7 @@ async function mapUserRow(
     totpEnabled: Boolean(raw.totp_enabled),
     plan: String(raw.plan) as UserAccountRow['plan'],
     status: String(raw.status) as UserAccountRow['status'],
-    emailVerified: Boolean(raw.email_verified),
+    emailVerified,
     verificationToken: raw.verification_token ? String(raw.verification_token) : null,
     role: String(raw.role) === 'ADMIN' ? 'ADMIN' : 'USER',
     workspace,
@@ -656,7 +660,7 @@ export class D1PlatformRepository implements PlatformRepository {
   }> {
     await this.ensureReady();
     const targetKey = (newKey?.trim() || this.encryptionKey || '').trim();
-    if (!targetKey || (this.requireEncryptionKey && targetKey.length < MIN_ENCRYPTION_KEY_LENGTH)) {
+    if (!targetKey || targetKey.length < MIN_ENCRYPTION_KEY_LENGTH) {
       throw new Error(
         `APP_ENCRYPTION_KEY (at least ${MIN_ENCRYPTION_KEY_LENGTH} characters) is required to encrypt or rotate stored credentials.`
       );
@@ -1817,28 +1821,41 @@ export class D1PlatformRepository implements PlatformRepository {
     for (const row of rows.results) {
       if (row.kind === 'verification') {
         const hashed = await hashStoredToken(row.token);
-        const cleared = await this.db
-          .prepare(
-            `UPDATE users
-             SET verification_token = NULL
-             WHERE (verification_token = ? OR verification_token = ?)
-             RETURNING user_id`
-          )
-          .bind(hashed, row.token)
-          .all<{ user_id: number }>();
-        if (cleared.results.length > 0) {
-          const revNow = new Date().toISOString();
-          for (const clearedRow of cleared.results) {
-            await this.db
-              .prepare(
-                `UPDATE user_revisions
-                 SET version = version + 1, write_token = ?, updated_at = ?
-                 WHERE user_id = ?`
-              )
-              .bind(randomToken('rev', 12), revNow, Number(clearedRow.user_id))
-              .run();
-          }
-          invalidated += cleared.results.length;
+        const revNow = new Date().toISOString();
+        const revWriteToken = randomToken('rev', 12);
+        // Commit revision backfill/advance and conditional token clear in one atomic batch so
+        // concurrent pre-invalidation saves fail CAS (including legacy accounts without a revision row)
+        // while saves started after invalidation observe verification_token = NULL and succeed.
+        const batchRes = await this.db.batch([
+          this.db
+            .prepare(
+              `INSERT OR IGNORE INTO user_revisions (user_id, version, write_token, updated_at)
+               SELECT user_id, 0, ?, ?
+               FROM users
+               WHERE verification_token = ? OR verification_token = ?`
+            )
+            .bind(revWriteToken, revNow, hashed, row.token),
+          this.db
+            .prepare(
+              `UPDATE user_revisions
+               SET version = version + 1, write_token = ?, updated_at = ?
+               WHERE user_id IN (
+                 SELECT user_id FROM users WHERE verification_token = ? OR verification_token = ?
+               )`
+            )
+            .bind(revWriteToken, revNow, hashed, row.token),
+          this.db
+            .prepare(
+              `UPDATE users
+               SET verification_token = NULL
+               WHERE verification_token = ? OR verification_token = ?
+               RETURNING user_id`
+            )
+            .bind(hashed, row.token)
+        ]);
+        const cleared = batchRes[2] as { results?: Array<{ user_id: number }> } | undefined;
+        if ((cleared?.results?.length ?? 0) > 0) {
+          invalidated += cleared!.results!.length;
         }
       } else if (row.kind === 'reset') {
         const tokenHash = await sha256Hex(row.token);
@@ -2490,6 +2507,9 @@ export class D1PlatformRepository implements PlatformRepository {
     user.workspace.user.apiToken = user.apiToken;
     user.workspace.user.totpEnabled = user.totpEnabled;
     user.workspace.user.emailVerified = user.emailVerified;
+    if (user.emailVerified) {
+      user.workspace.user.emailEverVerified = true;
+    }
     user.workspace.user.role = user.role;
 
     for (const brand of user.workspace.brands) {
@@ -2554,6 +2574,21 @@ export class D1PlatformRepository implements PlatformRepository {
           requireKey: this.requireEncryptionKey
         })
       : null;
+    const upsertCred = options?.upsertOAuthCredential;
+    const storedUpsertCred =
+      upsertCred && upsertCred.userId === user.userId
+        ? {
+            row: upsertCred,
+            accessToken: await encryptAtRest(upsertCred.accessToken, this.encryptionKey, {
+              requireKey: this.requireEncryptionKey
+            }),
+            refreshToken: upsertCred.refreshToken
+              ? await encryptAtRest(upsertCred.refreshToken, this.encryptionKey, {
+                  requireKey: this.requireEncryptionKey
+                })
+              : null
+          }
+        : null;
     const reqSessionHash = options?.requireActiveSessionHash?.trim() || '';
     const consumeResetHash = options?.consumePasswordResetTokenHash?.trim() || '';
     const extraPredicates: string[] = [];
@@ -3010,6 +3045,40 @@ export class D1PlatformRepository implements PlatformRepository {
                AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
           )
           .bind(consumeResetHash, user.userId, user.userId, writeToken)
+      );
+    }
+
+    if (storedUpsertCred) {
+      stmts.push(
+        this.db
+          .prepare(
+            `INSERT INTO oauth_credentials (
+               blog_id, user_id, network, access_token, refresh_token, expires_at, account_id, account_handle, updated_at
+             )
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+             WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)
+             ON CONFLICT(blog_id, network) DO UPDATE SET
+               user_id = excluded.user_id,
+               access_token = excluded.access_token,
+               refresh_token = excluded.refresh_token,
+               expires_at = excluded.expires_at,
+               account_id = excluded.account_id,
+               account_handle = excluded.account_handle,
+               updated_at = excluded.updated_at`
+          )
+          .bind(
+            storedUpsertCred.row.blogId,
+            storedUpsertCred.row.userId,
+            storedUpsertCred.row.network,
+            storedUpsertCred.accessToken,
+            storedUpsertCred.refreshToken,
+            storedUpsertCred.row.expiresAt,
+            storedUpsertCred.row.accountId,
+            storedUpsertCred.row.accountHandle,
+            storedUpsertCred.row.updatedAt,
+            user.userId,
+            writeToken
+          )
       );
     }
 

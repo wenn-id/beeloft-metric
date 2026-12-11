@@ -93,6 +93,10 @@ import {
   validatePostDestinationCapabilities,
   verifyWebhookSignature
 } from '../services/socialPublish.js';
+import {
+  clearPendingNoWriteApprovalRelease,
+  RELEASABLE_RESERVATION_DETAILS
+} from '../services/sync/remoteAdCampaigns.js';
 import { parsePlannerBulkCsv } from '../services/csvBulkImport.js';
 import {
   listOAuthProviderStatuses,
@@ -3600,17 +3604,21 @@ export function registerProductionExtraRoutes(
     if (!auth) return { error: 'Authentication required.' };
     const user = auth.user;
     const { id } = req.params as { id: string };
-    const body = (req.body ?? {}) as { status?: 'PENDING' | 'APPROVED' | 'REJECTED'; reviewerNote?: string };
+    const body = (req.body ?? {}) as {
+      status?: 'PENDING' | 'APPROVED' | 'REJECTED';
+      reviewerNote?: string;
+      releaseUnfinishedReservation?: boolean;
+    };
     if (!body.status || !['PENDING', 'APPROVED', 'REJECTED'].includes(body.status)) {
       reply.code(400);
       return { error: 'Valid task status is required.' };
     }
-    if (body.status === 'APPROVED' && auth.authMethod === 'api_token') {
+    if ((body.status === 'APPROVED' || body.releaseUnfinishedReservation) && auth.authMethod === 'api_token') {
       reply.code(403);
       return {
         code: 'HUMAN_SESSION_REQUIRED',
         error:
-          'Approvals require a signed-in human browser session. API tokens and AI agents cannot self-approve review tasks.'
+          'Approvals and reservation reconciliation require a signed-in human browser session. API tokens and AI agents cannot self-approve or release review tasks.'
       };
     }
     const found = await findWorkspaceOwnerForItem(
@@ -3665,6 +3673,49 @@ export function registerProductionExtraRoutes(
         if (!task) return { save: false, value: null };
 
         if (task.consumedAt) {
+          // Explicit operator reconciliation path: a signed-in human browser session may release
+          // an unfinished pre-dispatch reservation ONLY when executionDetail matches a known
+          // pre-dispatch marker (never executed or ambiguous outcomes).
+          if (
+            body.releaseUnfinishedReservation === true &&
+            auth.authMethod === 'session' &&
+            body.status === 'APPROVED' &&
+            task.status === 'APPROVED' &&
+            task.approvedVia === 'human_session' &&
+            !task.stale &&
+            Boolean(task.executionDetail && RELEASABLE_RESERVATION_DETAILS.has(task.executionDetail))
+          ) {
+            if (
+              task.pendingOpToken &&
+              task.actionKind === 'ad_campaign_update' &&
+              task.actionPayload?.campaignId
+            ) {
+              const targetCmp = fresh.workspace.adCampaigns.find(
+                (c) => c.id === task.actionPayload!.campaignId && c.blogId === task.blogId
+              );
+              if (targetCmp) {
+                if (Array.isArray(targetCmp.activeStatusOps)) {
+                  targetCmp.activeStatusOps = targetCmp.activeStatusOps.filter((tok) => tok !== task.pendingOpToken);
+                  if (targetCmp.activeStatusOps.length <= 1) targetCmp.statusOverlapDetected = false;
+                }
+                if (Array.isArray(targetCmp.activeBudgetOps)) {
+                  targetCmp.activeBudgetOps = targetCmp.activeBudgetOps.filter((tok) => tok !== task.pendingOpToken);
+                  if (targetCmp.activeBudgetOps.length <= 1) targetCmp.budgetOverlapDetected = false;
+                }
+              }
+            }
+            delete task.consumedAt;
+            delete task.pendingOpToken;
+            task.executionDetail =
+              'Reservation released by human operator after confirming no upstream write occurred.';
+            if (typeof body.reviewerNote === 'string' && body.reviewerNote.trim()) {
+              task.reviewerNote = body.reviewerNote.trim();
+            }
+            return {
+              save: true,
+              value: { status: 200 as const, task, reservationReleased: true as const }
+            };
+          }
           return {
             save: false,
             value: {
@@ -3715,38 +3766,21 @@ export function registerProductionExtraRoutes(
             // differing from the ReviewTask snapshot rendered to the human reviewer.
             const overridesMissingFromSnapshot =
               JSON.stringify(postOverridesCanonical ?? null) !== JSON.stringify(taskOverridesCanonical ?? null);
-            // For legacy tasks without contentRevision, require EXACT full destination set and snapshot
-            // equivalence (fail closed if an extra destination was added or any field cannot be proved).
-            const uniquePostNetworks = Array.from(new Set(post.networks)).sort();
-            const expectedLegacyNetworks =
-              Array.isArray(task.networks) && task.networks.length > 0
-                ? Array.from(new Set(task.networks)).sort()
-                : task.network
-                  ? [task.network]
-                  : [];
-            const destinationsExactMatch =
-              expectedLegacyNetworks.length > 0 &&
-              uniquePostNetworks.length === expectedLegacyNetworks.length &&
-              uniquePostNetworks.every((net, idx) => net === expectedLegacyNetworks[idx]);
-            const legacyMismatch =
-              !task.contentRevision &&
-              (task.postText.trim() !== post.text.trim() ||
-                (Boolean(task.scheduledAt) && task.scheduledAt !== post.scheduledAt) ||
-                !destinationsExactMatch ||
-                (post.media?.length ?? 0) > 0 ||
-                Boolean(post.firstComment?.trim()) ||
-                Boolean(postOverridesCanonical));
+            // Fail closed on legacy tasks lacking contentRevision: without a destination-pinned
+            // revision digest, the task cannot prove which connected destination account was active
+            // when review was requested, so we must never mint a pinned approval from it.
+            const missingRevisionEvidence = !task.contentRevision;
             if (
               task.stale ||
-              legacyMismatch ||
+              missingRevisionEvidence ||
               overridesMissingFromSnapshot ||
               (task.contentRevision && task.contentRevision !== currentRevision)
             ) {
               task.stale = true;
               task.staleReason = overridesMissingFromSnapshot
                 ? 'Review snapshot is missing per-network overrides present on the post; submit a fresh review request.'
-                : legacyMismatch
-                  ? 'Legacy review snapshot no longer matches the current draft; submit a fresh review request.'
+                : missingRevisionEvidence
+                  ? 'Legacy review task lacks a destination-pinned revision digest; submit a fresh review request.'
                   : 'Post content, media, destinations, connected account, or schedule changed after review was requested.';
               return {
                 save: true,
@@ -3856,6 +3890,10 @@ export function registerProductionExtraRoutes(
     if (updated.value.status !== 200) {
       reply.code(updated.value.status);
       return { error: updated.value.error, code: updated.value.code };
+    }
+    if ('reservationReleased' in updated.value && updated.value.reservationReleased) {
+      clearPendingNoWriteApprovalRelease(found.owner.userId, id);
+      return { data: updated.value.task, reservationReleased: true };
     }
     return { data: updated.value.task };
   });

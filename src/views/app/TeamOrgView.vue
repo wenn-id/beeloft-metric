@@ -261,13 +261,18 @@ async function saveAgency(): Promise<void> {
   savedMsg.value = 'Organization settings saved.';
 }
 
+let mailTestSeq = 0;
+
 async function sendTestMail(): Promise<void> {
   if (!agency.value) return;
+  const seq = ++mailTestSeq;
   await saveAgency();
+  if (seq !== mailTestSeq || !agency.value) return;
   const res = await apiRequest<{ data: { status: string; settingsChangedDuringTest?: boolean } }>(
     `/api/v2/agency-CK/${agency.value.id}/test-mail`,
     { method: 'POST', body: JSON.stringify({}) }
   );
+  if (seq !== mailTestSeq || !agency.value) return;
   if (res.data.settingsChangedDuringTest) {
     agency.value.lastTestStatus = '';
     savedMsg.value =

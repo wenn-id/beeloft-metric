@@ -56,6 +56,8 @@ export interface BrandConnection {
   accountId: string | null;
   accountHandle: string | null;
   lastSync: string | null;
+  /** Dedicated identifier for the OAuth connect attempt that activated this connection. */
+  connectAttemptId?: string;
   /** Website only: when the last Connections test beacon was accepted. Not traffic; never counted. */
   lastTestAt?: string | null;
 }
@@ -1270,6 +1272,8 @@ export interface ReviewTask {
   approvedVia?: 'human_session';
   /** Single-use execution timestamp set when the approved write action is dispatched. */
   consumedAt?: string;
+  /** Active ad-campaign operation token recorded alongside consumedAt for clean retry/reconciliation. */
+  pendingOpToken?: string;
   /** Human-readable result summary recorded upon execution. */
   executionDetail?: string;
 }
@@ -1781,6 +1785,8 @@ export interface SaveUserOptions {
   requireActiveSessionHash?: string;
   /** Atomically consumes this password_resets token (used=0, unexpired) together with the user update. */
   consumePasswordResetTokenHash?: string;
+  /** Atomically upserts this OAuth credential row in the same transaction as the user workspace commit. */
+  upsertOAuthCredential?: OAuthCredentialRow;
 }
 
 export class SavePreconditionError extends Error {

@@ -350,27 +350,73 @@ export async function updateRemoteAdCampaign(params: {
 }
 
 /**
- * Bounded process-local ledger recording ONLY confirmed no-write ad approval reservations whose
- * storage release save failed transiently, keyed by `${ownerUserId}:${taskId}` -> exact `claimIso`.
+ * Exact pre-dispatch reservation detail strings that prove no upstream provider write was dispatched
+ * before a transient release failure. Human operators may explicitly release ONLY tasks holding one
+ * of these markers; executed or ambiguous outcomes are never releasable.
+ */
+export const RELEASABLE_RESERVATION_DETAILS = new Set<string>([
+  'Reserved for REST ad campaign update.',
+  'Reserved for MCP ad campaign update.',
+  'Reserved for REST inbox reply dispatch.',
+  'Reserved for MCP inbox reply dispatch.'
+]);
+
+export interface PendingNoWriteApprovalRelease {
+  claimIso: string;
+  reservationDetail: string;
+  opToken?: string;
+}
+
+/**
+ * Bounded process-local ledger recording ONLY confirmed no-write approval reservations whose
+ * storage release save failed transiently, keyed by `${ownerUserId}:${taskId}`.
  * Ambiguous outcomes are NEVER recorded here so they always stay held for reconciliation.
  */
-const pendingNoWriteAdApprovalReleases = new Map<string, string>();
+const pendingNoWriteApprovalReleases = new Map<string, PendingNoWriteApprovalRelease>();
 const MAX_PENDING_NOWRITE_RELEASES = 512;
 
-export function recordPendingNoWriteAdRelease(ownerUserId: number, taskId: string, claimIso: string): void {
+export function recordPendingNoWriteApprovalRelease(
+  ownerUserId: number,
+  taskId: string,
+  record: PendingNoWriteApprovalRelease
+): void {
   const key = `${ownerUserId}:${taskId}`;
-  pendingNoWriteAdApprovalReleases.delete(key);
-  pendingNoWriteAdApprovalReleases.set(key, claimIso);
-  if (pendingNoWriteAdApprovalReleases.size > MAX_PENDING_NOWRITE_RELEASES) {
-    const oldest = pendingNoWriteAdApprovalReleases.keys().next().value;
-    if (oldest) pendingNoWriteAdApprovalReleases.delete(oldest);
+  pendingNoWriteApprovalReleases.delete(key);
+  pendingNoWriteApprovalReleases.set(key, { ...record });
+  if (pendingNoWriteApprovalReleases.size > MAX_PENDING_NOWRITE_RELEASES) {
+    const oldest = pendingNoWriteApprovalReleases.keys().next().value;
+    if (oldest) pendingNoWriteApprovalReleases.delete(oldest);
   }
 }
 
+export function getPendingNoWriteApprovalRelease(
+  ownerUserId: number,
+  taskId: string
+): PendingNoWriteApprovalRelease | undefined {
+  return pendingNoWriteApprovalReleases.get(`${ownerUserId}:${taskId}`);
+}
+
+export function clearPendingNoWriteApprovalRelease(ownerUserId: number, taskId: string): void {
+  pendingNoWriteApprovalReleases.delete(`${ownerUserId}:${taskId}`);
+}
+
+export function recordPendingNoWriteAdRelease(
+  ownerUserId: number,
+  taskId: string,
+  claimIso: string,
+  options?: { opToken?: string; reservationDetail?: string }
+): void {
+  recordPendingNoWriteApprovalRelease(ownerUserId, taskId, {
+    claimIso,
+    reservationDetail: options?.reservationDetail ?? 'Reserved for REST ad campaign update.',
+    ...(options?.opToken ? { opToken: options.opToken } : {})
+  });
+}
+
 export function getPendingNoWriteAdReleaseClaim(ownerUserId: number, taskId: string): string | undefined {
-  return pendingNoWriteAdApprovalReleases.get(`${ownerUserId}:${taskId}`);
+  return pendingNoWriteApprovalReleases.get(`${ownerUserId}:${taskId}`)?.claimIso;
 }
 
 export function clearPendingNoWriteAdRelease(ownerUserId: number, taskId: string): void {
-  pendingNoWriteAdApprovalReleases.delete(`${ownerUserId}:${taskId}`);
+  clearPendingNoWriteApprovalRelease(ownerUserId, taskId);
 }

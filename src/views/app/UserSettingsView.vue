@@ -673,6 +673,7 @@ const revealedTokenCreatedAt = ref<string | null>(null);
 const revealedTokenPrefix = ref<string | null>(null);
 let apiTabDepartureEpoch = 0;
 let tokenIssuanceEpoch = 0;
+let totpEpoch = 0;
 const hasApiToken = ref(false);
 const apiTokenPrefix = ref<string | null>(null);
 const apiTokenCreatedAt = ref<string | null>(null);
@@ -838,6 +839,7 @@ async function syncInputs(): Promise<void> {
   }
   const syncIssuanceEpoch = tokenIssuanceEpoch;
   const syncDepartureEpoch = apiTabDepartureEpoch;
+  const syncTotpEpoch = totpEpoch;
   const [tokRes, ordRes, auditRes] = await Promise.all([
     apiRequest<{
       data: {
@@ -883,7 +885,9 @@ async function syncInputs(): Promise<void> {
     apiTokenLastUsedAt.value = tokRes.data.lastUsedAt ?? null;
     apiTokenExpiresAt.value = tokRes.data.expiresAt ?? null;
   }
-  totpEnabled.value = tokRes.data.totpEnabled;
+  if (syncTotpEpoch === totpEpoch) {
+    totpEnabled.value = tokRes.data.totpEnabled;
+  }
   approvedScopes.value = [...tokRes.data.approvedMcpScopes];
   if (Array.isArray(tokRes.data.scopeCatalog)) {
     scopeCatalog.value = tokRes.data.scopeCatalog;
@@ -1061,7 +1065,7 @@ function openRegenModal(): void {
 }
 
 async function confirmRegen(): Promise<void> {
-  if (regeneratingToken.value) return;
+  if (regeneratingToken.value || activeTab.value !== 'api') return;
   regeneratingToken.value = true;
   errMsg.value = '';
   savedMsg.value = '';
@@ -1135,6 +1139,7 @@ async function confirmTotpEnable(): Promise<void> {
         body: JSON.stringify({ code: totpVerifyCode.value })
       }
     );
+    totpEpoch += 1;
     totpEnabled.value = res.data.totpEnabled;
     totpSetupSecret.value = '';
     totpVerifyCode.value = '';
@@ -1165,6 +1170,7 @@ async function confirmDisableTotp(): Promise<void> {
         })
       }
     );
+    totpEpoch += 1;
     totpEnabled.value = res.data.totpEnabled;
     disableTotpOpen.value = false;
     savedMsg.value = 'Two-factor authentication disabled.';
@@ -1199,8 +1205,13 @@ watch(() => route.path, (p) => {
 
 watch(activeTab, (tab, prevTab) => {
   if (prevTab === 'api' && tab !== 'api') {
-    // End the one-time token reveal and invalidate any pending reveal as soon as the user leaves the API tab.
+    // End the one-time token reveal, close the confirmation dialog, clear credentials,
+    // and invalidate any pending reveal as soon as the user leaves the API tab.
     apiTabDepartureEpoch += 1;
+    regenOpen.value = false;
+    regenWord.value = '';
+    regenPassword.value = '';
+    regenTotpCode.value = '';
     apiToken.value = '';
     revealedTokenCreatedAt.value = null;
     revealedTokenPrefix.value = null;

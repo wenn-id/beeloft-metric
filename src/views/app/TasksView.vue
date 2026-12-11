@@ -152,7 +152,12 @@
               >
                 <span v-if="entry.override.isShort"><strong>YouTube Short:</strong> Yes </span>
                 <span v-if="entry.override.parseMode"><strong>Parse mode:</strong> <code>{{ entry.override.parseMode }}</code> </span>
-                <span v-if="entry.override.threadDelaySeconds"><strong>Thread delay:</strong> {{ entry.override.threadDelaySeconds }}s </span>
+                <span v-if="entry.override.threadDelaySeconds">
+                  <strong>Thread delay:</strong> {{ effectiveThreadDelaySeconds(entry.override.threadDelaySeconds) }}s
+                  <template v-if="Number(entry.override.threadDelaySeconds) > 5">
+                    (requested {{ entry.override.threadDelaySeconds }}s, capped at 5s max)
+                  </template>
+                </span>
                 <span v-if="entry.override.disableComment"><strong>Comments disabled:</strong> Yes </span>
                 <span v-if="entry.override.disableDuet"><strong>Duet disabled:</strong> Yes </span>
                 <span v-if="entry.override.disableStitch"><strong>Stitch disabled:</strong> Yes </span>
@@ -359,6 +364,12 @@ async function loadTasks(): Promise<void> {
     actionError.value = err instanceof Error ? err.message : 'Unable to load approval tasks.';
     loading.value = false;
   }
+}
+
+function effectiveThreadDelaySeconds(raw: number | undefined): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(5, n);
 }
 
 async function updateTask(id: string, status: 'APPROVED' | 'REJECTED'): Promise<void> {

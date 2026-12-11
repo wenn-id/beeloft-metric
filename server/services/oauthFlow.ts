@@ -14,6 +14,26 @@ const DISCORD_WEBHOOK_HOSTS = new Set([
   'ptb.discord.com'
 ]);
 
+const channelConnectLocks = new Map<string, Promise<void>>();
+
+async function withChannelConnectLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = channelConnectLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  channelConnectLocks.set(key, current);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (channelConnectLocks.get(key) === current) {
+      channelConnectLocks.delete(key);
+    }
+  }
+}
+
 export function parseDiscordWebhookUrl(
   raw: string
 ): { cleanUrl: string; webhookId: string } | null {
@@ -1029,6 +1049,7 @@ export async function exchangeOAuthCallback(params: {
   const expiresAt =
     expiresInSec !== null && expiresInSec > 0 ? new Date(Date.now() + expiresInSec * 1000).toISOString() : null;
 
+  const connectAttemptId = randomToken('conn', 12);
   const savedCred: OAuthCredentialRow = {
     blogId: stateRow.blogId,
     userId: stateRow.userId,
@@ -1040,81 +1061,65 @@ export async function exchangeOAuthCallback(params: {
     accountHandle,
     updatedAt: nowIso
   };
-  // Commit the brand connection identity BEFORE storing the new OAuth credential so no concurrent
-  // publish dispatch can observe the old brand accountId paired with the new credential (SEC-06).
-  // Defer analytics history and initial follower mutations until AFTER saveOAuthCredential succeeds
-  // so a failed credential write leaves zero stray analytics state when priorConnection is restored.
-  const activation = await runAtomicUserMutation(params.repo, stateRow.userId, async (user) => {
-    const brand = user.workspace.brands.find((b) => b.blogId === stateRow.blogId);
-    if (!brand || !brand.connections[params.network]) {
-      return { save: false, value: null };
-    }
-    const priorConnection = structuredClone(brand.connections[params.network]);
-    const priorGoogleAdsLoginCustomerId = brand.googleAdsLoginCustomerId;
-    brand.connections[params.network].connected = true;
-    brand.connections[params.network].verified = true;
-    brand.connections[params.network].authMode = 'oauth';
-    brand.connections[params.network].accountId = accountId;
-    brand.connections[params.network].accountHandle = accountHandle;
-    brand.connections[params.network].lastSync = nowIso;
-    if (params.network === 'googleAds') {
-      brand.googleAdsLoginCustomerId = googleAdsLoginCustomerId;
-    }
-    return {
-      save: true,
-      value: { priorConnection, priorGoogleAdsLoginCustomerId }
-    };
-  });
-
-  try {
-    await params.repo.saveOAuthCredential(savedCred);
-  } catch (credErr) {
-    if (activation?.value) {
-      const { priorConnection, priorGoogleAdsLoginCustomerId } = activation.value;
-      await runAtomicUserMutation(params.repo, stateRow.userId, (user) => {
+  // Serialize per-channel callback commits and persist brand connection identity + encrypted OAuth
+  // credential inside ONE atomic saveUser transaction so a superseded callback can never overwrite
+  // a newer connection's credential and a credential-write failure never leaves a half-switched
+  // brand connection (no lastSync-based rollback window).
+  await withChannelConnectLock(`${stateRow.blogId}:${params.network}`, async () => {
+    const activation = await runAtomicUserMutation(
+      params.repo,
+      stateRow.userId,
+      async (user) => {
         const brand = user.workspace.brands.find((b) => b.blogId === stateRow.blogId);
-        const conn = brand?.connections?.[params.network];
-        if (!brand || !conn) return { save: false, value: false };
-        // Restore prior connection ONLY if no newer connection replaced this attempt's identity.
-        if (conn.accountId !== accountId || conn.lastSync !== nowIso) {
+        if (!brand || !brand.connections[params.network]) {
           return { save: false, value: false };
         }
-        brand.connections[params.network] = priorConnection;
+        brand.connections[params.network].connected = true;
+        brand.connections[params.network].verified = true;
+        brand.connections[params.network].authMode = 'oauth';
+        brand.connections[params.network].accountId = accountId;
+        brand.connections[params.network].accountHandle = accountHandle;
+        brand.connections[params.network].lastSync = nowIso;
+        brand.connections[params.network].connectAttemptId = connectAttemptId;
         if (params.network === 'googleAds') {
-          brand.googleAdsLoginCustomerId = priorGoogleAdsLoginCustomerId;
+          brand.googleAdsLoginCustomerId = googleAdsLoginCustomerId;
         }
         return { save: true, value: true };
-      }).catch(() => undefined);
-    }
-    throw credErr;
-  }
+      },
+      { saveOptions: { upsertOAuthCredential: savedCred } }
+    );
+    if (!activation?.value) return;
 
-  await runAtomicUserMutation(params.repo, stateRow.userId, async (user) => {
-    const brand = user.workspace.brands.find((b) => b.blogId === stateRow.blogId);
-    const conn = brand?.connections?.[params.network];
-    if (!brand || !conn || !conn.connected) {
-      return { save: false, value: null };
-    }
-    // Verify captured credential still matches the fresh brand connection identity before recording
-    // metric account history or syncing so an older overlapping callback cannot corrupt a newer account.
-    if ((conn.accountId || '').trim() !== (savedCred.accountId || '').trim()) {
-      return { save: false, value: null };
-    }
-    beginMetricAccount(user.workspace, brand, params.network, accountId, accountHandle, nowIso);
-    // Only seed a connect-day follower row for channels that actually import followers; paid/local
-    // channels without followers must never seed a synthetic zero row before real daily rows arrive.
-    if (importsMetric(params.network, 'followers', accountId)) {
-      recordInitialMetricSnapshot(user.workspace, brand, params.network, initialFollowers);
-    }
-    await syncSingleChannel({
-      repo: params.repo,
-      env,
-      workspace: user.workspace,
-      brand,
-      network: params.network,
-      cred: savedCred
+    await runAtomicUserMutation(params.repo, stateRow.userId, async (user) => {
+      const brand = user.workspace.brands.find((b) => b.blogId === stateRow.blogId);
+      const conn = brand?.connections?.[params.network];
+      if (!brand || !conn || !conn.connected) {
+        return { save: false, value: null };
+      }
+      // Verify BOTH the dedicated connectAttemptId and accountId still match before recording
+      // metric account history or syncing so an overlapping newer connect is never overwritten.
+      if (
+        conn.connectAttemptId !== connectAttemptId ||
+        (conn.accountId || '').trim() !== (savedCred.accountId || '').trim()
+      ) {
+        return { save: false, value: null };
+      }
+      beginMetricAccount(user.workspace, brand, params.network, accountId, accountHandle, nowIso);
+      // Only seed a connect-day follower row for channels that actually import followers; paid/local
+      // channels without followers must never seed a synthetic zero row before real daily rows arrive.
+      if (importsMetric(params.network, 'followers', accountId)) {
+        recordInitialMetricSnapshot(user.workspace, brand, params.network, initialFollowers);
+      }
+      await syncSingleChannel({
+        repo: params.repo,
+        env,
+        workspace: user.workspace,
+        brand,
+        network: params.network,
+        cred: savedCred
+      });
+      return { save: true, value: true };
     });
-    return { save: true, value: true };
   });
 
   return {
