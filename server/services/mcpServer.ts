@@ -33,6 +33,7 @@ import {
   type McpScopeId
 } from './mcpScopes.js';
 import { checkMonthlyPostQuota } from './plannerQuota.js';
+import { TOKEN_SCHEDULE_HOLD_ERROR, TOKEN_SCHEDULE_HOLD_NOTE } from './publishApproval.js';
 import {
   computePlannerPostRevision,
   postToRevisionInput,
@@ -75,7 +76,7 @@ export const MCP_SERVER_INFO = {
 const MCP_INSTRUCTIONS = [
   'Voution MCP server for verified social media analytics, UMKM Command Center, content pillars, mirror comparisons, planner drafts, and human-approved live publishing.',
   'Always preserve null vs zero honesty: when a metric is null or marked unavailable, report it as unavailable rather than 0, and always cite sample size (n=) and date window.',
-  'Never assume an unapproved post can be published live. Create DRAFT or SCHEDULED posts with create_planner_post, or queue high-impact writes via request_publish_approval, request_inbox_reply_approval, or request_ad_campaign_approval.',
+  'Never assume an unapproved post can be published live. Create DRAFT posts with create_planner_post (agents cannot schedule them), or queue high-impact writes via request_publish_approval, request_inbox_reply_approval, or request_ad_campaign_approval.',
   'After requesting approval, tell the human reviewer the exact taskId and ask them to open My Tasks in Voution (browser session required; API tokens cannot self-approve). Only call execute_approved_action once get_approval_status reports status=APPROVED.'
 ].join(' ');
 
@@ -252,7 +253,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'create_planner_post',
     description:
-      'Create a new DRAFT (default) or SCHEDULED post in Planner respecting monthly plan quotas. Rejects PUBLISHED directly (use request_publish_approval instead). Requires scope: mcp:planner:write.',
+      'Create a new DRAFT post in Planner. API tokens and AI agents cannot schedule or publish: status SCHEDULED is saved as DRAFT until a signed-in human schedules or approves it, and PUBLISHED is rejected (use request_publish_approval instead). Requires scope: mcp:planner:write.',
     requiredScope: 'mcp:planner:write',
     inputSchema: {
       type: 'object',
@@ -269,7 +270,11 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
           items: { type: 'string' },
           description: 'Target social networks (e.g. ["instagram", "tiktok"]).'
         },
-        status: { type: 'string', enum: ['DRAFT', 'SCHEDULED'], description: 'Default DRAFT.' },
+        status: {
+          type: 'string',
+          enum: ['DRAFT', 'SCHEDULED'],
+          description: 'Default DRAFT. SCHEDULED is saved as DRAFT pending human approval.'
+        },
         firstComment: { type: 'string', description: 'Optional first comment.' },
         media: {
           type: 'array',
@@ -1348,6 +1353,9 @@ export async function handleMcpJsonRpc(params: {
         return rpcResult(req.id, toolErr('INVALID_SCHEDULE', resolvedSchedule.error), negotiatedProto);
       }
       const firstComment = typeof args.firstComment === 'string' ? args.firstComment : '';
+      // API tokens / AI agents can only create drafts; a signed-in human must schedule or approve them.
+      const heldForApproval = auth.authMethod === 'api_token' && rawStatus === 'SCHEDULED';
+      const effectiveStatus: 'DRAFT' | 'SCHEDULED' = heldForApproval ? 'DRAFT' : (rawStatus as 'DRAFT' | 'SCHEDULED');
       const created = await runAtomicUserMutation(
         repo,
         access.owner.userId,
@@ -1360,7 +1368,7 @@ export async function handleMcpJsonRpc(params: {
               return { save: false, value: { allowed: true as const, post: existing, replayed: true } };
             }
           }
-          if (rawStatus === 'SCHEDULED') {
+          if (effectiveStatus === 'SCHEDULED') {
             const quota = checkMonthlyPostQuota({
               owner: fresh,
               blogId: access.brand.blogId,
@@ -1376,13 +1384,15 @@ export async function handleMcpJsonRpc(params: {
             blogId: access.brand.blogId,
             text,
             scheduledAt: resolvedSchedule.utcIso,
-            status: rawStatus as 'DRAFT' | 'SCHEDULED',
+            status: effectiveStatus,
             networks: validNetworks,
             media,
             firstComment,
-            notes: 'Created via Voution MCP connector.',
+            notes: heldForApproval ? TOKEN_SCHEDULE_HOLD_NOTE : 'Created via Voution MCP connector.',
             ...(cleanOverrides ? { networkOverrides: cleanOverrides } : {}),
-            ...(idempotencyKey ? { idempotencyKey } : {})
+            ...(idempotencyKey ? { idempotencyKey } : {}),
+            createdVia: auth.authMethod,
+            lastEditedVia: auth.authMethod
           };
           fresh.workspace.plannerPosts.unshift(post);
           if (fresh.userId === user.userId) {
@@ -1416,7 +1426,15 @@ export async function handleMcpJsonRpc(params: {
           detail: `Created ${created.value.post.status} post ${created.value.post.id}`
         });
       }
-      return rpcResult(req.id, toolOk({ ok: true, post: created.value.post }), negotiatedProto);
+      return rpcResult(
+        req.id,
+        toolOk({
+          ok: true,
+          post: created.value.post,
+          ...(heldForApproval ? { approvalRequired: true, approvalDetail: TOKEN_SCHEDULE_HOLD_ERROR } : {})
+        }),
+        negotiatedProto
+      );
     }
 
     if (toolName === 'update_brand_goals_or_pillars') {
@@ -1714,7 +1732,9 @@ export async function handleMcpJsonRpc(params: {
               networks: validNets,
               media,
               firstComment: typeof args.firstComment === 'string' ? args.firstComment : '',
-              notes: note || 'AI Agent draft queued for live publish approval.'
+              notes: note || 'AI Agent draft queued for live publish approval.',
+              createdVia: auth.authMethod,
+              lastEditedVia: auth.authMethod
             };
             fresh.workspace.plannerPosts.unshift(targetPost);
           }

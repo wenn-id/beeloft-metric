@@ -12,6 +12,7 @@ import { D1PlatformRepository } from '../storage/d1Repository.js';
 import { NodeFilePlatformRepository } from '../storage/nodeFileRepository.js';
 import type { D1DatabaseLike, D1PreparedStatementLike } from '../types.js';
 import workerEntry from '../../worker/index.js';
+import { lastInviteToken } from './inviteTokenHelper.js';
 
 function extractCookieHeader(setCookieHeader: string | string[] | undefined): string {
   if (!setCookieHeader) return '';
@@ -553,7 +554,7 @@ describe('Audit Remediation Issues #11 through #15 (Real SQLite D1 + API + Worke
     });
     expect(invEditor.statusCode).toBe(200);
     const editorMemberId = invEditor.json().data.id as string;
-    const editorToken = new URL(invEditor.json().inviteUrl as string).searchParams.get('token')!;
+    const editorToken = lastInviteToken();
 
     const invViewer = await app.inject({
       method: 'POST',
@@ -562,11 +563,11 @@ describe('Audit Remediation Issues #11 through #15 (Real SQLite D1 + API + Worke
       payload: {
         name: 'Client Viewer',
         email: 'viewer14@client.test',
-        role: 'CLIENT_VIEWER',
+        role: 'CLIENT_REVIEWER',
         assignedBrands: [assignedBlogId]
       }
     });
-    const viewerToken = new URL(invViewer.json().inviteUrl as string).searchParams.get('token')!;
+    const viewerToken = lastInviteToken();
 
     // Both collaborators accept their invitations
     const accEditor = await app.inject({

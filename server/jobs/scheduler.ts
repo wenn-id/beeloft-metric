@@ -5,6 +5,11 @@ import { computeNextAutoListRunIso } from '../services/autolistSchedule.js';
 import { checkMonthlyPostQuota } from '../services/plannerQuota.js';
 import { computePlannerPostRevision, postToRevisionInput } from '../services/plannerRevision.js';
 import {
+  autoListEntryNeedsHumanApproval,
+  scheduledDispatchNeedsHumanApproval,
+  TOKEN_SCHEDULE_HOLD_NOTE
+} from '../services/publishApproval.js';
+import {
   mergeDeliveryResults,
   processPendingFlowDeliveries,
   PublishClaimLostError,
@@ -167,11 +172,17 @@ export async function runScheduledJobs(
           const brand = fresh.workspace.brands.find((b) => b.blogId === al.blogId && !b.deleted);
           if (!brand) return { save: false, value: false };
 
+          // Entries written by an API token / AI agent (or lists last reconfigured by one) are enqueued
+          // as held DRAFTs so a human has to schedule them; they never go straight to the publish queue.
+          const heldForApproval = autoListEntryNeedsHumanApproval(
+            al,
+            entries[Math.max(0, Number(al.cursor) || 0) % entries.length]
+          );
           const quotaCheck = checkMonthlyPostQuota({
             owner: fresh,
             blogId: al.blogId,
             scheduledAt: nowIso,
-            targetStatus: 'SCHEDULED'
+            targetStatus: heldForApproval ? 'DRAFT' : 'SCHEDULED'
           });
           if (!quotaCheck.allowed) {
             al.nextRunAt = computeNextAutoListRunIso(al.scheduleRule, brand.timezone || 'UTC', nowMs, nextMs);
@@ -202,8 +213,11 @@ export async function runScheduledJobs(
             firstComment: entry.firstComment || '',
             media: entry.media ? [...entry.media] : [],
             networks: al.networks.length ? [...al.networks] : ['instagram'],
-            status: 'SCHEDULED',
-            notes: `Enqueued by AutoList "${al.name}"`
+            status: heldForApproval ? 'DRAFT' : 'SCHEDULED',
+            notes: heldForApproval
+              ? `Enqueued by AutoList "${al.name}". ${TOKEN_SCHEDULE_HOLD_NOTE}`
+              : `Enqueued by AutoList "${al.name}"`,
+            ...(heldForApproval ? { createdVia: 'api_token' as const, lastEditedVia: 'api_token' as const } : {})
           });
           return { save: true, value: true };
         },
@@ -305,6 +319,35 @@ export async function runScheduledJobs(
       deliveryResults: post.deliveryResults ? post.deliveryResults.map((d) => ({ ...d })) : undefined
     };
     const dispatchedRevision = await computePlannerPostRevision(postToRevisionInput(dispatchedSnapshot));
+
+    if (scheduledDispatchNeedsHumanApproval(post, dispatchedRevision)) {
+      // Last written by an API token / AI agent with no human approval for this exact revision:
+      // never dispatch to external providers; move the queued post back to a held DRAFT.
+      await runAtomicUserMutation(
+        repo,
+        due.userId,
+        (fresh) => {
+          const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
+          if (!targetPost || targetPost.status !== 'SCHEDULED') return { save: false, value: false };
+          targetPost.status = 'DRAFT';
+          targetPost.notes = TOKEN_SCHEDULE_HOLD_NOTE;
+          fresh.workspace.notifications.unshift({
+            id: `ntf-hold-${targetPost.id}-${nowMs}`,
+            title: 'Scheduled post held for approval',
+            body: 'A post scheduled via API token / AI agent was not published because no signed-in human approved it. It was returned to DRAFT.',
+            category: 'unread',
+            createdAt: nowIso,
+            read: false
+          });
+          fresh.workspace.notifications = fresh.workspace.notifications.slice(0, 50);
+          return { save: true, value: true };
+        },
+        { hydration: { chunks: ['plannerPosts'] } }
+      );
+      await repo.finalizeScheduledPost(due.postId, claimToken, 'FAILED');
+      estStmts += 14;
+      continue;
+    }
 
     let res: Awaited<ReturnType<typeof publishPostToConnectedNetworks>>;
     try {

@@ -174,7 +174,8 @@ export function buildOpenApiSpec(baseUrl = 'https://voution.com'): Record<string
         },
         post: {
           operationId: 'createPlannerPost',
-          summary: 'Create a DRAFT or SCHEDULED post (direct PUBLISHED is blocked without human review)',
+          summary:
+            'Create a DRAFT or SCHEDULED post (API tokens always create DRAFT; scheduling and publishing need human review)',
           requestBody: {
             required: true,
             content: {

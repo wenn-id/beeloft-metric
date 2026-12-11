@@ -101,6 +101,7 @@ import {
   computePlannerPostRevision,
   postToRevisionInput
 } from '../services/plannerRevision.js';
+import { TOKEN_SCHEDULE_HOLD_NOTE } from '../services/publishApproval.js';
 import { resolveZonedLocalDateTime, zonedLocalToUtcIso, type DstGapPolicy } from '../services/timezone.js';
 import { computeRealtimeAnalytics } from '../services/trackerScript.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
@@ -1638,8 +1639,19 @@ export function registerProductionExtraRoutes(
   });
 
   app.post('/api/v2/planner/run-scheduler', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    if (auth.authMethod === 'api_token') {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Running the scheduler manually requires a signed-in human browser session.'
+      };
+    }
+    if (!assertTrustedBrowserOrigin(req, reply)) {
+      return { error: 'Untrusted request origin.' };
+    }
+    const user = auth.user;
     const isAdmin = user.role === 'ADMIN';
     const summary = await runScheduledJobs(repo, req.env, {
       onlyUserId: isAdmin ? undefined : user.userId,
@@ -1716,8 +1728,11 @@ export function registerProductionExtraRoutes(
   // 5b. CSV Bulk Import (RFC 4180, up to 100 rows, dryRun preview)
   // ==========================================
   app.post('/api/v2/planner/bulk-import', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    const user = auth.user;
+    // API tokens / AI agents may import drafts only; a human must schedule or approve them.
+    const heldForApproval = auth.authMethod === 'api_token';
     const body = (req.body ?? {}) as {
       blogId?: number;
       csv?: string;
@@ -1826,11 +1841,12 @@ export function registerProductionExtraRoutes(
         const created: PlannerPost[] = [];
         for (const r of validRows) {
           const item = r.post!;
+          const itemStatus = heldForApproval ? 'DRAFT' : item.status;
           const quotaCheck = checkMonthlyPostQuota({
             owner: fresh,
             blogId: access.brand.blogId,
             scheduledAt: item.scheduledAt,
-            targetStatus: item.status
+            targetStatus: itemStatus
           });
           if (!quotaCheck.allowed) {
             return {
@@ -1846,9 +1862,14 @@ export function registerProductionExtraRoutes(
             firstComment: item.firstComment,
             media: item.media,
             networks: item.networks,
-            status: item.status,
-            notes: item.notes || 'Imported via CSV bulk upload',
-            ...(item.networkOverrides ? { networkOverrides: item.networkOverrides } : {})
+            status: itemStatus,
+            notes:
+              heldForApproval && item.status === 'SCHEDULED'
+                ? TOKEN_SCHEDULE_HOLD_NOTE
+                : item.notes || 'Imported via CSV bulk upload',
+            ...(item.networkOverrides ? { networkOverrides: item.networkOverrides } : {}),
+            createdVia: auth.authMethod,
+            lastEditedVia: auth.authMethod
           };
           fresh.workspace.plannerPosts.push(post);
           created.push(post);
@@ -1877,7 +1898,8 @@ export function registerProductionExtraRoutes(
         truncated: parsed.truncated,
         importedCount: inserted.value.created.length,
         posts: inserted.value.created,
-        rows: validatedRows
+        rows: validatedRows,
+        ...(heldForApproval ? { approvalRequired: true } : {})
       }
     };
   });
@@ -3142,8 +3164,9 @@ export function registerProductionExtraRoutes(
   });
 
   app.post('/api/v2/tasks', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    const user = auth.user;
     const body = (req.body ?? {}) as Partial<ReviewTask> & {
       assigneeSource?: 'roster' | 'external';
       allowExternalAssignee?: boolean;
@@ -3288,7 +3311,8 @@ export function registerProductionExtraRoutes(
           createdAt: new Date().toISOString(),
           ...(submissionId ? { submissionId } : {}),
           contentRevision,
-          stale: false
+          stale: false,
+          ...(auth.authMethod === 'api_token' ? { requestedVia: 'api_token' as const } : {})
         };
         fresh.workspace.reviewTasks.unshift(task);
         return { save: true, value: { status: 200 as const, task, deduplicated: false } };
@@ -3367,6 +3391,25 @@ export function registerProductionExtraRoutes(
     if (!isWriter && !isAssignedReviewer) {
       reply.code(403);
       return { error: 'Only workspace editors or the assigned reviewer can approve or reject this task.' };
+    }
+    // A request raised by an API token / AI agent can only be approved by a collaborator whose access
+    // to this brand predates the request, so a principal cannot add its own approver after the fact.
+    if (
+      body.status === 'APPROVED' &&
+      found.isShared &&
+      (found.item.requestedByAgent || found.item.requestedVia === 'api_token')
+    ) {
+      const membership = await repo.getBrandMembership(user.userId, found.blogId);
+      const grantedAt = membership ? Date.parse(membership.createdAt) : NaN;
+      const requestedAt = Date.parse(found.item.createdAt);
+      if (!Number.isFinite(grantedAt) || !Number.isFinite(requestedAt) || grantedAt >= requestedAt) {
+        reply.code(403);
+        return {
+          code: 'REVIEWER_NOT_ELIGIBLE',
+          error:
+            'This request was raised by an API token or AI agent before you joined this brand. The workspace owner or an existing collaborator must approve it.'
+        };
+      }
     }
 
     const nowIso = new Date().toISOString();
@@ -4391,9 +4434,24 @@ export function registerProductionExtraRoutes(
     return { data: user.workspace.teamMembers };
   });
 
+  // Roles/kinds an invitation may carry. OWNER is never grantable through an invite.
+  const INVITABLE_ROLES: Array<TeamMember['role']> = ['ADMIN', 'EDITOR', 'CLIENT_REVIEWER'];
+  const INVITABLE_KINDS: Array<TeamMember['kind']> = ['user', 'team', 'client'];
+
   app.post('/api/v2/user-management/invite', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    if (auth.authMethod === 'api_token') {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Inviting team members requires a signed-in human browser session. API tokens and AI agents cannot manage workspace membership.'
+      };
+    }
+    if (!assertTrustedBrowserOrigin(req, reply)) {
+      return { error: 'Untrusted request origin.' };
+    }
+    const user = auth.user;
 
     const rl = await enforceRateLimit({
       repo,
@@ -4409,6 +4467,16 @@ export function registerProductionExtraRoutes(
     if (!body.email?.includes('@') || !body.name?.trim()) {
       reply.code(400);
       return { error: 'Name and valid email are required.' };
+    }
+    const inviteRole = body.role ?? 'EDITOR';
+    if (!INVITABLE_ROLES.includes(inviteRole)) {
+      reply.code(400);
+      return { error: 'role must be one of ADMIN, EDITOR, CLIENT_REVIEWER.' };
+    }
+    const inviteKind = body.kind ?? 'team';
+    if (!INVITABLE_KINDS.includes(inviteKind)) {
+      reply.code(400);
+      return { error: 'kind must be one of user, team, client.' };
     }
     const activeBrandIds = new Set(
       user.workspace.brands.filter((b) => !b.deleted).map((b) => b.blogId)
@@ -4429,8 +4497,8 @@ export function registerProductionExtraRoutes(
       id: randomToken('tm', 4),
       name: body.name.trim(),
       email: body.email.trim().toLowerCase(),
-      role: body.role || 'EDITOR',
-      kind: body.kind || 'team',
+      role: inviteRole,
+      kind: inviteKind,
       assignedBrands,
       status: 'INVITED'
     };
@@ -4466,15 +4534,25 @@ export function registerProductionExtraRoutes(
 
     return {
       data: member,
-      inviteUrl: acceptUrl,
       emailDelivered: delivery.delivered,
       emailDetail: delivery.detail
     };
   });
 
   app.delete('/api/v2/user-management/:id', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    if (auth.authMethod === 'api_token') {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Removing team members requires a signed-in human browser session. API tokens and AI agents cannot manage workspace membership.'
+      };
+    }
+    if (!assertTrustedBrowserOrigin(req, reply)) {
+      return { error: 'Untrusted request origin.' };
+    }
+    const user = auth.user;
     const { id } = req.params as { id: string };
     const q = (req.query ?? {}) as { collaboratorUserId?: string; email?: string };
 
@@ -4571,8 +4649,19 @@ export function registerProductionExtraRoutes(
   });
 
   app.delete('/api/v2/user-management/by-user/:collaboratorUserId', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    if (auth.authMethod === 'api_token') {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Removing team members requires a signed-in human browser session. API tokens and AI agents cannot manage workspace membership.'
+      };
+    }
+    if (!assertTrustedBrowserOrigin(req, reply)) {
+      return { error: 'Untrusted request origin.' };
+    }
+    const user = auth.user;
     const { collaboratorUserId } = req.params as { collaboratorUserId: string };
     const targetUserId = Number(collaboratorUserId);
     if (!Number.isFinite(targetUserId) || targetUserId <= 0 || targetUserId === user.userId) {

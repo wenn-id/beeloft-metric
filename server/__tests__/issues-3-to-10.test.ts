@@ -13,6 +13,7 @@ import {
   type D1DatabaseLike,
   type D1PreparedStatementLike
 } from '../types.js';
+import { lastInviteToken } from './inviteTokenHelper.js';
 
 const TEST_BOOTSTRAP_TOKEN = 'bm_test_bootstrap_secret_token_2026_x9k2';
 
@@ -226,7 +227,7 @@ describe('Audit Remediation Issues #3 through #10 (Real SQLite D1 + API + Servic
       payload: { name: '2FA Collab', email: 'collab2fa@beeloft.test', role: 'EDITOR' }
     });
     expect(invRes.statusCode).toBe(200);
-    const inviteToken = new URL(invRes.json().inviteUrl as string).searchParams.get('token')!;
+    const inviteToken = lastInviteToken();
 
     // 1. Accepting invite with password only must prompt for 2FA and issue NO session cookie
     const noTotp = await app.inject({

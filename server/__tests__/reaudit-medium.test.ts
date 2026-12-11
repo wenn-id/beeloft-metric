@@ -13,6 +13,7 @@ import { computeNextAutoListRunIso } from '../services/autolistSchedule.js';
 import { resolveZonedLocalDateTime, utcIsoToZonedLocal } from '../services/timezone.js';
 import { D1PlatformRepository } from '../storage/d1Repository.js';
 import { createSqliteD1Adapter, extractCookie } from './sqliteD1Helper.js';
+import { lastInviteToken } from './inviteTokenHelper.js';
 
 async function registerUser(
   app: Awaited<ReturnType<typeof buildApp>>,
@@ -65,7 +66,7 @@ describe('Re-audit Medium Findings (#41-#47 / Audit #10-#16)', () => {
         assignedBrands: [owner.blogId]
       }
     });
-    const editorToken = new URL(invEditor.json().inviteUrl).searchParams.get('token')!;
+    const editorToken = lastInviteToken();
     const editorAccept = await app.inject({
       method: 'POST',
       url: '/api/v2/auth/accept-invite',
@@ -85,7 +86,7 @@ describe('Re-audit Medium Findings (#41-#47 / Audit #10-#16)', () => {
         assignedBrands: [owner.blogId]
       }
     });
-    const viewerToken = new URL(invViewer.json().inviteUrl).searchParams.get('token')!;
+    const viewerToken = lastInviteToken();
     const viewerAccept = await app.inject({
       method: 'POST',
       url: '/api/v2/auth/accept-invite',

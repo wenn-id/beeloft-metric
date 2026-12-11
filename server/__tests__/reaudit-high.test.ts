@@ -11,6 +11,7 @@ import { D1PlatformRepository } from '../storage/d1Repository.js';
 import { createCleanUserWorkspace } from '../workspaceTemplate.js';
 import type { PaymentOrderRow } from '../types.js';
 import { createSqliteD1Adapter, extractCookie } from './sqliteD1Helper.js';
+import { lastInviteToken } from './inviteTokenHelper.js';
 
 const MIGRATIONS_DIR = path.resolve(process.cwd(), 'migrations');
 
@@ -436,7 +437,7 @@ describe('Re-audit High Blockers (#32-#40 / Audit #1-#9)', () => {
     });
     expect(invPendingRes.statusCode).toBe(200);
     const pendingMemberId = String(invPendingRes.json().data.id);
-    const pendingToken = new URL(invPendingRes.json().inviteUrl).searchParams.get('token')!;
+    const pendingToken = lastInviteToken();
 
     const delPending = await app.inject({
       method: 'DELETE',
@@ -468,7 +469,7 @@ describe('Re-audit High Blockers (#32-#40 / Audit #1-#9)', () => {
     });
     expect(invNewRes.statusCode).toBe(200);
     const freshMemberId = String(invNewRes.json().data.id);
-    const freshToken = new URL(invNewRes.json().inviteUrl).searchParams.get('token')!;
+    const freshToken = lastInviteToken();
 
     // Simulate transient grantBrandMembershipsAndMarkAccepted failure once so we verify accept-after-provision retryability
     const origGrant = repo.grantBrandMembershipsAndMarkAccepted.bind(repo);

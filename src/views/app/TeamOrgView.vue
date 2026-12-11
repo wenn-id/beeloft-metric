@@ -233,7 +233,6 @@ async function loadData(): Promise<void> {
 
 async function submitInvite(): Promise<void> {
   const res = await apiRequest<{
-    inviteUrl?: string;
     emailDelivered?: boolean;
   }>('/api/v2/user-management/invite', {
     method: 'POST',
@@ -244,7 +243,7 @@ async function submitInvite(): Promise<void> {
   inviteOpen.value = false;
   savedMsg.value = res.emailDelivered
     ? 'Invitation email sent to collaborator.'
-    : `Invitation created. Share activation link directly: ${res.inviteUrl || ''}`;
+    : 'Invitation created, but the email could not be delivered. Check your email (SMTP) settings, then remove and re-invite this collaborator.';
   await loadData();
 }
 

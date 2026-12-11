@@ -6,6 +6,7 @@ import { runScheduledJobs } from '../jobs/scheduler.js';
 import { hmacSha256Hex } from '../security/crypto.js';
 import { D1PlatformRepository } from '../storage/d1Repository.js';
 import { createSqliteD1Adapter, extractCookie } from './sqliteD1Helper.js';
+import { lastInviteToken } from './inviteTokenHelper.js';
 
 const ROOT_DIR = process.cwd();
 
@@ -121,7 +122,7 @@ describe('Audit 3 Medium Findings (#58-#66 / Audit #11-#19)', () => {
       }
     });
     expect(inv.statusCode).toBe(200);
-    const token = new URL(inv.json().inviteUrl).searchParams.get('token')!;
+    const token = lastInviteToken();
 
     const accept = await app.inject({
       method: 'POST',
