@@ -1,12 +1,17 @@
 <template>
-  <div class="bm-ag-field-wrap" :class="{ 'bm-ag-field-wrap--compact': variant === 'closing' }">
+  <div
+    ref="container"
+    class="bm-ag-field-wrap"
+    :class="{ 'bm-ag-field-wrap--compact': variant === 'closing' }"
+    :style="{ opacity: containerOpacity }"
+  >
     <canvas ref="canvas" class="bm-hero-signal-field" aria-hidden="true" />
     <button
       v-if="showControls && !prefersReduced"
       type="button"
       class="bm-field-pause"
       :aria-pressed="paused"
-      :aria-label="paused ? 'Resume background emerald particle motion' : 'Pause background emerald particle motion'"
+      :aria-label="paused ? 'Resume background emerald jelly particle motion' : 'Pause background emerald jelly particle motion'"
       @click="togglePause"
     >
       <span class="bm-field-pause__dot" :class="{ 'bm-field-pause__dot--paused': paused }" aria-hidden="true"></span>
@@ -16,49 +21,9 @@
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
-
-type Rgb = [number, number, number];
-
-interface JellyParticle {
-  id: number;
-  /** Normalized polar/radial coordinates around the field center. */
-  angle: number;
-  radialDist: number;
-  jitterX: number;
-  jitterY: number;
-  /** Depth layer in [0.24, 1.0]: far micro-dust -> mid orbs -> near glossy jelly drops. */
-  depth: number;
-  baseRadius: number;
-  shadeIdx: number;
-  /** Organic ambient drift parameters. */
-  driftPhaseA: number;
-  driftPhaseB: number;
-  driftSpeed: number;
-  driftAmp: number;
-  /** Underdamped spring physics state in CSS px relative to home. */
-  ox: number;
-  oy: number;
-  vx: number;
-  vy: number;
-  /** Internal jelly wobble oscillator (quadrupole squash/stretch resonance). */
-  wobble: number;
-  wobbleVel: number;
-  wobbleAngle: number;
-  wobbleFreq: number;
-  wobbleDamp: number;
-  /** Smoothed activation intensity [0..1] from sweeping wave / pointer / shockwave. */
-  glow: number;
-  bloomDelay: number;
-}
-
-interface Shockwave {
-  x: number;
-  y: number;
-  bornAt: number;
-  maxRadius: number;
-  strength: number;
-}
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import type * as ThreeNS from 'three';
+import { createSmoothNoise1D, samplePoissonDiskField } from './poissonField';
 
 const props = withDefaults(
   defineProps<{
@@ -74,6 +39,7 @@ const props = withDefaults(
   }
 );
 
+const container = ref<HTMLDivElement | null>(null);
 const canvas = ref<HTMLCanvasElement | null>(null);
 const paused = ref(false);
 const prefersReduced = ref(false);
@@ -81,194 +47,504 @@ const prefersReduced = ref(false);
 const reducedMotion =
   typeof window !== 'undefined' ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
 
-// Brand-matched Voution emerald palette (crisp on white & luminous on obsidian)
-const LIGHT_SHADES: Array<{ core: Rgb; edge: Rgb; spec: string }> = [
-  { core: [16, 185, 129], edge: [5, 150, 105], spec: 'rgba(236, 253, 245, 0.72)' },   // Voution Emerald #10B981
-  { core: [52, 211, 153], edge: [16, 185, 129], spec: 'rgba(255, 255, 255, 0.76)' },  // Fresh Mint #34D399
-  { core: [5, 150, 105], edge: [4, 120, 87], spec: 'rgba(209, 250, 229, 0.65)' },     // Deep Emerald #059669
-  { core: [110, 231, 183], edge: [16, 185, 129], spec: 'rgba(255, 255, 255, 0.80)' }, // Soft Jade #6EE7B7
-  { core: [20, 184, 166], edge: [13, 148, 136], spec: 'rgba(240, 253, 250, 0.68)' }   // Emerald-Teal accent
-];
+// Mirror antigravity.google's GSAP scroll fade (opacity 1 -> 0 across hero scroll)
+const containerOpacity = computed(() => {
+  if (props.variant === 'closing') return 1;
+  const p = Math.max(0, Math.min(1, props.scrollProgress || 0));
+  return Number(Math.max(0, 1 - p * 1.15).toFixed(3));
+});
 
-const DARK_SHADES: Array<{ core: Rgb; edge: Rgb; spec: string }> = [
-  { core: [52, 211, 153], edge: [16, 185, 129], spec: 'rgba(236, 253, 245, 0.78)' },  // Luminous Mint #34D399
-  { core: [16, 185, 129], edge: [5, 150, 105], spec: 'rgba(209, 250, 229, 0.72)' },   // Voution Emerald #10B981
-  { core: [110, 231, 183], edge: [52, 211, 153], spec: 'rgba(255, 255, 255, 0.85)' }, // Bioluminescent Mint #6EE7B7
-  { core: [45, 212, 191], edge: [16, 185, 129], spec: 'rgba(240, 253, 250, 0.72)' },  // Bright Jade-Teal
-  { core: [5, 150, 105], edge: [6, 95, 70], spec: 'rgba(167, 243, 208, 0.58)' }       // Deep Emerald depth
-];
+const SIM_SIZE = 256;
+const RING_WIDTH = 0.006;
+const RING_WIDTH_2 = 0.107;
+const RING_DISPLACEMENT = 0.62;
+const PARTICLES_SCALE_FACTOR = 0.68; // refined Antigravity density with readable round emerald jelly contour
 
-function seeded(n: number): number {
-  const x = Math.sin(n * 127.1 + 311.7) * 43758.5453123;
-  return x - Math.floor(x);
+// Ashima Arts 3D Simplex Noise GLSL (identical family used in antigravity.google)
+const SIMPLEX_3D_GLSL = /* glsl */ `
+vec3 mod289(vec3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+vec4 mod289(vec4 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+vec4 permute(vec4 x) { return mod289(((x * 34.0) + 1.0) * x); }
+vec4 taylorInvSqrt(vec4 r) { return 1.79284291400159 - 0.85373472095314 * r; }
+
+float snoise(vec3 v) {
+  const vec2 C = vec2(1.0 / 6.0, 1.0 / 3.0);
+  const vec4 D = vec4(0.0, 0.5, 1.0, 2.0);
+  vec3 i  = floor(v + dot(v, C.yyy));
+  vec3 x0 = v - i + dot(i, C.xxx);
+  vec3 g = step(x0.yzx, x0.xyz);
+  vec3 l = 1.0 - g;
+  vec3 i1 = min(g.xyz, l.zxy);
+  vec3 i2 = max(g.xyz, l.zxy);
+  vec3 x1 = x0 - i1 + C.xxx;
+  vec3 x2 = x0 - i2 + C.yyy;
+  vec3 x3 = x0 - D.yyy;
+  i = mod289(i);
+  vec4 p = permute(permute(permute(
+             i.z + vec4(0.0, i1.z, i2.z, 1.0))
+           + i.y + vec4(0.0, i1.y, i2.y, 1.0))
+           + i.x + vec4(0.0, i1.x, i2.x, 1.0));
+  float n_ = 0.142857142857;
+  vec3 ns = n_ * D.wyz - D.xzx;
+  vec4 j = p - 49.0 * floor(p * ns.z * ns.z);
+  vec4 x_ = floor(j * ns.z);
+  vec4 y_ = floor(j - 7.0 * x_);
+  vec4 x = x_ * ns.x + ns.yyyy;
+  vec4 y = y_ * ns.x + ns.yyyy;
+  vec4 h = 1.0 - abs(x) - abs(y);
+  vec4 b0 = vec4(x.xy, y.xy);
+  vec4 b1 = vec4(x.zw, y.zw);
+  vec4 s0 = floor(b0) * 2.0 + 1.0;
+  vec4 s1 = floor(b1) * 2.0 + 1.0;
+  vec4 sh = -step(h, vec4(0.0));
+  vec4 a0 = b0.xzyw + s0.xzyw * sh.xxyy;
+  vec4 a1 = b1.xzyw + s1.xzyw * sh.zzww;
+  vec3 p0 = vec3(a0.xy, h.x);
+  vec3 p1 = vec3(a0.zw, h.y);
+  vec3 p2 = vec3(a1.xy, h.z);
+  vec3 p3 = vec3(a1.zw, h.w);
+  vec4 norm = taylorInvSqrt(vec4(dot(p0, p0), dot(p1, p1), dot(p2, p2), dot(p3, p3)));
+  p0 *= norm.x;
+  p1 *= norm.y;
+  p2 *= norm.z;
+  p3 *= norm.w;
+  vec4 m = max(0.6 - vec4(dot(x0, x0), dot(x1, x1), dot(x2, x2), dot(x3, x3)), 0.0);
+  m = m * m;
+  return 42.0 * dot(m * m, vec4(dot(p0, x0), dot(p1, x1), dot(p2, x2), dot(p3, x3)));
+}
+`;
+
+const SIM_VERT = /* glsl */ `
+varying vec2 vUv;
+void main() {
+  vUv = uv;
+  gl_Position = vec4(position.xy, 0.0, 1.0);
+}
+`;
+
+const INIT_FRAG = /* glsl */ `
+precision highp float;
+uniform sampler2D uRefTex;
+varying vec2 vUv;
+void main() {
+  vec4 ref = texture2D(uRefTex, vUv);
+  gl_FragColor = vec4(ref.xy, 0.0, 0.0);
+}
+`;
+
+// Exact antigravity.google GPGPU ping-pong breathing ring + 4-octave simplex drift simulation
+const SIM_FRAG = /* glsl */ `
+precision highp float;
+uniform sampler2D uRefTex;
+uniform sampler2D uPrevTex;
+uniform float uTime;
+uniform vec2 uRingPos;
+uniform float uRingRadius;
+uniform float uRingWidth;
+uniform float uRingWidth2;
+uniform float uRingDisplacement;
+varying vec2 vUv;
+
+${SIMPLEX_3D_GLSL}
+
+void main() {
+  vec2 refPos = texture2D(uRefTex, vUv).xy;
+  vec4 pFrame = texture2D(uPrevTex, vUv);
+
+  float time = uTime * 0.5;
+  vec2 curentPos = refPos;
+  vec2 pos = pFrame.xy * 0.8;
+  float scale = pFrame.z;
+  float velocity = pFrame.w;
+
+  float dist = distance(curentPos.xy, uRingPos);
+  float noise0 = snoise(vec3(curentPos.xy * 0.2 + vec2(18.4924, 72.9744), time * 0.5));
+  float dist1 = distance(curentPos.xy + (noise0 * 0.005), uRingPos);
+
+  float t  = smoothstep(uRingRadius - (uRingWidth  * 2.0), uRingRadius, dist)
+           - smoothstep(uRingRadius, uRingRadius + uRingWidth,  dist1);
+  float t2 = smoothstep(uRingRadius - (uRingWidth2 * 2.0), uRingRadius, dist)
+           - smoothstep(uRingRadius, uRingRadius + uRingWidth2, dist1);
+  float t3 = smoothstep(uRingRadius + uRingWidth2, uRingRadius, dist);
+
+  t = pow(max(0.0, t), 2.0);
+  t2 = pow(max(0.0, t2), 3.0);
+  t += t2 * 3.0;
+  t += t3 * 0.4;
+  t += snoise(vec3(curentPos.xy * 30.0 + vec2(11.4924, 12.9744), time * 0.5)) * t3 * 0.5;
+
+  float nS = snoise(vec3(curentPos.xy * 2.0 + vec2(18.4924, 72.9744), time * 0.5));
+  t += pow((nS + 1.5) * 0.5, 2.0) * 0.6;
+
+  float noise1 = snoise(vec3(curentPos.xy * 4.0  + vec2(88.494,  32.4397), time * 0.35));
+  float noise2 = snoise(vec3(curentPos.xy * 4.0  + vec2(50.904, 120.947),  time * 0.35));
+  float noise3 = snoise(vec3(curentPos.xy * 20.0 + vec2(18.4924, 72.9744), time * 0.5));
+  float noise4 = snoise(vec3(curentPos.xy * 20.0 + vec2(50.904, 120.947),  time * 0.5));
+
+  vec2 disp = vec2(noise1, noise2) * 0.03 + vec2(noise3, noise4) * 0.005;
+  disp.x += sin((refPos.x * 20.0) + (time * 4.0)) * 0.02 * clamp(dist, 0.0, 1.0);
+  disp.y += cos((refPos.y * 20.0) + (time * 3.0)) * 0.02 * clamp(dist, 0.0, 1.0);
+
+  pos -= (uRingPos - (curentPos + disp)) * pow(t2, 0.75) * uRingDisplacement;
+
+  scale += (t - scale) * 0.2;
+  vec2 finalPos = curentPos + disp + (pos * 0.25);
+  velocity = velocity * 0.5 + scale * 0.25;
+
+  gl_FragColor = vec4(finalPos, scale, velocity);
+}
+`;
+
+const RENDER_VERT = /* glsl */ `
+attribute vec2 aRefUv;
+attribute float aSeed;
+
+uniform sampler2D uSimTex;
+uniform sampler2D uPrevTex;
+uniform float uPixelRatio;
+uniform float uParticleScale;
+
+varying float vScale;
+varying float vVelocity;
+varying vec2 vLocalPos;
+varying vec2 vMove;
+varying float vScaleDelta;
+varying float vSeed;
+
+void main() {
+  vec4 sim = texture2D(uSimTex, aRefUv);
+  vec4 prev = texture2D(uPrevTex, aRefUv);
+
+  vLocalPos = sim.xy;
+  vScale = sim.z;
+  vVelocity = sim.w;
+  vMove = sim.xy - prev.xy;
+  vScaleDelta = sim.z - prev.z;
+  vSeed = aSeed;
+
+  vec4 mvPosition = modelViewMatrix * vec4(sim.xy, 0.0, 1.0);
+  gl_Position = projectionMatrix * mvPosition;
+
+  // Give active jelly drops extra sprite headroom so elastic squash/stretch never clips
+  float rawSize = (vScale * 11.5) * (uPixelRatio * 0.55) * uParticleScale * (0.86 + aSeed * 0.28);
+  gl_PointSize = clamp(rawSize, 0.0, 44.0 * uPixelRatio);
+}
+`;
+
+// Round emerald flexible jelly SDF fragment shader
+const RENDER_FRAG = /* glsl */ `
+precision highp float;
+
+uniform float uTime;
+uniform vec2 uRingPos;
+uniform float uAlpha;
+uniform float uDarkMode;
+uniform float uClickPulse;
+uniform vec3 uColor1;
+uniform vec3 uColor2;
+uniform vec3 uColor3;
+
+varying float vScale;
+varying float vVelocity;
+varying vec2 vLocalPos;
+varying vec2 vMove;
+varying float vScaleDelta;
+varying float vSeed;
+
+${SIMPLEX_3D_GLSL}
+
+vec2 rotate2D(vec2 p, float a) {
+  float c = cos(a);
+  float s = sin(a);
+  return mat2(c, -s, s, c) * p;
 }
 
-function clamp(v: number, min: number, max: number): number {
-  return v < min ? min : v > max ? max : v;
-}
+void main() {
+  float vis = smoothstep(0.14, 0.34, vScale);
+  if (vis < 0.01) discard;
 
-function smoothstep(edge0: number, edge1: number, x: number): number {
-  const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
-  return t * t * (3 - 2 * t);
-}
+  vec2 uv = gl_PointCoord - 0.5;
 
-function normalizeAngle(rad: number): number {
-  let a = rad % (Math.PI * 2);
-  if (a > Math.PI) a -= Math.PI * 2;
-  if (a < -Math.PI) a += Math.PI * 2;
-  return a;
-}
+  // Radial alignment from breathing ring center + organic Simplex angular sway + actual motion direction
+  float noiseAngle = snoise(vec3(vLocalPos * 10.0 + vec2(18.4924, 72.9744), uTime * 0.85));
+  float radialAngle = atan(vLocalPos.y - uRingPos.y, vLocalPos.x - uRingPos.x);
+  float moveSpeed = length(vMove);
+  float moveAngle = moveSpeed > 0.00025 ? atan(vMove.y, vMove.x) : radialAngle;
+  float orientAngle = mix(radialAngle, moveAngle, smoothstep(0.0004, 0.004, moveSpeed)) + noiseAngle * 0.42;
 
-// Golden-angle spiral distribution with organic jitter so particles breathe across the full viewport
-// like antigravity.google while keeping the center headline + CTA zone airy and readable.
-const particleCount = props.variant === 'closing' ? 140 : 264;
-const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
-const particles: JellyParticle[] = [];
+  vec2 p = rotate2D(uv, -orientAngle);
 
-for (let i = 0; i < particleCount; i += 1) {
-  const u = (i + 0.5) / particleCount;
-  const s1 = seeded(i * 19 + 1);
-  const s2 = seeded(i * 19 + 2);
-  const s3 = seeded(i * 19 + 3);
-  const s4 = seeded(i * 19 + 4);
-  const s5 = seeded(i * 19 + 5);
+  // Flexible jelly physics:
+  // - Round when calm, elastic volume-preserving squash & stretch + quadrupole jelly wobble when excited!
+  float activeEnergy = clamp(vVelocity * 0.85 + moveSpeed * 110.0 + abs(vScaleDelta) * 2.2 + uClickPulse * 0.55, 0.0, 1.6);
+  float wobblePhase = uTime * (6.2 + vSeed * 3.8) + vSeed * 6.2831853;
+  float jellyWobble = sin(wobblePhase) * (0.045 + activeEnergy * 0.16);
+  float ringFlex = clamp(moveSpeed * 58.0 + vScaleDelta * 1.15 + jellyWobble, -0.24, 0.36);
 
-  const angle = i * GOLDEN_ANGLE + (s1 - 0.5) * 0.42;
-  // Bias outward from the headline core (0.28..1.16) for a clean, Antigravity-style breathing halo
-  const radialDist = 0.28 + Math.pow(u, 0.76) * 0.88 + (s2 - 0.5) * 0.08;
+  float stretch = clamp(1.0 + ringFlex, 0.78, 1.38);
+  float squash = 1.0 / stretch; // exact 2D area preservation like real gelatin/liquid jelly
 
-  // Depth layers: ~48% fine micro-droplets, ~39% plump mid jelly orbs, ~13% hero glossy jelly drops
-  let depth: number;
-  let baseRadius: number;
-  if (s3 < 0.48) {
-    depth = 0.24 + (s3 / 0.48) * 0.28;
-    baseRadius = 1.7 + s4 * 1.9;
-  } else if (s3 < 0.87) {
-    depth = 0.52 + ((s3 - 0.48) / 0.39) * 0.30;
-    baseRadius = 3.9 + s4 * 3.1;
+  vec2 q = vec2(p.x / stretch, p.y / squash);
+  float r = length(q);
+  float theta = atan(q.y, q.x);
+
+  // Subtle organic liquid-jelly contour harmonics (quadrupole wobble + slight teardrop front/tail)
+  float harmonic2 = cos(2.0 * theta + wobblePhase * 0.35) * (0.018 + activeEnergy * 0.042);
+  float harmonic3 = cos(3.0 * theta) * clamp(moveSpeed * 32.0, 0.0, 0.055);
+  float baseRadius = 0.31;
+  float sdf = r - (baseRadius + harmonic2 * baseRadius + harmonic3 * baseRadius);
+
+  // Crisp anti-aliased edge with soft translucent jelly rim
+  float edgeWidth = mix(0.065, 0.038, clamp(vScale * 0.35, 0.0, 1.0));
+  float mask = smoothstep(edgeWidth, -edgeWidth, sdf);
+  if (mask < 0.01) discard;
+
+  // 3-stop Voution Emerald color blend driven by 3D Simplex Noise in space & time
+  float noiseColor = (snoise(vec3(vLocalPos * 2.0 + vec2(74.664, 91.556), uTime * 0.5)) + 1.0) * 0.5;
+  float progress = smoothstep(0.0, 0.78, pow(noiseColor, 1.65));
+  vec3 col = mix(
+    mix(uColor1, uColor2, clamp(progress / 0.72, 0.0, 1.0)),
+    mix(uColor2, uColor3, clamp((progress - 0.72) / 0.28, 0.0, 1.0)),
+    step(0.72, progress)
+  );
+
+  // Translucent glossy jelly volume shading: fresh emerald core + soft luminous rim + catchlight
+  float coreShade = smoothstep(baseRadius, 0.0, r);
+  vec3 bodyColor = mix(col * 0.90, col * 1.18, coreShade);
+
+  // Subtle glossy highlight on upper-left of each droplet (unrotated screen-space light)
+  vec2 specDelta = uv - vec2(-0.085, -0.095);
+  float spec = exp(-dot(specDelta, specDelta) * 115.0) * smoothstep(0.45, 1.65, vScale);
+  vec3 highlightTint = mix(vec3(0.88, 1.0, 0.95), vec3(0.94, 1.0, 0.98), uDarkMode);
+  bodyColor = mix(bodyColor, highlightTint, clamp(spec * (0.55 + uDarkMode * 0.16), 0.0, 0.72));
+
+  // Luminous emerald modulation by velocity (keeps Light mode fresh emerald, Dark mode bioluminescent)
+  float velEnergy = clamp(vVelocity * 0.95, 0.0, 1.0);
+  if (uDarkMode > 0.5) {
+    bodyColor = mix(bodyColor * 0.78, bodyColor * 1.32, velEnergy);
   } else {
-    depth = 0.82 + ((s3 - 0.87) / 0.13) * 0.18;
-    baseRadius = 7.4 + s4 * 3.9;
+    bodyColor = mix(bodyColor * 1.12, bodyColor * 0.96, velEnergy);
   }
 
-  // Slight natural clustering bias toward the right & lower-right arc on initial rest
-  const rightBias = Math.cos(angle - 0.22) * 0.5 + 0.5;
-  const shadeIdx = Math.floor(s5 * LIGHT_SHADES.length) % LIGHT_SHADES.length;
+  float alpha = uAlpha * mask * vis * (0.42 + 0.58 * clamp(velEnergy + 0.15, 0.0, 1.0));
+  if (alpha < 0.01) discard;
 
-  particles.push({
-    id: i,
-    angle,
-    radialDist,
-    jitterX: (s1 - 0.5) * 0.09,
-    jitterY: (s2 - 0.5) * 0.09,
-    depth,
-    baseRadius: baseRadius * (0.9 + rightBias * 0.16),
-    shadeIdx,
-    driftPhaseA: s1 * Math.PI * 2,
-    driftPhaseB: s2 * Math.PI * 2,
-    driftSpeed: 0.42 + s4 * 0.58,
-    driftAmp: (7 + depth * 15) * (props.variant === 'closing' ? 0.72 : 1),
-    ox: 0,
-    oy: 0,
-    vx: 0,
-    vy: 0,
-    wobble: 0,
-    wobbleVel: 0,
-    wobbleAngle: angle,
-    wobbleFreq: 10.5 + s5 * 5.5,
-    wobbleDamp: 3.1 + s4 * 1.1,
-    glow: 0,
-    bloomDelay: 0.04 + clamp((radialDist - 0.2) * 0.38, 0, 0.42) + s4 * 0.08
-  });
+  gl_FragColor = vec4(bodyColor, clamp(alpha, 0.0, 0.92));
+}
+`;
+
+interface WebGLRuntime {
+  THREE: typeof ThreeNS;
+  renderer: ThreeNS.WebGLRenderer;
+  camera: ThreeNS.PerspectiveCamera;
+  simCamera: ThreeNS.OrthographicCamera;
+  simScene: ThreeNS.Scene;
+  renderScene: ThreeNS.Scene;
+  refTex: ThreeNS.DataTexture;
+  rtA: ThreeNS.WebGLRenderTarget;
+  rtB: ThreeNS.WebGLRenderTarget;
+  initMat: ThreeNS.ShaderMaterial;
+  simMat: ThreeNS.ShaderMaterial;
+  renderMat: ThreeNS.ShaderMaterial;
+  simQuad: ThreeNS.Mesh;
+  points: ThreeNS.Points;
+  raycaster: ThreeNS.Raycaster;
+  rayPlane: ThreeNS.Mesh;
+  pointerNdc: ThreeNS.Vector2;
+  cursorPos: ThreeNS.Vector2;
+  ringPos: ThreeNS.Vector2;
+  currentRead: ThreeNS.WebGLRenderTarget;
+  currentWrite: ThreeNS.WebGLRenderTarget;
+  cleanup: () => void;
 }
 
-// Painter's order: draw far dust first, plump translucent near jelly drops on top
-particles.sort((a, b) => a.depth - b.depth);
-
-let ctx: CanvasRenderingContext2D | null = null;
+let runtime: WebGLRuntime | null = null;
+let rafId = 0;
+let disposed = false;
+let visible = true;
+let startTime = 0;
+let lastNow = 0;
+let simTime = 0;
+let frameParity = 0;
+let pointerMoved = false;
+let pointerInside = false;
+let pointerClientX = 0;
+let pointerClientY = 0;
+let clickPulse = 0;
 let resizeObserver: ResizeObserver | undefined;
 let visibilityObserver: IntersectionObserver | undefined;
-let frame = 0;
-let lastFrameAt = 0;
-let mountedAt = 0;
-let visible = true;
-let width = 0;
-let height = 0;
 
-// Interactive cursor state (smoothed for fluid elastic wake)
-let pointerInside = false;
-let pointerX = 0;
-let pointerY = 0;
-let smoothPointerX = 0;
-let smoothPointerY = 0;
-let pointerVx = 0;
-let pointerVy = 0;
-let pointerEnergy = 0;
+const noiseX = createSmoothNoise1D(0x10b981);
+const noiseY = createSmoothNoise1D(0x34d399);
 
-const shockwaves: Shockwave[] = [];
-const BLOB_POINTS = 14;
-const BLOB_COS = new Float32Array(BLOB_POINTS);
-const BLOB_SIN = new Float32Array(BLOB_POINTS);
-const BLOB_COS2 = new Float32Array(BLOB_POINTS);
-const BLOB_COS3 = new Float32Array(BLOB_POINTS);
-const BLOB_PX = new Float32Array(BLOB_POINTS);
-const BLOB_PY = new Float32Array(BLOB_POINTS);
-
-for (let k = 0; k < BLOB_POINTS; k += 1) {
-  const th = (k / BLOB_POINTS) * Math.PI * 2;
-  BLOB_COS[k] = Math.cos(th);
-  BLOB_SIN[k] = Math.sin(th);
-  BLOB_COS2[k] = Math.cos(2 * th);
-  BLOB_COS3[k] = Math.cos(3 * th);
+function applyThemeUniforms(): void {
+  if (!runtime) return;
+  const { renderMat } = runtime;
+  if (props.dark) {
+    renderMat.uniforms.uDarkMode.value = 1.0;
+    // Exact sRGB Voution Emerald dark palette: #059669 -> #10B981 -> #6EE7B7
+    renderMat.uniforms.uColor1.value.set(5 / 255, 150 / 255, 105 / 255);
+    renderMat.uniforms.uColor2.value.set(16 / 255, 185 / 255, 129 / 255);
+    renderMat.uniforms.uColor3.value.set(110 / 255, 231 / 255, 183 / 255);
+  } else {
+    renderMat.uniforms.uDarkMode.value = 0.0;
+    // Exact sRGB Voution Emerald light palette: #10B981 -> #34D399 -> #059669
+    renderMat.uniforms.uColor1.value.set(16 / 255, 185 / 255, 129 / 255);
+    renderMat.uniforms.uColor2.value.set(52 / 255, 211 / 255, 153 / 255);
+    renderMat.uniforms.uColor3.value.set(5 / 255, 150 / 255, 105 / 255);
+  }
 }
 
-function updatePointer(clientX: number, clientY: number): boolean {
-  const el = canvas.value;
-  if (!el || !width || !height) return false;
-  const rect = el.getBoundingClientRect();
-  if (
-    clientX >= rect.left &&
-    clientX <= rect.right &&
-    clientY >= rect.top &&
-    clientY <= rect.bottom
-  ) {
-    const nx = clientX - rect.left;
-    const ny = clientY - rect.top;
-    if (!pointerInside) {
-      smoothPointerX = nx;
-      smoothPointerY = ny;
-      pointerVx = 0;
-      pointerVy = 0;
-    } else {
-      pointerVx = clamp(nx - pointerX, -65, 65);
-      pointerVy = clamp(ny - pointerY, -65, 65);
+function updateCanvasSize(): void {
+  const el = container.value;
+  if (!el || !runtime) return;
+  const width = Math.max(1, el.clientWidth);
+  const height = Math.max(1, el.clientHeight);
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+  runtime.renderer.setPixelRatio(dpr);
+  runtime.renderer.setSize(width, height, false);
+  runtime.camera.aspect = width / height;
+  runtime.camera.updateProjectionMatrix();
+
+  runtime.renderMat.uniforms.uPixelRatio.value = dpr;
+  runtime.renderMat.uniforms.uParticleScale.value = (width / 2000) * PARTICLES_SCALE_FACTOR;
+}
+
+function stepSimulation(tSec: number, updatePointer: boolean): void {
+  if (!runtime) return;
+  const rt = runtime;
+
+  // 1D smooth value noise channels (exact antigravity.google idle/ambient drift)
+  const n = noiseX(tSec * 0.42);
+  const r = noiseY(tSec * 0.37 + 19.3);
+
+  if (updatePointer && pointerInside && canvas.value) {
+    const rect = canvas.value.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      rt.pointerNdc.set(
+        ((pointerClientX - rect.left) / rect.width) * 2 - 1,
+        -(((pointerClientY - rect.top) / rect.height) * 2 - 1)
+      );
+      rt.raycaster.setFromCamera(rt.pointerNdc, rt.camera);
+      const hits = rt.raycaster.intersectObject(rt.rayPlane, false);
+      if (hits.length > 0) {
+        const hit = hits[0].point;
+        rt.cursorPos.set(hit.x * 0.175 + n * 0.1, hit.y * 0.175 + r * 0.1);
+      }
     }
-    pointerX = nx;
-    pointerY = ny;
-    pointerInside = true;
-    pointerEnergy = Math.min(1, pointerEnergy + Math.hypot(pointerVx, pointerVy) * 0.03 + 0.18);
-    return true;
+    pointerMoved = false;
+  } else if (!pointerInside) {
+    rt.cursorPos.set(n * 0.2, r * 0.1);
   }
-  pointerInside = false;
-  return false;
+
+  // Signature weightless Antigravity glide inertia: 0.02 tracking pointer, 0.01 drifting idle
+  const lerpRate = pointerInside ? 0.02 : 0.01;
+  rt.ringPos.x += (rt.cursorPos.x - rt.ringPos.x) * lerpRate;
+  rt.ringPos.y += (rt.cursorPos.y - rt.ringPos.y) * lerpRate;
+
+  // Breathing ring radius formula from antigravity.google + gentle elastic click breath
+  const ringRadius =
+    0.175 + Math.sin(tSec * 1.0) * 0.03 + Math.cos(tSec * 3.0) * 0.02 + clickPulse * 0.048;
+
+  rt.simMat.uniforms.uPrevTex.value = rt.currentRead.texture;
+  rt.simMat.uniforms.uTime.value = tSec;
+  rt.simMat.uniforms.uRingPos.value.copy(rt.ringPos);
+  rt.simMat.uniforms.uRingRadius.value = ringRadius;
+  rt.simMat.uniforms.uRingDisplacement.value = RING_DISPLACEMENT + clickPulse * 0.32;
+
+  rt.simQuad.material = rt.simMat;
+  rt.renderer.setRenderTarget(rt.currentWrite);
+  rt.renderer.render(rt.simScene, rt.simCamera);
+  rt.renderer.setRenderTarget(null);
+
+  // Swap ping-pong buffers (keep previous read texture bound as uPrevTex for velocity vectors!)
+  const prevRead = rt.currentRead;
+  rt.currentRead = rt.currentWrite;
+  rt.currentWrite = prevRead;
+
+  rt.renderMat.uniforms.uSimTex.value = rt.currentRead.texture;
+  rt.renderMat.uniforms.uPrevTex.value = rt.currentWrite.texture;
+  rt.renderMat.uniforms.uTime.value = tSec;
+  rt.renderMat.uniforms.uRingPos.value.copy(rt.ringPos);
+  rt.renderMat.uniforms.uClickPulse.value = clickPulse;
+}
+
+function renderFrame(): void {
+  if (!runtime) return;
+  runtime.renderer.render(runtime.renderScene, runtime.camera);
+}
+
+function animate(now: number): void {
+  if (disposed || !runtime || !visible || prefersReduced.value || paused.value) return;
+  rafId = requestAnimationFrame(animate);
+
+  frameParity += 1;
+  // Mirror antigravity.google mobile frame-pacing (skip alternate frames <= 768px)
+  if (window.innerWidth <= 768 && frameParity % 2 === 1) return;
+
+  const dt = lastNow ? Math.min(0.05, Math.max(0.004, (now - lastNow) * 0.001)) : 1 / 60;
+  lastNow = now;
+  simTime += dt;
+  clickPulse *= Math.exp(-dt * 3.6);
+  if (clickPulse < 0.002) clickPulse = 0;
+
+  // Raycast every second frame when pointer moved (exact antigravity.google cadence)
+  const shouldRaycast = pointerMoved && frameParity % 2 === 0;
+  stepSimulation(simTime, shouldRaycast);
+  renderFrame();
+}
+
+function syncAnimation(): void {
+  cancelAnimationFrame(rafId);
+  prefersReduced.value = Boolean(reducedMotion?.matches);
+  if (!runtime) return;
+
+  if (!visible || prefersReduced.value || paused.value) {
+    pointerInside = false;
+    renderFrame();
+    return;
+  }
+  lastNow = performance.now();
+  rafId = requestAnimationFrame(animate);
 }
 
 function onWindowPointerMove(event: PointerEvent): void {
   if (prefersReduced.value || paused.value || event.pointerType === 'touch') return;
-  updatePointer(event.clientX, event.clientY);
+  const el = canvas.value;
+  if (!el) return;
+  const rect = el.getBoundingClientRect();
+  if (
+    event.clientX >= rect.left &&
+    event.clientX <= rect.right &&
+    event.clientY >= rect.top &&
+    event.clientY <= rect.bottom
+  ) {
+    pointerInside = true;
+    pointerClientX = event.clientX;
+    pointerClientY = event.clientY;
+    pointerMoved = true;
+  } else {
+    pointerInside = false;
+  }
 }
 
 function onWindowPointerDown(event: PointerEvent): void {
   if (prefersReduced.value || paused.value) return;
-  if (updatePointer(event.clientX, event.clientY)) {
-    shockwaves.push({
-      x: pointerX,
-      y: pointerY,
-      bornAt: performance.now(),
-      maxRadius: Math.hypot(width, height) * 0.72,
-      strength: 1
-    });
-    if (shockwaves.length > 3) shockwaves.shift();
+  const el = canvas.value;
+  if (!el) return;
+  const rect = el.getBoundingClientRect();
+  if (
+    event.clientX >= rect.left &&
+    event.clientX <= rect.right &&
+    event.clientY >= rect.top &&
+    event.clientY <= rect.bottom
+  ) {
+    pointerInside = true;
+    pointerClientX = event.clientX;
+    pointerClientY = event.clientY;
+    pointerMoved = true;
+    clickPulse = Math.min(1.0, clickPulse + 0.85);
   }
 }
 
@@ -281,444 +557,277 @@ function togglePause(): void {
   syncAnimation();
 }
 
-function computeHome(
-  p: JellyParticle,
-  timeSec: number,
-  scrollShift: number,
-  bloom: number
-): { x: number; y: number; centerDistNorm: number; ringAngle: number } {
+async function initWebGL(): Promise<void> {
+  const el = canvas.value;
+  const wrap = container.value;
+  if (!el || !wrap || disposed) return;
+
+  const THREE = await import('three');
+  if (disposed || !canvas.value || !container.value) return;
+
+  let renderer: ThreeNS.WebGLRenderer;
+  try {
+    renderer = new THREE.WebGLRenderer({
+      canvas: el,
+      antialias: true,
+      alpha: true,
+      powerPreference: 'high-performance',
+      preserveDrawingBuffer: false,
+      stencil: false,
+      precision: 'highp'
+    });
+  } catch {
+    return;
+  }
+
+  const gl = renderer.getContext();
+  const supportsHalfFloatRT =
+    Boolean(gl.getExtension('EXT_color_buffer_float')) ||
+    Boolean(gl.getExtension('EXT_color_buffer_half_float'));
+  if (!supportsHalfFloatRT) {
+    renderer.dispose();
+    return;
+  }
+
+  renderer.setClearColor(0x000000, 0);
+
+  const isReduced = Boolean(reducedMotion?.matches);
   const isClosing = props.variant === 'closing';
-  const cx = width * 0.5;
-  const cy = height * (isClosing ? 0.52 : 0.49) - scrollShift * (34 + p.depth * 36);
+  const baseDensity = isClosing ? 175 : 230;
+  const effectiveDensity = isReduced ? Math.min(baseDensity, 110) : baseDensity;
+  const sampled = samplePoissonDiskField({
+    density: effectiveDensity,
+    span: 500,
+    tries: isReduced ? 12 : 20,
+    maxPoints: SIM_SIZE * SIM_SIZE,
+    seed: isClosing ? 0x564f5532 : 0x564f5531
+  });
 
-  // Span full viewport width/height organically so outer droplets embrace the entire screen
-  const spanX = Math.max(width * 0.52, 320);
-  const spanY = Math.max(height * (isClosing ? 0.56 : 0.54), 240);
+  // Pack normalized [-1, 1] Poisson disk reference points into a 256x256 Float DataTexture
+  const refData = new Float32Array(SIM_SIZE * SIM_SIZE * 4);
+  const positions = new Float32Array(sampled.count * 3);
+  const refUvs = new Float32Array(sampled.count * 2);
 
-  // Subtle slow orbital breathing like zero-G suspension
-  const orbitAngle = p.angle + Math.sin(timeSec * 0.24 + p.driftPhaseA) * 0.045;
-  const breathe = 1 + Math.sin(timeSec * 0.65 + p.radialDist * 3.2) * 0.025 + scrollShift * 0.14 * p.depth;
-  const radialScale = p.radialDist * breathe * (0.78 + bloom * 0.22);
+  for (let i = 0; i < sampled.count; i += 1) {
+    const nx = sampled.coords[i * 2];
+    const ny = sampled.coords[i * 2 + 1];
+    refData[i * 4] = nx;
+    refData[i * 4 + 1] = ny;
+    refData[i * 4 + 2] = 0;
+    refData[i * 4 + 3] = 0;
 
-  const driftX = Math.cos(timeSec * p.driftSpeed + p.driftPhaseA) * p.driftAmp;
-  const driftY = Math.sin(timeSec * p.driftSpeed * 0.86 + p.driftPhaseB) * p.driftAmp;
+    positions[i * 3] = nx;
+    positions[i * 3 + 1] = ny;
+    positions[i * 3 + 2] = 0;
 
-  const rx = Math.cos(orbitAngle) * spanX * radialScale + p.jitterX * width + driftX;
-  const ry = Math.sin(orbitAngle) * spanY * radialScale + p.jitterY * height + driftY;
-
-  const x = cx + rx;
-  const y = cy + ry;
-
-  // Elliptical normalized distance from hero headline + CTA center (keeps typography crisp)
-  const textSafeRx = Math.min(width * 0.39, 470);
-  const textSafeRy = Math.min(height * 0.33, 255);
-  const safeCy = height * (isClosing ? 0.52 : 0.51) - scrollShift * 24;
-  const centerDistNorm = Math.hypot((x - cx) / Math.max(1, textSafeRx), (y - safeCy) / Math.max(1, textSafeRy));
-
-  return { x, y, centerDistNorm, ringAngle: Math.atan2(ry, rx) };
-}
-
-/**
- * Draws a single flexible emerald jelly droplet.
- * - Preserves 2D area (squash * stretch === 1) when stretched by velocity or jelly wobble.
- * - Uses a smooth closed quadratic midpoint curve over 14 harmonic points when deformed,
- *   producing genuine gelatinous/liquid organic curvature (quadrupole wobble + teardrop trail).
- * - Adds a subtle translucent radial body + specular catchlight on larger droplets.
- */
-function drawJellyDroplet(
-  c: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  radius: number,
-  angle: number,
-  stretchDelta: number,
-  teardrop: number,
-  wobblePhase: number,
-  shade: { core: Rgb; edge: Rgb; spec: string },
-  alpha: number,
-  isDark: boolean,
-  glowBoost: number
-): void {
-  if (radius < 0.5 || alpha < 0.015) return;
-
-  const stretch = clamp(1 + stretchDelta, 0.76, 1.40);
-  const squash = 1 / stretch;
-  const deformMag = Math.abs(stretch - 1) + Math.abs(teardrop);
-  const [cr, cg, cb] = shade.core;
-  const [er, eg, eb] = shade.edge;
-
-  c.save();
-  c.translate(x, y);
-  c.rotate(angle);
-
-  // Soft bioluminescent aura on active/near droplets in dark mode (or bright pulse in light mode)
-  if (radius >= 4.0 && (isDark || glowBoost > 0.25)) {
-    const haloR = radius * (isDark ? 2.5 : 1.75) * Math.max(stretch, squash);
-    const haloAlpha = alpha * (isDark ? 0.26 + glowBoost * 0.24 : 0.08 + glowBoost * 0.12);
-    const halo = c.createRadialGradient(0, 0, radius * 0.2, 0, 0, haloR);
-    halo.addColorStop(0, `rgba(${cr}, ${cg}, ${cb}, ${haloAlpha.toFixed(3)})`);
-    halo.addColorStop(1, `rgba(${cr}, ${cg}, ${cb}, 0)`);
-    c.fillStyle = halo;
-    c.beginPath();
-    c.arc(0, 0, haloR, 0, Math.PI * 2);
-    c.fill();
+    refUvs[i * 2] = ((i % SIM_SIZE) + 0.5) / SIM_SIZE;
+    refUvs[i * 2 + 1] = (Math.floor(i / SIM_SIZE) + 0.5) / SIM_SIZE;
   }
 
-  // Build shape path: fast crisp circle/ellipse for tiny/calm dust, plump organic jelly spline for active orbs
-  c.beginPath();
-  if (radius < 3.4 || deformMag < 0.02) {
-    c.ellipse(0, 0, radius * stretch, radius * squash, 0, 0, Math.PI * 2);
-  } else {
-    const qAmp = clamp(stretchDelta * 0.28, -0.18, 0.22);
-    const tAmp = clamp(teardrop * 0.14, -0.12, 0.12);
-    const ripple = Math.sin(wobblePhase) * clamp(deformMag * 0.09, 0, 0.06);
-    for (let k = 0; k < BLOB_POINTS; k += 1) {
-      const rMod = 1 + qAmp * BLOB_COS2[k] + tAmp * BLOB_COS3[k] + ripple * BLOB_SIN[k];
-      BLOB_PX[k] = BLOB_COS[k] * radius * stretch * rMod;
-      BLOB_PY[k] = BLOB_SIN[k] * radius * squash * rMod;
+  const refTex = new THREE.DataTexture(
+    refData,
+    SIM_SIZE,
+    SIM_SIZE,
+    THREE.RGBAFormat,
+    THREE.FloatType
+  );
+  refTex.minFilter = THREE.NearestFilter;
+  refTex.magFilter = THREE.NearestFilter;
+  refTex.wrapS = THREE.RepeatWrapping;
+  refTex.wrapT = THREE.RepeatWrapping;
+  refTex.needsUpdate = true;
+
+  const rtOpts: ThreeNS.RenderTargetOptions = {
+    type: THREE.HalfFloatType,
+    format: THREE.RGBAFormat,
+    minFilter: THREE.NearestFilter,
+    magFilter: THREE.NearestFilter,
+    wrapS: THREE.RepeatWrapping,
+    wrapT: THREE.RepeatWrapping,
+    depthBuffer: false,
+    stencilBuffer: false
+  };
+  const rtA = new THREE.WebGLRenderTarget(SIM_SIZE, SIM_SIZE, rtOpts);
+  const rtB = new THREE.WebGLRenderTarget(SIM_SIZE, SIM_SIZE, rtOpts);
+
+  const simCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  const simScene = new THREE.Scene();
+  const simGeo = new THREE.PlaneGeometry(2, 2);
+
+  const initMat = new THREE.ShaderMaterial({
+    vertexShader: SIM_VERT,
+    fragmentShader: INIT_FRAG,
+    uniforms: { uRefTex: { value: refTex } },
+    depthTest: false,
+    depthWrite: false
+  });
+
+  const simMat = new THREE.ShaderMaterial({
+    vertexShader: SIM_VERT,
+    fragmentShader: SIM_FRAG,
+    uniforms: {
+      uRefTex: { value: refTex },
+      uPrevTex: { value: rtA.texture },
+      uTime: { value: 0 },
+      uRingPos: { value: new THREE.Vector2(0.06, 0.02) },
+      uRingRadius: { value: 0.175 },
+      uRingWidth: { value: RING_WIDTH },
+      uRingWidth2: { value: RING_WIDTH_2 },
+      uRingDisplacement: { value: RING_DISPLACEMENT }
+    },
+    depthTest: false,
+    depthWrite: false
+  });
+
+  const simQuad = new THREE.Mesh(simGeo, initMat);
+  simScene.add(simQuad);
+
+  // Initialize ping-pong buffers with reference positions
+  renderer.setRenderTarget(rtA);
+  renderer.render(simScene, simCamera);
+  renderer.setRenderTarget(rtB);
+  renderer.render(simScene, simCamera);
+  renderer.setRenderTarget(null);
+
+  const renderScene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 1000);
+  camera.position.z = 3.1;
+
+  const pointsGeo = new THREE.BufferGeometry();
+  pointsGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  pointsGeo.setAttribute('aRefUv', new THREE.BufferAttribute(refUvs, 2));
+  pointsGeo.setAttribute('aSeed', new THREE.BufferAttribute(sampled.seeds, 1));
+
+  const renderMat = new THREE.ShaderMaterial({
+    vertexShader: RENDER_VERT,
+    fragmentShader: RENDER_FRAG,
+    uniforms: {
+      uSimTex: { value: rtA.texture },
+      uPrevTex: { value: rtB.texture },
+      uTime: { value: 0 },
+      uRingPos: { value: new THREE.Vector2(0.06, 0.02) },
+      uPixelRatio: { value: 1 },
+      uParticleScale: { value: 0.5 },
+      uAlpha: { value: 0.90 },
+      uDarkMode: { value: props.dark ? 1.0 : 0.0 },
+      uClickPulse: { value: 0.0 },
+      uColor1: { value: new THREE.Vector3(16 / 255, 185 / 255, 129 / 255) },
+      uColor2: { value: new THREE.Vector3(52 / 255, 211 / 255, 153 / 255) },
+      uColor3: { value: new THREE.Vector3(5 / 255, 150 / 255, 105 / 255) }
+    },
+    transparent: true,
+    depthTest: false,
+    depthWrite: false
+  });
+
+  const points = new THREE.Points(pointsGeo, renderMat);
+  points.scale.set(5, 5, 5);
+  points.frustumCulled = false;
+  renderScene.add(points);
+
+  // Invisible 12.5 x 12.5 z=0 plane for cursor raycasting (exact antigravity.google geometry)
+  const rayPlaneGeo = new THREE.PlaneGeometry(12.5, 12.5);
+  const rayPlaneMat = new THREE.MeshBasicMaterial({ visible: false });
+  const rayPlane = new THREE.Mesh(rayPlaneGeo, rayPlaneMat);
+  renderScene.add(rayPlane);
+
+  runtime = {
+    THREE,
+    renderer,
+    camera,
+    simCamera,
+    simScene,
+    renderScene,
+    refTex,
+    rtA,
+    rtB,
+    initMat,
+    simMat,
+    renderMat,
+    simQuad,
+    points,
+    raycaster: new THREE.Raycaster(),
+    rayPlane,
+    pointerNdc: new THREE.Vector2(),
+    cursorPos: new THREE.Vector2(0.08, 0.01),
+    ringPos: new THREE.Vector2(0.08, 0.01),
+    currentRead: rtA,
+    currentWrite: rtB,
+    cleanup: () => {
+      simGeo.dispose();
+      initMat.dispose();
+      simMat.dispose();
+      pointsGeo.dispose();
+      renderMat.dispose();
+      rayPlaneGeo.dispose();
+      rayPlaneMat.dispose();
+      refTex.dispose();
+      rtA.dispose();
+      rtB.dispose();
+      renderer.dispose();
     }
-    const last = BLOB_POINTS - 1;
-    const startX = (BLOB_PX[last] + BLOB_PX[0]) * 0.5;
-    const startY = (BLOB_PY[last] + BLOB_PY[0]) * 0.5;
-    c.moveTo(startX, startY);
-    for (let k = 0; k < BLOB_POINTS; k += 1) {
-      const next = (k + 1) % BLOB_POINTS;
-      const mx = (BLOB_PX[k] + BLOB_PX[next]) * 0.5;
-      const my = (BLOB_PY[k] + BLOB_PY[next]) * 0.5;
-      c.quadraticCurveTo(BLOB_PX[k], BLOB_PY[k], mx, my);
-    }
-    c.closePath();
+  };
+
+  applyThemeUniforms();
+  updateCanvasSize();
+
+  // Warm-start 16 simulation frames so the breathing ring is gracefully populated on first paint
+  simTime = 1.6;
+  for (let w = 0; w < 16; w += 1) {
+    simTime += 1 / 60;
+    stepSimulation(simTime, false);
   }
-
-  // Translucent emerald jelly body shading for mid/near droplets; flat fill for micro-dust
-  if (radius >= 4.2) {
-    const grad = c.createRadialGradient(
-      -radius * 0.28 * stretch,
-      -radius * 0.28 * squash,
-      radius * 0.08,
-      0,
-      0,
-      radius * Math.max(stretch, squash) * 1.15
-    );
-    const innerAlpha = clamp(alpha * (isDark ? 0.96 : 0.92), 0, 1);
-    const outerAlpha = clamp(alpha * (isDark ? 0.72 : 0.80), 0, 1);
-    grad.addColorStop(0, `rgba(${Math.min(255, cr + 34)}, ${Math.min(255, cg + 24)}, ${Math.min(255, cb + 24)}, ${innerAlpha.toFixed(3)})`);
-    grad.addColorStop(0.55, `rgba(${cr}, ${cg}, ${cb}, ${innerAlpha.toFixed(3)})`);
-    grad.addColorStop(1, `rgba(${er}, ${eg}, ${eb}, ${outerAlpha.toFixed(3)})`);
-    c.fillStyle = grad;
-    c.fill();
-
-    // Soft glossy jelly specular catchlight on top-left curve
-    if (radius >= 5.6 && alpha > 0.22) {
-      c.fillStyle = shade.spec;
-      c.globalAlpha = clamp(alpha * (0.42 + glowBoost * 0.28), 0, 0.85);
-      c.beginPath();
-      c.ellipse(
-        -radius * 0.28 * stretch,
-        -radius * 0.28 * squash,
-        radius * 0.26 * Math.sqrt(stretch),
-        radius * 0.16 * Math.sqrt(squash),
-        -0.55,
-        0,
-        Math.PI * 2
-      );
-      c.fill();
-      c.globalAlpha = 1;
-    }
-  } else {
-    c.fillStyle = `rgba(${cr}, ${cg}, ${cb}, ${alpha.toFixed(3)})`;
-    c.fill();
-  }
-
-  c.restore();
-}
-
-function stepAndDraw(now: number, dtSec: number): void {
-  if (!ctx || !width || !height) return;
-  const c = ctx;
-  const isDark = props.dark;
-  const isStatic = prefersReduced.value || paused.value;
-  const shades = isDark ? DARK_SHADES : LIGHT_SHADES;
-  const scrollShift = clamp(props.scrollProgress || 0, 0, 1);
-  const elapsedSec = Math.max(0, (now - mountedAt) * 0.001);
-  const timeSec = isStatic ? 2.4 : elapsedSec;
-
-  c.clearRect(0, 0, width, height);
-
-  // Smoothly track pointer & decay pointer velocity
-  if (!isStatic) {
-    const follow = 1 - Math.exp(-dtSec * 14);
-    if (pointerInside) {
-      smoothPointerX += (pointerX - smoothPointerX) * follow;
-      smoothPointerY += (pointerY - smoothPointerY) * follow;
-    }
-    const decay = Math.exp(-dtSec * 7.5);
-    pointerVx *= decay;
-    pointerVy *= decay;
-    pointerEnergy *= Math.exp(-dtSec * (pointerInside ? 2.6 : 4.2));
-  }
-
-  // Prune finished shockwaves
-  const WAVE_SPEED = 560; // px/s
-  for (let i = shockwaves.length - 1; i >= 0; i -= 1) {
-    const age = (now - shockwaves[i].bornAt) * 0.001;
-    if (age * WAVE_SPEED > shockwaves[i].maxRadius + 120) {
-      shockwaves.splice(i, 1);
-    }
-  }
-
-  // Ambient sweeping focus ring (Antigravity-style luminous band orbiting softly around the hero)
-  const sweepAngle = 0.24 + Math.sin(timeSec * 0.34) * 0.95 + Math.cos(timeSec * 0.17) * 0.55;
-  const sweepRadiusNorm = 0.68 + Math.sin(timeSec * 0.52) * 0.14;
-  const pointerSpeed = Math.hypot(pointerVx, pointerVy);
-  const pointerRadius = Math.min(230, Math.max(150, Math.min(width, height) * 0.26));
-
-  for (let i = 0; i < particles.length; i += 1) {
-    const p = particles[i];
-
-    // Elastic entrance bloom with subtle jelly overshoot
-    const rawBloom = isStatic ? 1 : clamp((elapsedSec - p.bloomDelay) / 0.95, 0, 1);
-    const bloomEase = rawBloom >= 1
-      ? 1
-      : 1 - Math.pow(1 - rawBloom, 3) * Math.cos(rawBloom * Math.PI * 1.45);
-    if (rawBloom <= 0.001) continue;
-
-    const home = computeHome(p, timeSec, scrollShift, bloomEase);
-
-    // Ambient Antigravity-like crescent wave band excitation
-    const angDiff = Math.abs(normalizeAngle(home.ringAngle - sweepAngle));
-    const angularCrest = Math.exp(-(angDiff * angDiff) / 1.35);
-    const radialCrest = Math.exp(-Math.pow((p.radialDist - sweepRadiusNorm) / 0.34, 2));
-    const ambientWave = angularCrest * (0.45 + 0.55 * radialCrest);
-
-    let activeImpulse = 0;
-
-    if (!isStatic) {
-      const liveX = home.x + p.ox;
-      const liveY = home.y + p.oy;
-
-      // 1. Ambient breathing radial ripple push (gives organic rolling jelly cadence even idle)
-      const waveRipple = Math.sin(p.radialDist * 7.5 - timeSec * 1.85 + p.angle * 0.8);
-      const ambientPush = ambientWave * waveRipple * 18 * p.depth;
-      p.vx += Math.cos(home.ringAngle) * ambientPush * dtSec;
-      p.vy += Math.sin(home.ringAngle) * ambientPush * dtSec;
-
-      // 2. Interactive pointer repulsion + elastic fluid drag along cursor direction
-      if (pointerInside || pointerEnergy > 0.02) {
-        const dx = liveX - smoothPointerX;
-        const dy = liveY - smoothPointerY;
-        const dist = Math.hypot(dx, dy);
-        if (dist < pointerRadius && dist > 0.001) {
-          const falloff = Math.pow(1 - dist / pointerRadius, 1.7);
-          const nx = dx / dist;
-          const ny = dy / dist;
-
-          // Gentle radial parting + tangential swirl following cursor movement
-          const pushForce = (260 + pointerSpeed * 16) * falloff * (0.55 + p.depth * 0.65);
-          p.vx += (nx * pushForce + pointerVx * 11 * falloff * p.depth) * dtSec;
-          p.vy += (ny * pushForce + pointerVy * 11 * falloff * p.depth) * dtSec;
-
-          // Excite internal jelly jiggle spring when cursor brushes near
-          const jiggleKick = (6.5 + pointerSpeed * 0.42) * falloff;
-          p.wobbleVel += jiggleKick * dtSec * 18;
-          p.wobbleAngle = Math.atan2(
-            ny * 0.7 + pointerVy * 0.04,
-            nx * 0.7 + pointerVx * 0.04
-          );
-          activeImpulse = Math.max(activeImpulse, falloff);
-        }
-      }
-
-      // 3. Click/tap elastic shockwaves propagating across the whole field
-      for (let s = 0; s < shockwaves.length; s += 1) {
-        const sw = shockwaves[s];
-        const age = (now - sw.bornAt) * 0.001;
-        const waveR = age * WAVE_SPEED;
-        const dx = liveX - sw.x;
-        const dy = liveY - sw.y;
-        const dist = Math.hypot(dx, dy);
-        const band = Math.abs(dist - waveR);
-        const ringWidth = 95;
-        if (band < ringWidth && dist > 0.001) {
-          const envelope = Math.cos((band / ringWidth) * (Math.PI * 0.5));
-          const fade = clamp(1 - waveR / sw.maxRadius, 0, 1);
-          const kick = envelope * envelope * fade * sw.strength;
-          const nx = dx / dist;
-          const ny = dy / dist;
-          p.vx += nx * kick * 980 * (0.6 + p.depth * 0.5) * dtSec;
-          p.vy += ny * kick * 980 * (0.6 + p.depth * 0.5) * dtSec;
-          p.wobbleVel += kick * 26 * dtSec * 12;
-          p.wobbleAngle = Math.atan2(ny, nx);
-          activeImpulse = Math.max(activeImpulse, kick);
-        }
-      }
-
-      // 4. Underdamped Hooke spring restoring each droplet back to home (bouncy jelly rebound!)
-      const stiffness = 19 + p.depth * 11;
-      const damping = 3.2 + p.depth * 1.1; // intentionally underdamped for flexible spring bounce
-      const ax = -stiffness * p.ox - damping * p.vx;
-      const ay = -stiffness * p.oy - damping * p.vy;
-      p.vx += ax * dtSec;
-      p.vy += ay * dtSec;
-      p.ox += p.vx * dtSec;
-      p.oy += p.vy * dtSec;
-
-      // Clamp extreme displacements cleanly
-      const maxDisp = 135;
-      const disp = Math.hypot(p.ox, p.oy);
-      if (disp > maxDisp) {
-        const s = maxDisp / disp;
-        p.ox *= s;
-        p.oy *= s;
-      }
-
-      // 5. Internal jelly quadrupole wobble oscillator (continues jiggling after rebound!)
-      const speed = Math.hypot(p.vx, p.vy);
-      if (speed > 18) {
-        p.wobbleAngle = Math.atan2(p.vy, p.vx);
-      }
-      // Gentle ambient jiggle when riding the active crest
-      const ambientJiggleTarget = ambientWave * Math.sin(timeSec * 3.1 + p.driftPhaseA) * 0.065;
-      const wAcc =
-        -(p.wobbleFreq * p.wobbleFreq) * (p.wobble - ambientJiggleTarget) -
-        p.wobbleDamp * p.wobbleVel;
-      p.wobbleVel += wAcc * dtSec;
-      p.wobble = clamp(p.wobble + p.wobbleVel * dtSec, -0.42, 0.48);
-
-      // Smooth activation glow
-      const targetGlow = clamp(ambientWave * 0.65 + activeImpulse * 1.15, 0, 1);
-      p.glow += (targetGlow - p.glow) * (1 - Math.exp(-dtSec * 6.5));
-    } else {
-      p.glow = ambientWave * 0.6;
-      p.wobble = 0;
-    }
-
-    const drawX = home.x + p.ox;
-    const drawY = home.y + p.oy;
-
-    // Keep the center behind the headline & CTA airy and crystal-clear
-    const centerMask = smoothstep(0.76, 1.24, home.centerDistNorm);
-    if (centerMask < 0.04) continue;
-
-    // Soft viewport edge fade so particles never pop abruptly at the borders
-    const edgePad = 24;
-    const edgeAlpha =
-      smoothstep(-edgePad, 48, drawX) *
-      smoothstep(-edgePad, 48, width - drawX) *
-      smoothstep(-edgePad, 48, drawY) *
-      smoothstep(-edgePad, 48, height - drawY);
-    if (edgeAlpha < 0.02) continue;
-
-    const speed = isStatic ? 0 : Math.hypot(p.vx, p.vy);
-    const velStretch = clamp(speed * 0.0018, 0, 0.34);
-    const totalStretchDelta = velStretch + p.wobble * 0.88;
-    const teardrop = clamp(speed * 0.0014, 0, 0.36);
-
-    // Droplets inside the sweeping ring / near cursor swell gently like breathing jelly
-    const swell = 1 + p.glow * 0.32 + Math.sin(timeSec * 1.6 + p.driftPhaseB) * 0.05;
-    const radius = p.baseRadius * swell * bloomEase * (0.48 + 0.52 * centerMask);
-
-    const baseAlpha = isDark
-      ? 0.24 + p.depth * 0.48 + p.glow * 0.28
-      : 0.22 + p.depth * 0.48 + p.glow * 0.26;
-    const finalAlpha = clamp(baseAlpha * centerMask * edgeAlpha * (1 - scrollShift * 0.35), 0, 0.94);
-
-    // Orient along velocity when moving fast, otherwise along wobble/radial axis
-    const orientAngle = speed > 14 ? Math.atan2(p.vy, p.vx) : p.wobbleAngle;
-    const shade = shades[p.shadeIdx];
-
-    drawJellyDroplet(
-      c,
-      drawX,
-      drawY,
-      radius,
-      orientAngle,
-      totalStretchDelta,
-      teardrop,
-      timeSec * 5.2 + p.driftPhaseA,
-      shade,
-      finalAlpha,
-      isDark,
-      p.glow
-    );
-  }
-}
-
-function animate(now: number): void {
-  if (!visible || prefersReduced.value || paused.value) return;
-  const rawDt = lastFrameAt ? (now - lastFrameAt) * 0.001 : 1 / 60;
-  // Cap dt at 40ms so tab switches never cause spring explosions
-  const dt = clamp(rawDt, 0.004, 0.04);
-  lastFrameAt = now;
-  stepAndDraw(now, dt);
-  frame = requestAnimationFrame(animate);
-}
-
-function syncAnimation(): void {
-  cancelAnimationFrame(frame);
-  prefersReduced.value = Boolean(reducedMotion?.matches);
-  if (!visible || prefersReduced.value || paused.value) {
-    pointerInside = false;
-  }
-  lastFrameAt = performance.now();
-  stepAndDraw(lastFrameAt, 1 / 60);
-  if (visible && !prefersReduced.value && !paused.value) {
-    frame = requestAnimationFrame(animate);
-  }
-}
-
-function resize(): void {
-  const element = canvas.value;
-  if (!element || !ctx) return;
-  width = element.clientWidth;
-  height = element.clientHeight;
-  const ratio = Math.min(2, window.devicePixelRatio || 1);
-  element.width = Math.round(width * ratio);
-  element.height = Math.round(height * ratio);
-  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-  stepAndDraw(performance.now(), 1 / 60);
+  renderFrame();
+  syncAnimation();
 }
 
 watch(
-  () => [props.dark, props.scrollProgress],
-  () => stepAndDraw(performance.now(), 1 / 60)
+  () => props.dark,
+  () => {
+    applyThemeUniforms();
+    renderFrame();
+  }
 );
 
 onMounted(() => {
-  mountedAt = performance.now();
-  const element = canvas.value;
-  ctx = element?.getContext('2d') ?? null;
-  if (!element || !ctx) return;
+  startTime = performance.now();
+  lastNow = startTime;
   prefersReduced.value = Boolean(reducedMotion?.matches);
-  resize();
 
   window.addEventListener('pointermove', onWindowPointerMove, { passive: true });
   window.addEventListener('pointerdown', onWindowPointerDown, { passive: true });
   document.addEventListener('pointerleave', onDocumentPointerLeave, { passive: true });
 
-  if (typeof ResizeObserver !== 'undefined') {
-    resizeObserver = new ResizeObserver(resize);
-    resizeObserver.observe(element);
+  if (typeof ResizeObserver !== 'undefined' && container.value) {
+    resizeObserver = new ResizeObserver(updateCanvasSize);
+    resizeObserver.observe(container.value);
   }
-  if (typeof IntersectionObserver !== 'undefined') {
-    visibilityObserver = new IntersectionObserver(([entry]) => {
-      visible = entry.isIntersecting;
-      syncAnimation();
-    });
-    visibilityObserver.observe(element);
+  if (typeof IntersectionObserver !== 'undefined' && container.value) {
+    visibilityObserver = new IntersectionObserver(
+      ([entry]) => {
+        visible = entry.isIntersecting;
+        syncAnimation();
+      },
+      { rootMargin: '100px 0px' }
+    );
+    visibilityObserver.observe(container.value);
   }
   reducedMotion?.addEventListener('change', syncAnimation);
-  syncAnimation();
+
+  void initWebGL();
 });
 
 onBeforeUnmount(() => {
-  cancelAnimationFrame(frame);
+  disposed = true;
+  cancelAnimationFrame(rafId);
   window.removeEventListener('pointermove', onWindowPointerMove);
   window.removeEventListener('pointerdown', onWindowPointerDown);
   document.removeEventListener('pointerleave', onDocumentPointerLeave);
   resizeObserver?.disconnect();
   visibilityObserver?.disconnect();
   reducedMotion?.removeEventListener('change', syncAnimation);
+  runtime?.cleanup();
+  runtime = null;
 });
 </script>
 
@@ -728,6 +837,7 @@ onBeforeUnmount(() => {
   inset: 0;
   overflow: hidden;
   pointer-events: none;
+  transition: opacity 80ms linear;
 }
 
 .bm-hero-signal-field {
