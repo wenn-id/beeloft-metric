@@ -55,9 +55,9 @@ const containerOpacity = computed(() => {
 });
 
 const SIM_SIZE = 256;
-const RING_WIDTH = 0.008;
-const RING_WIDTH_2 = 0.108;
-const RING_DISPLACEMENT = 0.58;
+const RING_WIDTH = 0.006;
+const RING_WIDTH_2 = 0.107;
+const RING_DISPLACEMENT = 0.62;
 const PARTICLES_SCALE_FACTOR = 0.62; // golden-mean micro-jelly scale (4-5.6px at ring crest, 1.5-2.5px ambient)
 
 // Ashima Arts 3D Simplex Noise GLSL (identical family used in antigravity.google)
@@ -170,9 +170,9 @@ void main() {
   t = pow(max(0.0, t), 2.0);
   t2 = pow(max(0.0, t2), 2.5);
   t += t2 * 3.2;
-  // Keep ring interior airy and clean so hero typography and agent chips stay unobstructed
-  t += t3 * 0.06;
-  t += max(0.0, snoise(vec3(curentPos.xy * 26.0 + vec2(11.4924, 12.9744), time * 0.5))) * t3 * 0.14;
+  // Natural hollow interior inside the breathing ring (no static screen mask)
+  t += t3 * 0.03;
+  t += max(0.0, snoise(vec3(curentPos.xy * 26.0 + vec2(11.4924, 12.9744), time * 0.5))) * t3 * 0.08;
 
   float nS = snoise(vec3(curentPos.xy * 2.0 + vec2(18.4924, 72.9744), time * 0.5));
   t += pow(max(0.0, (nS + 1.15) * 0.5), 2.2) * 0.34;
@@ -264,10 +264,6 @@ void main() {
   float vis = smoothstep(0.22, 0.58, vScale);
   if (vis < 0.01) discard;
 
-  // Soft elliptical clearance over Voution's central headline + CTA + "Works with" stack
-  vec2 centerRel = vec2(vLocalPos.x / 0.225, (vLocalPos.y + 0.012) / 0.148);
-  float centerClear = smoothstep(0.62, 1.28, length(centerRel));
-
   vec2 uv = gl_PointCoord - 0.5;
 
   // Subtle radial orientation + micro-jelly elasticity (gentle, never over-stretched)
@@ -329,7 +325,7 @@ void main() {
     bodyColor = mix(mix(bodyColor, vec3(0.45, 0.91, 0.73), 0.35), bodyColor, 0.28 + velEnergy * 0.72);
   }
 
-  float presence = (0.18 + 0.82 * pow(velEnergy, 0.78)) * (0.08 + 0.92 * centerClear);
+  float presence = 0.18 + 0.82 * pow(velEnergy, 0.78);
   float alpha = uAlpha * mask * vis * presence;
   if (alpha < 0.012) discard;
 
@@ -447,9 +443,9 @@ function stepSimulation(tSec: number, updatePointer: boolean): void {
   rt.ringPos.x += (rt.cursorPos.x - rt.ringPos.x) * lerpRate;
   rt.ringPos.y += (rt.cursorPos.y - rt.ringPos.y) * lerpRate;
 
-  // Breathing ring radius framed wider around Voution's 3-line headline + "Works with" stack
+  // Exact antigravity.google organic breathing radius (0.125 tight <-> 0.225 wide) + gentle click pulse
   const ringRadius =
-    0.205 + Math.sin(tSec * 1.0) * 0.028 + Math.cos(tSec * 3.0) * 0.018 + clickPulse * 0.036;
+    0.175 + Math.sin(tSec * 1.0) * 0.03 + Math.cos(tSec * 3.0) * 0.02 + clickPulse * 0.036;
 
   rt.simMat.uniforms.uPrevTex.value = rt.currentRead.texture;
   rt.simMat.uniforms.uTime.value = tSec;
@@ -674,7 +670,7 @@ async function initWebGL(): Promise<void> {
       uPrevTex: { value: rtA.texture },
       uTime: { value: 0 },
       uRingPos: { value: new THREE.Vector2(0.0, 0.0) },
-      uRingRadius: { value: 0.205 },
+      uRingRadius: { value: 0.175 },
       uRingWidth: { value: RING_WIDTH },
       uRingWidth2: { value: RING_WIDTH_2 },
       uRingDisplacement: { value: RING_DISPLACEMENT }
