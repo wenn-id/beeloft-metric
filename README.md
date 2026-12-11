@@ -1,8 +1,10 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./public/brand/voution-letter-wave-loop-dark.gif" />
-  <source media="(prefers-color-scheme: light)" srcset="./public/brand/voution-letter-wave-loop.gif" />
-  <img alt="Voution" src="./public/brand/voution-letter-wave-loop.gif" height="84" />
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./public/brand/voution-letter-wave-loop-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./public/brand/voution-letter-wave-loop.svg" />
+    <img alt="Voution" src="./public/brand/voution-letter-wave-loop.svg" width="560" />
+  </picture>
+</p>
 
 # Voution
 
