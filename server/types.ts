@@ -1770,6 +1770,23 @@ export class WorkspaceConflictError extends Error {
   }
 }
 
+export interface SaveUserOptions {
+  /** Commit succeeds ONLY if this session hash is still active and unexpired for this user. */
+  requireActiveSessionHash?: string;
+  /** Atomically consumes this password_resets token (used=0, unexpired) together with the user update. */
+  consumePasswordResetTokenHash?: string;
+}
+
+export class SavePreconditionError extends Error {
+  readonly code: 'SESSION_REVOKED' | 'RESET_TOKEN_CONSUMED';
+
+  constructor(code: 'SESSION_REVOKED' | 'RESET_TOKEN_CONSUMED', message?: string) {
+    super(message || code);
+    this.name = 'SavePreconditionError';
+    this.code = code;
+  }
+}
+
 export interface UserAccountRow {
   userId: number;
   email: string;
@@ -2064,7 +2081,7 @@ export interface PlatformRepository {
   getUserByVerificationToken(token: string): Promise<UserAccountRow | null>;
   allocateIds(): Promise<{ userId: number; blogId: number }>;
   allocateBlogId(): Promise<number>;
-  saveUser(user: UserAccountRow): Promise<void>;
+  saveUser(user: UserAccountRow, options?: SaveUserOptions): Promise<void>;
 
   createSession(session: SessionRow): Promise<void>;
   getSession(tokenHash: string): Promise<SessionRow | null>;

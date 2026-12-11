@@ -357,6 +357,7 @@ export async function runScheduledJobs(
       continue;
     }
 
+    const isApprovalGatedDispatch = post.lastEditedVia === 'api_token';
     let res: Awaited<ReturnType<typeof publishPostToConnectedNetworks>>;
     try {
       res = await publishPostToConnectedNetworks({
@@ -367,6 +368,7 @@ export async function runScheduledJobs(
         claimToken,
         deferPostInventory: true,
         expectedDestinationAccountIds,
+        requirePinnedDestinationAccounts: isApprovalGatedDispatch,
         onDestinationResult: async (partialResults) => {
           await runAtomicUserMutation(
             repo,
@@ -490,9 +492,8 @@ export async function runScheduledJobs(
           const trashedPost = fresh.workspace.deletedPosts.find((p) => p.id === due.postId);
           if (trashedPost) {
             trashedPost.deliveryResults = mergeDeliveryResults(trashedPost.deliveryResults, res.deliveryResults);
-            const trashedBrand = fresh.workspace.brands.find((b) => b.blogId === trashedPost.blogId);
-            const trashedRev = await computePlannerPostRevision(postToRevisionInput(trashedPost, trashedBrand));
-            if (trashedRev === dispatchedRevision) {
+            const trashedPostOnlyRev = await computePlannerPostRevision(postToRevisionInput(trashedPost));
+            if (trashedPostOnlyRev === dispatchedPostOnlyRevision) {
               trashedPost.status = finalStatus;
               trashedPost.notes = res.summaryNote;
             }

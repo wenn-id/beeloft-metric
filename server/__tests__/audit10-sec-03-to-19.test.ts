@@ -1,7 +1,5 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import os from 'node:os';
-import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { handleEdgeApiRequest } from '../cloudflare/edgeRouter.js';
@@ -10,7 +8,9 @@ import {
   encryptAtRest,
   generateCurrentTotpCode,
   isNonAuthenticableApiToken,
-  isStoredTokenHash
+  isStoredTokenHash,
+  resolveSqliteEncryptionStartup,
+  sha256Hex
 } from '../security/crypto.js';
 import { sendTransactionalEmail } from '../services/mailer.js';
 import { buildOAuthPopupBridgeHtml } from '../services/oauthFlow.js';
@@ -23,7 +23,7 @@ import {
 import { publishPostToConnectedNetworks } from '../services/socialPublish.js';
 import { D1PlatformRepository } from '../storage/d1Repository.js';
 import { MemoryPlatformRepository } from '../storage/memoryRepository.js';
-import { WorkspaceConflictError } from '../types.js';
+import { SavePreconditionError, WorkspaceConflictError } from '../types.js';
 import { lastInviteToken } from './inviteTokenHelper.js';
 import { createSqliteD1Adapter, extractCookie } from './sqliteD1Helper.js';
 import {
@@ -1561,10 +1561,25 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
       })
     ).rejects.toThrow(/APP_ENCRYPTION_KEY/i);
 
-    // Verify server/index.ts explicitly enforces SQLITE_DB_PATH encryption fail-closed guard
-    const indexSrc = fs.readFileSync(path.resolve(process.cwd(), 'server/index.ts'), 'utf8');
-    expect(indexSrc).toContain("process.env.REQUIRE_ENCRYPTION_KEY !== 'false'");
-    expect(indexSrc).toContain('trimmedKey.length < MIN_ENCRYPTION_KEY_LENGTH');
+    // Exercise the actual SQLite startup encryption guard behaviorally (short key, valid key, and local opt-out)
+    expect(() => resolveSqliteEncryptionStartup('', undefined)).toThrow(/minimum 32 characters/i);
+    expect(() => resolveSqliteEncryptionStartup('short_key_12345', 'true')).toThrow(/minimum 32 characters/i);
+
+    const validStartup = resolveSqliteEncryptionStartup(ENC_KEY, undefined);
+    expect(validStartup.requireEncryptionKey).toBe(true);
+    expect(validStartup.encryptionKey).toBe(ENC_KEY);
+    expect(validStartup.warning).toBeUndefined();
+
+    const optOutEmpty = resolveSqliteEncryptionStartup('', 'false');
+    expect(optOutEmpty.requireEncryptionKey).toBe(false);
+    expect(optOutEmpty.encryptionKey).toBeUndefined();
+    expect(optOutEmpty.warning).toContain('will NOT be encrypted');
+
+    const optOutShort = resolveSqliteEncryptionStartup('dev-short-key', 'false');
+    expect(optOutShort.requireEncryptionKey).toBe(false);
+    expect(optOutShort.encryptionKey).toBe('dev-short-key');
+    expect(optOutShort.warning).toContain('weak key');
+    expect(optOutShort.warning).not.toContain('will NOT be encrypted');
   });
 
   it('SEC-18 (#196): serves external /api/v2/oauth/bridge.js and emits zero inline scripts in popup bridge HTML', async () => {
@@ -1623,7 +1638,9 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
     const setCookies = Array.isArray(authRes.headers['set-cookie'])
       ? authRes.headers['set-cookie']
       : [String(authRes.headers['set-cookie'] || '')];
-    expect(setCookies.some((c) => c.includes('_bm_oauth_connect_state=') && /httponly/i.test(c))).toBe(true);
+    expect(
+      setCookies.some((c) => /_bm_oauth_connect_state_[a-f0-9]{12}=/i.test(c) && /httponly/i.test(c))
+    ).toBe(true);
     const stateCookie = extractCookie(authRes.headers['set-cookie']);
     const state = new URL(String(authRes.json().data.authorizeUrl)).searchParams.get('state')!;
 
@@ -1743,6 +1760,7 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
 
     // 1. M1: Disconnect Twitter mid-flight while Twitter accepts the publish -> post MUST become PUBLISHED (never re-queued!)
     let tweetCalls = 0;
+    let fbCalls = 0;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       if (url.includes('api.twitter.com/2/tweets') || url.includes('api.x.com/2/tweets')) {
@@ -1756,6 +1774,9 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
           headers: { 'Content-Type': 'application/json' }
         });
       }
+      if (url.includes('graph.facebook.com')) {
+        fbCalls += 1;
+      }
       return new Response(JSON.stringify({ id: 'fb_should_never_happen' }), { status: 200 });
     });
 
@@ -1768,7 +1789,7 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
     expect(finishedPost.deliveryResults?.some((d) => d.network === 'twitter' && d.status === 'PUBLISHED')).toBe(true);
 
     // 2. M8: Dispatch refuses when stored Facebook credential accountId (fb_page_B) disagrees with expectedDestinationAccountIds (fb_page_A)
-    const fbFetchCallsBefore = tweetCalls;
+    const fbCallsBefore = fbCalls;
     const mismatchRes = await publishPostToConnectedNetworks({
       repo,
       workspace: afterSched.workspace,
@@ -1788,7 +1809,8 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
     expect(mismatchRes.allSucceeded).toBe(false);
     expect(mismatchRes.deliveryResults[0].status).toBe('FAILED');
     expect(mismatchRes.deliveryResults[0].detail).toContain('changed since approval');
-    expect(tweetCalls).toBe(fbFetchCallsBefore);
+    expect(fbCalls).toBe(fbCallsBefore);
+    expect(fbCalls).toBe(0);
 
     // 3. M10: Legacy pre-upgrade custom-cover receipt is recognized on unchanged retry (skips duplicate Twitter!)
     const coverPost = {
@@ -1942,24 +1964,96 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
     });
     expect(vendorJson.statusCode).toBe(200);
 
-    // Minor #12: Two concurrent channel OAuth starts keep both state hashes addressable without clobbering
+    // Minor #6 & #16: Both sequential and truly overlapping channel OAuth starts use attempt-specific
+    // cookies so neither start nor callback overwrites or clears another in-flight attempt.
     const blogId = Number(reg.json().primaryBlogId);
-    const start1 = await app.inject({
+    // Control: sequential starts produce distinct attempt cookies
+    const seq1 = await app.inject({
       method: 'GET',
       url: `/api/v2/oauth/twitter/authorize?blogId=${blogId}&mode=popup`,
       headers: { cookie }
     });
-    expect(start1.statusCode).toBe(200);
-    const cookieAfter1 = extractCookie(start1.headers['set-cookie']);
-    const start2 = await app.inject({
+    expect(seq1.statusCode).toBe(200);
+    const seqCookie1 = extractCookie(seq1.headers['set-cookie']);
+    const seq2 = await app.inject({
       method: 'GET',
       url: `/api/v2/oauth/facebook/authorize?blogId=${blogId}&mode=popup`,
-      headers: { cookie: `${cookie}; ${cookieAfter1}` }
+      headers: { cookie: `${cookie}; ${seqCookie1}` }
     });
-    expect(start2.statusCode).toBe(200);
-    const cookieAfter2 = extractCookie(start2.headers['set-cookie']);
-    const valAfter2 = decodeURIComponent(cookieAfter2.split('=')[1] || '');
-    expect(valAfter2.split('|')).toHaveLength(2);
+    expect(seq2.statusCode).toBe(200);
+    const seqCookie2 = extractCookie(seq2.headers['set-cookie']);
+    expect(seqCookie1.split('=')[0]).not.toBe(seqCookie2.split('=')[0]);
+
+    // Overlapping starts: both requests start with the exact SAME initial cookie header
+    const [ov1, ov2] = await Promise.all([
+      app.inject({
+        method: 'GET',
+        url: `/api/v2/oauth/twitter/authorize?blogId=${blogId}&mode=popup`,
+        headers: { cookie }
+      }),
+      app.inject({
+        method: 'GET',
+        url: `/api/v2/oauth/facebook/authorize?blogId=${blogId}&mode=popup`,
+        headers: { cookie }
+      })
+    ]);
+    expect(ov1.statusCode).toBe(200);
+    expect(ov2.statusCode).toBe(200);
+    const ovCookie1 = extractCookie(ov1.headers['set-cookie']);
+    const ovCookie2 = extractCookie(ov2.headers['set-cookie']);
+    expect(ovCookie1.split('=')[0]).not.toBe(ovCookie2.split('=')[0]);
+    const ovStateTw = new URL(String(ov1.json().data.authorizeUrl)).searchParams.get('state')!;
+    const ovStateFb = new URL(String(ov2.json().data.authorizeUrl)).searchParams.get('state')!;
+    const sharedJar = `${cookie}; ${ovCookie1}; ${ovCookie2}`;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/oauth2/token')) {
+        return new Response(JSON.stringify({ access_token: 'tw_ov_tok', expires_in: 7200 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      if (url.includes('/2/users/me')) {
+        return new Response(JSON.stringify({ data: { id: 'tw_ov_uid', username: 'ov_tw_handle' } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      if (url.includes('graph.facebook.com') && url.includes('/oauth/access_token')) {
+        return new Response(JSON.stringify({ access_token: 'fb_ov_tok', expires_in: 3600 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      if (url.includes('graph.facebook.com') && url.includes('/me/accounts')) {
+        return new Response(
+          JSON.stringify({
+            data: [{ id: 'fb_ov_page', name: 'Overlap Page', access_token: 'fb_ov_page_tok' }]
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    const ovCbTw = await app.inject({
+      method: 'GET',
+      url: `/api/v2/oauth/twitter/callback?code=tw_code&state=${encodeURIComponent(ovStateTw)}`,
+      headers: { cookie: sharedJar }
+    });
+    expect(ovCbTw.statusCode).toBe(200);
+    expect(ovCbTw.body).toContain('&quot;ok&quot;:true');
+    // Twitter's callback cleared ONLY its own attempt cookie, leaving Facebook's attempt intact
+    const ovCbFb = await app.inject({
+      method: 'GET',
+      url: `/api/v2/oauth/facebook/callback?code=fb_code&state=${encodeURIComponent(ovStateFb)}`,
+      headers: { cookie: sharedJar }
+    });
+    expect(ovCbFb.statusCode).toBe(200);
+    expect(ovCbFb.body).toContain('&quot;ok&quot;:true');
+    expect((await repo.getOAuthCredential(blogId, 'twitter'))?.accountId).toBe('tw_ov_uid');
+    expect((await repo.getOAuthCredential(blogId, 'facebook'))?.accountId).toBe('fb_ov_page');
 
     // Minor #4 & #19: Edge guard 415/403 responses keep trusted CORS headers, and webhooks parse JSON with text/plain
     const edgeEnv = { DB: db, APP_ENCRYPTION_KEY: ENC_KEY, PUBLIC_APP_URL: 'https://voution.com' };
@@ -2245,13 +2339,13 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
     // 4. M7: Token rotation aborts with 401 if session is revoked before CAS commit
     const origSave = repo.saveUser.bind(repo);
     let simulateRecoveryOnce = true;
-    vi.spyOn(repo, 'saveUser').mockImplementation(async (u) => {
+    vi.spyOn(repo, 'saveUser').mockImplementation(async (u, opts) => {
       if (simulateRecoveryOnce && u.userId === owner.userId && u.workspace.user.apiTokenPrefix) {
         simulateRecoveryOnce = false;
         await repo.deleteUserSessions(owner.userId);
         throw new WorkspaceConflictError(owner.userId);
       }
-      return origSave(u);
+      return origSave(u, opts);
     });
     const racedRotate = await app.inject({
       method: 'POST',
@@ -2261,6 +2355,462 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
     });
     expect(racedRotate.statusCode).toBe(401);
     expect(racedRotate.json().code).toBe('STEP_UP_PREREQUISITES_CHANGED');
+
+    await app.close();
+  });
+
+  it('CodeRabbit round-2 follow-ups: atomic reset consumption, atomic session-bound save, unpinned destination hold, legacy cover trash restore, unified JSON/Edge guards, relay test stale-guard, inbox no-dispatch release, override readiness, and bodyless 502 ad hold', async () => {
+    const { db } = createSqliteD1Adapter();
+    const repo = new D1PlatformRepository(db);
+    const app = await buildApp(repo, { APP_ENCRYPTION_KEY: ENC_KEY, PUBLIC_APP_URL: ORIGIN });
+    const owner = await registerVerifiedUser(app, 'cr-r2@voution.test');
+
+    // 1. R2-M1: Concurrent password resets using the exact same token allow only ONE winner
+    const rawResetTok = 'r2_race_reset_tok_001';
+    const resetTokHash = await sha256Hex(rawResetTok);
+    await repo.createPasswordReset({
+      tokenHash: resetTokHash,
+      userId: owner.userId,
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      used: false,
+      createdAt: new Date().toISOString()
+    });
+    const [resetA, resetB] = await Promise.all([
+      app.inject({
+        method: 'POST',
+        url: '/api/v2/auth/reset-password',
+        payload: { token: rawResetTok, newPassword: 'WinnerPasswordA1!' }
+      }),
+      app.inject({
+        method: 'POST',
+        url: '/api/v2/auth/reset-password',
+        payload: { token: rawResetTok, newPassword: 'WinnerPasswordB2!' }
+      })
+    ]);
+    const resetStatuses = [resetA.statusCode, resetB.statusCode].sort();
+    expect(resetStatuses).toEqual([200, 400]);
+
+    // Re-login with whichever password won
+    const winningPwd = resetA.statusCode === 200 ? 'WinnerPasswordA1!' : 'WinnerPasswordB2!';
+    const relogin = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/login',
+      payload: { email: owner.email, password: winningPwd }
+    });
+    expect(relogin.statusCode).toBe(200);
+    const freshCookie = extractCookie(relogin.headers['set-cookie']);
+
+    // 2. R2-M8: saveUser precondition rejects when active session hash was deleted (both D1 and Memory)
+    const rawSessionId = decodeURIComponent(freshCookie.split('=')[1] || '');
+    const sessionHash = await sha256Hex(rawSessionId);
+    const memRepo = new MemoryPlatformRepository();
+    const memApp = await buildApp(memRepo, { APP_ENCRYPTION_KEY: ENC_KEY, PUBLIC_APP_URL: ORIGIN });
+    const memUser = await registerVerifiedUser(memApp, 'cr-r2-mem@voution.test');
+    const memSessId = decodeURIComponent(memUser.cookie.split('=')[1] || '');
+    const memSessHash = await sha256Hex(memSessId);
+    await memRepo.deleteUserSessions(memUser.userId);
+    const memSnap = (await memRepo.getUserById(memUser.userId))!;
+    await expect(
+      memRepo.saveUser(memSnap, { requireActiveSessionHash: memSessHash })
+    ).rejects.toBeInstanceOf(SavePreconditionError);
+    await memApp.close();
+
+    // 3. R2-M4: requirePinnedDestinationAccounts holds a destination whose expected account ID is empty
+    const uRow = (await repo.getUserById(owner.userId))!;
+    uRow.workspace.brands[0].connections.twitter.connected = true;
+    uRow.workspace.brands[0].connections.twitter.accountId = 'tw_live_99';
+    uRow.workspace.user.brandLimit = 10;
+    uRow.workspace.user.approvedMcpScopes = [
+      'mcp:brands:read',
+      'mcp:planner:read',
+      'mcp:planner:write',
+      'mcp:planner:publish',
+      'mcp:inbox:read',
+      'mcp:inbox:write',
+      'mcp:ads:read',
+      'mcp:ads:write'
+    ];
+    await repo.saveUser(uRow);
+    await repo.saveOAuthCredential({
+      blogId: owner.blogId,
+      userId: owner.userId,
+      network: 'twitter',
+      accessToken: 'tw_tok_99',
+      refreshToken: null,
+      expiresAt: new Date(Date.now() + 86400_000).toISOString(),
+      accountId: 'tw_live_99',
+      accountHandle: '@live99',
+      updatedAt: new Date().toISOString()
+    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ data: { id: 'should_not_post' } }), { status: 201 })
+    );
+    const unpinnedRes = await publishPostToConnectedNetworks({
+      repo,
+      workspace: (await repo.getUserById(owner.userId))!.workspace,
+      post: {
+        id: 'pln_unpinned_r2',
+        blogId: owner.blogId,
+        text: 'Must not publish without pinned accountId',
+        firstComment: '',
+        scheduledAt: new Date(Date.now() - 60_000).toISOString(),
+        networks: ['twitter'],
+        status: 'SCHEDULED',
+        media: [],
+        notes: ''
+      },
+      expectedDestinationAccountIds: { twitter: '' },
+      requirePinnedDestinationAccounts: true
+    });
+    expect(unpinnedRes.allSucceeded).toBe(false);
+    expect(unpinnedRes.deliveryResults[0].status).toBe('FAILED');
+    expect(unpinnedRes.deliveryResults[0].detail).toContain('was not pinned when approved');
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // 4. R2-M10b: Trash restore recovers unchanged legacy custom-cover receipt from ${id}-rev-* and restamps it
+    const dueIso = new Date(Date.now() - 60_000).toISOString();
+    const trashedCoverPost = {
+      id: 'pln_trash_legacy_cover',
+      blogId: owner.blogId,
+      text: 'Trashed post with custom cover',
+      firstComment: '',
+      scheduledAt: dueIso,
+      networks: ['twitter' as const],
+      status: 'FAILED' as const,
+      media: [
+        {
+          id: 'vid_tr_1',
+          type: 'VIDEO' as const,
+          url: 'https://cdn.example.com/clip.mp4',
+          thumbnailUrl: 'https://cdn.example.com/cover.jpg',
+          customThumbnail: true
+        }
+      ],
+      notes: ''
+    };
+    const legacyTrashDigest = await computeLegacyPlannerContentRevision(trashedCoverPost);
+    const currentTrashDigest = await computePlannerContentRevision(trashedCoverPost);
+    const uTrash = (await repo.getUserById(owner.userId))!;
+    uTrash.workspace.deletedPosts = [
+      {
+        ...trashedCoverPost,
+        deletedAt: new Date().toISOString()
+      }
+    ];
+    uTrash.workspace.plannerPosts.push({
+      ...trashedCoverPost,
+      id: `${trashedCoverPost.id}-rev-old12345`,
+      status: 'DRAFT',
+      deliveryResults: [
+        {
+          network: 'twitter',
+          status: 'PUBLISHED',
+          detail: 'Published before upgrade',
+          attemptedAt: dueIso,
+          contentRevision: legacyTrashDigest,
+          acceptedParts: ['text']
+        }
+      ]
+    });
+    await repo.saveUser(uTrash);
+    const restoreRes = await app.inject({
+      method: 'POST',
+      url: `/api/v2/planner/deleted/${trashedCoverPost.id}/restore`,
+      headers: browserHeaders(freshCookie)
+    });
+    expect(restoreRes.statusCode).toBe(200);
+    const restoredPost = (await repo.getUserById(owner.userId))!.workspace.plannerPosts.find(
+      (p) => p.id === trashedCoverPost.id
+    )!;
+    expect(restoredPost.deliveryResults?.some((d) => d.network === 'twitter' && d.contentRevision === currentTrashDigest)).toBe(
+      true
+    );
+
+    // 5. Minor #2, #3, #4: Underscore +json with params works on Fastify; Edge blocks bodyless text/plain and parses param-spoofed JSON
+    const underscoreJson = await app.inject({
+      method: 'POST',
+      url: '/api/v2/brands',
+      headers: {
+        ...browserHeaders(freshCookie),
+        'content-type': 'application/vnd.example_v1+json; charset=utf-8'
+      },
+      payload: JSON.stringify({ name: 'Underscore Vendor Brand' })
+    });
+    expect(underscoreJson.statusCode).toBe(200);
+
+    const edgeEnv = { DB: db, APP_ENCRYPTION_KEY: ENC_KEY, PUBLIC_APP_URL: 'https://voution.com' };
+    const edgeBodylessTextPlain = await handleEdgeApiRequest(
+      new Request('https://voution.com/api/v2/brands', {
+        method: 'POST',
+        headers: {
+          cookie: freshCookie,
+          origin: 'https://voution.com',
+          'content-type': 'text/plain'
+        }
+      }),
+      edgeEnv
+    );
+    expect(edgeBodylessTextPlain.status).toBe(415);
+
+    const edgeParamSpoofJson = await handleEdgeApiRequest(
+      new Request('https://voution.com/api/v2/brands', {
+        method: 'POST',
+        headers: {
+          cookie: freshCookie,
+          origin: 'https://voution.com',
+          'content-type': 'application/json; example="application/x-www-form-urlencoded"'
+        },
+        body: JSON.stringify({ name: 'Param JSON Brand' })
+      }),
+      edgeEnv
+    );
+    expect(edgeParamSpoofJson.status).toBe(200);
+
+    // 6. Minor #8: test-mail skips saving lastTestStatus if relay changed mid-test; PUT clears lastTestStatus on relay change
+    const smtpPut1 = await app.inject({
+      method: 'PUT',
+      url: `/api/v2/agency-CK/${owner.userId}/smtp-configuration`,
+      headers: browserHeaders(freshCookie),
+      payload: {
+        smtpHost: 'https://relay-a.example.com/send',
+        senderEmail: 'a@example.com'
+      }
+    });
+    expect(smtpPut1.statusCode).toBe(200);
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('relay-a.example.com')) {
+        // User saves relay B while relay A test is in flight
+        await app.inject({
+          method: 'PUT',
+          url: `/api/v2/agency-CK/${owner.userId}/smtp-configuration`,
+          headers: browserHeaders(freshCookie),
+          payload: {
+            smtpHost: 'https://relay-b.example.com/send',
+            senderEmail: 'b@example.com'
+          }
+        });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    });
+    const testMailRes = await app.inject({
+      method: 'POST',
+      url: `/api/v2/agency-CK/${owner.userId}/test-mail`,
+      headers: browserHeaders(freshCookie),
+      payload: {}
+    });
+    expect(testMailRes.statusCode).toBe(200);
+    expect(testMailRes.json().data.settingsChangedDuringTest).toBe(true);
+    const agencyAfterTest = (await repo.getUserById(owner.userId))!.workspace.agencySettings;
+    expect(agencyAfterTest.smtpHost).toBe('https://relay-b.example.com/send');
+    expect(agencyAfterTest.lastTestStatus || '').toBe('');
+
+    // 7. Minor #17: Inbox reply with missing write credential releases consumedAt so approval can retry after reconnect
+    const uInb = (await repo.getUserById(owner.userId))!;
+    uInb.workspace.inboxThreads.push({
+      id: 'thr_nodisp_r2',
+      blogId: owner.blogId,
+      network: 'instagram',
+      channelType: 'COMMENT',
+      authorName: 'Commenter',
+      authorHandle: '@commenter',
+      authorAvatar: '',
+      status: 'UNRESOLVED',
+      unreadCount: 1,
+      lastMessageAt: new Date().toISOString(),
+      externalCommentId: 'ig_c_nodisp',
+      messages: []
+    });
+    await repo.saveUser(uInb);
+    const freshRegen = await app.inject({
+      method: 'POST',
+      url: '/api/v2/settings/users/tokens/regenerate',
+      headers: browserHeaders(freshCookie),
+      payload: { confirmWord: 'REGENERATE', currentPassword: winningPwd }
+    });
+    expect(freshRegen.statusCode).toBe(200);
+    const freshToken = String(freshRegen.json().data.token);
+    const freshBearer = { authorization: `Bearer ${freshToken}` };
+    const reqInb = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: freshBearer,
+      payload: {
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'tools/call',
+        params: {
+          name: 'request_inbox_reply_approval',
+          arguments: { threadId: 'thr_nodisp_r2', replyText: 'Retryable reply after reconnect' }
+        }
+      }
+    });
+    const inbTaskId = JSON.parse(reqInb.json().result.content[0].text).taskId as string;
+    expect(
+      (
+        await app.inject({
+          method: 'PATCH',
+          url: `/api/v2/tasks/${inbTaskId}`,
+          headers: browserHeaders(freshCookie),
+          payload: { status: 'APPROVED' }
+        })
+      ).statusCode
+    ).toBe(200);
+    const execInb = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: freshBearer,
+      payload: {
+        jsonrpc: '2.0',
+        id: 11,
+        method: 'tools/call',
+        params: { name: 'execute_approved_action', arguments: { taskId: inbTaskId } }
+      }
+    });
+    expect(execInb.statusCode).toBe(200);
+    const inbTaskAfter = (await repo.getUserById(owner.userId))!.workspace.reviewTasks.find(
+      (t) => t.id === inbTaskId
+    )!;
+    expect(inbTaskAfter.consumedAt).toBeUndefined();
+
+    // 8. Minor #20: get_approval_status flags legacy task missing networkOverrides snapshot as not revisionCurrent
+    const ovPostRes = await app.inject({
+      method: 'POST',
+      url: '/api/v2/planner/posts',
+      headers: freshBearer,
+      payload: {
+        blogId: owner.blogId,
+        text: 'Override readiness test',
+        scheduledAt: new Date(Date.now() - 60_000).toISOString(),
+        networks: ['twitter'],
+        networkOverrides: { twitter: { text: 'Custom tweet text' } }
+      }
+    });
+    const ovPostId = String(ovPostRes.json().data.id);
+    const reqOv = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: freshBearer,
+      payload: {
+        jsonrpc: '2.0',
+        id: 12,
+        method: 'tools/call',
+        params: { name: 'request_publish_approval', arguments: { blogId: owner.blogId, postId: ovPostId } }
+      }
+    });
+    const ovTaskId = JSON.parse(reqOv.json().result.content[0].text).taskId as string;
+    expect(
+      (
+        await app.inject({
+          method: 'PATCH',
+          url: `/api/v2/tasks/${ovTaskId}`,
+          headers: browserHeaders(freshCookie),
+          payload: { status: 'APPROVED' }
+        })
+      ).statusCode
+    ).toBe(200);
+    // Strip networkOverrides from snapshot to simulate pre-upgrade legacy approval task
+    const uLeg = (await repo.getUserById(owner.userId))!;
+    const legTask = uLeg.workspace.reviewTasks.find((t) => t.id === ovTaskId)!;
+    delete legTask.networkOverrides;
+    await repo.saveUser(uLeg);
+    const legStatus = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: freshBearer,
+      payload: {
+        jsonrpc: '2.0',
+        id: 13,
+        method: 'tools/call',
+        params: { name: 'get_approval_status', arguments: { taskId: ovTaskId } }
+      }
+    });
+    const legJson = JSON.parse(legStatus.json().result.content[0].text) as {
+      revisionCurrent: boolean;
+      readyToExecute: boolean;
+    };
+    expect(legJson.revisionCurrent).toBe(false);
+    expect(legJson.readyToExecute).toBe(false);
+
+    // 9. Minor #22: Bodyless 502 from Meta Ads keeps approval consumed (confirmedNoWrite: false)
+    const adId = `meta-${owner.blogId}-bodyless502`;
+    const uAd = (await repo.getUserById(owner.userId))!;
+    uAd.workspace.adCampaigns.push({
+      id: adId,
+      blogId: owner.blogId,
+      platform: 'metaAds',
+      externalId: 'bodyless502',
+      source: 'imported',
+      name: 'Bodyless 502 Campaign',
+      status: 'ACTIVE',
+      dailyBudget: 50_000,
+      spend: 0,
+      impressions: 0,
+      clicks: 0,
+      conversions: 0,
+      cpc: 0,
+      ctr: 0,
+      roas: 0,
+      currency: 'IDR',
+      syncedAt: new Date().toISOString()
+    });
+    await repo.saveUser(uAd);
+    await repo.saveOAuthCredential({
+      blogId: owner.blogId,
+      userId: owner.userId,
+      network: 'metaAds',
+      accessToken: 'meta_tok_502',
+      refreshToken: null,
+      expiresAt: null,
+      accountId: 'act_502',
+      accountHandle: 'AdAcct',
+      updatedAt: new Date().toISOString()
+    });
+    const reqAd = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: freshBearer,
+      payload: {
+        jsonrpc: '2.0',
+        id: 14,
+        method: 'tools/call',
+        params: {
+          name: 'request_ad_campaign_approval',
+          arguments: { campaignId: adId, nextStatus: 'PAUSED' }
+        }
+      }
+    });
+    const adTaskId = JSON.parse(reqAd.json().result.content[0].text).taskId as string;
+    expect(
+      (
+        await app.inject({
+          method: 'PATCH',
+          url: `/api/v2/tasks/${adTaskId}`,
+          headers: browserHeaders(freshCookie),
+          payload: { status: 'APPROVED' }
+        })
+      ).statusCode
+    ).toBe(200);
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('', { status: 502 }));
+    const bodylessRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/v2/advertising/campaigns/${adId}`,
+      headers: freshBearer,
+      payload: { status: 'PAUSED' }
+    });
+    expect(bodylessRes.statusCode).toBe(502);
+    const adTaskAfter502 = (await repo.getUserById(owner.userId))!.workspace.reviewTasks.find(
+      (t) => t.id === adTaskId
+    )!;
+    expect(adTaskAfter502.consumedAt).toBeTruthy();
+
+    // Verify D1 saveUser precondition check directly after deleting user sessions
+    await repo.deleteUserSessions(owner.userId);
+    const d1Snap = (await repo.getUserById(owner.userId))!;
+    await expect(
+      repo.saveUser(d1Snap, { requireActiveSessionHash: sessionHash })
+    ).rejects.toBeInstanceOf(SavePreconditionError);
 
     await app.close();
   });

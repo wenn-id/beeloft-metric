@@ -430,6 +430,8 @@ export async function publishPostToConnectedNetworks(params: {
   deferPostInventory?: boolean;
   /** Optional approved destination account IDs per network; dispatch fails closed if credential disagrees. */
   expectedDestinationAccountIds?: Partial<Record<NetworkKey, string>>;
+  /** When true (approval-gated dispatch), hold/fail any destination whose account ID was not pinned at approval. */
+  requirePinnedDestinationAccounts?: boolean;
 }): Promise<{ allSucceeded: boolean; summaryNote: string; deliveryResults: PostDeliveryResult[] }> {
   const { claimToken, post, repo } = params;
   if (!claimToken) return dispatchPostToConnectedNetworks(params);
@@ -461,6 +463,7 @@ async function dispatchPostToConnectedNetworks(params: {
   checkClaim?: () => Promise<void>;
   deferPostInventory?: boolean;
   expectedDestinationAccountIds?: Partial<Record<NetworkKey, string>>;
+  requirePinnedDestinationAccounts?: boolean;
 }): Promise<{ allSucceeded: boolean; summaryNote: string; deliveryResults: PostDeliveryResult[] }> {
   const results: string[] = [];
   let anyFailure = params.post.networks.length === 0;
@@ -472,11 +475,14 @@ async function dispatchPostToConnectedNetworks(params: {
     ...(params.post.networkOverrides ? { networkOverrides: params.post.networkOverrides } : {})
   };
   const currentContentRevision = await computePlannerContentRevision(contentInput);
+  // Stable digest of upload inputs (without cover metadata) so VPS YouTube uploadKey continues
+  // to reuse saved video IDs across unchanged pre-upgrade retries.
+  const stableUploadInputDigest = await computeLegacyPlannerContentRevision(contentInput);
   // Version-aware compatibility: pre-upgrade receipts on unchanged posts with custom covers carry
   // the legacy digest (without outboundCoverFields). Cover edits via PATCH clear/archive old
   // receipts via v2 outboundPayloadChanged, so legacy matches apply only to unchanged posts.
   const legacyContentRevision = hasOutboundCoverFields(params.post.media)
-    ? await computeLegacyPlannerContentRevision(contentInput)
+    ? stableUploadInputDigest
     : null;
 
   // Seed durable receipt map ONLY with prior receipts that match this exact outbound content revision
@@ -612,8 +618,21 @@ async function dispatchPostToConnectedNetworks(params: {
       env: params.env,
       cred: storedCred
     });
-    const expectedAccountId = params.expectedDestinationAccountIds?.[net]?.trim();
+    const expectedAccountId = params.expectedDestinationAccountIds?.[net]?.trim() || '';
     const actualAccountId = (cred.accountId || '').trim();
+    if (params.requirePinnedDestinationAccounts && !expectedAccountId) {
+      anyFailure = true;
+      const detail = `Destination ${net} account was not pinned when approved; reconnect the channel and re-approve before publishing.`;
+      recordReceipt({
+        network: net,
+        status: 'FAILED',
+        detail,
+        attemptedAt: nowIso,
+        acceptedParts: []
+      });
+      results.push(`${net}: failed (${detail})`);
+      continue;
+    }
     if (expectedAccountId && actualAccountId !== expectedAccountId) {
       anyFailure = true;
       const detail = `Connected ${net} account changed since approval (expected ${expectedAccountId}, found ${actualAccountId || 'none'}); re-approve before publishing.`;
@@ -1756,7 +1775,7 @@ async function dispatchPostToConnectedNetworks(params: {
               privacyStatus,
               isShort: Boolean(override.isShort),
               categoryId: '22',
-              uploadKey: `${params.post.blogId}/${channelScope}/${params.post.id}/${currentContentRevision}`
+              uploadKey: `${params.post.blogId}/${channelScope}/${params.post.id}/${stableUploadInputDigest}`
             });
             if (!streamed.ok) {
               recordFail(streamed.error);
@@ -2160,6 +2179,8 @@ export interface OutboundReplyResult {
   providerMessageId?: string;
   detail: string;
   ambiguous?: boolean;
+  /** True ONLY when failure occurred strictly before any provider HTTP dispatch was attempted. */
+  noDispatch?: boolean;
 }
 
 function buildMetaMessagingRecipient(params: {
@@ -2208,7 +2229,8 @@ export async function dispatchOutboundSocialReply(params: {
   ) {
     return {
       status: 'FAILED',
-      detail: `No connected write OAuth credential for ${params.network}`
+      detail: `No connected write OAuth credential for ${params.network}`,
+      noDispatch: true
     };
   }
 
@@ -2256,7 +2278,7 @@ export async function dispatchOutboundSocialReply(params: {
 
       const target = buildMetaMessagingRecipient(params);
       if ('error' in target) {
-        return { status: 'FAILED', detail: target.error };
+        return { status: 'FAILED', detail: target.error, noDispatch: true };
       }
       requestDispatched = true;
       const res = await fetchWithTimeout(`${graphBase}/${targetNode}/messages`, {
@@ -2313,12 +2335,13 @@ export async function dispatchOutboundSocialReply(params: {
       if (!cred.accountId) {
         return {
           status: 'FAILED',
-          detail: 'Missing Facebook Page ID for outbound delivery'
+          detail: 'Missing Facebook Page ID for outbound delivery',
+          noDispatch: true
         };
       }
       const target = buildMetaMessagingRecipient(params);
       if ('error' in target) {
-        return { status: 'FAILED', detail: target.error };
+        return { status: 'FAILED', detail: target.error, noDispatch: true };
       }
       requestDispatched = true;
       const res = await fetchWithTimeout(

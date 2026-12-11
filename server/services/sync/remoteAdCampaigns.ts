@@ -249,6 +249,9 @@ export async function updateRemoteAdCampaign(params: {
       error?: { message?: string };
     };
     if (!res.ok || body.success === false) {
+      // Only treat as confirmed no-write when Meta explicitly returned a structured error or
+      // success=false; a bodyless 502 leaves write state ambiguous and holds approval for reconciliation.
+      const explicitRejection = body.error !== undefined || body.success === false;
       return {
         ok: false,
         status: 502,
@@ -257,7 +260,7 @@ export async function updateRemoteAdCampaign(params: {
           body.error?.message ||
           `Meta Ads rejected campaign update (HTTP ${res.status}). Campaign status was NOT changed locally.`,
         providerManageUrl: manageUrl,
-        confirmedNoWrite: true
+        confirmedNoWrite: explicitRejection
       };
     }
 
@@ -300,7 +303,7 @@ export async function updateRemoteAdCampaign(params: {
           status: 502,
           code: 'PROVIDER_BUDGET_UNCONFIRMED',
           error:
-            'Meta Ads returned an ambiguous response and read-back did not include daily_budget. Local budget was NOT reported as synchronized; please sync or retry.',
+            'Meta Ads returned an ambiguous response and read-back did not include daily_budget. Reconcile live campaign state and obtain a new approval only if another update is required.',
           providerManageUrl: manageUrl,
           confirmedNoWrite: false
         };

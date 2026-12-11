@@ -3,7 +3,7 @@ import { buildApp } from '../app.js';
 import { isStoredTokenHash } from '../security/crypto.js';
 import { D1PlatformRepository } from '../storage/d1Repository.js';
 import { MemoryPlatformRepository } from '../storage/memoryRepository.js';
-import type { EdgeEnv, PlatformRepository, UserAccountRow } from '../types.js';
+import type { EdgeEnv, PlatformRepository, SaveUserOptions, UserAccountRow } from '../types.js';
 
 const UNSAFE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -89,11 +89,11 @@ export function installVerificationTokenCapture(): void {
   verificationCaptureInstalled = true;
   for (const proto of [D1PlatformRepository.prototype, MemoryPlatformRepository.prototype]) {
     const origSave = proto.saveUser;
-    proto.saveUser = function (this: unknown, user: UserAccountRow) {
+    proto.saveUser = function (this: unknown, user: UserAccountRow, options?: SaveUserOptions) {
       if (user?.verificationToken && !isStoredTokenHash(user.verificationToken)) {
         capturedVerificationTokens.set(user.email.trim().toLowerCase(), user.verificationToken);
       }
-      return origSave.call(this as never, user);
+      return origSave.call(this as never, user, options);
     };
   }
 }

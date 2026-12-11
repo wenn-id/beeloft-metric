@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { buildApp, envFromNodeProcess } from './app.js';
 import { runScheduledJobs } from './jobs/scheduler.js';
-import { MIN_ENCRYPTION_KEY_LENGTH } from './security/crypto.js';
+import { resolveSqliteEncryptionStartup } from './security/crypto.js';
 import { D1PlatformRepository } from './storage/d1Repository.js';
 import { NodeFilePlatformRepository } from './storage/nodeFileRepository.js';
 import { createFileSqliteD1Adapter, type FileSqliteD1Handle } from './storage/sqliteD1Adapter.js';
@@ -21,17 +21,12 @@ async function start() {
   let repo: PlatformRepository;
 
   if (SQLITE_DB_PATH) {
-    const requireEncryptionKey = process.env.REQUIRE_ENCRYPTION_KEY !== 'false';
-    const trimmedKey = (env.APP_ENCRYPTION_KEY || '').trim();
-    if (requireEncryptionKey && trimmedKey.length < MIN_ENCRYPTION_KEY_LENGTH) {
-      throw new Error(
-        `[voution-api] Refusing to start with SQLITE_DB_PATH without a valid APP_ENCRYPTION_KEY (minimum ${MIN_ENCRYPTION_KEY_LENGTH} characters). Set APP_ENCRYPTION_KEY or explicitly opt out for local dev with REQUIRE_ENCRYPTION_KEY=false.`
-      );
-    }
-    if (!requireEncryptionKey && trimmedKey.length < MIN_ENCRYPTION_KEY_LENGTH) {
-      console.warn(
-        '[voution-api] WARNING: REQUIRE_ENCRYPTION_KEY=false is set without a valid APP_ENCRYPTION_KEY. Credentials at rest will NOT be encrypted. Never use this in production.'
-      );
+    const encStartup = resolveSqliteEncryptionStartup(
+      env.APP_ENCRYPTION_KEY,
+      process.env.REQUIRE_ENCRYPTION_KEY
+    );
+    if (encStartup.warning) {
+      console.warn(encStartup.warning);
     }
     const previousKeys = (env.APP_ENCRYPTION_KEY_PREVIOUS || '')
       .split(',')
@@ -39,9 +34,9 @@ async function start() {
       .filter(Boolean);
     sqliteHandle = createFileSqliteD1Adapter(SQLITE_DB_PATH);
     repo = new D1PlatformRepository(sqliteHandle.db, {
-      encryptionKey: trimmedKey || undefined,
+      encryptionKey: encStartup.encryptionKey,
       previousEncryptionKeys: previousKeys,
-      requireEncryptionKey
+      requireEncryptionKey: encStartup.requireEncryptionKey
     });
   } else {
     repo = new NodeFilePlatformRepository();

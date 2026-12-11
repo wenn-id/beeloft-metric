@@ -181,20 +181,21 @@ import {
   UNLIMITED_BRAND_LIMIT,
   SYSTEM_REPORT_TEMPLATES
 } from '../workspaceTemplate.js';
-import type {
-  AdCampaign,
-  AutoList,
-  AutoListEntry,
-  BeeloftDatabase,
-  HashtagTrack,
-  NetworkKey,
-  PlannerPost,
-  PlatformRepository,
-  ReportArchiveItem,
-  RouteRegistry,
-  SmartLink,
-  UserAccountRow,
-  UserProfile
+import {
+  SavePreconditionError,
+  type AdCampaign,
+  type AutoList,
+  type AutoListEntry,
+  type BeeloftDatabase,
+  type HashtagTrack,
+  type NetworkKey,
+  type PlannerPost,
+  type PlatformRepository,
+  type ReportArchiveItem,
+  type RouteRegistry,
+  type SmartLink,
+  type UserAccountRow,
+  type UserProfile
 } from '../types.js';
 
 function computeBestTimesMatrix(workspace: BeeloftDatabase, blogId: number, network: string): number[][] {
@@ -1281,8 +1282,8 @@ export function registerProductionCoreRoutes(
       return { error: 'Unable to complete two-factor sign-in.' };
     }
 
-    // SEC-12: Per-account TOTP verification rate limit; preserve the challenge on 429 so waiting
-    // out Retry-After keeps the original expiry and attempt count intact.
+    // SEC-12: Per-account TOTP verification rate limit; preserve the challenge on 429 ONLY if
+    // the cooldown fits within the challenge's remaining 5-minute lifetime, otherwise tell the user to restart.
     const totpRl = await enforceRateLimit({
       repo,
       reply,
@@ -1292,6 +1293,22 @@ export function registerProductionCoreRoutes(
       message: 'Too many two-factor verification attempts. Please wait 15 minutes before trying again.'
     });
     if (totpRl) {
+      const remainingChallengeMs = 5 * 60 * 1000 - ageMs;
+      const retryWaitMs = (totpRl.retryAfterSeconds ?? 900) * 1000;
+      if (retryWaitMs >= remainingChallengeMs) {
+        reply.clearCookie(OAUTH_2FA_COOKIE, {
+          path: '/api/v2/auth/oauth',
+          httpOnly: true,
+          sameSite: 'lax',
+          secure: isHttpsRequest(req)
+        });
+        return {
+          code: 'OAUTH_2FA_RESTART_REQUIRED',
+          restartRequired: true,
+          error:
+            'Too many two-factor verification attempts. This sign-in challenge will expire before the cooldown ends; please wait and restart social sign-in.'
+        };
+      }
       await repo.saveOAuthState(saved);
       return totpRl;
     }
@@ -1580,32 +1597,48 @@ export function registerProductionCoreRoutes(
     const nowIso = new Date().toISOString();
     // SEC-11: Password reset must evict any attacker holding a static API token, OAuth grant, or
     // attacker-enrolled TOTP secret in addition to deleting active browser sessions.
-    await runAtomicUserMutation(
-      repo,
-      user.userId,
-      (fresh) => {
-        fresh.passwordHash = hashHex;
-        fresh.passwordSalt = saltHex;
-        fresh.apiToken = `${REVOKED_API_TOKEN_PREFIX}${fresh.userId}:${randomToken('', 12)}`;
-        fresh.workspace.user.apiToken = '';
-        fresh.workspace.user.apiTokenPrefix = null;
-        fresh.workspace.user.apiTokenCreatedAt = null;
-        fresh.workspace.user.apiTokenLastUsedAt = null;
-        fresh.workspace.user.apiTokenExpiresAt = null;
-        fresh.totpEnabled = false;
-        fresh.totpSecret = null;
-        fresh.workspace.user.totpEnabled = false;
-        for (const grant of fresh.workspace.mcpOAuthGrants ?? []) {
-          if (!grant.revokedAt) {
-            grant.revokedAt = nowIso;
-            grant.revokeReason = 'Revoked automatically on password reset.';
+    // Atomically consume the password_resets token inside the same conditional commit so concurrent
+    // submissions of the same reset token can never both succeed or overwrite credentials.
+    try {
+      const resetCommitted = await runAtomicUserMutation(
+        repo,
+        user.userId,
+        (fresh) => {
+          fresh.passwordHash = hashHex;
+          fresh.passwordSalt = saltHex;
+          fresh.apiToken = `${REVOKED_API_TOKEN_PREFIX}${fresh.userId}:${randomToken('', 12)}`;
+          fresh.workspace.user.apiToken = '';
+          fresh.workspace.user.apiTokenPrefix = null;
+          fresh.workspace.user.apiTokenCreatedAt = null;
+          fresh.workspace.user.apiTokenLastUsedAt = null;
+          fresh.workspace.user.apiTokenExpiresAt = null;
+          fresh.totpEnabled = false;
+          fresh.totpSecret = null;
+          fresh.workspace.user.totpEnabled = false;
+          for (const grant of fresh.workspace.mcpOAuthGrants ?? []) {
+            if (!grant.revokedAt) {
+              grant.revokedAt = nowIso;
+              grant.revokeReason = 'Revoked automatically on password reset.';
+            }
           }
+          return { save: true, value: true };
+        },
+        {
+          initialUser: user,
+          saveOptions: { consumePasswordResetTokenHash: tokenHash }
         }
-        return { save: true, value: true };
-      },
-      { initialUser: user }
-    );
-    await repo.markPasswordResetUsed(tokenHash);
+      );
+      if (!resetCommitted) {
+        reply.code(404);
+        return { error: 'Account not found.' };
+      }
+    } catch (err) {
+      if (err instanceof SavePreconditionError && err.code === 'RESET_TOKEN_CONSUMED') {
+        reply.code(400);
+        return { error: 'This password reset link is invalid or has expired.' };
+      }
+      throw err;
+    }
     await repo.deleteUserSessions(user.userId);
 
     return { ok: true };
@@ -1780,6 +1813,34 @@ export function registerProductionCoreRoutes(
             }))
           : [];
 
+      // On invitation retry for an existing unverified account, generate and persist a fresh raw
+      // verification token BEFORE committing the invitation accepted status so any transient save
+      // error still releases the ACCEPTING claim and stays retryable. Bind to the invitation email
+      // so a concurrent email change cannot leak a new address's token to the old invitation address.
+      let tokenToVerify = freshVerificationToken;
+      let verifyRecipientEmail = collaborator.email;
+      const invitedEmailLower = inv.email.trim().toLowerCase();
+      if (!tokenToVerify && !collaborator.emailVerified) {
+        const retryRawToken = randomToken('ver', 24);
+        const persistedVerify = await runAtomicUserMutation(
+          repo,
+          collaborator.userId,
+          (fresh) => {
+            if (fresh.emailVerified) return { save: false, value: null as string | null };
+            if (fresh.email.trim().toLowerCase() !== invitedEmailLower) {
+              return { save: false, value: null as string | null };
+            }
+            fresh.verificationToken = retryRawToken;
+            return { save: true, value: fresh.email };
+          },
+          { hydration: { chunks: 'none' } }
+        );
+        if (persistedVerify?.value) {
+          tokenToVerify = retryRawToken;
+          verifyRecipientEmail = persistedVerify.value;
+        }
+      }
+
       // Atomically grant brand memberships ONLY if invitation is still actively ACCEPTING (not concurrently revoked)
       const acceptedAtomically = await repo.grantBrandMembershipsAndMarkAccepted(inv.token, grantRows);
       if (!acceptedAtomically) {
@@ -1793,30 +1854,11 @@ export function registerProductionCoreRoutes(
         return { error: 'This invitation has been revoked by the workspace owner.' };
       }
 
-      // On invitation retry for an existing unverified account, generate and persist a fresh raw
-      // verification token so we NEVER email the stored sha256: hash (SEC-16).
-      let tokenToVerify = freshVerificationToken;
-      if (!tokenToVerify && !collaborator.emailVerified) {
-        const retryRawToken = randomToken('ver', 24);
-        const persistedVerify = await runAtomicUserMutation(
-          repo,
-          collaborator.userId,
-          (fresh) => {
-            if (fresh.emailVerified) return { save: false, value: false };
-            fresh.verificationToken = retryRawToken;
-            return { save: true, value: true };
-          },
-          { hydration: { chunks: 'none' } }
-        );
-        if (persistedVerify?.value) {
-          tokenToVerify = retryRawToken;
-        }
-      }
       if (tokenToVerify) {
         const origin = getRequestOrigin(req);
         const verifyUrl = `${origin}/activate-user?token=${encodeURIComponent(tokenToVerify)}`;
         const mailRes = await sendTransactionalEmail(req.env, {
-          to: collaborator.email,
+          to: verifyRecipientEmail,
           subject: 'Verify your Voution email address',
           text: `Welcome to Voution, ${collaborator.name}.\nConfirm control of your email address by opening:\n${verifyUrl}`,
           html: renderBrandedEmailHtml({
@@ -3709,26 +3751,35 @@ export function registerProductionCoreRoutes(
       externalMessageId: delivery.providerMessageId
     };
 
+    const releasedPreDispatch =
+      Boolean(approvedInboxTaskId) && delivery.status === 'FAILED' && delivery.noDispatch === true;
     const updated = await runAtomicUserMutation(
       repo,
       found.owner.userId,
       (fresh) => {
         const thread = fresh.workspace.inboxThreads.find((t) => t.id === id);
         if (!thread) return { save: false, value: null };
-        thread.messages.push(msg);
-        if (delivery.status === 'SENT') {
-          thread.status = 'PENDING';
+        if (!releasedPreDispatch) {
+          thread.messages.push(msg);
+          if (delivery.status === 'SENT') {
+            thread.status = 'PENDING';
+          }
+          if (thread.handoffStatus === 'NEEDS_HUMAN') {
+            thread.handoffStatus = 'HUMAN_ACTIVE';
+            thread.handoffAt = msg.sentAt;
+          }
+          thread.updatedAt = msg.sentAt;
         }
-        if (thread.handoffStatus === 'NEEDS_HUMAN') {
-          thread.handoffStatus = 'HUMAN_ACTIVE';
-          thread.handoffAt = msg.sentAt;
-        }
-        thread.updatedAt = msg.sentAt;
         if (approvedInboxTaskId) {
           const task = fresh.workspace.reviewTasks.find((t) => t.id === approvedInboxTaskId);
           if (task) {
-            if (!task.consumedAt) task.consumedAt = msg.sentAt;
-            task.executionDetail = `Inbox reply ${delivery.status}: ${delivery.detail || 'dispatched'}`;
+            if (releasedPreDispatch) {
+              delete task.consumedAt;
+              task.executionDetail = `Released (not dispatched): ${delivery.detail}`;
+            } else {
+              if (!task.consumedAt) task.consumedAt = msg.sentAt;
+              task.executionDetail = `Inbox reply ${delivery.status}: ${delivery.detail || 'dispatched'}`;
+            }
           }
         }
         return { save: true, value: thread };
@@ -4170,9 +4221,17 @@ export function registerProductionCoreRoutes(
           postToRevisionInput(dispatchedPublishSnapshot, publishBrand)
         );
         const checkpointId = `${id}-rev-${dispatchedPublishRevision.slice(0, 8)}`;
+        // Load receipts recorded for this exact dispatched revision (which already includes
+        // destinationAccountIds) even when editedOnPublish is false, so reconnecting account A
+        // reuses A's receipt without ever reusing A's receipt for account B.
+        const checkpoint = found.owner.workspace.plannerPosts.find((post) => post.id === checkpointId);
         if (editedOnPublish) {
-          const checkpoint = found.owner.workspace.plannerPosts.find((post) => post.id === checkpointId);
           draftPost.deliveryResults = checkpoint?.deliveryResults;
+        } else if (checkpoint?.deliveryResults?.length) {
+          draftPost.deliveryResults = mergeDeliveryResults(
+            draftPost.deliveryResults,
+            checkpoint.deliveryResults
+          );
         }
 
         const pubRes = await publishPostToConnectedNetworks({
@@ -4182,6 +4241,7 @@ export function registerProductionCoreRoutes(
           post: draftPost,
           claimToken,
           expectedDestinationAccountIds: resolvePostDestinationAccountIds(publishBrand, draftPost.networks),
+          requirePinnedDestinationAccounts: auth.authMethod === 'api_token',
           onDestinationResult: async (partialResults) => {
             await runAtomicUserMutation(repo, found.owner.userId, async (fresh) => {
               const target = fresh.workspace.plannerPosts.find((p) => p.id === id);
@@ -5504,73 +5564,77 @@ export function registerProductionCoreRoutes(
     const nextDailyBudget =
       typeof body.dailyBudget === 'number' && body.dailyBudget > 0 ? body.dailyBudget : undefined;
 
-    let approvedAdTaskId: string | null = null;
-    if (auth.authMethod === 'api_token') {
-      const expectedHash = await computeActionPayloadHash('ad_campaign_update', {
-        campaignId: id,
-        ...(nextStatus !== undefined ? { nextStatus } : {}),
-        ...(nextDailyBudget !== undefined ? { nextDailyBudget } : {})
-      });
-      const claimIso = new Date().toISOString();
-      // SEC-07: Atomically reserve consumedAt BEFORE calling Meta Ads / saving so parallel REST
-      // requests cannot reuse one approved task.
-      const reserved = await runAtomicUserMutation(
-        repo,
-        found.owner.userId,
-        (fresh) => {
-          const matched = fresh.workspace.reviewTasks.find(
-            (t) =>
-              t.blogId === cmp.blogId &&
-              t.actionKind === 'ad_campaign_update' &&
-              t.status === 'APPROVED' &&
-              t.approvedVia === 'human_session' &&
-              !t.stale &&
-              !t.consumedAt &&
-              t.actionPayloadHash === expectedHash
-          );
-          if (!matched) return { save: false, value: null as string | null };
-          matched.consumedAt = claimIso;
-          matched.executionDetail = 'Reserved for REST ad campaign update.';
-          return { save: true, value: matched.id };
-        },
-        { initialUser: found.owner }
-      );
-      if (!reserved?.value) {
-        reply.code(403);
-        return {
-          code: 'APPROVAL_REQUIRED',
-          error:
-            'Modifying ad campaigns via API token requires an unconsumed human-approved ReviewTask matching the exact SHA-256 payload hash.'
-        };
-      }
-      approvedAdTaskId = reserved.value;
-    }
+    const expectedAdHash =
+      auth.authMethod === 'api_token'
+        ? await computeActionPayloadHash('ad_campaign_update', {
+            campaignId: id,
+            ...(nextStatus !== undefined ? { nextStatus } : {}),
+            ...(nextDailyBudget !== undefined ? { nextDailyBudget } : {})
+          })
+        : null;
 
     if (isImportedAdCampaign(cmp)) {
       const opToken = randomToken('adop', 8);
       const wantsStatus = nextStatus !== undefined;
       const wantsBudget = nextDailyBudget !== undefined;
+      let approvedAdTaskId: string | null = null;
 
-      // Register in-flight operation token(s) atomically BEFORE contacting Meta so any
-      // overlapping same-field mutations (including ABA pause->resume races) are reliably detected.
-      if (wantsStatus || wantsBudget) {
-        await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
-          const target = fresh.workspace.adCampaigns.find((c) => c.id === id);
-          if (!target) return { save: false, value: false };
-          if (wantsStatus) {
-            const ops = Array.isArray(target.activeStatusOps) ? [...target.activeStatusOps] : [];
-            ops.push(opToken);
-            target.activeStatusOps = ops.slice(-16);
-            if (target.activeStatusOps.length > 1) target.statusOverlapDetected = true;
-          }
-          if (wantsBudget) {
-            const ops = Array.isArray(target.activeBudgetOps) ? [...target.activeBudgetOps] : [];
-            ops.push(opToken);
-            target.activeBudgetOps = ops.slice(-16);
-            if (target.activeBudgetOps.length > 1) target.budgetOverlapDetected = true;
-          }
-          return { save: true, value: true };
-        });
+      // Atomically reserve approval consumption (when api_token) AND register in-flight operation
+      // markers in ONE mutation so a registration failure never strands a consumed approval.
+      if (auth.authMethod === 'api_token' || wantsStatus || wantsBudget) {
+        const claimIso = new Date().toISOString();
+        const prep = await runAtomicUserMutation(
+          repo,
+          found.owner.userId,
+          (fresh) => {
+            const target = fresh.workspace.adCampaigns.find((c) => c.id === id);
+            if (!target) return { save: false, value: { kind: 'not_found' as const } };
+            let matchedId: string | null = null;
+            if (auth.authMethod === 'api_token') {
+              const matched = fresh.workspace.reviewTasks.find(
+                (t) =>
+                  t.blogId === cmp.blogId &&
+                  t.actionKind === 'ad_campaign_update' &&
+                  t.status === 'APPROVED' &&
+                  t.approvedVia === 'human_session' &&
+                  !t.stale &&
+                  !t.consumedAt &&
+                  t.actionPayloadHash === expectedAdHash
+              );
+              if (!matched) return { save: false, value: { kind: 'approval_required' as const } };
+              matched.consumedAt = claimIso;
+              matched.executionDetail = 'Reserved for REST ad campaign update.';
+              matchedId = matched.id;
+            }
+            if (wantsStatus) {
+              const ops = Array.isArray(target.activeStatusOps) ? [...target.activeStatusOps] : [];
+              ops.push(opToken);
+              target.activeStatusOps = ops.slice(-16);
+              if (target.activeStatusOps.length > 1) target.statusOverlapDetected = true;
+            }
+            if (wantsBudget) {
+              const ops = Array.isArray(target.activeBudgetOps) ? [...target.activeBudgetOps] : [];
+              ops.push(opToken);
+              target.activeBudgetOps = ops.slice(-16);
+              if (target.activeBudgetOps.length > 1) target.budgetOverlapDetected = true;
+            }
+            return { save: true, value: { kind: 'ok' as const, taskId: matchedId } };
+          },
+          { initialUser: found.owner }
+        );
+        if (!prep || prep.value.kind === 'not_found') {
+          reply.code(404);
+          return { error: 'Campaign not found.' };
+        }
+        if (prep.value.kind === 'approval_required') {
+          reply.code(403);
+          return {
+            code: 'APPROVAL_REQUIRED',
+            error:
+              'Modifying ad campaigns via API token requires an unconsumed human-approved ReviewTask matching the exact SHA-256 payload hash.'
+          };
+        }
+        approvedAdTaskId = prep.value.taskId;
       }
 
       const releaseOpTokens = async () => {
@@ -5738,30 +5802,49 @@ export function registerProductionCoreRoutes(
       return { data: saved.value, providerSynced: true, detail: reconciledDetail };
     }
 
+    // For local campaigns, validate and consume approval in the EXACT SAME atomic mutation that
+    // updates the campaign so a failed save never strands a consumed approval.
     const savedLocal = await runAtomicUserMutation(
       repo,
       found.owner.userId,
       (fresh) => {
         const target = fresh.workspace.adCampaigns.find((c) => c.id === id);
-        if (!target) return { save: false, value: null };
+        if (!target) return { save: false, value: { kind: 'not_found' as const } };
+        if (auth.authMethod === 'api_token') {
+          const matched = fresh.workspace.reviewTasks.find(
+            (t) =>
+              t.blogId === cmp.blogId &&
+              t.actionKind === 'ad_campaign_update' &&
+              t.status === 'APPROVED' &&
+              t.approvedVia === 'human_session' &&
+              !t.stale &&
+              !t.consumedAt &&
+              t.actionPayloadHash === expectedAdHash
+          );
+          if (!matched) return { save: false, value: { kind: 'approval_required' as const } };
+          matched.consumedAt = new Date().toISOString();
+          matched.executionDetail = 'Updated local ad campaign via approved API token.';
+        }
         if (nextStatus) target.status = nextStatus;
         if (nextDailyBudget !== undefined) target.dailyBudget = nextDailyBudget;
         target.source = 'local';
-        if (approvedAdTaskId) {
-          const task = fresh.workspace.reviewTasks.find((t) => t.id === approvedAdTaskId);
-          if (task) {
-            if (!task.consumedAt) task.consumedAt = new Date().toISOString();
-            task.executionDetail = 'Updated local ad campaign via approved API token.';
-          }
-        }
-        return { save: true, value: target };
-      }
+        return { save: true, value: { kind: 'ok' as const, campaign: target } };
+      },
+      { initialUser: found.owner }
     );
-    if (!savedLocal?.value) {
+    if (!savedLocal || savedLocal.value.kind === 'not_found') {
       reply.code(404);
       return { error: 'Campaign not found.' };
     }
-    return { data: savedLocal.value, providerSynced: false };
+    if (savedLocal.value.kind === 'approval_required') {
+      reply.code(403);
+      return {
+        code: 'APPROVAL_REQUIRED',
+        error:
+          'Modifying ad campaigns via API token requires an unconsumed human-approved ReviewTask matching the exact SHA-256 payload hash.'
+      };
+    }
+    return { data: savedLocal.value.campaign, providerSynced: false };
   });
 
   // ==========================================

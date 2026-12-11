@@ -246,6 +246,39 @@ export const UNISSUED_API_TOKEN_PREFIX = 'unissued:';
 export const REVOKED_API_TOKEN_PREFIX = 'revoked:';
 export const MIN_ENCRYPTION_KEY_LENGTH = 32;
 
+export interface SqliteEncryptionStartupResolution {
+  encryptionKey?: string;
+  requireEncryptionKey: boolean;
+  warning?: string;
+}
+
+export function resolveSqliteEncryptionStartup(
+  rawEncryptionKey?: string | null,
+  rawRequireFlag?: string | null
+): SqliteEncryptionStartupResolution {
+  const requireEncryptionKey = rawRequireFlag !== 'false';
+  const trimmedKey = (rawEncryptionKey || '').trim();
+  if (requireEncryptionKey && trimmedKey.length < MIN_ENCRYPTION_KEY_LENGTH) {
+    throw new Error(
+      `[voution-api] Refusing to start with SQLITE_DB_PATH without a valid APP_ENCRYPTION_KEY (minimum ${MIN_ENCRYPTION_KEY_LENGTH} characters). Set APP_ENCRYPTION_KEY or explicitly opt out for local dev with REQUIRE_ENCRYPTION_KEY=false.`
+    );
+  }
+  if (!requireEncryptionKey && trimmedKey.length < MIN_ENCRYPTION_KEY_LENGTH) {
+    const warning = trimmedKey
+      ? `[voution-api] WARNING: REQUIRE_ENCRYPTION_KEY=false is set with a short APP_ENCRYPTION_KEY (< ${MIN_ENCRYPTION_KEY_LENGTH} characters). Credentials at rest will be encrypted with a weak key. Never use this in production.`
+      : '[voution-api] WARNING: REQUIRE_ENCRYPTION_KEY=false is set without APP_ENCRYPTION_KEY. Credentials at rest will NOT be encrypted. Never use this in production.';
+    return {
+      encryptionKey: trimmedKey || undefined,
+      requireEncryptionKey,
+      warning
+    };
+  }
+  return {
+    encryptionKey: trimmedKey || undefined,
+    requireEncryptionKey
+  };
+}
+
 export async function hashStoredToken(rawToken: string): Promise<string> {
   const clean = rawToken.trim();
   if (!clean) return '';

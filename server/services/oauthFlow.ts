@@ -1042,11 +1042,15 @@ export async function exchangeOAuthCallback(params: {
   };
   // Commit the brand connection identity BEFORE storing the new OAuth credential so no concurrent
   // publish dispatch can observe the old brand accountId paired with the new credential (SEC-06).
-  await runAtomicUserMutation(params.repo, stateRow.userId, async (user) => {
+  // Capture prior connection state so a failed saveOAuthCredential can compensate without clobbering
+  // any newer concurrent connection.
+  const activation = await runAtomicUserMutation(params.repo, stateRow.userId, async (user) => {
     const brand = user.workspace.brands.find((b) => b.blogId === stateRow.blogId);
     if (!brand || !brand.connections[params.network]) {
       return { save: false, value: null };
     }
+    const priorConnection = structuredClone(brand.connections[params.network]);
+    const priorGoogleAdsLoginCustomerId = brand.googleAdsLoginCustomerId;
     beginMetricAccount(user.workspace, brand, params.network, accountId, accountHandle, nowIso);
     brand.connections[params.network].connected = true;
     brand.connections[params.network].verified = true;
@@ -1062,14 +1066,44 @@ export async function exchangeOAuthCallback(params: {
     if (importsMetric(params.network, 'followers', accountId)) {
       recordInitialMetricSnapshot(user.workspace, brand, params.network, initialFollowers);
     }
-    return { save: true, value: true };
+    return {
+      save: true,
+      value: { priorConnection, priorGoogleAdsLoginCustomerId }
+    };
   });
 
-  await params.repo.saveOAuthCredential(savedCred);
+  try {
+    await params.repo.saveOAuthCredential(savedCred);
+  } catch (credErr) {
+    if (activation?.value) {
+      const { priorConnection, priorGoogleAdsLoginCustomerId } = activation.value;
+      await runAtomicUserMutation(params.repo, stateRow.userId, (user) => {
+        const brand = user.workspace.brands.find((b) => b.blogId === stateRow.blogId);
+        const conn = brand?.connections?.[params.network];
+        if (!brand || !conn) return { save: false, value: false };
+        // Restore prior connection ONLY if no newer connection replaced this attempt's identity.
+        if (conn.accountId !== accountId || conn.lastSync !== nowIso) {
+          return { save: false, value: false };
+        }
+        brand.connections[params.network] = priorConnection;
+        if (params.network === 'googleAds') {
+          brand.googleAdsLoginCustomerId = priorGoogleAdsLoginCustomerId;
+        }
+        return { save: true, value: true };
+      }).catch(() => undefined);
+    }
+    throw credErr;
+  }
 
   await runAtomicUserMutation(params.repo, stateRow.userId, async (user) => {
     const brand = user.workspace.brands.find((b) => b.blogId === stateRow.blogId);
-    if (!brand || !brand.connections[params.network]) {
+    const conn = brand?.connections?.[params.network];
+    if (!brand || !conn || !conn.connected) {
+      return { save: false, value: null };
+    }
+    // Verify captured credential still matches the fresh brand connection identity before syncing
+    // so an older overlapping callback cannot overwrite handle/metrics of a newer account.
+    if ((conn.accountId || '').trim() !== (savedCred.accountId || '').trim()) {
       return { save: false, value: null };
     }
     await syncSingleChannel({

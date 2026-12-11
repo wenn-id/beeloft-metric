@@ -108,8 +108,10 @@ import {
 import { checkMonthlyPostQuota } from '../services/plannerQuota.js';
 import {
   canonicalizeOverrides,
+  computeLegacyPlannerContentRevision,
   computePlannerContentRevision,
   computePlannerPostRevision,
+  hasOutboundCoverFields,
   postToRevisionInput,
   sanitizeNetworkOverrides
 } from '../services/plannerRevision.js';
@@ -118,30 +120,31 @@ import { resolveZonedLocalDateTime, zonedLocalToUtcIso, type DstGapPolicy } from
 import { computeRealtimeAnalytics } from '../services/trackerScript.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { applyAdminEntitlements, createBrandRecord, PLAN_QUOTAS, UNLIMITED_BRAND_LIMIT } from '../workspaceTemplate.js';
-import type {
-  AdGroup,
-  AdKeyword,
-  AutomationFlow,
-  Brand,
-  CampaignDashboardItem,
-  CompetitorProfile,
-  InboxChannelSubtype,
-  InboxHandoffStatus,
-  KnowledgeBaseEntry,
-  LibraryPostTemplate,
-  NetworkKey,
-  PlannerIdea,
-  PlannerIdeaStage,
-  PlannerPost,
-  PlatformRepository,
-  PostDeliveryResult,
-  ReviewTask,
-  RouteRegistry,
-  StudioBlock,
-  StudioReport,
-  TeamMember,
-  UserAccountRow,
-  UserProfile
+import {
+  SavePreconditionError,
+  type AdGroup,
+  type AdKeyword,
+  type AutomationFlow,
+  type Brand,
+  type CampaignDashboardItem,
+  type CompetitorProfile,
+  type InboxChannelSubtype,
+  type InboxHandoffStatus,
+  type KnowledgeBaseEntry,
+  type LibraryPostTemplate,
+  type NetworkKey,
+  type PlannerIdea,
+  type PlannerIdeaStage,
+  type PlannerPost,
+  type PlatformRepository,
+  type PostDeliveryResult,
+  type ReviewTask,
+  type RouteRegistry,
+  type StudioBlock,
+  type StudioReport,
+  type TeamMember,
+  type UserAccountRow,
+  type UserProfile
 } from '../types.js';
 
 function decodeBase64ToBytes(raw: string): Uint8Array | null {
@@ -1012,15 +1015,11 @@ export function registerProductionExtraRoutes(
       reply.code(400);
       return { error: res.error };
     }
-    // SEC-19: Bind each channel-connect state to an HttpOnly cookie collection on the initiating
-    // browser session so concurrent tabs do not overwrite or clear each other's active attempts.
+    // SEC-19: Bind each channel-connect attempt to its own attempt-specific HttpOnly cookie so
+    // overlapping starts or callbacks across tabs never overwrite or clear another attempt's state.
     const stateHash = await sha256Hex(res.state);
-    const existingStateHashes = (getCookieValue(req, OAUTH_CONNECT_STATE_COOKIE) || '')
-      .split('|')
-      .map((entry) => entry.trim())
-      .filter((entry) => /^[0-9a-f]{64}$/i.test(entry));
-    const nextStateHashes = [...existingStateHashes.filter((h) => h !== stateHash), stateHash].slice(-6);
-    reply.setCookie(OAUTH_CONNECT_STATE_COOKIE, nextStateHashes.join('|'), {
+    const attemptCookieName = `${OAUTH_CONNECT_STATE_COOKIE}_${stateHash.slice(0, 12)}`;
+    reply.setCookie(attemptCookieName, stateHash, {
       path: '/api/v2/oauth',
       httpOnly: true,
       sameSite: 'lax',
@@ -1047,24 +1046,13 @@ export function registerProductionExtraRoutes(
     const stateStr = q.state || '';
     const isPopup = stateStr.startsWith('oasp');
     const authCode = q.code || q.auth_code;
-    const rawStateCookie = getCookieValue(req, OAUTH_CONNECT_STATE_COOKIE) || '';
-    const cookieStateHashes = rawStateCookie
-      .split('|')
-      .map((entry) => entry.trim())
-      .filter((entry) => /^[0-9a-f]{64}$/i.test(entry));
-    const consumeMatchingStateCookie = (matchedHash: string) => {
-      const remaining = cookieStateHashes.filter((h) => !timingSafeEqualStr(h, matchedHash));
-      const cookieOpts = {
+    const clearAttemptCookie = (hash: string) => {
+      reply.clearCookie(`${OAUTH_CONNECT_STATE_COOKIE}_${hash.slice(0, 12)}`, {
         path: '/api/v2/oauth',
         httpOnly: true,
-        sameSite: 'lax' as const,
+        sameSite: 'lax',
         secure: isHttpsRequest(req)
-      };
-      if (remaining.length > 0) {
-        reply.setCookie(OAUTH_CONNECT_STATE_COOKIE, remaining.join('|'), { ...cookieOpts, maxAge: 900 });
-      } else {
-        reply.clearCookie(OAUTH_CONNECT_STATE_COOKIE, cookieOpts);
-      }
+      });
     };
     reply.header('Cache-Control', 'no-store');
 
@@ -1086,26 +1074,28 @@ export function registerProductionExtraRoutes(
     if (q.error || !authCode || !q.state) {
       if (q.state) {
         const errStateHash = await sha256Hex(q.state);
-        if (cookieStateHashes.some((h) => timingSafeEqualStr(h, errStateHash))) {
-          consumeMatchingStateCookie(errStateHash);
+        const errAttemptCookie = getCookieValue(req, `${OAUTH_CONNECT_STATE_COOKIE}_${errStateHash.slice(0, 12)}`) || '';
+        if (errAttemptCookie && timingSafeEqualStr(errAttemptCookie, errStateHash)) {
+          clearAttemptCookie(errStateHash);
         }
       }
       const reason = q.error_description || q.error || 'cancelled';
       return renderCallbackError(reason);
     }
 
-    // SEC-19: Require an active human browser session AND a matching HttpOnly state cookie before
-    // consuming OAuth state or connecting any social account.
+    // SEC-19: Require an active human browser session AND a matching per-attempt HttpOnly state
+    // cookie before consuming OAuth state or connecting any social account.
     const auth = await resolveAuthContext(req, repo);
     if (!auth || auth.authMethod !== 'session') {
       return renderCallbackError('Active browser sign-in session required to finish connecting this channel.');
     }
     const expectedStateHash = await sha256Hex(q.state);
-    if (!cookieStateHashes.some((h) => timingSafeEqualStr(h, expectedStateHash))) {
+    const attemptCookieVal =
+      getCookieValue(req, `${OAUTH_CONNECT_STATE_COOKIE}_${expectedStateHash.slice(0, 12)}`) || '';
+    if (!attemptCookieVal || !timingSafeEqualStr(attemptCookieVal, expectedStateHash)) {
       return renderCallbackError('Invalid or missing OAuth state cookie. Please restart the connection from Voution.');
     }
-    // Clear ONLY the matching attempt's state hash so concurrent channel connections in other tabs stay intact.
-    consumeMatchingStateCookie(expectedStateHash);
+    clearAttemptCookie(expectedStateHash);
 
     const res = await exchangeOAuthCallback({
       repo,
@@ -2267,18 +2257,32 @@ export function registerProductionExtraRoutes(
 
         const brand = fresh.workspace.brands.find((b) => b.blogId === activePost.blogId && !b.deleted);
         const currentContentRevision = await computePlannerContentRevision(activePost);
+        const legacyContentRevision = hasOutboundCoverFields(activePost.media)
+          ? await computeLegacyPlannerContentRevision(activePost)
+          : null;
         // Consult both embedded deliveryResults AND any immutable revision receipts recorded
         // while this post was in trash (e.g., if trashed mid-flight during manual/cron publish).
         const knownPublishedForRevision = new Map<NetworkKey, PostDeliveryResult>();
         for (const r of activePost.deliveryResults ?? []) {
-          if (r.status === 'PUBLISHED' && (!r.contentRevision || r.contentRevision === currentContentRevision)) {
+          const matchesReceipt =
+            !r.contentRevision ||
+            r.contentRevision === currentContentRevision ||
+            (legacyContentRevision !== null && r.contentRevision === legacyContentRevision);
+          if (r.status === 'PUBLISHED' && matchesReceipt) {
             knownPublishedForRevision.set(r.network, { ...r, contentRevision: currentContentRevision });
           }
         }
         for (const revRec of fresh.workspace.plannerPosts) {
           if (!revRec.id.startsWith(`${activePost.id}-rev-`)) continue;
+          const revRecMatchesCoverAware =
+            legacyContentRevision !== null &&
+            (await computePlannerContentRevision(revRec)) === currentContentRevision;
           for (const r of revRec.deliveryResults ?? []) {
-            if (r.status === 'PUBLISHED' && (!r.contentRevision || r.contentRevision === currentContentRevision)) {
+            const matchesReceipt =
+              !r.contentRevision ||
+              r.contentRevision === currentContentRevision ||
+              (revRecMatchesCoverAware && r.contentRevision === legacyContentRevision);
+            if (r.status === 'PUBLISHED' && matchesReceipt) {
               knownPublishedForRevision.set(r.network, { ...r, contentRevision: currentContentRevision });
             }
           }
@@ -4511,37 +4515,48 @@ export function registerProductionExtraRoutes(
     const verifiedPasswordHash = user.passwordHash;
     const verifiedPasswordSalt = user.passwordSalt;
 
-    const updated = await runAtomicUserMutation(
-      repo,
-      user.userId,
-      async (fresh) => {
-        if (fresh.status !== 'ACTIVE' || !fresh.emailVerified) {
-          return { save: false, value: 'PREREQ_CHANGED' as const };
-        }
-        const credentialStillMatches = verifiedUsedTotp
-          ? Boolean(fresh.totpEnabled && fresh.totpSecret && fresh.totpSecret === verifiedTotpSecret)
-          : !fresh.totpEnabled &&
-            fresh.passwordHash === verifiedPasswordHash &&
-            fresh.passwordSalt === verifiedPasswordSalt;
-        if (!credentialStillMatches) {
-          return { save: false, value: 'PREREQ_CHANGED' as const };
-        }
-        if (verifiedSessionHash) {
-          const activeSession = await repo.getSession(verifiedSessionHash);
-          if (!activeSession || activeSession.userId !== fresh.userId) {
+    let updated: { user: UserAccountRow; value: 'PREREQ_CHANGED' | 'ROTATED' } | null = null;
+    try {
+      updated = await runAtomicUserMutation(
+        repo,
+        user.userId,
+        async (fresh) => {
+          if (fresh.status !== 'ACTIVE' || !fresh.emailVerified) {
             return { save: false, value: 'PREREQ_CHANGED' as const };
           }
+          const credentialStillMatches = verifiedUsedTotp
+            ? Boolean(fresh.totpEnabled && fresh.totpSecret && fresh.totpSecret === verifiedTotpSecret)
+            : !fresh.totpEnabled &&
+              fresh.passwordHash === verifiedPasswordHash &&
+              fresh.passwordSalt === verifiedPasswordSalt;
+          if (!credentialStillMatches) {
+            return { save: false, value: 'PREREQ_CHANGED' as const };
+          }
+          fresh.apiToken = nextTokenHash;
+          fresh.workspace.user.apiToken = '';
+          fresh.workspace.user.apiTokenPrefix = tokenPrefix;
+          fresh.workspace.user.apiTokenCreatedAt = nowIso;
+          fresh.workspace.user.apiTokenLastUsedAt = null;
+          fresh.workspace.user.apiTokenExpiresAt = expiresAtIso;
+          return { save: true, value: 'ROTATED' as const };
+        },
+        {
+          initialUser: user,
+          saveOptions: verifiedSessionHash
+            ? { requireActiveSessionHash: verifiedSessionHash }
+            : undefined
         }
-        fresh.apiToken = nextTokenHash;
-        fresh.workspace.user.apiToken = '';
-        fresh.workspace.user.apiTokenPrefix = tokenPrefix;
-        fresh.workspace.user.apiTokenCreatedAt = nowIso;
-        fresh.workspace.user.apiTokenLastUsedAt = null;
-        fresh.workspace.user.apiTokenExpiresAt = expiresAtIso;
-        return { save: true, value: 'ROTATED' as const };
-      },
-      { initialUser: user }
-    );
+      );
+    } catch (err) {
+      if (err instanceof SavePreconditionError && err.code === 'SESSION_REVOKED') {
+        reply.code(401);
+        return {
+          code: 'STEP_UP_PREREQUISITES_CHANGED',
+          error: 'Your session or account credentials changed during token rotation. Sign in and verify again.'
+        };
+      }
+      throw err;
+    }
     if (!updated) {
       reply.code(404);
       return { error: 'User account not found.' };
@@ -5182,7 +5197,15 @@ export function registerProductionExtraRoutes(
       repo,
       user.userId,
       (fresh) => {
-        fresh.workspace.agencySettings = { ...fresh.workspace.agencySettings, ...patch };
+        const prevHost = (fresh.workspace.agencySettings.smtpHost || '').trim();
+        const prevSender = (fresh.workspace.agencySettings.senderEmail || '').trim();
+        const nextSettings = { ...fresh.workspace.agencySettings, ...patch };
+        const nextHost = (nextSettings.smtpHost || '').trim();
+        const nextSender = (nextSettings.senderEmail || '').trim();
+        if (nextHost !== prevHost || nextSender !== prevSender) {
+          nextSettings.lastTestStatus = '';
+        }
+        fresh.workspace.agencySettings = nextSettings;
         return { save: true, value: fresh.workspace.agencySettings };
       },
       { initialUser: user }
@@ -5229,6 +5252,8 @@ export function registerProductionExtraRoutes(
 
     const to = user.email;
     const orgName = user.workspace.agencySettings.organizationName;
+    const testedSmtpHost = (user.workspace.agencySettings.smtpHost || '').trim();
+    const testedSenderEmail = (user.workspace.agencySettings.senderEmail || '').trim();
     const mailTransport = getOwnerMailTransport(user);
 
     const result = await sendTransactionalEmail(req.env, {
@@ -5240,21 +5265,28 @@ export function registerProductionExtraRoutes(
     });
 
     const statusLine = `${result.delivered ? 'Delivered' : 'Not delivered'} (${result.provider}): ${result.detail}`;
-    await runAtomicUserMutation(
+    const persisted = await runAtomicUserMutation(
       repo,
       user.userId,
       (fresh) => {
+        const liveHost = (fresh.workspace.agencySettings.smtpHost || '').trim();
+        const liveSender = (fresh.workspace.agencySettings.senderEmail || '').trim();
+        if (liveHost !== testedSmtpHost || liveSender !== testedSenderEmail) {
+          // Do not record a test result from relay A onto newly saved relay B.
+          return { save: false, value: { saved: false as const } };
+        }
         fresh.workspace.agencySettings.lastTestStatus = statusLine;
-        return { save: true, value: statusLine };
-      },
-      { initialUser: user }
+        return { save: true, value: { saved: true as const } };
+      }
     );
+    const settingsChangedDuringTest = persisted?.value?.saved === false;
     return {
       data: {
         status: statusLine,
         delivered: result.delivered,
         provider: result.provider,
-        detail: result.detail
+        detail: result.detail,
+        settingsChangedDuringTest
       }
     };
   });

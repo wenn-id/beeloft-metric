@@ -144,13 +144,42 @@ export function enforceGlobalCookieCsrf(
 }
 
 /**
+ * Normalize a Content-Type header down to its lowercase base media type (stripping parameters).
+ */
+export function normalizeMediaType(contentTypeHeader?: string): string {
+  return (contentTypeHeader || '').split(';')[0].trim().toLowerCase();
+}
+
+const JSON_STRUCTURED_SUFFIX_MEDIA_TYPE_SOURCE =
+  "application\\/[a-z0-9.!#$%&'*+\\-^_`{|}~]+\\+json";
+
+/**
+ * Shared RFC 6838 JSON media-type matchers derived from one definition and used by the
+ * mutation guard, Fastify, and Cloudflare Edge. Accepts `application/json` and
+ * `application/<subtype>+json` (including underscores such as `_v1+json`).
+ */
+export const JSON_STRUCTURED_SUFFIX_MEDIA_TYPE_RE = new RegExp(
+  `^${JSON_STRUCTURED_SUFFIX_MEDIA_TYPE_SOURCE}$`,
+  'i'
+);
+export const JSON_STRUCTURED_SUFFIX_HEADER_RE = new RegExp(
+  `^${JSON_STRUCTURED_SUFFIX_MEDIA_TYPE_SOURCE}(?:\\s*;.*)?$`,
+  'i'
+);
+
+export function isJsonMediaType(contentTypeHeader?: string): boolean {
+  const base = normalizeMediaType(contentTypeHeader);
+  return base === 'application/json' || JSON_STRUCTURED_SUFFIX_MEDIA_TYPE_RE.test(base);
+}
+
+/**
  * Enforce JSON-only Content-Type for API mutations outside OAuth form routes, webhooks, beacons,
  * and binary/multipart upload routes (SEC-14), eliminating CORS-preflightless form/text CSRF vectors.
  */
 export function isAllowedMutationContentType(pathname: string, contentTypeHeader?: string): boolean {
-  const ct = (contentTypeHeader || '').split(';')[0].trim().toLowerCase();
+  const ct = normalizeMediaType(contentTypeHeader);
   if (!ct) return true; // Empty-body POST/DELETE/PATCH without Content-Type
-  if (ct === 'application/json' || ct.endsWith('+json')) return true;
+  if (isJsonMediaType(ct)) return true;
   if (
     pathname === '/oauth/token' ||
     pathname === '/oauth/revoke' ||
@@ -363,9 +392,9 @@ export async function enforceRateLimit(params: {
   maxHits: number;
   windowSeconds: number;
   message?: string;
-  /** Called on a rejected request with its position past the limit (1 = first rejected hit). */
-  onRejected?: (overBy: number) => Promise<void>;
-}): Promise<{ error: string } | null> {
+  /** Called on a rejected request with its position past the limit and Retry-After seconds. */
+  onRejected?: (overBy: number, retryAfterSeconds: number) => Promise<void>;
+}): Promise<{ error: string; retryAfterSeconds?: number } | null> {
   const res = await params.repo.checkRateLimit(
     params.bucketKey,
     params.maxHits,
@@ -377,9 +406,10 @@ export async function enforceRateLimit(params: {
     const retrySec = Math.max(1, Math.ceil((res.resetAtMs - Date.now()) / 1000));
     params.reply.header('Retry-After', String(retrySec));
     params.reply.code(429);
-    if (params.onRejected) await params.onRejected(res.count - params.maxHits);
+    if (params.onRejected) await params.onRejected(res.count - params.maxHits, retrySec);
     return {
-      error: params.message || `Too many requests. Please retry after ${retrySec} seconds.`
+      error: params.message || `Too many requests. Please retry after ${retrySec} seconds.`,
+      retryAfterSeconds: retrySec
     };
   }
   return null;
@@ -888,8 +918,11 @@ export async function resolveAuthContext(
   if (apiToken) {
     const user = await repo.getUserByApiToken(apiToken, options);
     if (user && user.status === 'ACTIVE' && user.emailVerified) {
-      const expIso = user.workspace.user.apiTokenExpiresAt;
-      if (expIso && Number.isFinite(Date.parse(expIso)) && Date.now() >= Date.parse(expIso)) {
+      const isTokenExpiredAt = (u: UserAccountRow, atMs: number): boolean => {
+        const exp = u.workspace.user.apiTokenExpiresAt;
+        return Boolean(exp && Number.isFinite(Date.parse(exp)) && atMs >= Date.parse(exp));
+      };
+      if (isTokenExpiredAt(user, Date.now())) {
         return null;
       }
       let resolvedUser = user;
@@ -911,7 +944,12 @@ export async function resolveAuthContext(
           repo,
           user.userId,
           (fresh) => {
-            if (fresh.status !== 'ACTIVE' || !fresh.emailVerified || !matchesPersistedToken(fresh.apiToken)) {
+            if (
+              fresh.status !== 'ACTIVE' ||
+              !fresh.emailVerified ||
+              !matchesPersistedToken(fresh.apiToken) ||
+              isTokenExpiredAt(fresh, Date.now())
+            ) {
               return { save: false, value: 'INVALID' as const };
             }
             const freshPrev = fresh.workspace.user.apiTokenLastUsedAt;
@@ -930,20 +968,33 @@ export async function resolveAuthContext(
         if (touched?.value === 'INVALID') {
           return null;
         }
-        if (touched?.value === 'UPDATED') {
-          // Reload so subsequent writes carry the bumped CAS revision version. If the reload read
-          // throws transiently, keep the authenticated snapshot for read-only handling (existing
-          // CAS checks still protect writes). If reload succeeds and shows revoked/inactive state, fail closed.
+        // Reload on BOTH UPDATED and SKIP so concurrent requests that lost the last-use touch race
+        // receive the bumped account version instead of failing subsequent writes with 409.
+        if (touched?.value === 'UPDATED' || touched?.value === 'SKIP') {
           try {
             const reloaded = await repo.getUserById(user.userId, options);
-            if (!reloaded || reloaded.status !== 'ACTIVE' || !reloaded.emailVerified || !matchesPersistedToken(reloaded.apiToken)) {
+            if (
+              !reloaded ||
+              reloaded.status !== 'ACTIVE' ||
+              !reloaded.emailVerified ||
+              !matchesPersistedToken(reloaded.apiToken) ||
+              isTokenExpiredAt(reloaded, Date.now())
+            ) {
               return null;
             }
             resolvedUser = reloaded;
           } catch {
-            resolvedUser.workspace.user.apiTokenLastUsedAt = nowIso;
+            if (isTokenExpiredAt(resolvedUser, Date.now())) {
+              return null;
+            }
+            if (touched.value === 'UPDATED') {
+              resolvedUser.workspace.user.apiTokenLastUsedAt = nowIso;
+            }
           }
         }
+      }
+      if (isTokenExpiredAt(resolvedUser, Date.now())) {
+        return null;
       }
       return { user: await enforceUserEntitlements(repo, resolvedUser), authMethod: 'api_token' };
     }

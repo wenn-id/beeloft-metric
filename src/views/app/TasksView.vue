@@ -130,9 +130,29 @@
                 <strong>Thread parts ({{ entry.override.threadParts.length }}):</strong>
                 {{ entry.override.threadParts.join(' | ') }}
               </div>
-              <div v-if="entry.override.username || entry.override.embedTitle">
+              <div v-if="entry.override.username || entry.override.embedTitle || typeof entry.override.embedColor === 'number'">
                 <span v-if="entry.override.username"><strong>Username:</strong> {{ entry.override.username }} </span>
-                <span v-if="entry.override.embedTitle"><strong>Embed title:</strong> {{ entry.override.embedTitle }}</span>
+                <span v-if="entry.override.embedTitle"><strong>Embed title:</strong> {{ entry.override.embedTitle }} </span>
+                <span v-if="typeof entry.override.embedColor === 'number'">
+                  <strong>Embed color:</strong> <code>#{{ entry.override.embedColor.toString(16).padStart(6, '0') }}</code>
+                </span>
+              </div>
+              <div
+                v-if="
+                  entry.override.isShort ||
+                  entry.override.parseMode ||
+                  entry.override.threadDelaySeconds ||
+                  entry.override.disableComment ||
+                  entry.override.disableDuet ||
+                  entry.override.disableStitch
+                "
+              >
+                <span v-if="entry.override.isShort"><strong>YouTube Short:</strong> Yes </span>
+                <span v-if="entry.override.parseMode"><strong>Parse mode:</strong> <code>{{ entry.override.parseMode }}</code> </span>
+                <span v-if="entry.override.threadDelaySeconds"><strong>Thread delay:</strong> {{ entry.override.threadDelaySeconds }}s </span>
+                <span v-if="entry.override.disableComment"><strong>Comments disabled:</strong> Yes </span>
+                <span v-if="entry.override.disableDuet"><strong>Duet disabled:</strong> Yes </span>
+                <span v-if="entry.override.disableStitch"><strong>Stitch disabled:</strong> Yes </span>
               </div>
             </div>
           </div>
@@ -269,20 +289,23 @@ function overrideEntries(
 
 /**
  * Resolve placement using the exact network-specific precedence enforced by socialPublish.ts
- * (igPlacement > postFormat on Instagram, fbPlacement > postFormat on Facebook).
+ * (igPlacement > postFormat on Instagram; on Facebook, fbPlacement else STORY/REELS from postFormat else FEED).
  */
 function effectiveOverridePlacement(network: NetworkKey, override: NetworkPostOverride): string {
   if (network === 'instagram') {
     const chosen = override.igPlacement || override.postFormat || '';
     if (override.igPlacement && override.postFormat && override.igPlacement !== override.postFormat) {
-      return `${chosen} (postFormat: ${override.postFormat})`;
+      return `${chosen} (format: ${override.postFormat})`;
     }
     return chosen;
   }
   if (network === 'facebook') {
-    const chosen = override.fbPlacement || override.postFormat || '';
-    if (override.fbPlacement && override.postFormat && override.fbPlacement !== override.postFormat) {
-      return `${chosen} (postFormat: ${override.postFormat})`;
+    if (!override.fbPlacement && !override.postFormat) return '';
+    const chosen =
+      override.fbPlacement ||
+      (override.postFormat === 'STORY' || override.postFormat === 'REELS' ? override.postFormat : 'FEED');
+    if (override.postFormat && override.postFormat !== chosen) {
+      return `${chosen} (format: ${override.postFormat})`;
     }
     return chosen;
   }

@@ -3,8 +3,10 @@ import {
   DEFAULT_CONTENT_SECURITY_POLICY,
   enforceGlobalCookieCsrf,
   isAllowedMutationContentType,
+  isJsonMediaType,
   isTrustedOrigin,
   isUnsafeHttpMethod,
+  normalizeMediaType,
   parseCookieHeader
 } from '../security/authGuard.js';
 import { isBinaryHttpPayload } from '../services/media.js';
@@ -362,6 +364,23 @@ export async function handleEdgeApiRequest(
       rawBytes = new Uint8Array(ab);
       parsedBody = rawBytes;
     } else {
+      const baseMediaType = normalizeMediaType(request.headers.get('content-type') || '');
+      if (
+        isUnsafeHttpMethod(request.method) &&
+        baseMediaType &&
+        !isAllowedMutationContentType(url.pathname, baseMediaType)
+      ) {
+        const unsupHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
+        applyCorsHeaders(unsupHeaders);
+        applySecurityHeaders(unsupHeaders, isHttps);
+        return new Response(
+          JSON.stringify({
+            code: 'UNSUPPORTED_MEDIA_TYPE',
+            error: 'Unsupported Content-Type for this endpoint. Use application/json.'
+          }),
+          { status: 415, headers: unsupHeaders }
+        );
+      }
       rawBody = await request.text();
       if (rawBody.length > maxBytes) {
         const tooLargeHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
@@ -372,29 +391,13 @@ export async function handleEdgeApiRequest(
         );
       }
       if (rawBody.length > 0) {
-        const reqContentType = (request.headers.get('content-type') || '').toLowerCase();
-        if (
-          isUnsafeHttpMethod(request.method) &&
-          !isAllowedMutationContentType(url.pathname, reqContentType)
-        ) {
-          const unsupHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
-          applyCorsHeaders(unsupHeaders);
-          applySecurityHeaders(unsupHeaders, isHttps);
-          return new Response(
-            JSON.stringify({
-              code: 'UNSUPPORTED_MEDIA_TYPE',
-              error: 'Unsupported Content-Type for this endpoint. Use application/json.'
-            }),
-            { status: 415, headers: unsupHeaders }
-          );
-        }
-        if (reqContentType.includes('application/x-www-form-urlencoded')) {
+        if (baseMediaType === 'application/x-www-form-urlencoded') {
           const formObj: Record<string, string> = {};
           new URLSearchParams(rawBody).forEach((v, k) => {
             formObj[k] = v;
           });
           parsedBody = formObj;
-        } else if (reqContentType.includes('application/json') || reqContentType.includes('+json')) {
+        } else if (isJsonMediaType(baseMediaType)) {
           try {
             parsedBody = JSON.parse(rawBody);
           } catch {
@@ -406,7 +409,7 @@ export async function handleEdgeApiRequest(
               headers: badJsonHeaders
             });
           }
-        } else if (!reqContentType.trim()) {
+        } else if (!baseMediaType) {
           // Empty content-type on public beacons and signed webhooks only
           if (
             url.pathname === '/s/collect' ||

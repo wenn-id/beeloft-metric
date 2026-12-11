@@ -46,6 +46,21 @@ async function connectTwitter(repo: D1PlatformRepository, userId: number, blogId
     accountHandle: '@audit9',
     updatedAt: new Date().toISOString()
   });
+  const ownerRow = await repo.getUserById(userId);
+  if (ownerRow) {
+    const brand = ownerRow.workspace.brands.find((b) => b.blogId === blogId);
+    if (brand) {
+      brand.connections.twitter = {
+        ...brand.connections.twitter,
+        connected: true,
+        verified: true,
+        accountId: 'tw-audit9',
+        accountHandle: '@audit9',
+        lastSync: new Date().toISOString()
+      };
+      await repo.saveUser(ownerRow);
+    }
+  }
   return vi.spyOn(globalThis, 'fetch').mockImplementation(
     async () =>
       new Response(JSON.stringify({ data: { id: 'tweet_audit9' } }), {

@@ -37,12 +37,14 @@ import {
 } from '../services/trackerScript.js';
 import { runAtomicUserMutation } from './concurrency.js';
 import {
+  SavePreconditionError,
   WorkspaceConflictError,
   type AutoListScheduleIndexRow,
   type BrandIndexRow,
   type BrandMembershipRow,
   type ChunkedCollectionKey,
   type D1DatabaseLike,
+  type SaveUserOptions,
   type DailyMetricPoint,
   type DeletedBrandAdminEntry,
   type EvolutionPostRow,
@@ -2322,7 +2324,7 @@ export class D1PlatformRepository implements PlatformRepository {
   ): Promise<{ user: UserAccountRow; value: T } | null> {
     const internalRepo = {
       getUserById: (id: number) => this.getUserByIdInternal(id),
-      saveUser: (u: UserAccountRow) => this.saveUserInternal(u)
+      saveUser: (u: UserAccountRow, opts?: SaveUserOptions) => this.saveUserInternal(u, opts)
     } as PlatformRepository;
     return runAtomicUserMutation(internalRepo, userId, mutator);
   }
@@ -2453,12 +2455,12 @@ export class D1PlatformRepository implements PlatformRepository {
     return this.nextSequenceValue('blog_id', 900000, 'SELECT MAX(blog_id) FROM brands_index');
   }
 
-  async saveUser(user: UserAccountRow): Promise<void> {
+  async saveUser(user: UserAccountRow, options?: SaveUserOptions): Promise<void> {
     await this.ensureReady();
-    return this.saveUserInternal(user);
+    return this.saveUserInternal(user, options);
   }
 
-  private async saveUserInternal(user: UserAccountRow): Promise<void> {
+  private async saveUserInternal(user: UserAccountRow, options?: SaveUserOptions): Promise<void> {
     const now = new Date().toISOString();
     const expectedVersion =
       typeof user.version === 'number' && Number.isFinite(user.version) ? user.version : 0;
@@ -2537,21 +2539,46 @@ export class D1PlatformRepository implements PlatformRepository {
           requireKey: this.requireEncryptionKey
         })
       : null;
+    const reqSessionHash = options?.requireActiveSessionHash?.trim() || '';
+    const consumeResetHash = options?.consumePasswordResetTokenHash?.trim() || '';
+    const extraPredicates: string[] = [];
+    const extraBinds: unknown[] = [];
+    if (reqSessionHash) {
+      extraPredicates.push(
+        `EXISTS (SELECT 1 FROM sessions WHERE token_hash = ? AND user_id = ? AND expires_at > ?)`
+      );
+      extraBinds.push(reqSessionHash, user.userId, now);
+    }
+    if (consumeResetHash) {
+      extraPredicates.push(
+        `EXISTS (SELECT 1 FROM password_resets WHERE token_hash = ? AND user_id = ? AND used = 0 AND expires_at > ?)`
+      );
+      extraBinds.push(consumeResetHash, user.userId, now);
+    }
+    const extraWhereClause = extraPredicates.length > 0 ? ` AND ${extraPredicates.join(' AND ')}` : '';
     const revStmt =
       expectedVersion === 0
-        ? this.db
-            .prepare(
-              `INSERT OR IGNORE INTO user_revisions (user_id, version, write_token, updated_at)
-               VALUES (?, 1, ?, ?)`
-            )
-            .bind(user.userId, writeToken, now)
+        ? extraPredicates.length > 0
+          ? this.db
+              .prepare(
+                `INSERT OR IGNORE INTO user_revisions (user_id, version, write_token, updated_at)
+                 SELECT ?, 1, ?, ?
+                 WHERE ${extraPredicates.join(' AND ')}`
+              )
+              .bind(user.userId, writeToken, now, ...extraBinds)
+          : this.db
+              .prepare(
+                `INSERT OR IGNORE INTO user_revisions (user_id, version, write_token, updated_at)
+                 VALUES (?, 1, ?, ?)`
+              )
+              .bind(user.userId, writeToken, now)
         : this.db
             .prepare(
               `UPDATE user_revisions
                SET version = ?, write_token = ?, updated_at = ?
-               WHERE user_id = ? AND version = ?`
+               WHERE user_id = ? AND version = ?${extraWhereClause}`
             )
-            .bind(nextVersion, writeToken, now, user.userId, expectedVersion);
+            .bind(nextVersion, writeToken, now, user.userId, expectedVersion, ...extraBinds);
 
     const stmts: ReturnType<D1DatabaseLike['prepare']>[] = [revStmt];
     if (expectedVersion === 0) {
@@ -2958,6 +2985,19 @@ export class D1PlatformRepository implements PlatformRepository {
       );
     }
 
+    if (consumeResetHash) {
+      stmts.push(
+        this.db
+          .prepare(
+            `UPDATE password_resets
+             SET used = 1
+             WHERE token_hash = ? AND user_id = ? AND used = 0
+               AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+          )
+          .bind(consumeResetHash, user.userId, user.userId, writeToken)
+      );
+    }
+
     stmts.push(
       this.db
         .prepare('SELECT version, write_token FROM user_revisions WHERE user_id = ?')
@@ -2970,6 +3010,24 @@ export class D1PlatformRepository implements PlatformRepository {
       | undefined;
     const committed = verifyRes?.results?.[0];
     if (!committed || String(committed.write_token) !== writeToken) {
+      if (reqSessionHash) {
+        const sess = await this.db
+          .prepare('SELECT 1 AS ok FROM sessions WHERE token_hash = ? AND user_id = ? AND expires_at > ?')
+          .bind(reqSessionHash, user.userId, now)
+          .first<{ ok: number }>();
+        if (!sess) {
+          throw new SavePreconditionError('SESSION_REVOKED', 'Session is no longer active.');
+        }
+      }
+      if (consumeResetHash) {
+        const rst = await this.db
+          .prepare('SELECT 1 AS ok FROM password_resets WHERE token_hash = ? AND user_id = ? AND used = 0 AND expires_at > ?')
+          .bind(consumeResetHash, user.userId, now)
+          .first<{ ok: number }>();
+        if (!rst) {
+          throw new SavePreconditionError('RESET_TOKEN_CONSUMED', 'Password reset token was already used or expired.');
+        }
+      }
       throw new WorkspaceConflictError(user.userId);
     }
 

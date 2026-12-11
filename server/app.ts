@@ -13,6 +13,7 @@ import {
   isTrustedOrigin,
   isTrustedProxyAddress,
   isUnsafeHttpMethod,
+  JSON_STRUCTURED_SUFFIX_HEADER_RE,
   resolveTrustedHostOrigin
 } from './security/authGuard.js';
 import { isBinaryHttpPayload } from './services/media.js';
@@ -275,7 +276,7 @@ export async function buildApp(
     }
   };
   app.addContentTypeParser('application/json', { parseAs: 'string' }, parseJsonBody);
-  app.addContentTypeParser(/^application\/[a-z0-9.+-]+\+json$/i, { parseAs: 'string' }, parseJsonBody);
+  app.addContentTypeParser(JSON_STRUCTURED_SUFFIX_HEADER_RE, { parseAs: 'string' }, parseJsonBody);
 
   const bindMethod = (
     method: 'get' | 'post' | 'put' | 'patch' | 'delete',

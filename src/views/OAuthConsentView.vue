@@ -46,16 +46,17 @@
               Signed in as <strong>{{ store.user?.email }}</strong>
             </p>
             <p class="bm-client-meta">
-              Redirect host: <strong><code>{{ redirectHost }}</code></strong>
+              {{ hasRedirectHost ? 'Redirect host:' : 'Callback destination:' }}
+              <strong><code>{{ redirectDestination }}</code></strong>
             </p>
-            <p class="bm-client-meta">
+            <p v-if="hasRedirectHost" class="bm-client-meta">
               Redirect URI: <code>{{ preview.redirectUri }}</code>
             </p>
             <p v-if="preview.resource" class="bm-client-meta">
               Resource: <code>{{ preview.resource }}</code>
             </p>
             <p class="bm-client-meta">
-              Client names are self-reported during registration. Verify the redirect host above before approving.
+              Client names are self-reported during registration. Verify the {{ hasRedirectHost ? 'redirect host' : 'callback destination' }} above before approving.
             </p>
           </div>
 
@@ -222,14 +223,19 @@ const groupedCatalog = computed(() => {
 });
 
 const redirectHost = computed(() => {
-  if (preview.value?.redirectHost) return preview.value.redirectHost;
-  const raw = preview.value?.redirectUri || '';
+  const serverHost = (preview.value?.redirectHost || '').trim();
+  if (serverHost) return serverHost;
+  const raw = (preview.value?.redirectUri || '').trim();
+  if (!raw) return '';
   try {
     return new URL(raw).host;
   } catch {
-    return raw;
+    return '';
   }
 });
+
+const hasRedirectHost = computed(() => Boolean(redirectHost.value));
+const redirectDestination = computed(() => redirectHost.value || preview.value?.redirectUri || '');
 
 function isAccountScopeEnabled(scopeId: string): boolean {
   return (preview.value?.accountApprovedScopes ?? []).includes(scopeId);

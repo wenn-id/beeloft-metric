@@ -33,6 +33,7 @@ import {
   sanitizeTelemetryReferrer
 } from '../services/trackerScript.js';
 import {
+  SavePreconditionError,
   WorkspaceConflictError,
   type AutoListScheduleIndexRow,
   type BrandIndexRow,
@@ -43,6 +44,7 @@ import {
   type FlowDeliveryReceiptRow,
   type InvitationRow,
   type InvoiceItem,
+  type SaveUserOptions,
   type MaintenanceStepSummary,
   type MediaAssetRow,
   type NetworkKey,
@@ -245,7 +247,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
     return this.blogIdSeq;
   }
 
-  async saveUser(user: UserAccountRow): Promise<void> {
+  async saveUser(user: UserAccountRow, options?: SaveUserOptions): Promise<void> {
     await this.ensureReady();
     const expectedVersion =
       typeof user.version === 'number' && Number.isFinite(user.version) ? user.version : 0;
@@ -264,7 +266,26 @@ export class MemoryPlatformRepository implements PlatformRepository {
         : await hashStoredToken(copy.verificationToken)
       : null;
 
-    // Validate CAS version AFTER all async token hashing so no await sits between check and write.
+    // Validate preconditions and CAS version AFTER all async token hashing so no await sits between check and write.
+    const reqSessionHash = options?.requireActiveSessionHash?.trim() || '';
+    if (reqSessionHash) {
+      const activeSess = this.data.sessions.find(
+        (s) => s.tokenHash === reqSessionHash && s.userId === copy.userId && s.expiresAt > now
+      );
+      if (!activeSess) {
+        throw new SavePreconditionError('SESSION_REVOKED', 'Session is no longer active.');
+      }
+    }
+    const consumeResetHash = options?.consumePasswordResetTokenHash?.trim() || '';
+    const resetHit = consumeResetHash
+      ? this.data.passwordResets.find(
+          (r) => r.tokenHash === consumeResetHash && r.userId === copy.userId && !r.used && r.expiresAt > now
+        )
+      : undefined;
+    if (consumeResetHash && !resetHit) {
+      throw new SavePreconditionError('RESET_TOKEN_CONSUMED', 'Password reset token was already used or expired.');
+    }
+
     const pos = this.data.users.findIndex((u) => u.userId === copy.userId);
     if (pos >= 0) {
       const currentVersion =
@@ -276,6 +297,10 @@ export class MemoryPlatformRepository implements PlatformRepository {
       }
     } else if (expectedVersion !== 0) {
       throw new WorkspaceConflictError(user.userId);
+    }
+
+    if (resetHit) {
+      resetHit.used = true;
     }
 
     const nextVersion = expectedVersion + 1;

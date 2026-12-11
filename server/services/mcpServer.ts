@@ -1290,7 +1290,10 @@ export async function handleMcpJsonRpc(params: {
           const linkedBrand = found.owner.workspace.brands.find((b) => b.blogId === task.blogId);
           if (linked && task.contentRevision) {
             const liveRev = await computePlannerPostRevision(postToRevisionInput(linked, linkedBrand));
-            revisionCurrent = liveRev === task.contentRevision && !task.stale;
+            const overridesMatch =
+              JSON.stringify(canonicalizeOverrides(linked.networkOverrides) ?? null) ===
+              JSON.stringify(canonicalizeOverrides(task.networkOverrides) ?? null);
+            revisionCurrent = liveRev === task.contentRevision && overridesMatch && !task.stale;
             const schedMs = Date.parse(linked.scheduledAt);
             scheduledTimeReached = !Number.isFinite(schedMs) || schedMs <= Date.now() + 60_000;
           } else {
@@ -2293,6 +2296,7 @@ export async function handleMcpJsonRpc(params: {
             post: draftPost,
             claimToken,
             expectedDestinationAccountIds,
+            requirePinnedDestinationAccounts: true,
             onDestinationResult: async (receipts) => {
               await runAtomicUserMutation(repo, found.owner.userId, async (fresh) => {
                 const post = [...fresh.workspace.plannerPosts, ...fresh.workspace.deletedPosts]
@@ -2469,15 +2473,23 @@ export async function handleMcpJsonRpc(params: {
           externalMessageId: delivery.providerMessageId
         };
         const execDetail = `Inbox reply ${delivery.status}: ${delivery.detail || 'dispatched'}`;
+        const releasedPreDispatch = delivery.status === 'FAILED' && delivery.noDispatch === true;
         await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
           const thread = fresh.workspace.inboxThreads.find((x) => x.id === threadId && x.blogId === task.blogId);
-          if (thread) {
+          if (thread && !releasedPreDispatch) {
             thread.messages.push(msg);
             if (delivery.status === 'SENT') thread.status = 'PENDING';
             thread.updatedAt = nowIso;
           }
           const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
-          if (t) t.executionDetail = execDetail;
+          if (t) {
+            if (releasedPreDispatch) {
+              delete t.consumedAt;
+              t.executionDetail = `Released (not dispatched): ${delivery.detail}`;
+            } else {
+              t.executionDetail = execDetail;
+            }
+          }
           if (fresh.userId === user.userId) {
             appendMcpAuditEntry(fresh.workspace, {
               tool: toolName,
@@ -2500,7 +2512,7 @@ export async function handleMcpJsonRpc(params: {
             actionKind: 'inbox_reply',
             taskId: task.id,
             threadId,
-            consumedAt: nowIso,
+            consumedAt: releasedPreDispatch ? null : nowIso,
             delivery
           }),
           negotiatedProto

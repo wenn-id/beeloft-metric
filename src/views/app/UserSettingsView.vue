@@ -669,6 +669,8 @@ const paymentOrders = ref<OrderRow[]>([]);
 const apiToken = ref('');
 const revealedTokenCreatedAt = ref<string | null>(null);
 const revealedTokenPrefix = ref<string | null>(null);
+let apiTabDepartureEpoch = 0;
+let tokenIssuanceEpoch = 0;
 const hasApiToken = ref(false);
 const apiTokenPrefix = ref<string | null>(null);
 const apiTokenCreatedAt = ref<string | null>(null);
@@ -831,6 +833,8 @@ async function syncInputs(): Promise<void> {
       publishFailure: store.user.notificationPrefs.publishFailure
     };
   }
+  const syncIssuanceEpoch = tokenIssuanceEpoch;
+  const syncDepartureEpoch = apiTabDepartureEpoch;
   const [tokRes, ordRes, auditRes] = await Promise.all([
     apiRequest<{
       data: {
@@ -848,30 +852,34 @@ async function syncInputs(): Promise<void> {
     apiRequest<{ data: OrderRow[] }>('/api/v2/billing/orders').catch(() => ({ data: [] })),
     apiRequest<{ data: McpAuditEntry[] }>('/api/v2/settings/users/mcp-audit').catch(() => ({ data: [] }))
   ]);
-  const nextHasToken = Boolean(tokRes.data.hasToken ?? tokRes.data.token);
-  const nextPrefix = tokRes.data.tokenPrefix ?? null;
-  const nextCreatedAt = tokRes.data.createdAt ?? null;
-  if (tokRes.data.token) {
-    apiToken.value = tokRes.data.token;
-    revealedTokenCreatedAt.value = nextCreatedAt;
-    revealedTokenPrefix.value = nextPrefix;
-  } else if (
-    !nextHasToken ||
-    (apiToken.value &&
-      (revealedTokenCreatedAt.value !== nextCreatedAt || revealedTokenPrefix.value !== nextPrefix))
-  ) {
-    // Discard one-time revealed plaintext whenever no token exists or the server reports a different issuance.
-    apiToken.value = '';
-    revealedTokenCreatedAt.value = null;
-    revealedTokenPrefix.value = null;
-    showLiveToken.value = false;
-    includeLiveTokenInSnippet.value = false;
+  if (syncIssuanceEpoch === tokenIssuanceEpoch) {
+    const nextHasToken = Boolean(tokRes.data.hasToken ?? tokRes.data.token);
+    const nextPrefix = tokRes.data.tokenPrefix ?? null;
+    const nextCreatedAt = tokRes.data.createdAt ?? null;
+    if (tokRes.data.token) {
+      if (syncDepartureEpoch === apiTabDepartureEpoch && activeTab.value === 'api') {
+        apiToken.value = tokRes.data.token;
+        revealedTokenCreatedAt.value = nextCreatedAt;
+        revealedTokenPrefix.value = nextPrefix;
+      }
+    } else if (
+      !nextHasToken ||
+      (apiToken.value &&
+        (revealedTokenCreatedAt.value !== nextCreatedAt || revealedTokenPrefix.value !== nextPrefix))
+    ) {
+      // Discard one-time revealed plaintext whenever no token exists or the server reports a different issuance.
+      apiToken.value = '';
+      revealedTokenCreatedAt.value = null;
+      revealedTokenPrefix.value = null;
+      showLiveToken.value = false;
+      includeLiveTokenInSnippet.value = false;
+    }
+    hasApiToken.value = nextHasToken;
+    apiTokenPrefix.value = nextPrefix;
+    apiTokenCreatedAt.value = nextCreatedAt;
+    apiTokenLastUsedAt.value = tokRes.data.lastUsedAt ?? null;
+    apiTokenExpiresAt.value = tokRes.data.expiresAt ?? null;
   }
-  hasApiToken.value = nextHasToken;
-  apiTokenPrefix.value = nextPrefix;
-  apiTokenCreatedAt.value = nextCreatedAt;
-  apiTokenLastUsedAt.value = tokRes.data.lastUsedAt ?? null;
-  apiTokenExpiresAt.value = tokRes.data.expiresAt ?? null;
   totpEnabled.value = tokRes.data.totpEnabled;
   approvedScopes.value = [...tokRes.data.approvedMcpScopes];
   if (Array.isArray(tokRes.data.scopeCatalog)) {
@@ -1052,6 +1060,7 @@ function openRegenModal(): void {
 async function confirmRegen(): Promise<void> {
   errMsg.value = '';
   savedMsg.value = '';
+  const revealDepartureEpoch = apiTabDepartureEpoch;
   try {
     const res = await apiRequest<{
       data: { token: string; tokenPrefix?: string; createdAt?: string; expiresAt?: string };
@@ -1067,19 +1076,32 @@ async function confirmRegen(): Promise<void> {
         })
       }
     );
-    apiToken.value = res.data.token;
-    revealedTokenCreatedAt.value = res.data.createdAt ?? null;
-    revealedTokenPrefix.value = res.data.tokenPrefix ?? null;
+    // Invalidate any earlier in-flight /tokens/current metadata request so stale metadata
+    // cannot overwrite or wipe this newly issued token.
+    tokenIssuanceEpoch += 1;
     hasApiToken.value = true;
     apiTokenPrefix.value = res.data.tokenPrefix ?? null;
     apiTokenCreatedAt.value = res.data.createdAt ?? null;
     apiTokenLastUsedAt.value = null;
     apiTokenExpiresAt.value = res.data.expiresAt ?? null;
-    showLiveToken.value = true;
     regenPassword.value = '';
     regenTotpCode.value = '';
     regenOpen.value = false;
-    savedMsg.value = 'New REST API token issued. Copy it now because it will not be shown again.';
+    if (revealDepartureEpoch === apiTabDepartureEpoch && activeTab.value === 'api') {
+      apiToken.value = res.data.token;
+      revealedTokenCreatedAt.value = res.data.createdAt ?? null;
+      revealedTokenPrefix.value = res.data.tokenPrefix ?? null;
+      showLiveToken.value = true;
+      savedMsg.value = 'New REST API token issued. Copy it now because it will not be shown again.';
+    } else {
+      apiToken.value = '';
+      revealedTokenCreatedAt.value = null;
+      revealedTokenPrefix.value = null;
+      showLiveToken.value = false;
+      includeLiveTokenInSnippet.value = false;
+      savedMsg.value =
+        'New REST API token issued. Plaintext reveal was discarded because you left the API tab.';
+    }
   } catch (err) {
     errMsg.value = err instanceof Error ? err.message : 'Token regeneration failed.';
   }
@@ -1170,7 +1192,8 @@ watch(() => route.path, (p) => {
 
 watch(activeTab, (tab, prevTab) => {
   if (prevTab === 'api' && tab !== 'api') {
-    // End the one-time token reveal as soon as the user navigates away from the API tab.
+    // End the one-time token reveal and invalidate any pending reveal as soon as the user leaves the API tab.
+    apiTabDepartureEpoch += 1;
     apiToken.value = '';
     revealedTokenCreatedAt.value = null;
     revealedTokenPrefix.value = null;
