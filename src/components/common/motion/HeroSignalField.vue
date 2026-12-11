@@ -55,10 +55,10 @@ const containerOpacity = computed(() => {
 });
 
 const SIM_SIZE = 256;
-const RING_WIDTH = 0.006;
-const RING_WIDTH_2 = 0.107;
-const RING_DISPLACEMENT = 0.62;
-const PARTICLES_SCALE_FACTOR = 0.68; // refined Antigravity density with readable round emerald jelly contour
+const RING_WIDTH = 0.008;
+const RING_WIDTH_2 = 0.108;
+const RING_DISPLACEMENT = 0.58;
+const PARTICLES_SCALE_FACTOR = 0.62; // golden-mean micro-jelly scale (4-5.6px at ring crest, 1.5-2.5px ambient)
 
 // Ashima Arts 3D Simplex Noise GLSL (identical family used in antigravity.google)
 const SIMPLEX_3D_GLSL = /* glsl */ `
@@ -168,13 +168,14 @@ void main() {
   float t3 = smoothstep(uRingRadius + uRingWidth2, uRingRadius, dist);
 
   t = pow(max(0.0, t), 2.0);
-  t2 = pow(max(0.0, t2), 3.0);
-  t += t2 * 3.0;
-  t += t3 * 0.4;
-  t += snoise(vec3(curentPos.xy * 30.0 + vec2(11.4924, 12.9744), time * 0.5)) * t3 * 0.5;
+  t2 = pow(max(0.0, t2), 2.5);
+  t += t2 * 3.2;
+  // Keep ring interior airy and clean so hero typography and agent chips stay unobstructed
+  t += t3 * 0.06;
+  t += max(0.0, snoise(vec3(curentPos.xy * 26.0 + vec2(11.4924, 12.9744), time * 0.5))) * t3 * 0.14;
 
   float nS = snoise(vec3(curentPos.xy * 2.0 + vec2(18.4924, 72.9744), time * 0.5));
-  t += pow((nS + 1.5) * 0.5, 2.0) * 0.6;
+  t += pow(max(0.0, (nS + 1.15) * 0.5), 2.2) * 0.34;
 
   float noise1 = snoise(vec3(curentPos.xy * 4.0  + vec2(88.494,  32.4397), time * 0.35));
   float noise2 = snoise(vec3(curentPos.xy * 4.0  + vec2(50.904, 120.947),  time * 0.35));
@@ -225,9 +226,9 @@ void main() {
   vec4 mvPosition = modelViewMatrix * vec4(sim.xy, 0.0, 1.0);
   gl_Position = projectionMatrix * mvPosition;
 
-  // Give active jelly drops extra sprite headroom so elastic squash/stretch never clips
-  float rawSize = (vScale * 11.5) * (uPixelRatio * 0.55) * uParticleScale * (0.86 + aSeed * 0.28);
-  gl_PointSize = clamp(rawSize, 0.0, 44.0 * uPixelRatio);
+  // Golden-mean micro-jelly sizing: crisp 4-5.6px CSS orbs at ring crest, fine dust outside
+  float rawSize = (vScale * 9.4) * (uPixelRatio * 0.52) * uParticleScale * (0.88 + aSeed * 0.24);
+  gl_PointSize = clamp(rawSize, 0.0, 26.0 * uPixelRatio);
 }
 `;
 
@@ -260,42 +261,45 @@ vec2 rotate2D(vec2 p, float a) {
 }
 
 void main() {
-  float vis = smoothstep(0.14, 0.34, vScale);
+  float vis = smoothstep(0.22, 0.58, vScale);
   if (vis < 0.01) discard;
+
+  // Soft elliptical clearance over Voution's central headline + CTA + "Works with" stack
+  vec2 centerRel = vec2(vLocalPos.x / 0.225, (vLocalPos.y + 0.012) / 0.148);
+  float centerClear = smoothstep(0.62, 1.28, length(centerRel));
 
   vec2 uv = gl_PointCoord - 0.5;
 
-  // Radial alignment from breathing ring center + organic Simplex angular sway + actual motion direction
+  // Subtle radial orientation + micro-jelly elasticity (gentle, never over-stretched)
   float noiseAngle = snoise(vec3(vLocalPos * 10.0 + vec2(18.4924, 72.9744), uTime * 0.85));
   float radialAngle = atan(vLocalPos.y - uRingPos.y, vLocalPos.x - uRingPos.x);
   float moveSpeed = length(vMove);
   float moveAngle = moveSpeed > 0.00025 ? atan(vMove.y, vMove.x) : radialAngle;
-  float orientAngle = mix(radialAngle, moveAngle, smoothstep(0.0004, 0.004, moveSpeed)) + noiseAngle * 0.42;
+  float orientAngle = mix(radialAngle, moveAngle, smoothstep(0.0004, 0.004, moveSpeed)) + noiseAngle * 0.32;
 
   vec2 p = rotate2D(uv, -orientAngle);
 
-  // Flexible jelly physics:
-  // - Round when calm, elastic volume-preserving squash & stretch + quadrupole jelly wobble when excited!
-  float activeEnergy = clamp(vVelocity * 0.85 + moveSpeed * 110.0 + abs(vScaleDelta) * 2.2 + uClickPulse * 0.55, 0.0, 1.6);
-  float wobblePhase = uTime * (6.2 + vSeed * 3.8) + vSeed * 6.2831853;
-  float jellyWobble = sin(wobblePhase) * (0.045 + activeEnergy * 0.16);
-  float ringFlex = clamp(moveSpeed * 58.0 + vScaleDelta * 1.15 + jellyWobble, -0.24, 0.36);
+  // Micro-jelly physics: stays softly round, with subtle volume-preserving +/-14% elastic flex
+  float activeEnergy = clamp(vVelocity * 0.72 + moveSpeed * 70.0 + abs(vScaleDelta) * 1.4 + uClickPulse * 0.4, 0.0, 1.15);
+  float wobblePhase = uTime * (5.6 + vSeed * 3.2) + vSeed * 6.2831853;
+  float jellyWobble = sin(wobblePhase) * (0.018 + activeEnergy * 0.055);
+  float ringFlex = clamp(moveSpeed * 24.0 + vScaleDelta * 0.45 + jellyWobble, -0.11, 0.16);
 
-  float stretch = clamp(1.0 + ringFlex, 0.78, 1.38);
-  float squash = 1.0 / stretch; // exact 2D area preservation like real gelatin/liquid jelly
+  float stretch = clamp(1.0 + ringFlex, 0.89, 1.16);
+  float squash = 1.0 / stretch;
 
   vec2 q = vec2(p.x / stretch, p.y / squash);
   float r = length(q);
   float theta = atan(q.y, q.x);
 
-  // Subtle organic liquid-jelly contour harmonics (quadrupole wobble + slight teardrop front/tail)
-  float harmonic2 = cos(2.0 * theta + wobblePhase * 0.35) * (0.018 + activeEnergy * 0.042);
-  float harmonic3 = cos(3.0 * theta) * clamp(moveSpeed * 32.0, 0.0, 0.055);
-  float baseRadius = 0.31;
+  // Micro organic surface-tension contour (delicate jelly softness, zero needle distortion)
+  float harmonic2 = cos(2.0 * theta + wobblePhase * 0.3) * (0.008 + activeEnergy * 0.020);
+  float harmonic3 = cos(3.0 * theta) * clamp(moveSpeed * 16.0, 0.0, 0.024);
+  float baseRadius = 0.34;
   float sdf = r - (baseRadius + harmonic2 * baseRadius + harmonic3 * baseRadius);
 
-  // Crisp anti-aliased edge with soft translucent jelly rim
-  float edgeWidth = mix(0.065, 0.038, clamp(vScale * 0.35, 0.0, 1.0));
+  // Smooth anti-aliased micro-droplet edge
+  float edgeWidth = mix(0.075, 0.042, clamp(vScale * 0.35, 0.0, 1.0));
   float mask = smoothstep(edgeWidth, -edgeWidth, sdf);
   if (mask < 0.01) discard;
 
@@ -308,28 +312,28 @@ void main() {
     step(0.72, progress)
   );
 
-  // Translucent glossy jelly volume shading: fresh emerald core + soft luminous rim + catchlight
+  // Subtle translucent jelly volume shading + soft specular pinprick
   float coreShade = smoothstep(baseRadius, 0.0, r);
-  vec3 bodyColor = mix(col * 0.90, col * 1.18, coreShade);
+  vec3 bodyColor = mix(col * 0.92, col * 1.14, coreShade);
 
-  // Subtle glossy highlight on upper-left of each droplet (unrotated screen-space light)
-  vec2 specDelta = uv - vec2(-0.085, -0.095);
-  float spec = exp(-dot(specDelta, specDelta) * 115.0) * smoothstep(0.45, 1.65, vScale);
-  vec3 highlightTint = mix(vec3(0.88, 1.0, 0.95), vec3(0.94, 1.0, 0.98), uDarkMode);
-  bodyColor = mix(bodyColor, highlightTint, clamp(spec * (0.55 + uDarkMode * 0.16), 0.0, 0.72));
+  vec2 specDelta = uv - vec2(-0.08, -0.09);
+  float spec = exp(-dot(specDelta, specDelta) * 120.0) * smoothstep(0.85, 2.1, vScale);
+  vec3 highlightTint = mix(vec3(0.90, 1.0, 0.96), vec3(0.95, 1.0, 0.98), uDarkMode);
+  bodyColor = mix(bodyColor, highlightTint, clamp(spec * (0.42 + uDarkMode * 0.16), 0.0, 0.62));
 
-  // Luminous emerald modulation by velocity (keeps Light mode fresh emerald, Dark mode bioluminescent)
-  float velEnergy = clamp(vVelocity * 0.95, 0.0, 1.0);
+  // Velocity-weighted presence: passive particles stay whisper-soft, active ring crest glows clean emerald
+  float velEnergy = clamp(vVelocity * 1.05, 0.0, 1.0);
   if (uDarkMode > 0.5) {
-    bodyColor = mix(bodyColor * 0.78, bodyColor * 1.32, velEnergy);
+    bodyColor = mix(bodyColor * 0.75, bodyColor * 1.28, velEnergy);
   } else {
-    bodyColor = mix(bodyColor * 1.12, bodyColor * 0.96, velEnergy);
+    bodyColor = mix(mix(bodyColor, vec3(0.45, 0.91, 0.73), 0.35), bodyColor, 0.28 + velEnergy * 0.72);
   }
 
-  float alpha = uAlpha * mask * vis * (0.42 + 0.58 * clamp(velEnergy + 0.15, 0.0, 1.0));
-  if (alpha < 0.01) discard;
+  float presence = (0.18 + 0.82 * pow(velEnergy, 0.78)) * (0.08 + 0.92 * centerClear);
+  float alpha = uAlpha * mask * vis * presence;
+  if (alpha < 0.012) discard;
 
-  gl_FragColor = vec4(bodyColor, clamp(alpha, 0.0, 0.92));
+  gl_FragColor = vec4(bodyColor, clamp(alpha, 0.0, 0.88));
 }
 `;
 
@@ -443,15 +447,15 @@ function stepSimulation(tSec: number, updatePointer: boolean): void {
   rt.ringPos.x += (rt.cursorPos.x - rt.ringPos.x) * lerpRate;
   rt.ringPos.y += (rt.cursorPos.y - rt.ringPos.y) * lerpRate;
 
-  // Breathing ring radius formula from antigravity.google + gentle elastic click breath
+  // Breathing ring radius framed wider around Voution's 3-line headline + "Works with" stack
   const ringRadius =
-    0.175 + Math.sin(tSec * 1.0) * 0.03 + Math.cos(tSec * 3.0) * 0.02 + clickPulse * 0.048;
+    0.205 + Math.sin(tSec * 1.0) * 0.028 + Math.cos(tSec * 3.0) * 0.018 + clickPulse * 0.036;
 
   rt.simMat.uniforms.uPrevTex.value = rt.currentRead.texture;
   rt.simMat.uniforms.uTime.value = tSec;
   rt.simMat.uniforms.uRingPos.value.copy(rt.ringPos);
   rt.simMat.uniforms.uRingRadius.value = ringRadius;
-  rt.simMat.uniforms.uRingDisplacement.value = RING_DISPLACEMENT + clickPulse * 0.32;
+  rt.simMat.uniforms.uRingDisplacement.value = RING_DISPLACEMENT + clickPulse * 0.24;
 
   rt.simQuad.material = rt.simMat;
   rt.renderer.setRenderTarget(rt.currentWrite);
@@ -669,8 +673,8 @@ async function initWebGL(): Promise<void> {
       uRefTex: { value: refTex },
       uPrevTex: { value: rtA.texture },
       uTime: { value: 0 },
-      uRingPos: { value: new THREE.Vector2(0.06, 0.02) },
-      uRingRadius: { value: 0.175 },
+      uRingPos: { value: new THREE.Vector2(0.0, 0.0) },
+      uRingRadius: { value: 0.205 },
       uRingWidth: { value: RING_WIDTH },
       uRingWidth2: { value: RING_WIDTH_2 },
       uRingDisplacement: { value: RING_DISPLACEMENT }
@@ -705,7 +709,7 @@ async function initWebGL(): Promise<void> {
       uSimTex: { value: rtA.texture },
       uPrevTex: { value: rtB.texture },
       uTime: { value: 0 },
-      uRingPos: { value: new THREE.Vector2(0.06, 0.02) },
+      uRingPos: { value: new THREE.Vector2(0.0, 0.0) },
       uPixelRatio: { value: 1 },
       uParticleScale: { value: 0.5 },
       uAlpha: { value: 0.90 },
@@ -749,8 +753,8 @@ async function initWebGL(): Promise<void> {
     raycaster: new THREE.Raycaster(),
     rayPlane,
     pointerNdc: new THREE.Vector2(),
-    cursorPos: new THREE.Vector2(0.08, 0.01),
-    ringPos: new THREE.Vector2(0.08, 0.01),
+    cursorPos: new THREE.Vector2(0.0, 0.0),
+    ringPos: new THREE.Vector2(0.0, 0.0),
     currentRead: rtA,
     currentWrite: rtB,
     cleanup: () => {
