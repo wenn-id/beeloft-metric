@@ -360,6 +360,64 @@ export async function findUnverifiedLegacyCoverReceipts(
   );
 }
 
+export const UNVERIFIED_LEGACY_COVER_RECEIPT_CODE = 'UNVERIFIED_LEGACY_COVER_RECEIPT';
+
+export interface LegacyCoverPublishHold {
+  code: typeof UNVERIFIED_LEGACY_COVER_RECEIPT_CODE;
+  networks: NetworkKey[];
+  reason: string;
+}
+
+/**
+ * Publish hold for a custom-cover post: destinations that an earlier delivery (recorded before
+ * cover-image tracking, so with the cover-less digest) may already have reached, where no
+ * immutable checkpoint proves which cover was sent. The evidence can sit on the post itself or
+ * on a plain `${post.id}-rev-*` revision record (the Trash-restore case). The publisher ignores
+ * both, so publishing would send those destinations again. Returns null when nothing is held.
+ *
+ * Evaluate it on the exact content about to be dispatched: a text or media change produces a new
+ * digest and is a new revision, so it is not held; a cover-only change keeps the legacy digest
+ * and stays held.
+ */
+export async function resolveLegacyCoverPublishHold(params: {
+  plannerPosts: PlannerPost[];
+  post: PlannerPost;
+  expectedDestinationAccountIds?: Partial<Record<NetworkKey, string>>;
+}): Promise<LegacyCoverPublishHold | null> {
+  const { post } = params;
+  if (!hasOutboundCoverFields(post.media)) return null;
+  const currentDigest = await computePlannerContentRevision(post);
+  const legacyDigest = await computeLegacyPlannerContentRevision(post);
+  if (legacyDigest === currentDigest) return null;
+  const trusted = await resolveTrustedLegacyCoverNetworks(params);
+  const held = new Set<NetworkKey>();
+  for (const d of await findUnverifiedLegacyCoverReceipts(post, trusted)) held.add(d.network);
+  for (const rec of params.plannerPosts) {
+    if (!rec.id.startsWith(`${post.id}-rev-`)) continue;
+    for (const r of rec.deliveryResults ?? []) {
+      if (r.status !== 'PUBLISHED' || r.contentRevision !== legacyDigest) continue;
+      if (!post.networks.includes(r.network) || trusted.has(r.network)) continue;
+      // A delivery recorded for a different, known account is not this destination.
+      const expectedAcc = (params.expectedDestinationAccountIds?.[r.network] || '').trim();
+      const recordedAcc = receiptAccountKey(r);
+      if (expectedAcc && recordedAcc && recordedAcc !== expectedAcc) continue;
+      held.add(r.network);
+    }
+  }
+  // A destination the publisher will skip (confirmed delivery of this exact cover-aware content)
+  // is not re-sent, so it is not held.
+  for (const d of post.deliveryResults ?? []) {
+    if (d.status === 'PUBLISHED' && d.contentRevision === currentDigest) held.delete(d.network);
+  }
+  if (held.size === 0) return null;
+  const networks = post.networks.filter((n) => held.has(n));
+  return {
+    code: UNVERIFIED_LEGACY_COVER_RECEIPT_CODE,
+    networks,
+    reason: `Publishing is on hold for ${networks.join(', ')}: an earlier delivery of this custom-cover post predates cover-image tracking and cannot be verified, so publishing now could post it there a second time. Check the destination first. If it is already live there, remove that destination from the post; changing the text or media makes it a new revision that can be published.`
+  };
+}
+
 export function validatePostDestinationCapabilities(
   post: Pick<PlannerPost, 'text' | 'firstComment' | 'media' | 'networkOverrides'>,
   net: NetworkKey
@@ -618,13 +676,20 @@ async function dispatchPostToConnectedNetworks(params: {
     (params.expectedDestinationAccountIds?.[net] || publishBrand?.connections?.[net]?.accountId || '').trim();
 
   let currentDispatchAccountId = '';
+  // Account the destination is supposed to publish to, used only while no credential has been
+  // loaded yet. A failure recorded at that point (unsupported content, missing write credential)
+  // belongs to that target account; without it the failure has no account and a PUBLISHED receipt
+  // from a previously connected account would be kept in its place.
+  let preCredentialTargetAccountId = '';
 
   const recordReceipt = (item: PostDeliveryResult) => {
     // Stamp every result (failures and partial progress included) with the account it was
     // attempted on, so it is never mistaken for another account's result or progress.
+    const attributedAccountId =
+      currentDispatchAccountId || (item.status !== 'PUBLISHED' ? preCredentialTargetAccountId : '');
     const stamped: PostDeliveryResult = {
       ...item,
-      ...(!item.accountId && currentDispatchAccountId ? { accountId: currentDispatchAccountId } : {}),
+      ...(!item.accountId && attributedAccountId ? { accountId: attributedAccountId } : {}),
       contentRevision: item.contentRevision ?? currentContentRevision
     };
     const keptHistory = collectSupersededAccountReceipts(
@@ -694,6 +759,7 @@ async function dispatchPostToConnectedNetworks(params: {
   for (let netIdx = 0; netIdx < params.post.networks.length; netIdx += 1) {
     const net = params.post.networks[netIdx];
     currentDispatchAccountId = '';
+    preCredentialTargetAccountId = '';
     const targetAccountId = resolveTargetAccountId(net);
     const matchesTargetAccount = (r: PostDeliveryResult | undefined): boolean =>
       Boolean(r) && (!r!.accountId || !targetAccountId || r!.accountId.trim() === targetAccountId);
@@ -717,8 +783,8 @@ async function dispatchPostToConnectedNetworks(params: {
     // active map, where its thread/story part IDs would be reused as this account's progress and
     // its PUBLISHED status would hide this account's failure.
     if (currentPublished) receiptMap.delete(net);
+    preCredentialTargetAccountId = targetAccountId;
 
-    currentDispatchAccountId = targetAccountId;
     const capCheck = validatePostDestinationCapabilities(params.post, net);
     if (!capCheck.ok) {
       anyFailure = true;
@@ -761,6 +827,7 @@ async function dispatchPostToConnectedNetworks(params: {
     const expectedAccountId = params.expectedDestinationAccountIds?.[net]?.trim() || '';
     const actualAccountId = (cred.accountId || '').trim();
     currentDispatchAccountId = actualAccountId;
+    preCredentialTargetAccountId = '';
     // Partial progress recorded on a different account than the credential about to be used is
     // not resumable here (its part IDs belong to the other account's thread/story).
     const carriedProgress = receiptMap.get(net);

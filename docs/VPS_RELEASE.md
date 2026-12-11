@@ -22,15 +22,26 @@ Do this only after the release is healthy and the service is running with the ne
 
 ## Re-approval after the destination-account pinning release
 
-The approval digest now includes the provider account ID of each connected destination. A digest from before the upgrade cannot verify which account was connected at review time. Plan for these changes after deployment.
+From this release the approval digest of a post includes the provider account ID of each connected destination. Approvals recorded before the upgrade do not carry it and are deliberately not accepted, because they cannot prove which account was connected at review time. Nothing publishes without approval, but plan for the following right after deploy:
 
-- A pending review task for a post whose destinations have a connected account returns `STALE_REVIEW_REVISION` when approved. Submit a fresh review request for it.
+- A pending review task linked to a planner post whose destinations have a connected account returns `STALE_REVIEW_REVISION` when approved. This applies to every linked post regardless of who wrote it: posts authored in a browser session as well as posts written by an API token or AI agent. Submit a fresh review request for it. A draft that was waiting on that approval stays a draft until the new request is approved, so its planned publish time can pass.
 - A scheduled post last written by an API token or AI agent and approved before the upgrade is returned to DRAFT with a notification when it comes due, instead of publishing. Re-approve it (or schedule it from a browser session) before its publish time.
-- Browser-scheduled posts can still publish on schedule. Pending reviews linked to browser-authored posts can also become stale when a destination has a connected account.
+- Posts already scheduled from a browser session keep publishing on time. A pending review task linked to such a post still goes stale as described above.
 
-Before deploying, review scheduled posts last written by a token or agent and all pending linked reviews for posts with connected destinations, including browser-authored posts. Request fresh approvals after the upgrade in time for the affected publish dates.
+Before deploying, review:
 
-When the provider confirms an approved action made no write, the app saves recovery evidence with the specific reservation. A saved record allows retries or operator release after a restart. If storage could not save that record, or the provider outcome is uncertain, leave the reservation held and reconcile provider state before requesting fresh approval.
+- the scheduled queue for posts last written by an API token or AI agent, and
+- every pending review task linked to a planner post on a brand with a connected destination account, whether the post was authored in a browser session or by an API token or AI agent.
+
+Re-request approval for each of them after the upgrade so no publish time is missed. Review tasks that are not linked to a planner post are not affected by this change.
+
+## Approval reservation release record (schema addition)
+
+When an approval-gated ad campaign update or inbox reply ends with a confirmed no-write outcome but the save that releases its reservation fails, the attempt's claim time, reservation marker, and operation token are now stored in the database table `approval_nowrite_releases` (local-file storage: `approvalNoWriteReleases` in the JSON file) in addition to process memory. A signed-in operator can then release the reservation with `PATCH /api/v2/tasks/:id` and `releaseUnfinishedReservation=true` after a restart or from another instance. The release is still refused when there is no record, or when the record does not match the exact attempt that holds the reservation; in-flight and unconfirmed attempts never get a record and need a fresh approval. Records are kept for 30 days.
+
+- Primary VPS (SQLite): no manual migration step. The table is created on first use, and a fresh database gets it from the built-in schema.
+- Cloudflare D1: apply `migrations/0011_approval_nowrite_releases.sql` before deploying (`scripts/cloudflare-deploy.mjs` applies every file in `migrations/`). The migration is idempotent and changes no existing data. If it has not been applied, the table is created on first use.
+- Rollback: an older checkout ignores the table, so no schema rollback is needed. It reads only its in-process record, so reservations recorded by the newer release stay held on the older one until a fresh approval is requested.
 
 ## Rollback
 

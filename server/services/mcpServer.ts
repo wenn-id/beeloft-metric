@@ -58,12 +58,14 @@ import {
   mergeDeliveryResults,
   PreDispatchReplyError,
   PublishClaimLostError,
-  publishPostToConnectedNetworks
+  publishPostToConnectedNetworks,
+  resolveLegacyCoverPublishHold
 } from './socialPublish.js';
 import {
+  clearDurableNoWriteApprovalRelease,
   getPendingNoWriteApprovalRelease,
-  noWriteRecoveryMessage,
-  recordPendingNoWriteApprovalRelease
+  approvalReleasePendingMessage,
+  persistPendingNoWriteApprovalRelease
 } from './sync/remoteAdCampaigns.js';
 import {
   getProviderManageUrl,
@@ -2177,17 +2179,23 @@ export async function handleMcpJsonRpc(params: {
         );
       }
 
-      // Gate 6: Single-use consumption check (permit ONLY an exact persisted confirmed no-write
+      // Gate 6: Single-use consumption check (permit ONLY an exact same-process confirmed no-write
       // recovery claim to proceed to the atomic reservation check in Branch B/C).
       if (task.consumedAt) {
+        const pendingRelease = getPendingNoWriteApprovalRelease(found.owner.userId, task.id);
         const expectedMcpReservationDetail =
           inferredKind === 'ad_campaign_update'
             ? 'Reserved for MCP ad campaign update.'
             : inferredKind === 'inbox_reply'
               ? 'Reserved for MCP inbox reply dispatch.'
               : null;
-        const recoverableNoWrite = expectedMcpReservationDetail &&
-          getPendingNoWriteApprovalRelease(task, expectedMcpReservationDetail);
+        const recoverableNoWrite = Boolean(
+          pendingRelease &&
+            expectedMcpReservationDetail &&
+            task.consumedAt === pendingRelease.claimIso &&
+            task.executionDetail === expectedMcpReservationDetail &&
+            pendingRelease.reservationDetail === expectedMcpReservationDetail
+        );
         if (!recoverableNoWrite) {
           await recordAudit({ repo, userId: user.userId, tool: toolName, scope: requiredScope, blogId: task.blogId, status: 'denied', authMethod: auth.authMethod, detail: `Replay blocked for ${task.id}` });
           return rpcResult(req.id, toolErr('APPROVAL_ALREADY_CONSUMED', `Task ${task.id} was already executed at ${task.consumedAt}. Submit a new approval request if another action is needed.`), negotiatedProto);
@@ -2269,6 +2277,20 @@ export async function handleMcpJsonRpc(params: {
         });
         if (!preQuota.allowed) {
           return rpcResult(req.id, toolErr('QUOTA_EXCEEDED', preQuota.error), negotiatedProto);
+        }
+        // Same hold as the REST manual publish route: never re-send a custom-cover destination
+        // whose earlier delivery predates cover-image tracking and cannot be verified.
+        const legacyCoverHold = await resolveLegacyCoverPublishHold({
+          plannerPosts: found.owner.workspace.plannerPosts,
+          post: existingPost,
+          expectedDestinationAccountIds: resolvePostDestinationAccountIds(
+            found.owner.workspace.brands.find((b) => b.blogId === existingPost.blogId),
+            existingPost.networks
+          )
+        });
+        if (legacyCoverHold) {
+          await recordAudit({ repo, userId: user.userId, tool: toolName, scope: requiredScope, blogId: task.blogId, status: 'denied', authMethod: auth.authMethod, detail: `Publish held (${legacyCoverHold.code}) for ${task.id}` });
+          return rpcResult(req.id, toolErr(legacyCoverHold.code, legacyCoverHold.reason, { networks: legacyCoverHold.networks }), negotiatedProto);
         }
         const claimToken = await repo.claimManualPostPublish({
           postId: existingPost.id,
@@ -2435,24 +2457,37 @@ export async function handleMcpJsonRpc(params: {
           return rpcResult(req.id, toolErr('APPROVAL_STALE_REVISION', 'Inbox reply payload hash does not match the approved snapshot.'), negotiatedProto);
         }
         // Atomically reserve single-use execution slot BEFORE calling upstream social API.
+        let healedMcpInboxClaim = false;
         const claimed = await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
           const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
           const thread = fresh.workspace.inboxThreads.find((x) => x.id === threadId && x.blogId === task.blogId);
           if (!t) return { save: false, value: { ok: false as const, code: 'APPROVAL_ALREADY_CONSUMED' } };
-          if (t.consumedAt && !getPendingNoWriteApprovalRelease(t, 'Reserved for MCP inbox reply dispatch.')) {
-            return { save: false, value: { ok: false as const, code: 'APPROVAL_ALREADY_CONSUMED' } };
+          if (t.consumedAt) {
+            const pending = getPendingNoWriteApprovalRelease(found.owner.userId, t.id);
+            const recoverable = Boolean(
+              pending &&
+                t.consumedAt === pending.claimIso &&
+                t.executionDetail === 'Reserved for MCP inbox reply dispatch.' &&
+                pending.reservationDetail === 'Reserved for MCP inbox reply dispatch.'
+            );
+            if (!recoverable) {
+              return { save: false, value: { ok: false as const, code: 'APPROVAL_ALREADY_CONSUMED' } };
+            }
+            healedMcpInboxClaim = true;
           }
           if (t.status !== 'APPROVED' || t.approvedVia !== 'human_session' || t.stale || t.actionPayloadHash !== expectedHash) {
             return { save: false, value: { ok: false as const, code: 'APPROVAL_STALE_REVISION' } };
           }
           if (!thread) return { save: false, value: { ok: false as const, code: 'THREAD_NOT_FOUND' } };
-          delete t.noWriteEvidence;
           t.consumedAt = nowIso;
           t.executionDetail = 'Reserved for MCP inbox reply dispatch.';
           return { save: true, value: { ok: true as const, threadSnapshot: structuredClone(thread) } };
         });
         if (!claimed?.value.ok) {
           return rpcResult(req.id, toolErr(claimed?.value.code || 'CLAIM_FAILED', 'Could not reserve inbox reply approval task.'), negotiatedProto);
+        }
+        if (healedMcpInboxClaim) {
+          await clearDurableNoWriteApprovalRelease(repo, found.owner.userId, task.id);
         }
         const threadSnap = claimed.value.threadSnapshot;
         const isDm = threadSnap.channelType === 'DM';
@@ -2491,7 +2526,7 @@ export async function handleMcpJsonRpc(params: {
               }
             }
             if (!releaseSaved) {
-              const evidenceSaved = await recordPendingNoWriteApprovalRelease(repo, found.owner.userId, task.id, {
+              const noWriteRecordDurable = await persistPendingNoWriteApprovalRelease(repo, found.owner.userId, task.id, {
                 claimIso: nowIso,
                 reservationDetail: 'Reserved for MCP inbox reply dispatch.'
               });
@@ -2499,7 +2534,7 @@ export async function handleMcpJsonRpc(params: {
                 req.id,
                 toolErr(
                   'APPROVAL_RELEASE_PENDING',
-                  noWriteRecoveryMessage(evidenceSaved),
+                  approvalReleasePendingMessage('No inbox reply was sent', noWriteRecordDurable),
                   { confirmedNoWrite: true, taskId: task.id }
                 ),
                 negotiatedProto
@@ -2566,7 +2601,7 @@ export async function handleMcpJsonRpc(params: {
         }
         if (!finalSaved) {
           if (releasedPreDispatch) {
-            const evidenceSaved = await recordPendingNoWriteApprovalRelease(repo, found.owner.userId, task.id, {
+            const noWriteRecordDurable = await persistPendingNoWriteApprovalRelease(repo, found.owner.userId, task.id, {
               claimIso: nowIso,
               reservationDetail: 'Reserved for MCP inbox reply dispatch.'
             });
@@ -2574,7 +2609,7 @@ export async function handleMcpJsonRpc(params: {
               req.id,
               toolErr(
                 'APPROVAL_RELEASE_PENDING',
-                noWriteRecoveryMessage(evidenceSaved),
+                approvalReleasePendingMessage('No inbox reply was sent', noWriteRecordDurable),
                 { confirmedNoWrite: true, taskId: task.id }
               ),
               negotiatedProto
@@ -2619,24 +2654,37 @@ export async function handleMcpJsonRpc(params: {
         return rpcResult(req.id, toolErr('APPROVAL_STALE_REVISION', 'Ad campaign payload hash does not match the approved snapshot.'), negotiatedProto);
       }
 
+      let healedMcpAdClaim = false;
       const claimedAd = await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
         const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
         const cmp = fresh.workspace.adCampaigns.find((x) => x.id === campaignId && x.blogId === task.blogId);
         if (!t) return { save: false, value: { ok: false as const, code: 'APPROVAL_ALREADY_CONSUMED' } };
-        if (t.consumedAt && !getPendingNoWriteApprovalRelease(t, 'Reserved for MCP ad campaign update.')) {
-          return { save: false, value: { ok: false as const, code: 'APPROVAL_ALREADY_CONSUMED' } };
+        if (t.consumedAt) {
+          const pending = getPendingNoWriteApprovalRelease(found.owner.userId, t.id);
+          const recoverable = Boolean(
+            pending &&
+              t.consumedAt === pending.claimIso &&
+              t.executionDetail === 'Reserved for MCP ad campaign update.' &&
+              pending.reservationDetail === 'Reserved for MCP ad campaign update.'
+          );
+          if (!recoverable) {
+            return { save: false, value: { ok: false as const, code: 'APPROVAL_ALREADY_CONSUMED' } };
+          }
+          healedMcpAdClaim = true;
         }
         if (t.status !== 'APPROVED' || t.approvedVia !== 'human_session' || t.stale || t.actionPayloadHash !== expectedHash) {
           return { save: false, value: { ok: false as const, code: 'APPROVAL_STALE_REVISION' } };
         }
         if (!cmp) return { save: false, value: { ok: false as const, code: 'CAMPAIGN_NOT_FOUND' } };
-        delete t.noWriteEvidence;
         t.consumedAt = nowIso;
         t.executionDetail = 'Reserved for MCP ad campaign update.';
         return { save: true, value: { ok: true as const, campaign: structuredClone(cmp) as AdCampaign } };
       });
       if (!claimedAd?.value.ok) {
         return rpcResult(req.id, toolErr(claimedAd?.value.code || 'CLAIM_FAILED', 'Could not reserve ad campaign approval task.'), negotiatedProto);
+      }
+      if (healedMcpAdClaim) {
+        await clearDurableNoWriteApprovalRelease(repo, found.owner.userId, task.id);
       }
 
       const cmpSnap = claimedAd.value.campaign;
@@ -2676,7 +2724,7 @@ export async function handleMcpJsonRpc(params: {
             }
           }
           if (!cleanupSaved && remote.confirmedNoWrite) {
-            const evidenceSaved = await recordPendingNoWriteApprovalRelease(repo, found.owner.userId, task.id, {
+            const noWriteRecordDurable = await persistPendingNoWriteApprovalRelease(repo, found.owner.userId, task.id, {
               claimIso: nowIso,
               reservationDetail: 'Reserved for MCP ad campaign update.'
             });
@@ -2684,7 +2732,7 @@ export async function handleMcpJsonRpc(params: {
               req.id,
               toolErr(
                 'APPROVAL_RELEASE_PENDING',
-                noWriteRecoveryMessage(evidenceSaved),
+                approvalReleasePendingMessage('No provider update was sent', noWriteRecordDurable),
                 { confirmedNoWrite: true, taskId: task.id, providerManageUrl: remote.providerManageUrl }
               ),
               negotiatedProto

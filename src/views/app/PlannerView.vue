@@ -1305,6 +1305,7 @@
                 </div>
                 <p class="bm-post-slot__copy">{{ post.text }}</p>
                 <p v-if="post.notes && post.status === 'FAILED'" class="bm-error-text">{{ post.notes }}</p>
+                <p v-if="post.publishHold" class="bm-error-text">{{ post.publishHold.reason }}</p>
                 <div class="bm-post-slot__actions">
                   <button
                     v-if="post.status === 'SCHEDULED'"
@@ -1358,6 +1359,7 @@
                 <td>
                   <div>{{ post.text }}</div>
                   <small v-if="post.notes && post.status === 'FAILED'" class="bm-error-text">{{ post.notes }}</small>
+                  <small v-if="post.publishHold" class="bm-error-text">{{ post.publishHold.reason }}</small>
                 </td>
                 <td><BmBadge :tone="postTone(post.status)">{{ post.status }}</BmBadge></td>
                 <td>
