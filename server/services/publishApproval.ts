@@ -28,3 +28,33 @@ export function autoListEntryNeedsHumanApproval(
 ): boolean {
   return list.lastEditedVia === 'api_token' || entry.addedVia === 'api_token';
 }
+
+/**
+ * Canonical form of the content an AutoList entry sends to providers. Used to check that the entry
+ * a person approves in the browser is the entry that is stored.
+ */
+export function autoListEntrySnapshot(entry: {
+  text?: unknown;
+  firstComment?: unknown;
+  media?: unknown;
+}): string {
+  const media = Array.isArray(entry.media) ? entry.media : [];
+  return JSON.stringify({
+    text: typeof entry.text === 'string' ? entry.text.trim() : '',
+    firstComment: typeof entry.firstComment === 'string' ? entry.firstComment.trim() : '',
+    // Every stored media field is compared (sorted keys), because the scheduler copies the whole
+    // media object into the post, including cover fields that reach providers.
+    media: media.map((m) => sortKeysDeep(m))
+  });
+}
+
+function sortKeysDeep(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((v) => sortKeysDeep(v));
+  if (value && typeof value === 'object') {
+    const src = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(src).sort()) out[key] = sortKeysDeep(src[key]);
+    return out;
+  }
+  return value;
+}

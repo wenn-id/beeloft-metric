@@ -1415,6 +1415,9 @@
               </BmBadge>
             </div>
             <p class="bm-al-card__rule">{{ al.scheduleRule }}</p>
+            <p v-if="al.lastEditedVia === 'api_token'" class="bm-al-card__meta">
+              Last changed by an API token or AI agent. It only creates drafts until you pause or activate it here.
+            </p>
             <p v-if="al.nextRunAt" class="bm-al-card__meta">
               Next scheduled run:
               <span class="tabular-nums">{{ formatScheduleForDisplay(al.nextRunAt) }}</span>
@@ -1425,7 +1428,26 @@
             </div>
             <ul v-if="al.entries?.length" class="bm-al-entries">
               <li v-for="entry in al.entries" :key="entry.id" class="bm-al-entry">
-                <span>{{ entry.text }}</span>
+                <span>
+                  {{ entry.text }}
+                  <template v-if="entry.addedVia === 'api_token'">
+                    <BmBadge tone="warning">Needs approval</BmBadge>
+                    <small class="bm-al-entry__held">
+                      Added by an API token or AI agent. It only creates drafts until you approve it.
+                      <template v-if="entry.firstComment"> First comment: {{ entry.firstComment }}</template>
+                      <template v-for="(m, mi) in entry.media ?? []" :key="mi"> {{ m.type }}: {{ m.url }}</template>
+                    </small>
+                  </template>
+                </span>
+                <button
+                  v-if="entry.addedVia === 'api_token'"
+                  type="button"
+                  class="bm-al-entry__ok"
+                  aria-label="Approve queued post"
+                  @click="approveAutoListEntry(al, entry)"
+                >
+                  Approve
+                </button>
                 <button
                   type="button"
                   class="bm-al-entry__del"
@@ -2069,6 +2091,7 @@ import {
 } from '@/utils/timezone';
 import type {
   AutoList,
+  AutoListEntry,
   AutomationFlow,
   DeletedPlannerPost,
   FlowDelayPreset,
@@ -4154,6 +4177,20 @@ async function addAutoListEntry(al: AutoList): Promise<void> {
   }
 }
 
+async function approveAutoListEntry(al: AutoList, entry: AutoListEntry): Promise<void> {
+  pageError.value = '';
+  try {
+    // Send the content shown here; the server approves only if it still matches what is stored.
+    await apiRequest(`/api/v2/planner/autolists/${al.id}/entries/${entry.id}/approve`, {
+      method: 'POST',
+      body: JSON.stringify({ text: entry.text, firstComment: entry.firstComment ?? '', media: entry.media ?? [] })
+    });
+    await loadPlanner();
+  } catch (err) {
+    pageError.value = err instanceof Error ? err.message : 'Unable to approve AutoList entry.';
+  }
+}
+
 async function removeAutoListEntry(al: AutoList, entryId: string): Promise<void> {
   pageError.value = '';
   try {
@@ -5391,6 +5428,21 @@ onMounted(async () => {
   font-size: 0.75rem;
   font-weight: 600;
   cursor: pointer;
+}
+
+.bm-al-entry__ok {
+  border: 0;
+  background: transparent;
+  color: var(--bm-text);
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.bm-al-entry__held {
+  display: block;
+  color: var(--bm-text-muted);
+  overflow-wrap: anywhere;
 }
 
 .bm-al-entry-form {

@@ -141,7 +141,11 @@ import {
   postToRevisionInput,
   sanitizeNetworkOverrides
 } from '../services/plannerRevision.js';
-import { TOKEN_SCHEDULE_HOLD_ERROR, TOKEN_SCHEDULE_HOLD_NOTE } from '../services/publishApproval.js';
+import {
+  autoListEntrySnapshot,
+  TOKEN_SCHEDULE_HOLD_ERROR,
+  TOKEN_SCHEDULE_HOLD_NOTE
+} from '../services/publishApproval.js';
 import { buildMetricsCsv, buildReportPdfBytes, snapshotReportDailyRows } from '../services/reportExport.js';
 import {
   resolveZonedLocalDateTime,
@@ -3812,10 +3816,13 @@ export function registerProductionCoreRoutes(
     if (result.value.replayed) {
       reply.header('X-Idempotent-Replay', 'true');
     }
+    // Derive the approval signal from the stored post, so an idempotent replay after a human
+    // scheduled or published the draft does not claim it is still held.
+    const stillHeld = heldForApproval && result.value.post.status === 'DRAFT';
     return {
       data: result.value.post,
       ...(result.value.replayed ? { replayed: true } : {}),
-      ...(heldForApproval ? { approvalRequired: true, approvalDetail: TOKEN_SCHEDULE_HOLD_ERROR } : {})
+      ...(stillHeld ? { approvalRequired: true, approvalDetail: TOKEN_SCHEDULE_HOLD_ERROR } : {})
     };
   });
 
@@ -4246,12 +4253,32 @@ export function registerProductionCoreRoutes(
               : typeof body.status === 'string' && body.status !== 'PUBLISHED'
                 ? body.status
                 : post.status;
-          if (!publishedNow && nextStatus !== 'DRAFT') {
+          // A token request for SCHEDULED that will be held as DRAFT below must not be rejected by the
+          // scheduled-post quota: evaluate quota against the status that will actually be stored.
+          let tokenHoldExpected = false;
+          if (!publishedNow && auth.authMethod === 'api_token' && nextStatus === 'SCHEDULED') {
+            const candidateRevision = await computePlannerPostRevision(
+              postToRevisionInput({
+                ...post,
+                text: typeof body.text === 'string' ? body.text.trim() : post.text,
+                scheduledAt: nextScheduledAt,
+                firstComment: typeof body.firstComment === 'string' ? body.firstComment : post.firstComment,
+                networks: Array.isArray(body.networks) && body.networks.length ? body.networks : post.networks,
+                media: Array.isArray(body.media) ? body.media : post.media,
+                networkOverrides: hasOverridesPatch ? nextOverridesPatch : post.networkOverrides
+              })
+            );
+            tokenHoldExpected =
+              (post.status !== 'SCHEDULED' || candidateRevision !== prevRevision) &&
+              post.approvedRevision !== candidateRevision;
+          }
+          const quotaStatus: PlannerPost['status'] = tokenHoldExpected ? 'DRAFT' : nextStatus;
+          if (!publishedNow && quotaStatus !== 'DRAFT') {
             const quotaCheck = checkMonthlyPostQuota({
               owner: fresh,
               blogId: post.blogId,
               scheduledAt: nextScheduledAt,
-              targetStatus: nextStatus,
+              targetStatus: quotaStatus,
               excludePostId: post.id
             });
             if (!quotaCheck.allowed) {
@@ -4270,6 +4297,7 @@ export function registerProductionCoreRoutes(
           const nextRevision = await computePlannerPostRevision(postToRevisionInput(post));
           const nextContentRevision = await computePlannerContentRevision(post);
           const contentChanged = nextRevision !== prevRevision;
+          let heldForApproval = false;
           const outboundPayloadChanged = nextContentRevision !== prevContentRevision;
           if (publishedNow && dispatchedPublishRevision && contentChanged) {
             const checkpointId = `${id}-rev-${dispatchedPublishRevision.slice(0, 8)}`;
@@ -4374,12 +4402,13 @@ export function registerProductionCoreRoutes(
             ) {
               post.status = 'DRAFT';
               post.notes = TOKEN_SCHEDULE_HOLD_NOTE;
+              heldForApproval = true;
             }
             if (contentChanged || post.status !== preEditSnapshot.status) {
               post.lastEditedVia = auth.authMethod;
             }
           }
-          return { save: true, value: { status: 200 as const, post } };
+          return { save: true, value: { status: 200 as const, post, heldForApproval } };
         },
         { initialUser: publishedNow ? undefined : found.owner }
       );
@@ -4412,7 +4441,12 @@ export function registerProductionCoreRoutes(
       reply.code(403);
       return { error: updated.value.error };
     }
-    return { data: updated.value.post };
+    return {
+      data: updated.value.post,
+      ...('heldForApproval' in updated.value && updated.value.heldForApproval
+        ? { approvalRequired: true, approvalDetail: TOKEN_SCHEDULE_HOLD_ERROR }
+        : {})
+    };
   });
 
   app.delete('/api/v2/planner/posts/:id', async (req, reply) => {
@@ -4571,6 +4605,8 @@ export function registerProductionCoreRoutes(
       item.nextRunAt = computeNextAutoListRunIso(item.scheduleRule, brand?.timezone || 'UTC');
     }
     if (Array.isArray(body.entries)) {
+      // Replacement path. Entries submitted by an API token are always marked. Entries submitted by a
+      // browser session carry the content that person's client is showing, so they are stored unmarked.
       item.entries = body.entries
         .filter((e) => typeof e?.text === 'string' && e.text.trim().length > 0)
         .map((e) => ({
@@ -4583,6 +4619,8 @@ export function registerProductionCoreRoutes(
       item.postsCount = item.entries.length;
     }
     // Posts enqueued from a list last reconfigured by an API token are held as DRAFT by the scheduler.
+    // A browser save clears this list-level hold only. Entries a token wrote and this request did not
+    // resubmit keep `addedVia` until a person approves them (POST .../entries/:entryId/approve).
     item.lastEditedVia = auth.authMethod;
     await repo.saveUser(found.owner);
     return { data: item };
@@ -4630,6 +4668,60 @@ export function registerProductionCoreRoutes(
       const brand = found.owner.workspace.brands.find((b) => b.blogId === item.blogId);
       item.nextRunAt = computeNextAutoListRunIso(item.scheduleRule, brand?.timezone || 'UTC');
     }
+    await repo.saveUser(found.owner);
+    return { data: item, entry };
+  });
+
+  // Human approval of one AutoList entry written by an API token / AI agent. The client sends the
+  // entry content it is displaying; the marker is cleared only if that still matches what is stored,
+  // so a token cannot swap the content between the person reading it and approving it.
+  app.post('/api/v2/planner/autolists/:id/entries/:entryId/approve', async (req, reply) => {
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    if (auth.authMethod === 'api_token') {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Approving AutoList entries requires a signed-in human browser session.'
+      };
+    }
+    if (!assertTrustedBrowserOrigin(req, reply)) {
+      return { error: 'Untrusted request origin.' };
+    }
+    const user = auth.user;
+    const { id, entryId } = req.params as { id: string; entryId: string };
+    const body = (req.body ?? {}) as {
+      text?: string;
+      firstComment?: string;
+      media?: unknown[];
+    };
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      user,
+      (owner) => {
+        const hit = owner.workspace.autolists.find((a) => a.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'AutoList not found.' : found.error };
+    }
+    const item = found.item;
+    const entry = (item.entries ?? []).find((e) => e.id === entryId);
+    if (!entry) {
+      reply.code(404);
+      return { error: 'AutoList entry not found.' };
+    }
+    if (autoListEntrySnapshot(body) !== autoListEntrySnapshot(entry)) {
+      reply.code(409);
+      return {
+        code: 'ENTRY_CHANGED',
+        error: 'This queued post changed since it was loaded. Reload the AutoList and review it again.'
+      };
+    }
+    delete entry.addedVia;
     await repo.saveUser(found.owner);
     return { data: item, entry };
   });

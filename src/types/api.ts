@@ -846,6 +846,8 @@ export interface AutoListEntry {
   text: string;
   firstComment?: string;
   media?: Array<{ url: string; type: 'IMAGE' | 'VIDEO' | 'DOCUMENT'; title?: string }>;
+  /** Set by the server when an API token wrote this entry; it only produces drafts until approved. */
+  addedVia?: 'api_token';
 }
 
 export interface AutoList {
@@ -860,6 +862,7 @@ export interface AutoList {
   cursor?: number;
   nextRunAt?: string | null;
   lastRunAt?: string | null;
+  lastEditedVia?: 'session' | 'api_token';
 }
 
 export interface SmartLinkButton {

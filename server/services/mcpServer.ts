@@ -1431,7 +1431,11 @@ export async function handleMcpJsonRpc(params: {
         toolOk({
           ok: true,
           post: created.value.post,
-          ...(heldForApproval ? { approvalRequired: true, approvalDetail: TOKEN_SCHEDULE_HOLD_ERROR } : {})
+          // Derived from the stored post so an idempotent replay after a human scheduled or published
+          // the draft does not claim it is still held.
+          ...(heldForApproval && created.value.post.status === 'DRAFT'
+            ? { approvalRequired: true, approvalDetail: TOKEN_SCHEDULE_HOLD_ERROR }
+            : {})
         }),
         negotiatedProto
       );
