@@ -10,14 +10,17 @@ import {
 } from '../services/plannerRevision.js';
 import {
   autoListEntryNeedsHumanApproval,
+  LEGACY_COVER_RECEIPT_HOLD_NOTE,
   scheduledDispatchNeedsHumanApproval,
   TOKEN_SCHEDULE_HOLD_NOTE
 } from '../services/publishApproval.js';
 import {
+  findUnverifiedLegacyCoverReceipts,
   mergeDeliveryResults,
   processPendingFlowDeliveries,
   PublishClaimLostError,
-  publishPostToConnectedNetworks
+  publishPostToConnectedNetworks,
+  resolveTrustedLegacyCoverNetworks
 } from '../services/socialPublish.js';
 import { mergeSyncedBrandState, syncBrandChannelMetrics } from '../services/socialSync.js';
 import {
@@ -357,6 +360,47 @@ export async function runScheduledJobs(
       continue;
     }
 
+    // Pre-upgrade receipts on a custom-cover post carry the cover-less digest. The publisher only
+    // honours them with immutable checkpoint evidence; without it they would be dropped and the
+    // destination sent again. Never auto-dispatch in that state: hold the post for a human.
+    const trustedLegacyCoverNetworks = await resolveTrustedLegacyCoverNetworks({
+      plannerPosts: user.workspace.plannerPosts,
+      post: dispatchedSnapshot,
+      expectedDestinationAccountIds
+    });
+    const unverifiedLegacyCoverReceipts = await findUnverifiedLegacyCoverReceipts(
+      dispatchedSnapshot,
+      trustedLegacyCoverNetworks
+    );
+    if (unverifiedLegacyCoverReceipts.length > 0) {
+      const heldNetworks = unverifiedLegacyCoverReceipts.map((d) => d.network).join(', ');
+      await runAtomicUserMutation(
+        repo,
+        due.userId,
+        (fresh) => {
+          const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
+          if (!targetPost || targetPost.status !== 'SCHEDULED') return { save: false, value: false };
+          targetPost.status = 'DRAFT';
+          targetPost.notes = `${LEGACY_COVER_RECEIPT_HOLD_NOTE} (${heldNetworks})`;
+          fresh.workspace.notifications.unshift({
+            id: `ntf-cover-hold-${targetPost.id}-${nowMs}`,
+            blogId: targetPost.blogId,
+            title: 'Scheduled post held for review',
+            body: `A scheduled post with a custom cover was not published automatically because an earlier delivery (${heldNetworks}) predates cover-image tracking and could not be verified. It was returned to DRAFT; check the destination before publishing again.`,
+            category: 'unread',
+            createdAt: nowIso,
+            read: false
+          });
+          fresh.workspace.notifications = fresh.workspace.notifications.slice(0, 50);
+          return { save: true, value: true };
+        },
+        { hydration: { chunks: ['plannerPosts'] } }
+      );
+      await repo.finalizeScheduledPost(due.postId, claimToken, 'FAILED');
+      estStmts += 14;
+      continue;
+    }
+
     const isApprovalGatedDispatch = post.lastEditedVia === 'api_token';
     let res: Awaited<ReturnType<typeof publishPostToConnectedNetworks>>;
     try {
@@ -369,6 +413,7 @@ export async function runScheduledJobs(
         deferPostInventory: true,
         expectedDestinationAccountIds,
         requirePinnedDestinationAccounts: isApprovalGatedDispatch,
+        trustedLegacyCoverNetworks,
         onDestinationResult: async (partialResults) => {
           await runAtomicUserMutation(
             repo,

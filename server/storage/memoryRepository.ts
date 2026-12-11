@@ -492,13 +492,25 @@ export class MemoryPlatformRepository implements PlatformRepository {
         // consumption BEFORE releasing persistLock so no other save ever captures provisional state.
         if (resetHit) {
           resetHit.used = false;
+          // A prune that overlapped this save may have dropped the provisionally-used row; put it
+          // back so the reset link stays retryable after the failed write.
+          if (!this.data.passwordResets.includes(resetHit)) {
+            this.data.passwordResets = this.data.passwordResets.filter(
+              (r) => r.tokenHash !== resetHit.tokenHash
+            );
+            this.data.passwordResets.push(resetHit);
+          }
         }
         if (upsertCred) {
-          this.data.oauthCredentials = this.data.oauthCredentials.filter(
-            (c) => !(c.blogId === upsertCred.blogId && c.network === upsertCred.network)
-          );
-          if (prevOAuthCred) {
-            this.data.oauthCredentials.push(prevOAuthCred);
+          // Restore the previous credential ONLY when the provisional upsert is still the stored
+          // row. Credential writes and deletes serialize on persistLock, so a different row (or
+          // none) here is a state this save must not overwrite.
+          const curCredIdx = this.data.oauthCredentials.indexOf(upsertCred);
+          if (curCredIdx >= 0) {
+            this.data.oauthCredentials.splice(curCredIdx, 1);
+            if (prevOAuthCred) {
+              this.data.oauthCredentials.push(prevOAuthCred);
+            }
           }
         }
         const curIdx = this.data.users.findIndex((u) => u.userId === copy.userId);
@@ -1029,11 +1041,21 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async saveOAuthCredential(row: OAuthCredentialRow): Promise<void> {
     await this.ensureReady();
-    this.data.oauthCredentials = this.data.oauthCredentials.filter(
-      (c) => !(c.blogId === row.blogId && c.network === row.network)
-    );
-    this.data.oauthCredentials.push({ ...row });
-    await this.flush();
+    // Mutate and flush inside persistLock so this write is ordered after any in-flight saveUser
+    // (whose failed-flush rollback would otherwise undo it) and is rolled back if its own flush fails.
+    await this.withPersistLock(async () => {
+      const prev = this.data.oauthCredentials;
+      this.data.oauthCredentials = prev.filter(
+        (c) => !(c.blogId === row.blogId && c.network === row.network)
+      );
+      this.data.oauthCredentials.push({ ...row });
+      try {
+        await this.flushUnlocked();
+      } catch (flushErr) {
+        this.data.oauthCredentials = prev;
+        throw flushErr;
+      }
+    });
   }
 
   async getOAuthCredential(blogId: number, network: NetworkKey): Promise<OAuthCredentialRow | null> {
@@ -1073,10 +1095,19 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async deleteOAuthCredential(blogId: number, network: NetworkKey): Promise<void> {
     await this.ensureReady();
-    this.data.oauthCredentials = this.data.oauthCredentials.filter(
-      (c) => !(c.blogId === blogId && c.network === network)
-    );
-    await this.flush();
+    // Mutate and flush inside persistLock: a disconnect that overlaps a saveUser credential upsert
+    // must run after that save settles, so its failed-flush rollback can never restore the
+    // credential this call removed.
+    await this.withPersistLock(async () => {
+      const prev = this.data.oauthCredentials;
+      this.data.oauthCredentials = prev.filter((c) => !(c.blogId === blogId && c.network === network));
+      try {
+        await this.flushUnlocked();
+      } catch (flushErr) {
+        this.data.oauthCredentials = prev;
+        throw flushErr;
+      }
+    });
   }
 
   async findOAuthCredentialByAccountId(

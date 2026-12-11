@@ -1033,6 +1033,12 @@ export interface PostDeliveryResult {
   threadRootAttemptedAt?: string;
   storySlideIds?: string[];
   storyRootAttemptedAt?: string;
+  /**
+   * Confirmed PUBLISHED receipts for this destination from a DIFFERENT provider account than the
+   * current result (kept as history after a reconnect). An unchanged retry to that earlier account
+   * still skips its confirmed delivery; they are never reused as progress for another account.
+   */
+  supersededAccountReceipts?: PostDeliveryResult[];
 }
 
 export interface PlannerMediaItem {

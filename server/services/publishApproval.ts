@@ -5,6 +5,9 @@ export type WriteOrigin = 'session' | 'api_token';
 export const TOKEN_SCHEDULE_HOLD_NOTE =
   'Held as DRAFT: created or edited via API token / AI agent. A signed-in human must schedule or approve it before it can publish.';
 
+export const LEGACY_COVER_RECEIPT_HOLD_NOTE =
+  'Held as DRAFT: an earlier delivery of this custom-cover post predates cover-image tracking and could not be verified, so it was not re-sent automatically. Check the destination before publishing again';
+
 export const TOKEN_SCHEDULE_HOLD_ERROR =
   'API tokens and AI agents cannot schedule posts for publishing. The post was saved as DRAFT; a signed-in human must schedule it, or approve a review task for this exact revision.';
 

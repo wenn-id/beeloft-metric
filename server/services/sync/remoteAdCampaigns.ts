@@ -350,9 +350,10 @@ export async function updateRemoteAdCampaign(params: {
 }
 
 /**
- * Exact pre-dispatch reservation detail strings that prove no upstream provider write was dispatched
- * before a transient release failure. Human operators may explicitly release ONLY tasks holding one
- * of these markers; executed or ambiguous outcomes are never releasable.
+ * Exact pre-dispatch reservation detail strings. They are written BEFORE the provider call, so on
+ * their own they do NOT prove that no upstream write happened (the call may be in flight, or the
+ * attempt may have been interrupted). A human operator release additionally requires a matching
+ * entry in the confirmed no-write ledger below; executed or ambiguous outcomes are never releasable.
  */
 export const RELEASABLE_RESERVATION_DETAILS = new Set<string>([
   'Reserved for REST ad campaign update.',

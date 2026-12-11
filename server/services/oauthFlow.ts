@@ -1074,6 +1074,10 @@ export async function exchangeOAuthCallback(params: {
         if (!brand || !brand.connections[params.network]) {
           return { save: false, value: false };
         }
+        // Close the outgoing account's metric history BEFORE the connection identity is replaced:
+        // beginMetricAccount reads the previous account from the connection, so running it after
+        // the swap would stamp the old account's unattributed rows and baselines as the new one.
+        beginMetricAccount(user.workspace, brand, params.network, accountId, accountHandle, nowIso);
         brand.connections[params.network].connected = true;
         brand.connections[params.network].verified = true;
         brand.connections[params.network].authMode = 'oauth';
@@ -1104,7 +1108,7 @@ export async function exchangeOAuthCallback(params: {
       ) {
         return { save: false, value: null };
       }
-      beginMetricAccount(user.workspace, brand, params.network, accountId, accountHandle, nowIso);
+      // Metric account history was already switched atomically with the connection identity above.
       // Only seed a connect-day follower row for channels that actually import followers; paid/local
       // channels without followers must never seed a synthetic zero row before real daily rows arrive.
       if (importsMetric(params.network, 'followers', accountId)) {

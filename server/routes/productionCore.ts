@@ -3854,7 +3854,7 @@ export function registerProductionCoreRoutes(
             confirmedNoWrite: true,
             taskId: approvedInboxTaskId,
             error:
-              'No inbox reply was sent, but releasing the approval reservation failed transiently. Retry on this instance once storage recovers; if the service restarts before retrying, a human operator can release the unfinished reservation via PATCH /api/v2/tasks/:id with releaseUnfinishedReservation=true.'
+              'No inbox reply was sent, but releasing the approval reservation failed transiently. Retry on this instance once storage recovers; a human operator can also release it on this instance via PATCH /api/v2/tasks/:id with releaseUnfinishedReservation=true. After a restart the reservation stays held; request a fresh approval.'
           };
         }
         throw err.causeErr;
@@ -3934,7 +3934,7 @@ export function registerProductionCoreRoutes(
           confirmedNoWrite: true,
           taskId: approvedInboxTaskId,
           error:
-            'No inbox reply was sent, but releasing the approval reservation failed transiently. Retry on this instance once storage recovers; if the service restarts before retrying, a human operator can release the unfinished reservation via PATCH /api/v2/tasks/:id with releaseUnfinishedReservation=true.'
+            'No inbox reply was sent, but releasing the approval reservation failed transiently. Retry on this instance once storage recovers; a human operator can also release it on this instance via PATCH /api/v2/tasks/:id with releaseUnfinishedReservation=true. After a restart the reservation stays held; request a fresh approval.'
         };
       }
       throw lastInboxSaveErr;
@@ -5827,13 +5827,21 @@ export function registerProductionCoreRoutes(
             if (healedFailedOpToken) {
               // Strip ONLY the recovered failed attempt's operation marker in this same mutation
               // while preserving markers belonging to any other in-flight edits.
-              if (Array.isArray(target.activeStatusOps)) {
+              // Only touch a field the recovered attempt was registered on, and clear its overlap
+              // flag by the same rule as every completion path (no operation left on that field).
+              if (
+                Array.isArray(target.activeStatusOps) &&
+                target.activeStatusOps.includes(healedFailedOpToken)
+              ) {
                 target.activeStatusOps = target.activeStatusOps.filter((t) => t !== healedFailedOpToken);
-                if (target.activeStatusOps.length <= 1) target.statusOverlapDetected = false;
+                if (target.activeStatusOps.length === 0) target.statusOverlapDetected = false;
               }
-              if (Array.isArray(target.activeBudgetOps)) {
+              if (
+                Array.isArray(target.activeBudgetOps) &&
+                target.activeBudgetOps.includes(healedFailedOpToken)
+              ) {
                 target.activeBudgetOps = target.activeBudgetOps.filter((t) => t !== healedFailedOpToken);
-                if (target.activeBudgetOps.length <= 1) target.budgetOverlapDetected = false;
+                if (target.activeBudgetOps.length === 0) target.budgetOverlapDetected = false;
               }
             }
             if (wantsStatus) {
@@ -5927,6 +5935,8 @@ export function registerProductionCoreRoutes(
                     task.executionDetail = `Upstream rejected (no write): ${remote.error}`;
                   } else {
                     // Keep consumedAt held when the remote POST may have succeeded; reconcile first.
+                    // Re-hold it if the reservation was released while this call was in flight.
+                    if (!task.consumedAt) task.consumedAt = approvedClaimIso;
                     task.executionDetail = `Unconfirmed upstream Meta Ads outcome (${remote.code}); reconcile live campaign state before retrying.`;
                   }
                 }
@@ -5949,7 +5959,7 @@ export function registerProductionCoreRoutes(
             reply.code(503);
             return {
               error:
-                'No provider update was sent, but releasing the approval reservation failed transiently. Retry on this instance once storage recovers; if the service restarts before retrying, a human operator can release the unfinished reservation via PATCH /api/v2/tasks/:id with releaseUnfinishedReservation=true.',
+                'No provider update was sent, but releasing the approval reservation failed transiently. Retry on this instance once storage recovers; a human operator can also release it on this instance via PATCH /api/v2/tasks/:id with releaseUnfinishedReservation=true. After a restart the reservation stays held; request a fresh approval.',
               code: 'APPROVAL_RELEASE_PENDING',
               confirmedNoWrite: true,
               taskId: approvedAdTaskId,

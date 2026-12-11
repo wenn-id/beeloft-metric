@@ -95,6 +95,7 @@ import {
 } from '../services/socialPublish.js';
 import {
   clearPendingNoWriteApprovalRelease,
+  getPendingNoWriteApprovalRelease,
   RELEASABLE_RESERVATION_DETAILS
 } from '../services/sync/remoteAdCampaigns.js';
 import { parsePlannerBulkCsv } from '../services/csvBulkImport.js';
@@ -2299,6 +2300,15 @@ export function registerProductionExtraRoutes(
               (revRecMatchesCheckpointCover && r.contentRevision === legacyContentRevision);
             if (r.status === 'PUBLISHED' && matchesReceipt) {
               knownPublishedForRevision.set(r.network, { ...r, contentRevision: currentContentRevision });
+            } else if (
+              r.status === 'PUBLISHED' &&
+              legacyContentRevision !== null &&
+              r.contentRevision === legacyContentRevision
+            ) {
+              // Pre-upgrade receipt on a revision record that is not an immutable checkpoint with
+              // matching cover content: it cannot prove which cover was sent, but the destination
+              // may already be published. Hold for review instead of re-queueing.
+              hasUnverifiedLegacyCoverReceipt = true;
             }
           }
         }
@@ -3672,11 +3682,37 @@ export function registerProductionExtraRoutes(
         const task = fresh.workspace.reviewTasks.find((t) => t.id === id);
         if (!task) return { save: false, value: null };
 
+        // A reconciliation request is never an approval: when there is no reservation to release
+        // (task not consumed), refuse without touching the task so it cannot fall through to the
+        // ordinary approve path below.
+        if (body.releaseUnfinishedReservation === true && !task.consumedAt) {
+          return {
+            save: false,
+            value: {
+              status: 409 as const,
+              code: 'NO_RESERVATION_TO_RELEASE',
+              error:
+                'This review task has no unfinished reservation to release. Send a normal approval request to approve it.'
+            }
+          };
+        }
+
         if (task.consumedAt) {
           // Explicit operator reconciliation path: a signed-in human browser session may release
-          // an unfinished pre-dispatch reservation ONLY when executionDetail matches a known
-          // pre-dispatch marker (never executed or ambiguous outcomes).
+          // an unfinished reservation ONLY when this exact attempt finished with a confirmed
+          // no-write outcome whose release save failed (recorded in the no-write ledger with the
+          // attempt's claim time and operation token). The pre-dispatch marker alone is written
+          // BEFORE the provider call, so it is also present while a call is in flight or after an
+          // interrupted/ambiguous attempt; those stay held and need a fresh approval.
+          const pendingRelease = getPendingNoWriteApprovalRelease(found.owner.userId, task.id);
+          const hasNoWriteEvidence = Boolean(
+            pendingRelease &&
+              pendingRelease.claimIso === task.consumedAt &&
+              pendingRelease.reservationDetail === task.executionDetail &&
+              (!task.pendingOpToken || pendingRelease.opToken === task.pendingOpToken)
+          );
           if (
+            hasNoWriteEvidence &&
             body.releaseUnfinishedReservation === true &&
             auth.authMethod === 'session' &&
             body.status === 'APPROVED' &&
@@ -3694,13 +3730,21 @@ export function registerProductionExtraRoutes(
                 (c) => c.id === task.actionPayload!.campaignId && c.blogId === task.blogId
               );
               if (targetCmp) {
-                if (Array.isArray(targetCmp.activeStatusOps)) {
+                // Only touch a field the released attempt was registered on, and clear its overlap
+                // flag only when no other operation is left on that field (same rule as completion).
+                if (
+                  Array.isArray(targetCmp.activeStatusOps) &&
+                  targetCmp.activeStatusOps.includes(task.pendingOpToken)
+                ) {
                   targetCmp.activeStatusOps = targetCmp.activeStatusOps.filter((tok) => tok !== task.pendingOpToken);
-                  if (targetCmp.activeStatusOps.length <= 1) targetCmp.statusOverlapDetected = false;
+                  if (targetCmp.activeStatusOps.length === 0) targetCmp.statusOverlapDetected = false;
                 }
-                if (Array.isArray(targetCmp.activeBudgetOps)) {
+                if (
+                  Array.isArray(targetCmp.activeBudgetOps) &&
+                  targetCmp.activeBudgetOps.includes(task.pendingOpToken)
+                ) {
                   targetCmp.activeBudgetOps = targetCmp.activeBudgetOps.filter((tok) => tok !== task.pendingOpToken);
-                  if (targetCmp.activeBudgetOps.length <= 1) targetCmp.budgetOverlapDetected = false;
+                  if (targetCmp.activeBudgetOps.length === 0) targetCmp.budgetOverlapDetected = false;
                 }
               }
             }

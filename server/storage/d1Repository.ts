@@ -650,6 +650,98 @@ export class D1PlatformRepository implements PlatformRepository {
     this.requireEncryptionKey = required;
   }
 
+  /**
+   * Read-only completion check for key rotation: counts stored credential values that the PRIMARY
+   * key alone cannot decrypt (still on a previous key, plaintext, or unreadable). Fallback keys are
+   * deliberately not consulted. `reencryptStoredCredentials` only reports how many values it
+   * rewrote and silently leaves a row behind when its compare-and-swap retries are exhausted, so
+   * `APP_ENCRYPTION_KEY_PREVIOUS` may be removed only after every `notOnPrimaryKey` count is 0.
+   */
+  async verifyStoredCredentialEncryption(options?: { batchSize?: number }): Promise<{
+    checked: number;
+    notOnPrimaryKey: { oauthCredentials: number; totpSecrets: number; oauthApps: number };
+  }> {
+    await this.ensureReady();
+    const primaryKey = (this.encryptionKey || '').trim();
+    if (!primaryKey || primaryKey.length < MIN_ENCRYPTION_KEY_LENGTH) {
+      throw new Error(
+        `APP_ENCRYPTION_KEY (at least ${MIN_ENCRYPTION_KEY_LENGTH} characters) is required to verify stored credentials.`
+      );
+    }
+    const batchSize = Math.max(10, Math.min(200, options?.batchSize ?? 50));
+    let checked = 0;
+    const onPrimaryKey = async (stored: string | null | undefined): Promise<boolean> => {
+      if (!stored) return true;
+      checked += 1;
+      if (!isEncryptedValue(stored)) return false;
+      try {
+        return (await decryptAtRestWithStatus(stored, primaryKey, [])).usedPrimaryKey;
+      } catch {
+        return false;
+      }
+    };
+    const notOnPrimaryKey = { oauthCredentials: 0, totpSecrets: 0, oauthApps: 0 };
+
+    let lastCredBlogId = -1;
+    let lastCredNetwork = '';
+    while (true) {
+      const creds = await this.db
+        .prepare(
+          `SELECT blog_id, network, access_token, refresh_token
+           FROM oauth_credentials
+           WHERE blog_id > ? OR (blog_id = ? AND network > ?)
+           ORDER BY blog_id ASC, network ASC
+           LIMIT ?`
+        )
+        .bind(lastCredBlogId, lastCredBlogId, lastCredNetwork, batchSize)
+        .all<Record<string, unknown>>();
+      if (creds.results.length === 0) break;
+      for (const row of creds.results) {
+        lastCredBlogId = Number(row.blog_id);
+        lastCredNetwork = String(row.network);
+        const accessOk = await onPrimaryKey(row.access_token ? String(row.access_token) : null);
+        const refreshOk = await onPrimaryKey(row.refresh_token ? String(row.refresh_token) : null);
+        if (!accessOk || !refreshOk) notOnPrimaryKey.oauthCredentials += 1;
+      }
+      if (creds.results.length < batchSize) break;
+    }
+
+    let lastUserId = 0;
+    while (true) {
+      const users = await this.db
+        .prepare(
+          `SELECT user_id, totp_secret
+           FROM users
+           WHERE user_id > ? AND totp_secret IS NOT NULL
+           ORDER BY user_id ASC
+           LIMIT ?`
+        )
+        .bind(lastUserId, batchSize)
+        .all<{ user_id: number; totp_secret: string }>();
+      if (users.results.length === 0) break;
+      for (const u of users.results) {
+        lastUserId = Number(u.user_id);
+        if (!(await onPrimaryKey(u.totp_secret))) notOnPrimaryKey.totpSecrets += 1;
+      }
+      if (users.results.length < batchSize) break;
+    }
+
+    const metaRow = await this.db
+      .prepare("SELECT value_json FROM platform_meta WHERE key = 'global'")
+      .first<{ value_json: string }>();
+    if (metaRow?.value_json) {
+      const parsed = JSON.parse(metaRow.value_json) as PlatformGlobalMeta;
+      for (const provider of Object.keys(parsed.oauthAppConfig ?? {}) as OAuthAppProviderKey[]) {
+        if (!(await onPrimaryKey(parsed.oauthAppConfig?.[provider]?.clientSecret))) {
+          notOnPrimaryKey.oauthApps += 1;
+        }
+      }
+      if (!(await onPrimaryKey(parsed.aiProviderConfig?.apiKey))) notOnPrimaryKey.oauthApps += 1;
+    }
+
+    return { checked, notOnPrimaryKey };
+  }
+
   async reencryptStoredCredentials(
     newKey?: string,
     options?: { previousKey?: string; batchSize?: number }
@@ -1818,7 +1910,16 @@ export class D1PlatformRepository implements PlatformRepository {
       return { invalidated: 0, remaining: 0 };
     }
 
+    // Edge statement budget: a verification row costs 4 statements (3-statement atomic revision
+    // batch + queue delete) while reset/invite rows cost at most 3. Keep one drain within the
+    // 3-per-row allowance the scheduler budget was sized for; rows over the allowance stay queued
+    // (oldest first) and are reported as remaining so the next tick continues.
+    const rowStmtAllowance = rows.results.length * 3;
+    let rowStmts = 0;
     for (const row of rows.results) {
+      const rowCost = row.kind === 'verification' ? 4 : 3;
+      if (rowStmts > 0 && rowStmts + rowCost > rowStmtAllowance) break;
+      rowStmts += rowCost;
       if (row.kind === 'verification') {
         const hashed = await hashStoredToken(row.token);
         const revNow = new Date().toISOString();

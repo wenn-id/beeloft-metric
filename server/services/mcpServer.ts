@@ -2518,7 +2518,7 @@ export async function handleMcpJsonRpc(params: {
                 req.id,
                 toolErr(
                   'APPROVAL_RELEASE_PENDING',
-                  'No inbox reply was sent, but releasing the approval reservation failed transiently. Retry on this instance once storage recovers; if the service restarts first, a human operator can release the unfinished reservation via PATCH /api/v2/tasks/:id with releaseUnfinishedReservation=true.',
+                  'No inbox reply was sent, but releasing the approval reservation failed transiently. Retry on this instance once storage recovers; a human operator can also release it on this instance via PATCH /api/v2/tasks/:id with releaseUnfinishedReservation=true. After a restart the reservation stays held; request a fresh approval.',
                   { confirmedNoWrite: true, taskId: task.id }
                 ),
                 negotiatedProto
@@ -2558,6 +2558,7 @@ export async function handleMcpJsonRpc(params: {
                   delete t.consumedAt;
                   t.executionDetail = `Released (not dispatched): ${delivery.detail}`;
                 } else {
+                  if (!t.consumedAt) t.consumedAt = nowIso;
                   t.executionDetail = execDetail;
                 }
               }
@@ -2592,7 +2593,7 @@ export async function handleMcpJsonRpc(params: {
               req.id,
               toolErr(
                 'APPROVAL_RELEASE_PENDING',
-                'No inbox reply was sent, but releasing the approval reservation failed transiently. Retry on this instance once storage recovers; if the service restarts first, a human operator can release the unfinished reservation via PATCH /api/v2/tasks/:id with releaseUnfinishedReservation=true.',
+                'No inbox reply was sent, but releasing the approval reservation failed transiently. Retry on this instance once storage recovers; a human operator can also release it on this instance via PATCH /api/v2/tasks/:id with releaseUnfinishedReservation=true. After a restart the reservation stays held; request a fresh approval.',
                 { confirmedNoWrite: true, taskId: task.id }
               ),
               negotiatedProto
@@ -2692,6 +2693,7 @@ export async function handleMcpJsonRpc(params: {
                     delete t.consumedAt;
                     t.executionDetail = `Upstream rejected (no write): ${remote.error}`;
                   } else {
+                    if (!t.consumedAt) t.consumedAt = nowIso;
                     t.executionDetail = `Unconfirmed upstream Meta Ads outcome (${remote.code}); reconcile live campaign state before retrying.`;
                   }
                 }
@@ -2714,7 +2716,7 @@ export async function handleMcpJsonRpc(params: {
               req.id,
               toolErr(
                 'APPROVAL_RELEASE_PENDING',
-                'No provider update was sent, but releasing the approval reservation failed transiently. Retry on this instance once storage recovers; if the service restarts before retrying, a human operator can release the unfinished reservation via PATCH /api/v2/tasks/:id with releaseUnfinishedReservation=true.',
+                'No provider update was sent, but releasing the approval reservation failed transiently. Retry on this instance once storage recovers; a human operator can also release it on this instance via PATCH /api/v2/tasks/:id with releaseUnfinishedReservation=true. After a restart the reservation stays held; request a fresh approval.',
                 { confirmedNoWrite: true, taskId: task.id, providerManageUrl: remote.providerManageUrl }
               ),
               negotiatedProto
@@ -2735,7 +2737,10 @@ export async function handleMcpJsonRpc(params: {
             target.providerManageUrl = target.providerManageUrl || getProviderManageUrl(target.platform);
           }
           const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
-          if (t) t.executionDetail = execDetail;
+          if (t) {
+            if (!t.consumedAt) t.consumedAt = nowIso;
+            t.executionDetail = execDetail;
+          }
           if (fresh.userId === user.userId) {
             appendMcpAuditEntry(fresh.workspace, {
               tool: toolName,
@@ -2761,7 +2766,10 @@ export async function handleMcpJsonRpc(params: {
           if (nextDailyBudget !== undefined) target.dailyBudget = nextDailyBudget;
         }
         const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
-        if (t) t.executionDetail = 'Updated local ad campaign after human approval.';
+        if (t) {
+          if (!t.consumedAt) t.consumedAt = nowIso;
+          t.executionDetail = 'Updated local ad campaign after human approval.';
+        }
         if (fresh.userId === user.userId) {
           appendMcpAuditEntry(fresh.workspace, {
             tool: toolName,

@@ -5,11 +5,30 @@
 ## Release
 
 1. On the host, inspect the unit with `systemctl cat voution-api.service`. Identify its working directory, environment file, service account, and persistent SQLite path. Record the current revision and retain its application files and built SPA for rollback.
-2. Preflight `APP_ENCRYPTION_KEY` in the service environment file before restarting. Startup with `SQLITE_DB_PATH` requires `APP_ENCRYPTION_KEY` to be at least 32 characters (fail-closed unless `REQUIRE_ENCRYPTION_KEY=false` is explicitly set for local dev). If the existing key is shorter than 32 characters, generate a new random primary key (>= 32 characters) for `APP_ENCRYPTION_KEY` and place the previous non-empty key in `APP_ENCRYPTION_KEY_PREVIOUS` so existing encrypted OAuth and TOTP ciphertext remains readable while rotating. After the release is healthy, re-encrypt stored credentials with the new primary key before removing `APP_ENCRYPTION_KEY_PREVIOUS`.
+2. Preflight `APP_ENCRYPTION_KEY` in the service environment file before restarting. Startup with `SQLITE_DB_PATH` requires `APP_ENCRYPTION_KEY` to be at least 32 characters (fail-closed unless `REQUIRE_ENCRYPTION_KEY=false` is explicitly set for local dev). If the existing key is shorter than 32 characters, generate a new random primary key (>= 32 characters) for `APP_ENCRYPTION_KEY` and place the previous non-empty key in `APP_ENCRYPTION_KEY_PREVIOUS` so existing encrypted OAuth and TOTP ciphertext remains readable while rotating. Keep `APP_ENCRYPTION_KEY_PREVIOUS` in place until the key retirement procedure below has passed.
 3. Prepare a separate checkout of the intended Git commit. Use the Node 22 version supported by CI, then run `npm ci`, `npm test`, and `npm run build`. Before updating the service, take a consistent SQLite backup using SQLite’s backup API or the shell’s `.backup` command. Keep it with the existing credential-key backup.
 4. Point the existing service at the validated checkout using the host’s release convention. Preserve its persistent storage path, validated encryption key configuration, and other service settings. Set `APP_REVISION` in the service environment to the checkout’s full `git rev-parse HEAD`. Set both `TURNSTILE_SITE_KEY` and `TURNSTILE_SECRET_KEY` when using Turnstile. Define the trusted proxy chain explicitly for the host: set `TRUSTED_PROXY_IPS` to the comma-separated reverse-proxy peer IPv4/IPv6 addresses (loopback `127.0.0.1` and `::1` are trusted by default; list any non-loopback proxy or tunnel peer explicitly) and set `TRUST_CF_CONNECTING_IP=true` only when Cloudflare proxies directly to this origin (leave it unset or `false` if traffic arrives without Cloudflare). Without these settings behind a shared reverse proxy or Cloudflare edge, all visitors resolve to the proxy IP and share a single 3-per-hour registration rate-limit bucket.
 5. If you changed the unit definition, run `sudo systemctl daemon-reload`. Restart the application with `sudo systemctl restart voution-api.service`.
 6. Compare the `revision` in `curl -fsS https://voution.com/api/v2/system/readiness` with the intended commit. Confirm `systemctl is-active voution-api.service` reports `active`. Check `sudo journalctl -u voution-api.service --since '5 minutes ago' --no-pager` for a `cron tick completed` entry after the restart. The first tick starts about 15 seconds after the application starts. Exercise sign-in, a read-only workspace page, and verify trusted-proxy client IP isolation (confirm two visitors from distinct networks do not share one registration rate-limit bucket, e.g. by checking separate client buckets behind the configured proxy) before declaring the release healthy.
+
+## Retiring the previous encryption key
+
+Do this only after the release is healthy and the service is running with the new `APP_ENCRYPTION_KEY`, so every new write already uses it.
+
+1. Take a consistent SQLite backup as in Release step 3 and keep the old key with it.
+2. From the release checkout, as the service account and with the service environment loaded (`SQLITE_DB_PATH`, `APP_ENCRYPTION_KEY`, `APP_ENCRYPTION_KEY_PREVIOUS`), run `npx tsx scripts/vps-reencrypt-credentials.ts`. It re-encrypts `oauth_credentials`, `users.totp_secret`, and the stored OAuth-app and AI-provider secrets, then tries to decrypt every one of them with the primary key only.
+3. Keep every entry in `APP_ENCRYPTION_KEY_PREVIOUS` until the command exits 0 and prints `NOT on the primary key: {"oauthCredentials":0,"totpSecrets":0,"oauthApps":0}`. The "updated" counts are not that confirmation: a row whose concurrent-update retries were exhausted is skipped without an error. If the command exits 1, run it again; do not remove any fallback key.
+4. After a clean result, remove `APP_ENCRYPTION_KEY_PREVIOUS`, restart the service, and run `npx tsx scripts/vps-reencrypt-credentials.ts --verify-only` (read-only). It must exit 0 again. Then confirm that a connected channel still syncs and a 2FA sign-in still works. If either fails, restore `APP_ENCRYPTION_KEY_PREVIOUS` and restart.
+
+## Re-approval after the destination-account pinning release
+
+From this release the approval digest of a post includes the provider account ID of each connected destination. Approvals recorded before the upgrade do not carry it and are deliberately not accepted, because they cannot prove which account was connected at review time. Nothing publishes without approval, but plan for the following right after deploy:
+
+- A pending review task for a post whose destinations have a connected account returns `STALE_REVIEW_REVISION` when approved. Submit a fresh review request for it.
+- A scheduled post last written by an API token or AI agent and approved before the upgrade is returned to DRAFT with a notification when it comes due, instead of publishing. Re-approve it (or schedule it from a browser session) before its publish time.
+- Posts scheduled from a browser session are not affected.
+
+Before deploying, review the scheduled queue and pending review tasks for token-authored posts, and re-request approval after the upgrade so no publish time is missed.
 
 ## Rollback
 

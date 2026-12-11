@@ -15,6 +15,7 @@ import {
 import { isTrustedProxyAddress } from '../security/authGuard.js';
 import { sendTransactionalEmail } from '../services/mailer.js';
 import { buildOAuthPopupBridgeHtml } from '../services/oauthFlow.js';
+import { recordPendingNoWriteApprovalRelease } from '../services/sync/remoteAdCampaigns.js';
 import {
   computeLegacyPlannerContentRevision,
   computePlannerContentRevision,
@@ -3619,6 +3620,25 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
     expect(ambigBlocked.statusCode).toBe(409);
     expect(ambigBlocked.json().code).toBe('TASK_ALREADY_EXECUTED');
 
+    // Round 5: the pre-dispatch marker alone is not proof of "no write"; the operator release needs
+    // the confirmed no-write record of this exact attempt (claim time + operation token).
+    const markerOnlyBlocked = await proxyApp.inject({
+      method: 'PATCH',
+      url: '/api/v2/tasks/tsk_r4_reserved',
+      headers: browserHeaders(owner.cookie),
+      payload: { status: 'APPROVED', releaseUnfinishedReservation: true }
+    });
+    expect(markerOnlyBlocked.statusCode).toBe(409);
+    expect(markerOnlyBlocked.json().code).toBe('TASK_ALREADY_EXECUTED');
+    const reservedTask = (await repo.getUserById(owner.userId))!.workspace.reviewTasks.find(
+      (t) => t.id === 'tsk_r4_reserved'
+    )!;
+    recordPendingNoWriteApprovalRelease(owner.userId, 'tsk_r4_reserved', {
+      claimIso: reservedTask.consumedAt!,
+      opToken: 'op_stale_r4',
+      reservationDetail: 'Reserved for REST ad campaign update.'
+    });
+
     const humanReleaseOk = await proxyApp.inject({
       method: 'PATCH',
       url: '/api/v2/tasks/tsk_r4_reserved',
@@ -3633,7 +3653,8 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
     expect(recTask.pendingOpToken).toBeUndefined();
     const recCmp = afterRec.workspace.adCampaigns.find((c) => c.id === 'cmp_r4_rec')!;
     expect(recCmp.activeStatusOps).toEqual(['op_other_live']);
-    expect(recCmp.statusOverlapDetected).toBe(false);
+    // Round 5: the overlap flag is cleared only when no operation is left on that field.
+    expect(recCmp.statusOverlapDetected).toBe(true);
 
     // 6. R4-M9: API-token revalidation storage failure returns 503 (never falls back to initial snapshot), and missing account returns 401
     const origGetById = repo.getUserById.bind(repo);
