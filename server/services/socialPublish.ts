@@ -10,7 +10,11 @@ import {
   uploadVpsVideoToYoutube
 } from './media.js';
 import { parseDiscordWebhookUrl } from './oauthFlow.js';
-import { computePlannerContentRevision } from './plannerRevision.js';
+import {
+  computeLegacyPlannerContentRevision,
+  computePlannerContentRevision,
+  hasOutboundCoverFields
+} from './plannerRevision.js';
 import {
   ensureFreshOAuthCredential,
   metaGraphUrl,
@@ -407,6 +411,15 @@ export class PublishClaimLostError extends Error {
   }
 }
 
+export class PreDispatchReplyError extends Error {
+  readonly causeErr: unknown;
+  constructor(causeErr: unknown) {
+    super(causeErr instanceof Error ? causeErr.message : 'Pre-dispatch credential lookup failed.');
+    this.name = 'PreDispatchReplyError';
+    this.causeErr = causeErr;
+  }
+}
+
 export async function publishPostToConnectedNetworks(params: {
   repo: PlatformRepository;
   env?: EdgeEnv;
@@ -415,6 +428,8 @@ export async function publishPostToConnectedNetworks(params: {
   onDestinationResult?: (partialResults: PostDeliveryResult[]) => Promise<void>;
   claimToken?: string;
   deferPostInventory?: boolean;
+  /** Optional approved destination account IDs per network; dispatch fails closed if credential disagrees. */
+  expectedDestinationAccountIds?: Partial<Record<NetworkKey, string>>;
 }): Promise<{ allSucceeded: boolean; summaryNote: string; deliveryResults: PostDeliveryResult[] }> {
   const { claimToken, post, repo } = params;
   if (!claimToken) return dispatchPostToConnectedNetworks(params);
@@ -445,16 +460,24 @@ async function dispatchPostToConnectedNetworks(params: {
   onDestinationResult?: (partialResults: PostDeliveryResult[]) => Promise<void>;
   checkClaim?: () => Promise<void>;
   deferPostInventory?: boolean;
+  expectedDestinationAccountIds?: Partial<Record<NetworkKey, string>>;
 }): Promise<{ allSucceeded: boolean; summaryNote: string; deliveryResults: PostDeliveryResult[] }> {
   const results: string[] = [];
   let anyFailure = params.post.networks.length === 0;
   const nowIso = new Date().toISOString();
-  const currentContentRevision = await computePlannerContentRevision({
+  const contentInput = {
     text: params.post.text,
     firstComment: params.post.firstComment,
     media: params.post.media,
     ...(params.post.networkOverrides ? { networkOverrides: params.post.networkOverrides } : {})
-  });
+  };
+  const currentContentRevision = await computePlannerContentRevision(contentInput);
+  // Version-aware compatibility: pre-upgrade receipts on unchanged posts with custom covers carry
+  // the legacy digest (without outboundCoverFields). Cover edits via PATCH clear/archive old
+  // receipts via v2 outboundPayloadChanged, so legacy matches apply only to unchanged posts.
+  const legacyContentRevision = hasOutboundCoverFields(params.post.media)
+    ? await computeLegacyPlannerContentRevision(contentInput)
+    : null;
 
   // Seed durable receipt map ONLY with prior receipts that match this exact outbound content revision
   // so editing a partially published post can NEVER inherit a PUBLISHED receipt for copy never sent.
@@ -462,13 +485,19 @@ async function dispatchPostToConnectedNetworks(params: {
   const priorPublished = new Map<NetworkKey, PostDeliveryResult>();
   for (const prev of params.post.deliveryResults ?? []) {
     const sameContent =
-      !prev.contentRevision || prev.contentRevision === currentContentRevision;
+      !prev.contentRevision ||
+      prev.contentRevision === currentContentRevision ||
+      (legacyContentRevision !== null && prev.contentRevision === legacyContentRevision);
     if (!sameContent) continue;
-    receiptMap.set(prev.network, { ...prev, contentRevision: prev.contentRevision ?? currentContentRevision });
+    const upgradedRevision =
+      legacyContentRevision !== null && prev.contentRevision === legacyContentRevision
+        ? currentContentRevision
+        : prev.contentRevision ?? currentContentRevision;
+    receiptMap.set(prev.network, { ...prev, contentRevision: upgradedRevision });
     if (prev.status === 'PUBLISHED') {
       priorPublished.set(prev.network, {
         ...prev,
-        contentRevision: prev.contentRevision ?? currentContentRevision
+        contentRevision: upgradedRevision
       });
     }
   }
@@ -583,6 +612,21 @@ async function dispatchPostToConnectedNetworks(params: {
       env: params.env,
       cred: storedCred
     });
+    const expectedAccountId = params.expectedDestinationAccountIds?.[net]?.trim();
+    const actualAccountId = (cred.accountId || '').trim();
+    if (expectedAccountId && actualAccountId !== expectedAccountId) {
+      anyFailure = true;
+      const detail = `Connected ${net} account changed since approval (expected ${expectedAccountId}, found ${actualAccountId || 'none'}); re-approve before publishing.`;
+      recordReceipt({
+        network: net,
+        status: 'FAILED',
+        detail,
+        attemptedAt: nowIso,
+        acceptedParts: []
+      });
+      results.push(`${net}: failed (${detail})`);
+      continue;
+    }
     await params.checkClaim?.();
 
     const attemptIso = new Date().toISOString();
@@ -2151,7 +2195,12 @@ export async function dispatchOutboundSocialReply(params: {
   text: string;
   idempotencyKey?: string;
 }): Promise<OutboundReplyResult> {
-  const storedCred = await params.repo.getOAuthCredential(params.blogId, params.network);
+  let storedCred: OAuthCredentialRow | null;
+  try {
+    storedCred = await params.repo.getOAuthCredential(params.blogId, params.network);
+  } catch (err) {
+    throw new PreDispatchReplyError(err);
+  }
   if (
     !storedCred?.accessToken ||
     storedCred.accessToken.startsWith('public:') ||
@@ -2163,11 +2212,16 @@ export async function dispatchOutboundSocialReply(params: {
     };
   }
 
-  const cred = await ensureFreshOAuthCredential({
-    repo: params.repo,
-    env: params.env,
-    cred: storedCred
-  });
+  let cred: OAuthCredentialRow;
+  try {
+    cred = await ensureFreshOAuthCredential({
+      repo: params.repo,
+      env: params.env,
+      cred: storedCred
+    });
+  } catch (err) {
+    throw new PreDispatchReplyError(err);
+  }
 
   const effectiveMode =
     params.mode ?? (params.channelType === 'DM' ? 'dm' : 'comment_reply');

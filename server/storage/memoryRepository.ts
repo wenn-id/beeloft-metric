@@ -247,9 +247,25 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async saveUser(user: UserAccountRow): Promise<void> {
     await this.ensureReady();
-    const pos = this.data.users.findIndex((u) => u.userId === user.userId);
     const expectedVersion =
       typeof user.version === 'number' && Number.isFinite(user.version) ? user.version : 0;
+    const now = new Date().toISOString();
+    const copy: UserAccountRow = JSON.parse(JSON.stringify(user));
+    copy.email = copy.email.trim().toLowerCase();
+    copy.updatedAt = now;
+    copy.apiToken = !copy.apiToken || !copy.apiToken.trim()
+      ? `${UNISSUED_API_TOKEN_PREFIX}${copy.userId}:${randomToken('', 12)}`
+      : isNonAuthenticableApiToken(copy.apiToken) || isStoredTokenHash(copy.apiToken)
+        ? copy.apiToken.trim()
+        : await hashStoredToken(copy.apiToken);
+    copy.verificationToken = copy.verificationToken?.trim()
+      ? isStoredTokenHash(copy.verificationToken)
+        ? copy.verificationToken.trim()
+        : await hashStoredToken(copy.verificationToken)
+      : null;
+
+    // Validate CAS version AFTER all async token hashing so no await sits between check and write.
+    const pos = this.data.users.findIndex((u) => u.userId === copy.userId);
     if (pos >= 0) {
       const currentVersion =
         typeof this.data.users[pos].version === 'number' && Number.isFinite(this.data.users[pos].version)
@@ -263,21 +279,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
     }
 
     const nextVersion = expectedVersion + 1;
-    const now = new Date().toISOString();
-    const copy: UserAccountRow = JSON.parse(JSON.stringify(user));
-    copy.email = copy.email.trim().toLowerCase();
-    copy.updatedAt = now;
     copy.version = nextVersion;
-    copy.apiToken = !copy.apiToken || !copy.apiToken.trim()
-      ? `${UNISSUED_API_TOKEN_PREFIX}${copy.userId}:${randomToken('', 12)}`
-      : isNonAuthenticableApiToken(copy.apiToken) || isStoredTokenHash(copy.apiToken)
-        ? copy.apiToken.trim()
-        : await hashStoredToken(copy.apiToken);
-    copy.verificationToken = copy.verificationToken?.trim()
-      ? isStoredTokenHash(copy.verificationToken)
-        ? copy.verificationToken.trim()
-        : await hashStoredToken(copy.verificationToken)
-      : null;
     copy.workspace.user.email = copy.email;
     copy.workspace.user.name = copy.name;
     copy.workspace.user.plan = copy.plan;

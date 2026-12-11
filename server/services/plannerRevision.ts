@@ -281,6 +281,44 @@ export async function computePlannerContentRevision(
   return sha256Hex(JSON.stringify(canonical));
 }
 
+export function hasOutboundCoverFields(
+  media?: Array<{
+    thumbnailUrl?: string;
+    coverOffsetMs?: number;
+    customThumbnail?: boolean;
+  }>
+): boolean {
+  if (!Array.isArray(media) || media.length === 0) return false;
+  return media.some((m) => Object.keys(outboundCoverFields(m)).length > 0);
+}
+
+/**
+ * Legacy pre-cover content digest (without outboundCoverFields). Used ONLY to recognize
+ * unchanged pre-upgrade delivery receipts on posts whose cover has not been edited since
+ * outboundCoverFields was added to computePlannerContentRevision.
+ */
+export async function computeLegacyPlannerContentRevision(
+  post: Pick<PlannerRevisionInput, 'text' | 'firstComment' | 'media' | 'networkOverrides'>
+): Promise<string> {
+  const canonical: Record<string, unknown> = {
+    text: String(post.text ?? '').trim(),
+    firstComment: String(post.firstComment ?? '').trim(),
+    media: Array.isArray(post.media)
+      ? post.media.map((m) => ({
+          id: m.id ? String(m.id) : '',
+          type: String(m.type ?? ''),
+          url: String(m.url ?? '').trim(),
+          ...(m.title ? { title: String(m.title).trim() } : {})
+        }))
+      : []
+  };
+  const overrides = canonicalizeOverrides(post.networkOverrides);
+  if (overrides) {
+    canonical.networkOverrides = overrides;
+  }
+  return sha256Hex(JSON.stringify(canonical));
+}
+
 export function postToRevisionInput(post: PlannerPost, brand?: Brand): PlannerRevisionInput {
   const destinationAccountIds = resolvePostDestinationAccountIds(brand, post.networks);
   return {

@@ -667,6 +667,8 @@ interface OrderRow {
 const paymentOrders = ref<OrderRow[]>([]);
 
 const apiToken = ref('');
+const revealedTokenCreatedAt = ref<string | null>(null);
+const revealedTokenPrefix = ref<string | null>(null);
 const hasApiToken = ref(false);
 const apiTokenPrefix = ref<string | null>(null);
 const apiTokenCreatedAt = ref<string | null>(null);
@@ -846,12 +848,28 @@ async function syncInputs(): Promise<void> {
     apiRequest<{ data: OrderRow[] }>('/api/v2/billing/orders').catch(() => ({ data: [] })),
     apiRequest<{ data: McpAuditEntry[] }>('/api/v2/settings/users/mcp-audit').catch(() => ({ data: [] }))
   ]);
+  const nextHasToken = Boolean(tokRes.data.hasToken ?? tokRes.data.token);
+  const nextPrefix = tokRes.data.tokenPrefix ?? null;
+  const nextCreatedAt = tokRes.data.createdAt ?? null;
   if (tokRes.data.token) {
     apiToken.value = tokRes.data.token;
+    revealedTokenCreatedAt.value = nextCreatedAt;
+    revealedTokenPrefix.value = nextPrefix;
+  } else if (
+    !nextHasToken ||
+    (apiToken.value &&
+      (revealedTokenCreatedAt.value !== nextCreatedAt || revealedTokenPrefix.value !== nextPrefix))
+  ) {
+    // Discard one-time revealed plaintext whenever no token exists or the server reports a different issuance.
+    apiToken.value = '';
+    revealedTokenCreatedAt.value = null;
+    revealedTokenPrefix.value = null;
+    showLiveToken.value = false;
+    includeLiveTokenInSnippet.value = false;
   }
-  hasApiToken.value = Boolean(tokRes.data.hasToken ?? tokRes.data.token);
-  apiTokenPrefix.value = tokRes.data.tokenPrefix ?? null;
-  apiTokenCreatedAt.value = tokRes.data.createdAt ?? null;
+  hasApiToken.value = nextHasToken;
+  apiTokenPrefix.value = nextPrefix;
+  apiTokenCreatedAt.value = nextCreatedAt;
   apiTokenLastUsedAt.value = tokRes.data.lastUsedAt ?? null;
   apiTokenExpiresAt.value = tokRes.data.expiresAt ?? null;
   totpEnabled.value = tokRes.data.totpEnabled;
@@ -1050,6 +1068,8 @@ async function confirmRegen(): Promise<void> {
       }
     );
     apiToken.value = res.data.token;
+    revealedTokenCreatedAt.value = res.data.createdAt ?? null;
+    revealedTokenPrefix.value = res.data.tokenPrefix ?? null;
     hasApiToken.value = true;
     apiTokenPrefix.value = res.data.tokenPrefix ?? null;
     apiTokenCreatedAt.value = res.data.createdAt ?? null;
@@ -1148,7 +1168,15 @@ watch(() => route.path, (p) => {
   activeTab.value = tabFromPath(p);
 });
 
-watch(activeTab, (tab) => {
+watch(activeTab, (tab, prevTab) => {
+  if (prevTab === 'api' && tab !== 'api') {
+    // End the one-time token reveal as soon as the user navigates away from the API tab.
+    apiToken.value = '';
+    revealedTokenCreatedAt.value = null;
+    revealedTokenPrefix.value = null;
+    showLiveToken.value = false;
+    includeLiveTokenInSnippet.value = false;
+  }
   const target = `/user-settings/${tab}`;
   if (route.path !== target) {
     router.replace({ path: target, query: route.query });

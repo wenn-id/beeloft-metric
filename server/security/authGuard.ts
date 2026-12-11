@@ -1,4 +1,4 @@
-import { randomToken, sha256Hex } from './crypto.js';
+import { hashStoredToken, isStoredTokenHash, randomToken, sha256Hex, timingSafeEqualStr } from './crypto.js';
 import { OAUTH_ACCESS_PREFIX, verifyOAuthAccessToken } from '../services/mcpOAuth.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { evaluateUserTrialStatus } from '../workspaceTemplate.js';
@@ -312,14 +312,10 @@ export function isTrustedProxyAddress(rawIp: string | undefined, env?: EdgeEnv):
 }
 
 /**
- * Resolve client IP safely for rate limiting (SEC-12):
- * - Forwarded headers (cf-connecting-ip, x-forwarded-for) are honored ONLY when the immediate
- *   transport peer is a trusted reverse proxy or Cloudflare Edge (`req.isTrustedProxy === true`).
- * - When walking X-Forwarded-For, walks right-to-left and skips trusted proxy hops so a client
- *   cannot spoof the leftmost hop.
- * - IPv6 addresses are bucketed to /64.
+ * Resolve exact trusted client IP address (without IPv6 /64 bucketing) for Turnstile `remoteip`
+ * and session logs (SEC-12). Honors forwarded headers ONLY when `req.isTrustedProxy === true`.
  */
-export function getClientIp(req: RouteRequest): string {
+export function getClientAddress(req: RouteRequest): string {
   const peerIp = normalizeIpLiteral(req.ip);
   const trustedProxy = req.isTrustedProxy === true;
 
@@ -329,7 +325,7 @@ export function getClientIp(req: RouteRequest): string {
       String((req.env as Record<string, string | undefined> | undefined)?.TRUST_CF_CONNECTING_IP || '').toLowerCase() === 'true';
     if (trustCfHeader) {
       const cfIp = normalizeIpLiteral(req.headers?.['cf-connecting-ip']);
-      if (cfIp) return bucketRateLimitIp(cfIp);
+      if (cfIp) return cfIp;
     }
 
     const rawXff = req.headers?.['x-forwarded-for'];
@@ -340,16 +336,24 @@ export function getClientIp(req: RouteRequest): string {
         .filter(Boolean);
       for (let i = hops.length - 1; i >= 0; i -= 1) {
         if (!isTrustedProxyAddress(hops[i], req.env)) {
-          return bucketRateLimitIp(hops[i]);
+          return hops[i];
         }
       }
       if (hops.length > 0) {
-        return bucketRateLimitIp(hops[0]);
+        return hops[0];
       }
     }
   }
 
-  return bucketRateLimitIp(peerIp || 'unknown');
+  return peerIp || 'unknown';
+}
+
+/**
+ * Resolve rate-limit client IP key safely (SEC-12):
+ * derives the IPv6 /64 bucket key from the trusted client address returned by `getClientAddress`.
+ */
+export function getClientIp(req: RouteRequest): string {
+  return bucketRateLimitIp(getClientAddress(req));
 }
 
 export async function enforceRateLimit(params: {
@@ -759,7 +763,7 @@ export async function issueUserSession(params: {
     tokenHash,
     userId: params.userId,
     expiresAt,
-    ip: getClientIp(params.req) || null,
+    ip: getClientAddress(params.req) || null,
     userAgent: params.req.headers?.['user-agent'] || null,
     createdAt: now.toISOString()
   });
@@ -894,23 +898,51 @@ export async function resolveAuthContext(
       const nowMs = Date.now();
       if (!Number.isFinite(prevMs) || nowMs - prevMs >= API_TOKEN_LAST_USED_TOUCH_INTERVAL_MS) {
         const nowIso = new Date(nowMs).toISOString();
+        const hashedApiToken = await hashStoredToken(apiToken);
+        const matchesPersistedToken = (stored: string | null | undefined): boolean => {
+          const cleanStored = (stored || '').trim();
+          if (!cleanStored) return false;
+          if (isStoredTokenHash(cleanStored)) {
+            return timingSafeEqualStr(cleanStored, hashedApiToken);
+          }
+          return timingSafeEqualStr(cleanStored, apiToken);
+        };
         const touched = await runAtomicUserMutation(
           repo,
           user.userId,
           (fresh) => {
+            if (fresh.status !== 'ACTIVE' || !fresh.emailVerified || !matchesPersistedToken(fresh.apiToken)) {
+              return { save: false, value: 'INVALID' as const };
+            }
+            const freshPrev = fresh.workspace.user.apiTokenLastUsedAt;
+            const freshPrevMs = freshPrev ? Date.parse(freshPrev) : NaN;
+            if (
+              Number.isFinite(freshPrevMs) &&
+              (nowMs <= freshPrevMs || nowMs - freshPrevMs < API_TOKEN_LAST_USED_TOUCH_INTERVAL_MS)
+            ) {
+              return { save: false, value: 'SKIP' as const };
+            }
             fresh.workspace.user.apiTokenLastUsedAt = nowIso;
-            return { save: true, value: true };
+            return { save: true, value: 'UPDATED' as const };
           },
           { hydration: { chunks: 'none' } }
         ).catch(() => null);
-        if (touched) {
-          // Reload so the returned user carries the bumped CAS revision version for subsequent writes.
-          const reloaded = await repo.getUserById(user.userId, options);
-          if (reloaded && reloaded.status === 'ACTIVE' && reloaded.emailVerified) {
+        if (touched?.value === 'INVALID') {
+          return null;
+        }
+        if (touched?.value === 'UPDATED') {
+          // Reload so subsequent writes carry the bumped CAS revision version. If the reload read
+          // throws transiently, keep the authenticated snapshot for read-only handling (existing
+          // CAS checks still protect writes). If reload succeeds and shows revoked/inactive state, fail closed.
+          try {
+            const reloaded = await repo.getUserById(user.userId, options);
+            if (!reloaded || reloaded.status !== 'ACTIVE' || !reloaded.emailVerified || !matchesPersistedToken(reloaded.apiToken)) {
+              return null;
+            }
             resolvedUser = reloaded;
+          } catch {
+            resolvedUser.workspace.user.apiTokenLastUsedAt = nowIso;
           }
-        } else {
-          resolvedUser.workspace.user.apiTokenLastUsedAt = nowIso;
         }
       }
       return { user: await enforceUserEntitlements(repo, resolvedUser), authMethod: 'api_token' };

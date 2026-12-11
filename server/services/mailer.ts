@@ -64,7 +64,8 @@ export interface EmailSendResult {
 async function sendViaWebhookRelay(
   rawRelay: string,
   fromEmail: string,
-  params: EmailSendParams
+  params: EmailSendParams,
+  replyToEmail?: string
 ): Promise<EmailSendResult> {
   const safeRelay = sanitizePublicHttpsUrl(rawRelay);
   if (!safeRelay) {
@@ -80,6 +81,7 @@ async function sendViaWebhookRelay(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         from: fromEmail,
+        ...(replyToEmail ? { replyTo: replyToEmail, reply_to: replyToEmail } : {}),
         to: params.to,
         subject: params.subject,
         text: params.text,
@@ -254,7 +256,7 @@ export async function sendTransactionalEmail(
 
   const envRelay = env?.SMTP_RELAY_URL?.trim();
   if (envRelay) {
-    return sendViaWebhookRelay(envRelay, fromEmail, params);
+    return sendViaWebhookRelay(envRelay, fromEmail, params, replyToEmail);
   }
 
   return {

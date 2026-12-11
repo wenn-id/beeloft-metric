@@ -1040,8 +1040,8 @@ export async function exchangeOAuthCallback(params: {
     accountHandle,
     updatedAt: nowIso
   };
-  await params.repo.saveOAuthCredential(savedCred);
-
+  // Commit the brand connection identity BEFORE storing the new OAuth credential so no concurrent
+  // publish dispatch can observe the old brand accountId paired with the new credential (SEC-06).
   await runAtomicUserMutation(params.repo, stateRow.userId, async (user) => {
     const brand = user.workspace.brands.find((b) => b.blogId === stateRow.blogId);
     if (!brand || !brand.connections[params.network]) {
@@ -1061,6 +1061,16 @@ export async function exchangeOAuthCallback(params: {
     // channels without followers must never seed a synthetic zero row before real daily rows arrive.
     if (importsMetric(params.network, 'followers', accountId)) {
       recordInitialMetricSnapshot(user.workspace, brand, params.network, initialFollowers);
+    }
+    return { save: true, value: true };
+  });
+
+  await params.repo.saveOAuthCredential(savedCred);
+
+  await runAtomicUserMutation(params.repo, stateRow.userId, async (user) => {
+    const brand = user.workspace.brands.find((b) => b.blogId === stateRow.blogId);
+    if (!brand || !brand.connections[params.network]) {
+      return { save: false, value: null };
     }
     await syncSingleChannel({
       repo: params.repo,

@@ -11,7 +11,10 @@ function defaultTestOrigin(env?: EdgeEnv): string {
   const configured = env?.PUBLIC_APP_URL?.trim();
   if (configured) {
     try {
-      return new URL(configured).origin;
+      const parsed = new URL(configured);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.origin;
+      }
     } catch {
       // fall through
     }

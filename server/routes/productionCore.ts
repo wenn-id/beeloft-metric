@@ -13,6 +13,7 @@ import {
   destroyUserSession,
   enforceRateLimit,
   escapeHtml,
+  getClientAddress,
   getClientIp,
   getCookieValue,
   getRequestOrigin,
@@ -93,6 +94,7 @@ import {
   dispatchOutboundSocialReply,
   mergeDeliveryResults,
   NETWORK_PUBLISH_CAPABILITIES,
+  PreDispatchReplyError,
   PublishClaimLostError,
   publishPostToConnectedNetworks
 } from '../services/socialPublish.js';
@@ -143,6 +145,7 @@ import {
   computePlannerContentRevision,
   computePlannerPostRevision,
   postToRevisionInput,
+  resolvePostDestinationAccountIds,
   sanitizeNetworkOverrides
 } from '../services/plannerRevision.js';
 import {
@@ -646,7 +649,7 @@ export function registerProductionCoreRoutes(
       env: req.env,
       token: body['cf-turnstile-response'] ?? body.cfTurnstileToken,
       expectedAction: 'signup',
-      clientIp
+      clientIp: getClientAddress(req)
     });
     if (!turnstileCheck.ok) {
       reply.code(turnstileCheck.status);
@@ -776,7 +779,19 @@ export function registerProductionCoreRoutes(
       return { error: 'Email and password are required.' };
     }
 
-    // SEC-12: Per-account sign-in rate limit in addition to per-IP throttling
+    const turnstileCheck = await verifyTurnstileToken({
+      env: req.env,
+      token: body['cf-turnstile-response'] ?? body.cfTurnstileToken,
+      expectedAction: 'login',
+      clientIp: getClientAddress(req)
+    });
+    if (!turnstileCheck.ok) {
+      reply.code(turnstileCheck.status);
+      return { error: turnstileCheck.error };
+    }
+
+    // SEC-12: Charge per-account sign-in rate limit AFTER human verification (Turnstile) so
+    // failed bot challenges cannot lock out a legitimate user's shared account quota.
     const emailHash = await sha256Hex(email);
     const acctRl = await enforceRateLimit({
       repo,
@@ -787,17 +802,6 @@ export function registerProductionCoreRoutes(
       message: 'Too many sign-in attempts for this account. Please wait 15 minutes before trying again.'
     });
     if (acctRl) return acctRl;
-
-    const turnstileCheck = await verifyTurnstileToken({
-      env: req.env,
-      token: body['cf-turnstile-response'] ?? body.cfTurnstileToken,
-      expectedAction: 'login',
-      clientIp
-    });
-    if (!turnstileCheck.ok) {
-      reply.code(turnstileCheck.status);
-      return { error: turnstileCheck.error };
-    }
 
     const user = await repo.getUserByEmail(email);
     if (!user) {
@@ -1277,7 +1281,8 @@ export function registerProductionCoreRoutes(
       return { error: 'Unable to complete two-factor sign-in.' };
     }
 
-    // SEC-12: Per-account TOTP verification rate limit
+    // SEC-12: Per-account TOTP verification rate limit; preserve the challenge on 429 so waiting
+    // out Retry-After keeps the original expiry and attempt count intact.
     const totpRl = await enforceRateLimit({
       repo,
       reply,
@@ -1286,7 +1291,10 @@ export function registerProductionCoreRoutes(
       windowSeconds: 900,
       message: 'Too many two-factor verification attempts. Please wait 15 minutes before trying again.'
     });
-    if (totpRl) return totpRl;
+    if (totpRl) {
+      await repo.saveOAuthState(saved);
+      return totpRl;
+    }
 
     const validOtp = await verifyTotpCode(user.totpSecret, totpCode);
     if (!validOtp) {
@@ -1486,7 +1494,7 @@ export function registerProductionCoreRoutes(
       env: req.env,
       token: body['cf-turnstile-response'] ?? body.cfTurnstileToken,
       expectedAction: 'forgot_password',
-      clientIp
+      clientIp: getClientAddress(req)
     });
     if (!turnstileCheck.ok) {
       reply.code(turnstileCheck.status);
@@ -1785,11 +1793,25 @@ export function registerProductionCoreRoutes(
         return { error: 'This invitation has been revoked by the workspace owner.' };
       }
 
-      const tokenToVerify =
-        freshVerificationToken ||
-        (!collaborator.emailVerified && collaborator.verificationToken
-          ? collaborator.verificationToken
-          : null);
+      // On invitation retry for an existing unverified account, generate and persist a fresh raw
+      // verification token so we NEVER email the stored sha256: hash (SEC-16).
+      let tokenToVerify = freshVerificationToken;
+      if (!tokenToVerify && !collaborator.emailVerified) {
+        const retryRawToken = randomToken('ver', 24);
+        const persistedVerify = await runAtomicUserMutation(
+          repo,
+          collaborator.userId,
+          (fresh) => {
+            if (fresh.emailVerified) return { save: false, value: false };
+            fresh.verificationToken = retryRawToken;
+            return { save: true, value: true };
+          },
+          { hydration: { chunks: 'none' } }
+        );
+        if (persistedVerify?.value) {
+          tokenToVerify = retryRawToken;
+        }
+      }
       if (tokenToVerify) {
         const origin = getRequestOrigin(req);
         const verifyUrl = `${origin}/activate-user?token=${encodeURIComponent(tokenToVerify)}`;
@@ -3648,17 +3670,33 @@ export function registerProductionCoreRoutes(
     }
 
     const isDmThread = found.item.channelType === 'DM';
-    const delivery = await dispatchOutboundSocialReply({
-      repo,
-      env: req.env,
-      blogId: found.blogId,
-      network: found.item.network,
-      channelType: found.item.channelType,
-      mode: isDmThread ? 'dm' : 'comment_reply',
-      recipientId: found.item.externalSenderId || (isDmThread ? found.item.externalTargetId : null) || null,
-      commentId: isDmThread ? null : (found.item.externalCommentId || found.item.externalTargetId || null),
-      text: replyText
-    });
+    let delivery: Awaited<ReturnType<typeof dispatchOutboundSocialReply>>;
+    try {
+      delivery = await dispatchOutboundSocialReply({
+        repo,
+        env: req.env,
+        blogId: found.blogId,
+        network: found.item.network,
+        channelType: found.item.channelType,
+        mode: isDmThread ? 'dm' : 'comment_reply',
+        recipientId: found.item.externalSenderId || (isDmThread ? found.item.externalTargetId : null) || null,
+        commentId: isDmThread ? null : (found.item.externalCommentId || found.item.externalTargetId || null),
+        text: replyText
+      });
+    } catch (err) {
+      if (err instanceof PreDispatchReplyError && approvedInboxTaskId) {
+        await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
+          const task = fresh.workspace.reviewTasks.find((t) => t.id === approvedInboxTaskId);
+          if (task) {
+            delete task.consumedAt;
+            task.executionDetail = `Released after pre-dispatch credential error: ${err.message}`;
+          }
+          return { save: true, value: true };
+        }).catch(() => undefined);
+        throw err.causeErr;
+      }
+      throw err;
+    }
 
     const msg = {
       id: randomToken('msg', 4),
@@ -4143,6 +4181,7 @@ export function registerProductionCoreRoutes(
           workspace: found.owner.workspace,
           post: draftPost,
           claimToken,
+          expectedDestinationAccountIds: resolvePostDestinationAccountIds(publishBrand, draftPost.networks),
           onDestinationResult: async (partialResults) => {
             await runAtomicUserMutation(repo, found.owner.userId, async (fresh) => {
               const target = fresh.workspace.plannerPosts.find((p) => p.id === id);
@@ -5551,22 +5590,33 @@ export function registerProductionCoreRoutes(
         }).catch(() => {});
       };
 
-      const remote = await updateRemoteAdCampaign({
-        repo,
-        env: req.env,
-        blogId: cmp.blogId,
-        campaign: cmp,
-        nextStatus,
-        nextDailyBudget
-      });
+      let remote: Awaited<ReturnType<typeof updateRemoteAdCampaign>>;
+      try {
+        remote = await updateRemoteAdCampaign({
+          repo,
+          env: req.env,
+          blogId: cmp.blogId,
+          campaign: cmp,
+          nextStatus,
+          nextDailyBudget
+        });
+      } catch (err) {
+        await releaseOpTokens();
+        throw err;
+      }
       if (!remote.ok) {
         await releaseOpTokens();
         if (approvedAdTaskId) {
           await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
             const task = fresh.workspace.reviewTasks.find((t) => t.id === approvedAdTaskId);
             if (task) {
-              delete task.consumedAt;
-              task.executionDetail = `Upstream rejected: ${remote.error}`;
+              if (remote.confirmedNoWrite) {
+                delete task.consumedAt;
+                task.executionDetail = `Upstream rejected (no write): ${remote.error}`;
+              } else {
+                // Keep consumedAt held when the remote POST may have succeeded; reconcile first.
+                task.executionDetail = `Unconfirmed upstream Meta Ads outcome (${remote.code}); reconcile live campaign state before retrying.`;
+              }
             }
             return { save: true, value: true };
           }).catch(() => undefined);

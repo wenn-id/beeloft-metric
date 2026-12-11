@@ -1698,6 +1698,7 @@ export interface EdgeEnv {
   ALLOW_EPHEMERAL_MEMORY_FALLBACK?: string;
   PUBLIC_APP_URL?: string;
   TRUSTED_PROXY_IPS?: string;
+  TRUST_CF_CONNECTING_IP?: string;
   ADMIN_BOOTSTRAP_TOKEN?: string;
   APP_ENCRYPTION_KEY?: string;
   APP_ENCRYPTION_KEY_PREVIOUS?: string;

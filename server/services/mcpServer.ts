@@ -38,6 +38,7 @@ import {
   canonicalizeOverrides,
   computePlannerPostRevision,
   postToRevisionInput,
+  resolvePostDestinationAccountIds,
   sanitizeNetworkOverrides
 } from './plannerRevision.js';
 import { recordPublishedDeliveries, selectPostsPublishedInWindow } from './postInventory.js';
@@ -55,6 +56,7 @@ import { describeTemplate } from './reportSections.js';
 import {
   dispatchOutboundSocialReply,
   mergeDeliveryResults,
+  PreDispatchReplyError,
   PublishClaimLostError,
   publishPostToConnectedNetworks
 } from './socialPublish.js';
@@ -1280,6 +1282,7 @@ export async function handleMcpJsonRpc(params: {
         }
         const task = found.item;
         let revisionCurrent: boolean | null = null;
+        let scheduledTimeReached: boolean | null = null;
         if (task.actionKind === 'publish_post' || (!task.standalone && task.postId)) {
           const linked = found.owner.workspace.plannerPosts.find(
             (p) => p.id === task.postId && p.blogId === task.blogId
@@ -1288,8 +1291,11 @@ export async function handleMcpJsonRpc(params: {
           if (linked && task.contentRevision) {
             const liveRev = await computePlannerPostRevision(postToRevisionInput(linked, linkedBrand));
             revisionCurrent = liveRev === task.contentRevision && !task.stale;
+            const schedMs = Date.parse(linked.scheduledAt);
+            scheduledTimeReached = !Number.isFinite(schedMs) || schedMs <= Date.now() + 60_000;
           } else {
             revisionCurrent = false;
+            scheduledTimeReached = false;
           }
         } else if (task.actionKind === 'inbox_reply' && task.actionPayloadHash && task.actionPayload) {
           const check = await computeActionPayloadHash('inbox_reply', {
@@ -1310,7 +1316,8 @@ export async function handleMcpJsonRpc(params: {
           task.approvedVia === 'human_session' &&
           !task.stale &&
           !task.consumedAt &&
-          revisionCurrent !== false;
+          revisionCurrent !== false &&
+          scheduledTimeReached !== false;
         await recordAudit({
           repo,
           userId: user.userId,
@@ -1321,7 +1328,17 @@ export async function handleMcpJsonRpc(params: {
           authMethod: auth.authMethod,
           detail: `Inspected ${task.id} (${task.status}${task.consumedAt ? ', consumed' : ''})`
         });
-        return rpcResult(req.id, toolOk({ ok: true, task, revisionCurrent, readyToExecute }), negotiatedProto);
+        return rpcResult(
+          req.id,
+          toolOk({
+            ok: true,
+            task,
+            revisionCurrent,
+            ...(scheduledTimeReached !== null ? { scheduledTimeReached } : {}),
+            readyToExecute
+          }),
+          negotiatedProto
+        );
       }
 
       const access = await resolveBrandAccess(repo, user, parseBlogIdArg(args.blogId));
@@ -2257,6 +2274,8 @@ export async function handleMcpJsonRpc(params: {
           }
           const freshBrand = freshOwner.workspace.brands.find((b) => b.blogId === freshPost.blogId);
           const freshRev = await computePlannerPostRevision(postToRevisionInput(freshPost, freshBrand));
+          const dispatchedPostOnlyRev = await computePlannerPostRevision(postToRevisionInput(freshPost));
+          const expectedDestinationAccountIds = resolvePostDestinationAccountIds(freshBrand, freshPost.networks);
           if (freshTask.stale || freshTask.status !== 'APPROVED' || freshTask.approvedVia !== 'human_session' || freshTask.contentRevision !== freshRev) {
             return rpcResult(req.id, toolErr('APPROVAL_STALE_REVISION', 'Approval became stale or was modified before dispatch.'), negotiatedProto);
           }
@@ -2273,15 +2292,32 @@ export async function handleMcpJsonRpc(params: {
             workspace: freshOwner.workspace,
             post: draftPost,
             claimToken,
+            expectedDestinationAccountIds,
             onDestinationResult: async (receipts) => {
               await runAtomicUserMutation(repo, found.owner.userId, async (fresh) => {
                 const post = [...fresh.workspace.plannerPosts, ...fresh.workspace.deletedPosts]
                   .find((item) => item.id === draftPost.id && item.blogId === draftPost.blogId);
-                const postBrand = fresh.workspace.brands.find((b) => b.blogId === draftPost.blogId);
-                if (!post || await computePlannerPostRevision(postToRevisionInput(post, postBrand)) !== freshRev) {
-                  return { save: false, value: false };
+                // Preserve delivery receipts when post content/schedule is unchanged (even if
+                // another channel reconnected mid-flight). If the post was edited concurrently,
+                // store receipts on a revision checkpoint so PublishClaimLostError cannot lose them.
+                if (post && (await computePlannerPostRevision(postToRevisionInput(post))) === dispatchedPostOnlyRev) {
+                  post.deliveryResults = mergeDeliveryResults(post.deliveryResults, receipts);
+                  return { save: true, value: true };
                 }
-                post.deliveryResults = mergeDeliveryResults(post.deliveryResults, receipts);
+                const checkpointId = `${draftPost.id}-rev-${freshRev.slice(0, 8)}`;
+                const existingCheckpoint = fresh.workspace.plannerPosts.find((item) => item.id === checkpointId);
+                if (existingCheckpoint) {
+                  existingCheckpoint.deliveryResults = mergeDeliveryResults(existingCheckpoint.deliveryResults, receipts);
+                } else {
+                  fresh.workspace.plannerPosts.push({
+                    ...draftPost,
+                    id: checkpointId,
+                    status: 'FAILED',
+                    receiptCheckpoint: true,
+                    notes: `In-flight MCP delivery checkpoint (${freshRev.slice(0, 8)}).`,
+                    deliveryResults: mergeDeliveryResults(draftPost.deliveryResults, receipts)
+                  });
+                }
                 return { save: true, value: true };
               });
             }
@@ -2395,17 +2431,33 @@ export async function handleMcpJsonRpc(params: {
         }
         const threadSnap = claimed.value.threadSnapshot;
         const isDm = threadSnap.channelType === 'DM';
-        const delivery = await dispatchOutboundSocialReply({
-          repo,
-          env,
-          blogId: task.blogId,
-          network: threadSnap.network,
-          channelType: threadSnap.channelType,
-          mode: isDm ? 'dm' : 'comment_reply',
-          recipientId: threadSnap.externalSenderId || (isDm ? threadSnap.externalTargetId : null) || null,
-          commentId: isDm ? null : (threadSnap.externalCommentId || threadSnap.externalTargetId || null),
-          text: replyText
-        });
+        let delivery: Awaited<ReturnType<typeof dispatchOutboundSocialReply>>;
+        try {
+          delivery = await dispatchOutboundSocialReply({
+            repo,
+            env,
+            blogId: task.blogId,
+            network: threadSnap.network,
+            channelType: threadSnap.channelType,
+            mode: isDm ? 'dm' : 'comment_reply',
+            recipientId: threadSnap.externalSenderId || (isDm ? threadSnap.externalTargetId : null) || null,
+            commentId: isDm ? null : (threadSnap.externalCommentId || threadSnap.externalTargetId || null),
+            text: replyText
+          });
+        } catch (err) {
+          if (err instanceof PreDispatchReplyError) {
+            await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
+              const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
+              if (t) {
+                delete t.consumedAt;
+                t.executionDetail = `Released after pre-dispatch credential error: ${err.message}`;
+              }
+              return { save: true, value: true };
+            }).catch(() => undefined);
+            throw err.causeErr;
+          }
+          throw err;
+        }
         const msg = {
           id: randomToken('msg', 4),
           sender: 'operator' as const,
@@ -2504,8 +2556,12 @@ export async function handleMcpJsonRpc(params: {
           await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
             const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
             if (t) {
-              delete t.consumedAt;
-              t.executionDetail = `Upstream rejected: ${remote.error}`;
+              if (remote.confirmedNoWrite) {
+                delete t.consumedAt;
+                t.executionDetail = `Upstream rejected (no write): ${remote.error}`;
+              } else {
+                t.executionDetail = `Unconfirmed upstream Meta Ads outcome (${remote.code}); reconcile live campaign state before retrying.`;
+              }
             }
             return { save: true, value: true };
           }).catch(() => undefined);

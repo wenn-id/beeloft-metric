@@ -200,6 +200,16 @@ export async function handleEdgeApiRequest(
     url.pathname === '/oauth/token' ||
     url.pathname === '/oauth/revoke';
 
+  const applyCorsHeaders = (headers: Headers) => {
+    if (isPublicBeacon) {
+      headers.set('Access-Control-Allow-Origin', '*');
+    } else if (isTrustedOrigin(reqOrigin, env) && reqOrigin) {
+      headers.set('Access-Control-Allow-Origin', reqOrigin);
+      headers.set('Access-Control-Allow-Credentials', 'true');
+      headers.set('Vary', 'Origin');
+    }
+  };
+
   if (request.method === 'OPTIONS') {
     const preflightHeaders = new Headers({
       'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
@@ -368,6 +378,7 @@ export async function handleEdgeApiRequest(
           !isAllowedMutationContentType(url.pathname, reqContentType)
         ) {
           const unsupHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
+          applyCorsHeaders(unsupHeaders);
           applySecurityHeaders(unsupHeaders, isHttps);
           return new Response(
             JSON.stringify({
@@ -388,6 +399,7 @@ export async function handleEdgeApiRequest(
             parsedBody = JSON.parse(rawBody);
           } catch {
             const badJsonHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
+            applyCorsHeaders(badJsonHeaders);
             applySecurityHeaders(badJsonHeaders, isHttps);
             return new Response(JSON.stringify({ error: 'Invalid JSON request body.' }), {
               status: 400,
@@ -395,12 +407,13 @@ export async function handleEdgeApiRequest(
             });
           }
         } else if (!reqContentType.trim()) {
-          // Empty content-type on public beacons/legacy callers only
+          // Empty content-type on public beacons and signed webhooks only
           if (
             url.pathname === '/s/collect' ||
             url.pathname === '/s/session' ||
             url.pathname === '/s' ||
-            url.pathname === '/p'
+            url.pathname === '/p' ||
+            url.pathname.startsWith('/api/v2/webhooks/')
           ) {
             try {
               parsedBody = JSON.parse(rawBody);
@@ -409,6 +422,7 @@ export async function handleEdgeApiRequest(
             }
           } else {
             const unsupHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
+            applyCorsHeaders(unsupHeaders);
             applySecurityHeaders(unsupHeaders, isHttps);
             return new Response(
               JSON.stringify({
@@ -419,12 +433,13 @@ export async function handleEdgeApiRequest(
             );
           }
         } else {
-          // Public beacons (/s/collect, /s/session, /s, /p) may arrive as text/plain from sendBeacon
+          // Public beacons (/s/collect, /s/session, /s, /p) and signed webhooks may arrive as text/plain
           if (
             url.pathname === '/s/collect' ||
             url.pathname === '/s/session' ||
             url.pathname === '/s' ||
-            url.pathname === '/p'
+            url.pathname === '/p' ||
+            url.pathname.startsWith('/api/v2/webhooks/')
           ) {
             try {
               parsedBody = JSON.parse(rawBody);
@@ -443,13 +458,7 @@ export async function handleEdgeApiRequest(
   const responseHeaders = new Headers();
   const setCookies: string[] = [];
 
-  if (isPublicBeacon) {
-    responseHeaders.set('Access-Control-Allow-Origin', '*');
-  } else if (isTrustedOrigin(reqOrigin, env) && reqOrigin) {
-    responseHeaders.set('Access-Control-Allow-Origin', reqOrigin);
-    responseHeaders.set('Access-Control-Allow-Credentials', 'true');
-    responseHeaders.set('Vary', 'Origin');
-  }
+  applyCorsHeaders(responseHeaders);
 
   const reply: RouteReply = {
     code(s: number) {
@@ -490,6 +499,7 @@ export async function handleEdgeApiRequest(
     const csrfDenied = enforceGlobalCookieCsrf(routeReq, reply, url.pathname);
     if (csrfDenied) {
       const csrfHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
+      applyCorsHeaders(csrfHeaders);
       applySecurityHeaders(csrfHeaders, isHttps);
       return new Response(JSON.stringify(csrfDenied), { status: 403, headers: csrfHeaders });
     }

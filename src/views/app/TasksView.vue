@@ -92,8 +92,8 @@
             <div v-for="entry in overrideEntries(t)" :key="`${t.id}-ov-${entry.network}`" class="bm-task-override-item">
               <div class="bm-task-override-item__head">
                 <NetworkBadge :network="entry.network" />
-                <span v-if="entry.override.postFormat || entry.override.igPlacement || entry.override.fbPlacement" class="bm-task-override-meta">
-                  {{ entry.override.postFormat || entry.override.igPlacement || entry.override.fbPlacement }}
+                <span v-if="effectiveOverridePlacement(entry.network, entry.override)" class="bm-task-override-meta">
+                  {{ effectiveOverridePlacement(entry.network, entry.override) }}
                 </span>
                 <span v-if="entry.override.privacyLevel" class="bm-task-override-meta">
                   Privacy: {{ entry.override.privacyLevel }}
@@ -265,6 +265,28 @@ function overrideEntries(
       network: net as NetworkKey,
       override: val as NetworkPostOverride
     }));
+}
+
+/**
+ * Resolve placement using the exact network-specific precedence enforced by socialPublish.ts
+ * (igPlacement > postFormat on Instagram, fbPlacement > postFormat on Facebook).
+ */
+function effectiveOverridePlacement(network: NetworkKey, override: NetworkPostOverride): string {
+  if (network === 'instagram') {
+    const chosen = override.igPlacement || override.postFormat || '';
+    if (override.igPlacement && override.postFormat && override.igPlacement !== override.postFormat) {
+      return `${chosen} (postFormat: ${override.postFormat})`;
+    }
+    return chosen;
+  }
+  if (network === 'facebook') {
+    const chosen = override.fbPlacement || override.postFormat || '';
+    if (override.fbPlacement && override.postFormat && override.fbPlacement !== override.postFormat) {
+      return `${chosen} (postFormat: ${override.postFormat})`;
+    }
+    return chosen;
+  }
+  return override.postFormat || override.igPlacement || override.fbPlacement || '';
 }
 
 function statusTone(st: ReviewTask['status']): 'warning' | 'success' | 'danger' {

@@ -3,7 +3,11 @@ import { WEB_EVENT_RETENTION_DAYS } from '../services/webEventFacts.js';
 import { randomToken } from '../security/crypto.js';
 import { computeNextAutoListRunIso } from '../services/autolistSchedule.js';
 import { checkMonthlyPostQuota } from '../services/plannerQuota.js';
-import { computePlannerPostRevision, postToRevisionInput } from '../services/plannerRevision.js';
+import {
+  computePlannerPostRevision,
+  postToRevisionInput,
+  resolvePostDestinationAccountIds
+} from '../services/plannerRevision.js';
 import {
   autoListEntryNeedsHumanApproval,
   scheduledDispatchNeedsHumanApproval,
@@ -320,6 +324,8 @@ export async function runScheduledJobs(
       deliveryResults: post.deliveryResults ? post.deliveryResults.map((d) => ({ ...d })) : undefined
     };
     const dispatchedRevision = await computePlannerPostRevision(postToRevisionInput(dispatchedSnapshot, brand));
+    const dispatchedPostOnlyRevision = await computePlannerPostRevision(postToRevisionInput(dispatchedSnapshot));
+    const expectedDestinationAccountIds = resolvePostDestinationAccountIds(brand, dispatchedSnapshot.networks);
 
     if (scheduledDispatchNeedsHumanApproval(post, dispatchedRevision)) {
       // Last written by an API token / AI agent with no human approval for this exact revision:
@@ -360,6 +366,7 @@ export async function runScheduledJobs(
         post: dispatchedSnapshot,
         claimToken,
         deferPostInventory: true,
+        expectedDestinationAccountIds,
         onDestinationResult: async (partialResults) => {
           await runAtomicUserMutation(
             repo,
@@ -367,9 +374,10 @@ export async function runScheduledJobs(
             async (fresh) => {
               const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
               if (targetPost) {
-                const freshBrand = fresh.workspace.brands.find((b) => b.blogId === targetPost.blogId);
-                const liveRevision = await computePlannerPostRevision(postToRevisionInput(targetPost, freshBrand));
-                if (liveRevision !== dispatchedRevision) {
+                // Separate post content/schedule edits from connection changes so an account
+                // disconnect/reconnect mid-flight never discards accepted delivery receipts.
+                const livePostOnlyRev = await computePlannerPostRevision(postToRevisionInput(targetPost));
+                if (livePostOnlyRev !== dispatchedPostOnlyRevision) {
                   // Do not attach dispatched revision receipts onto a newer concurrent draft
                   return { save: false, value: false };
                 }
@@ -436,9 +444,10 @@ export async function runScheduledJobs(
         let rescheduleAtIso: string | null = null;
 
         if (targetPost) {
-          const liveBrandForRev = fresh.workspace.brands.find((b) => b.blogId === targetPost.blogId);
-          const liveRevision = await computePlannerPostRevision(postToRevisionInput(targetPost, liveBrandForRev));
-          concurrentlyEdited = liveRevision !== dispatchedRevision;
+          // Separate connection changes from actual post edits: an unchanged post whose channel
+          // disconnected/reconnected mid-flight keeps its delivery status and is NEVER re-queued.
+          const livePostOnlyRev = await computePlannerPostRevision(postToRevisionInput(targetPost));
+          concurrentlyEdited = livePostOnlyRev !== dispatchedPostOnlyRevision;
 
           if (concurrentlyEdited) {
             // Preserve the newer edited draft/reschedule intact (do NOT mark the edited caption PUBLISHED)

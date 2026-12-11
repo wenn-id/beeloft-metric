@@ -18,7 +18,8 @@ import {
   resolveAuthContext,
   resolveAuthenticatedUser,
   sanitizeExternalUrl,
-  sanitizePublicHttpsUrl
+  sanitizePublicHttpsUrl,
+  SESSION_COOKIE_NAME
 } from '../security/authGuard.js';
 import { MCP_SCOPE_CATALOG, validateMcpScopesInput } from '../services/mcpScopes.js';
 import {
@@ -1011,9 +1012,15 @@ export function registerProductionExtraRoutes(
       reply.code(400);
       return { error: res.error };
     }
-    // SEC-19: Bind channel-connect state to an HttpOnly cookie on the initiating browser session.
+    // SEC-19: Bind each channel-connect state to an HttpOnly cookie collection on the initiating
+    // browser session so concurrent tabs do not overwrite or clear each other's active attempts.
     const stateHash = await sha256Hex(res.state);
-    reply.setCookie(OAUTH_CONNECT_STATE_COOKIE, stateHash, {
+    const existingStateHashes = (getCookieValue(req, OAUTH_CONNECT_STATE_COOKIE) || '')
+      .split('|')
+      .map((entry) => entry.trim())
+      .filter((entry) => /^[0-9a-f]{64}$/i.test(entry));
+    const nextStateHashes = [...existingStateHashes.filter((h) => h !== stateHash), stateHash].slice(-6);
+    reply.setCookie(OAUTH_CONNECT_STATE_COOKIE, nextStateHashes.join('|'), {
       path: '/api/v2/oauth',
       httpOnly: true,
       sameSite: 'lax',
@@ -1040,13 +1047,25 @@ export function registerProductionExtraRoutes(
     const stateStr = q.state || '';
     const isPopup = stateStr.startsWith('oasp');
     const authCode = q.code || q.auth_code;
-    const cookieStateHash = getCookieValue(req, OAUTH_CONNECT_STATE_COOKIE) || '';
-    reply.clearCookie(OAUTH_CONNECT_STATE_COOKIE, {
-      path: '/api/v2/oauth',
-      httpOnly: true,
-      sameSite: 'lax',
-      secure: isHttpsRequest(req)
-    });
+    const rawStateCookie = getCookieValue(req, OAUTH_CONNECT_STATE_COOKIE) || '';
+    const cookieStateHashes = rawStateCookie
+      .split('|')
+      .map((entry) => entry.trim())
+      .filter((entry) => /^[0-9a-f]{64}$/i.test(entry));
+    const consumeMatchingStateCookie = (matchedHash: string) => {
+      const remaining = cookieStateHashes.filter((h) => !timingSafeEqualStr(h, matchedHash));
+      const cookieOpts = {
+        path: '/api/v2/oauth',
+        httpOnly: true,
+        sameSite: 'lax' as const,
+        secure: isHttpsRequest(req)
+      };
+      if (remaining.length > 0) {
+        reply.setCookie(OAUTH_CONNECT_STATE_COOKIE, remaining.join('|'), { ...cookieOpts, maxAge: 900 });
+      } else {
+        reply.clearCookie(OAUTH_CONNECT_STATE_COOKIE, cookieOpts);
+      }
+    };
     reply.header('Cache-Control', 'no-store');
 
     const renderCallbackError = (reason: string) => {
@@ -1065,6 +1084,12 @@ export function registerProductionExtraRoutes(
     };
 
     if (q.error || !authCode || !q.state) {
+      if (q.state) {
+        const errStateHash = await sha256Hex(q.state);
+        if (cookieStateHashes.some((h) => timingSafeEqualStr(h, errStateHash))) {
+          consumeMatchingStateCookie(errStateHash);
+        }
+      }
       const reason = q.error_description || q.error || 'cancelled';
       return renderCallbackError(reason);
     }
@@ -1076,9 +1101,11 @@ export function registerProductionExtraRoutes(
       return renderCallbackError('Active browser sign-in session required to finish connecting this channel.');
     }
     const expectedStateHash = await sha256Hex(q.state);
-    if (!cookieStateHash || !timingSafeEqualStr(cookieStateHash, expectedStateHash)) {
+    if (!cookieStateHashes.some((h) => timingSafeEqualStr(h, expectedStateHash))) {
       return renderCallbackError('Invalid or missing OAuth state cookie. Please restart the connection from Voution.');
     }
+    // Clear ONLY the matching attempt's state hash so concurrent channel connections in other tabs stay intact.
+    consumeMatchingStateCookie(expectedStateHash);
 
     const res = await exchangeOAuthCallback({
       repo,
@@ -2483,7 +2510,7 @@ export function registerProductionExtraRoutes(
       executionsCount: 0,
       executions: []
     };
-    await runAtomicUserMutation(
+    const created = await runAtomicUserMutation(
       repo,
       access.owner.userId,
       (fresh) => {
@@ -2492,8 +2519,12 @@ export function registerProductionExtraRoutes(
       },
       { initialUser: access.owner }
     );
+    if (!created?.value) {
+      reply.code(404);
+      return { error: 'Workspace owner account not found.' };
+    }
     return {
-      data: flow,
+      data: created.value,
       ...(heldAsPaused
         ? {
             approvalRequired: true,
@@ -4471,23 +4502,56 @@ export function registerProductionExtraRoutes(
     const nextTokenHash = await hashStoredToken(nextToken);
     const tokenPrefix = formatMaskedApiTokenPrefix(nextToken);
 
+    // Capture the verified session & credential snapshot so a CAS retry after concurrent
+    // password recovery or 2FA change cannot commit a fresh API token using stale step-up proof.
+    const rawSessionCookie = getCookieValue(req, SESSION_COOKIE_NAME) || '';
+    const verifiedSessionHash = rawSessionCookie ? await sha256Hex(rawSessionCookie) : '';
+    const verifiedUsedTotp = Boolean(user.totpEnabled && user.totpSecret);
+    const verifiedTotpSecret = user.totpSecret;
+    const verifiedPasswordHash = user.passwordHash;
+    const verifiedPasswordSalt = user.passwordSalt;
+
     const updated = await runAtomicUserMutation(
       repo,
       user.userId,
-      (fresh) => {
+      async (fresh) => {
+        if (fresh.status !== 'ACTIVE' || !fresh.emailVerified) {
+          return { save: false, value: 'PREREQ_CHANGED' as const };
+        }
+        const credentialStillMatches = verifiedUsedTotp
+          ? Boolean(fresh.totpEnabled && fresh.totpSecret && fresh.totpSecret === verifiedTotpSecret)
+          : !fresh.totpEnabled &&
+            fresh.passwordHash === verifiedPasswordHash &&
+            fresh.passwordSalt === verifiedPasswordSalt;
+        if (!credentialStillMatches) {
+          return { save: false, value: 'PREREQ_CHANGED' as const };
+        }
+        if (verifiedSessionHash) {
+          const activeSession = await repo.getSession(verifiedSessionHash);
+          if (!activeSession || activeSession.userId !== fresh.userId) {
+            return { save: false, value: 'PREREQ_CHANGED' as const };
+          }
+        }
         fresh.apiToken = nextTokenHash;
         fresh.workspace.user.apiToken = '';
         fresh.workspace.user.apiTokenPrefix = tokenPrefix;
         fresh.workspace.user.apiTokenCreatedAt = nowIso;
         fresh.workspace.user.apiTokenLastUsedAt = null;
         fresh.workspace.user.apiTokenExpiresAt = expiresAtIso;
-        return { save: true, value: true };
+        return { save: true, value: 'ROTATED' as const };
       },
       { initialUser: user }
     );
     if (!updated) {
       reply.code(404);
       return { error: 'User account not found.' };
+    }
+    if (updated.value === 'PREREQ_CHANGED') {
+      reply.code(401);
+      return {
+        code: 'STEP_UP_PREREQUISITES_CHANGED',
+        error: 'Your session or account credentials changed during token rotation. Sign in and verify again.'
+      };
     }
     reply.header('Cache-Control', 'no-store');
     return {
@@ -4650,10 +4714,14 @@ export function registerProductionExtraRoutes(
           error: 'Enter a valid 6-digit authenticator code to disable two-factor authentication.'
         };
       }
-      await runAtomicUserMutation(
+      const verifiedSecret = user.totpSecret;
+      const disabled = await runAtomicUserMutation(
         repo,
         user.userId,
         (fresh) => {
+          if (fresh.totpSecret !== verifiedSecret) {
+            return { save: false, value: false };
+          }
           fresh.totpEnabled = false;
           fresh.totpSecret = null;
           fresh.workspace.user.totpEnabled = false;
@@ -4661,6 +4729,10 @@ export function registerProductionExtraRoutes(
         },
         { initialUser: user }
       );
+      if (disabled?.value === false) {
+        reply.code(409);
+        return { error: 'Two-factor settings changed. Enter a code from the current authenticator and try again.' };
+      }
       return { data: { totpEnabled: false } };
     }
 
@@ -4686,16 +4758,24 @@ export function registerProductionExtraRoutes(
       return { error: 'Invalid 6-digit TOTP verification code. Check your device clock and try again.' };
     }
 
-    await runAtomicUserMutation(
+    const verifiedEnableSecret = user.totpSecret;
+    const enabled = await runAtomicUserMutation(
       repo,
       user.userId,
       (fresh) => {
+        if (!fresh.totpSecret || fresh.totpSecret !== verifiedEnableSecret) {
+          return { save: false, value: false };
+        }
         fresh.totpEnabled = true;
         fresh.workspace.user.totpEnabled = true;
         return { save: true, value: true };
       },
       { initialUser: user }
     );
+    if (!enabled || !enabled.value) {
+      reply.code(409);
+      return { error: 'Two-factor setup changed while verifying the code. Start setup again.' };
+    }
     return { data: { totpEnabled: true } };
   });
 

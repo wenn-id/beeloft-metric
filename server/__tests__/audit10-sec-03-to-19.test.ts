@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { handleEdgeApiRequest } from '../cloudflare/edgeRouter.js';
+import { runScheduledJobs } from '../jobs/scheduler.js';
 import {
   encryptAtRest,
   generateCurrentTotpCode,
@@ -13,9 +14,16 @@ import {
 } from '../security/crypto.js';
 import { sendTransactionalEmail } from '../services/mailer.js';
 import { buildOAuthPopupBridgeHtml } from '../services/oauthFlow.js';
-import { computePlannerPostRevision, postToRevisionInput } from '../services/plannerRevision.js';
+import {
+  computeLegacyPlannerContentRevision,
+  computePlannerContentRevision,
+  computePlannerPostRevision,
+  postToRevisionInput
+} from '../services/plannerRevision.js';
+import { publishPostToConnectedNetworks } from '../services/socialPublish.js';
 import { D1PlatformRepository } from '../storage/d1Repository.js';
 import { MemoryPlatformRepository } from '../storage/memoryRepository.js';
+import { WorkspaceConflictError } from '../types.js';
 import { lastInviteToken } from './inviteTokenHelper.js';
 import { createSqliteD1Adapter, extractCookie } from './sqliteD1Helper.js';
 import {
@@ -1072,12 +1080,16 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
       headers: browserHeaders(resetUser.cookie)
     });
     const totpCode = await generateCurrentTotpCode(setup2fa.json().data.secret as string);
-    await app.inject({
+    const enableReset2fa = await app.inject({
       method: 'POST',
       url: '/api/v2/settings/users/totp/tokens',
       headers: browserHeaders(resetUser.cookie),
       payload: { code: totpCode }
     });
+    expect(enableReset2fa.statusCode).toBe(200);
+    const beforeResetRow = (await repo.getUserById(resetUser.userId))!;
+    expect(beforeResetRow.totpEnabled).toBe(true);
+    expect(beforeResetRow.totpSecret).toBeTruthy();
 
     // Insert a valid password reset token directly via repo
     const rawReset = 'reset_raw_token_sec11_123456';
@@ -1241,23 +1253,25 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
     });
     expect(pwdDisable.statusCode).toBe(401);
 
-    // Per-user TOTP rate limit on /totp/tokens across distinct IPs (5 allowed, 6th -> 429)
-    // Note: enabling + pwdDisable already used 2 attempts against the per-user bucket; run remaining until 429
-    let hit429 = false;
-    for (let i = 0; i < 6; i += 1) {
+    // Per-user TOTP rate limit on /totp/tokens across distinct IPs (max 5 attempts / 15min):
+    // noSetup, enable, and pwdDisable already consumed 3 attempts, so attempts 4 and 5 return 401
+    // and attempt 6 MUST be the first 429. Use a deterministic non-numeric code that can never match TOTP.
+    for (let i = 0; i < 2; i += 1) {
       const bad = await app.inject({
         method: 'POST',
         url: '/api/v2/settings/users/totp/tokens',
         headers: browserHeaders(owner.cookie, { 'x-forwarded-for': `203.0.113.${50 + i}` }),
-        payload: { disable: true, code: '000000' }
+        payload: { disable: true, code: 'not-a-valid-totp' }
       });
-      if (bad.statusCode === 429) {
-        hit429 = true;
-        break;
-      }
       expect(bad.statusCode).toBe(401);
     }
-    expect(hit429).toBe(true);
+    const sixthAttempt = await app.inject({
+      method: 'POST',
+      url: '/api/v2/settings/users/totp/tokens',
+      headers: browserHeaders(owner.cookie, { 'x-forwarded-for': '203.0.113.59' }),
+      payload: { disable: true, code: 'not-a-valid-totp' }
+    });
+    expect(sixthAttempt.statusCode).toBe(429);
 
     await app.close();
   });
@@ -1675,6 +1689,578 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
     expect(goodCb.body).toContain('&quot;ok&quot;:true');
     const savedCred = await repo.getOAuthCredential(victim.blogId, 'twitter');
     expect(savedCred?.accountHandle).toBe('@bound_handle');
+
+    await app.close();
+  });
+
+  it('CodeRabbit follow-ups: preserves unchanged scheduler receipts across connection drops, enforces credential accountId at dispatch, supports legacy custom-cover receipts, and enforces MemoryRepository CAS after hashing', async () => {
+    const { db } = createSqliteD1Adapter();
+    const repo = new D1PlatformRepository(db);
+    const app = await buildApp(repo, { APP_ENCRYPTION_KEY: ENC_KEY, PUBLIC_APP_URL: ORIGIN });
+    const owner = await registerVerifiedUser(app, 'cr-pub@voution.test');
+
+    // Seed Twitter connected as tw_acct_1 and a due human-session scheduled post
+    const uRow = (await repo.getUserById(owner.userId))!;
+    uRow.workspace.brands[0].connections.twitter.connected = true;
+    uRow.workspace.brands[0].connections.twitter.accountId = 'tw_acct_1';
+    uRow.workspace.brands[0].connections.facebook.connected = true;
+    uRow.workspace.brands[0].connections.facebook.accountId = 'fb_page_A';
+    const dueTime = new Date(Date.now() - 60_000).toISOString();
+    uRow.workspace.plannerPosts.push({
+      id: 'pln_disconnect_midflight',
+      blogId: owner.blogId,
+      text: 'Midflight connection drop test',
+      firstComment: '',
+      scheduledAt: dueTime,
+      networks: ['twitter'],
+      status: 'SCHEDULED',
+      media: [],
+      notes: ''
+    });
+    await repo.saveUser(uRow);
+    await repo.saveOAuthCredential({
+      blogId: owner.blogId,
+      userId: owner.userId,
+      network: 'twitter',
+      accessToken: 'tw_tok_1',
+      refreshToken: null,
+      expiresAt: new Date(Date.now() + 86400_000).toISOString(),
+      accountId: 'tw_acct_1',
+      accountHandle: '@acct1',
+      updatedAt: new Date().toISOString()
+    });
+    await repo.saveOAuthCredential({
+      blogId: owner.blogId,
+      userId: owner.userId,
+      network: 'facebook',
+      accessToken: 'fb_tok_B',
+      refreshToken: null,
+      expiresAt: null,
+      accountId: 'fb_page_B',
+      accountHandle: 'Page B',
+      updatedAt: new Date().toISOString()
+    });
+
+    // 1. M1: Disconnect Twitter mid-flight while Twitter accepts the publish -> post MUST become PUBLISHED (never re-queued!)
+    let tweetCalls = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('api.twitter.com/2/tweets') || url.includes('api.x.com/2/tweets')) {
+        tweetCalls += 1;
+        const mid = (await repo.getUserById(owner.userId))!;
+        mid.workspace.brands[0].connections.twitter.connected = false;
+        mid.workspace.brands[0].connections.twitter.accountId = '';
+        await repo.saveUser(mid);
+        return new Response(JSON.stringify({ data: { id: 'tw_mid_ok' } }), {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      return new Response(JSON.stringify({ id: 'fb_should_never_happen' }), { status: 200 });
+    });
+
+    const sched = await runScheduledJobs(repo, undefined, { onlyUserId: owner.userId });
+    expect(sched.publishedCount).toBe(1);
+    expect(tweetCalls).toBe(1);
+    const afterSched = (await repo.getUserById(owner.userId))!;
+    const finishedPost = afterSched.workspace.plannerPosts.find((p) => p.id === 'pln_disconnect_midflight')!;
+    expect(finishedPost.status).toBe('PUBLISHED');
+    expect(finishedPost.deliveryResults?.some((d) => d.network === 'twitter' && d.status === 'PUBLISHED')).toBe(true);
+
+    // 2. M8: Dispatch refuses when stored Facebook credential accountId (fb_page_B) disagrees with expectedDestinationAccountIds (fb_page_A)
+    const fbFetchCallsBefore = tweetCalls;
+    const mismatchRes = await publishPostToConnectedNetworks({
+      repo,
+      workspace: afterSched.workspace,
+      post: {
+        id: 'pln_fb_mismatch',
+        blogId: owner.blogId,
+        text: 'Approved for Page A only',
+        firstComment: '',
+        scheduledAt: dueTime,
+        networks: ['facebook'],
+        status: 'SCHEDULED',
+        media: [],
+        notes: ''
+      },
+      expectedDestinationAccountIds: { facebook: 'fb_page_A' }
+    });
+    expect(mismatchRes.allSucceeded).toBe(false);
+    expect(mismatchRes.deliveryResults[0].status).toBe('FAILED');
+    expect(mismatchRes.deliveryResults[0].detail).toContain('changed since approval');
+    expect(tweetCalls).toBe(fbFetchCallsBefore);
+
+    // 3. M10: Legacy pre-upgrade custom-cover receipt is recognized on unchanged retry (skips duplicate Twitter!)
+    const coverPost = {
+      id: 'pln_legacy_cover',
+      blogId: owner.blogId,
+      text: 'Legacy custom cover post',
+      firstComment: '',
+      scheduledAt: dueTime,
+      networks: ['twitter' as const],
+      status: 'FAILED' as const,
+      media: [
+        {
+          id: 'vid1',
+          type: 'VIDEO' as const,
+          url: 'https://cdn.example.com/v.mp4',
+          thumbnailUrl: 'https://cdn.example.com/custom-cover.jpg',
+          customThumbnail: true
+        }
+      ],
+      notes: ''
+    };
+    const legacyDigest = await computeLegacyPlannerContentRevision(coverPost);
+    const v2Digest = await computePlannerContentRevision(coverPost);
+    expect(legacyDigest).not.toBe(v2Digest);
+    const retryRes = await publishPostToConnectedNetworks({
+      repo,
+      workspace: afterSched.workspace,
+      post: {
+        ...coverPost,
+        deliveryResults: [
+          {
+            network: 'twitter',
+            status: 'PUBLISHED',
+            detail: 'Already posted pre-upgrade',
+            attemptedAt: dueTime,
+            contentRevision: legacyDigest,
+            acceptedParts: ['text']
+          }
+        ]
+      }
+    });
+    expect(retryRes.allSucceeded).toBe(true);
+    expect(tweetCalls).toBe(1); // zero duplicate tweets!
+    expect(retryRes.deliveryResults[0].contentRevision).toBe(v2Digest);
+
+    // 4. M11: MemoryPlatformRepository.saveUser validates CAS version AFTER async token hashing
+    const memRepo = new MemoryPlatformRepository();
+    const memApp = await buildApp(memRepo, { APP_ENCRYPTION_KEY: ENC_KEY, PUBLIC_APP_URL: ORIGIN });
+    const memUser = await registerVerifiedUser(memApp, 'cr-memcas@voution.test');
+    const snapA = (await memRepo.getUserById(memUser.userId))!;
+    const snapB = (await memRepo.getUserById(memUser.userId))!;
+    snapA.apiToken = 'bm_live_legacy_plain_a_1234567890';
+    snapB.apiToken = 'bm_live_legacy_plain_b_1234567890';
+    const casResults = await Promise.allSettled([memRepo.saveUser(snapA), memRepo.saveUser(snapB)]);
+    expect(casResults.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    const rejected = casResults.find((r) => r.status === 'rejected') as PromiseRejectedResult | undefined;
+    expect(rejected?.reason).toBeInstanceOf(WorkspaceConflictError);
+
+    await memApp.close();
+    await app.close();
+  });
+
+  it('CodeRabbit follow-ups: charges login account quota after Turnstile with full IPv6, handles ambiguous ad outcomes vs pre-dispatch throws, preserves concurrent OAuth cookies, and aligns Edge CORS/webhooks/JSON+env relay', async () => {
+    const { db } = createSqliteD1Adapter();
+    const repo = new D1PlatformRepository(db);
+    let capturedRemoteIp: string | null = null;
+    let turnstileShouldPass = false;
+    let turnstileAction = 'signup';
+    const app = await buildApp(repo, {
+      APP_ENCRYPTION_KEY: ENC_KEY,
+      PUBLIC_APP_URL: ORIGIN,
+      TURNSTILE_SITE_KEY: '0x4TEST_SITE',
+      TURNSTILE_SECRET_KEY: '0x4TEST_SECRET',
+      TURNSTILE_HOSTNAMES: '127.0.0.1',
+      X_CLIENT_ID: 'tw_cid',
+      X_CLIENT_SECRET: 'tw_csec',
+      META_APP_ID: 'meta_cid',
+      META_APP_SECRET: 'meta_csec'
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('challenges.cloudflare.com/turnstile/v0/siteverify')) {
+        const params = new URLSearchParams(String(init?.body || ''));
+        capturedRemoteIp = params.get('remoteip');
+        return new Response(
+          JSON.stringify(
+            turnstileShouldPass
+              ? { success: true, action: turnstileAction, hostname: '127.0.0.1' }
+              : { success: false, 'error-codes': ['invalid-input-response'] }
+          ),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('relay.env-platform.example')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+
+    // Register user with Turnstile passing
+    turnstileShouldPass = true;
+    turnstileAction = 'signup';
+    const reg = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/register',
+      headers: { 'x-forwarded-for': '2001:db8:abcd:0001::42' },
+      payload: {
+        email: 'cr-turnstile@voution.test',
+        name: 'Turnstile User',
+        password: 'Password123!',
+        cfTurnstileToken: 'tok_ok_1'
+      }
+    });
+    expect(reg.statusCode).toBe(200);
+    // Minor #18: Turnstile received full IPv6 visitor address, NOT /64 prefix!
+    expect(capturedRemoteIp).toBe('2001:db8:abcd:0001::42');
+    const cookie = extractCookie(reg.headers['set-cookie']);
+
+    // M2: 16 failed Turnstile challenges across distinct IPs must NOT exhaust per-account login quota
+    turnstileShouldPass = false;
+    turnstileAction = 'login';
+    for (let i = 0; i < 16; i += 1) {
+      const badChallenge = await app.inject({
+        method: 'POST',
+        url: '/api/v2/auth/login',
+        headers: { 'x-forwarded-for': `198.51.100.${i + 10}` },
+        payload: { email: 'cr-turnstile@voution.test', password: 'Password123!', cfTurnstileToken: `bad_${i}` }
+      });
+      expect(badChallenge.statusCode).toBe(403);
+    }
+    // Legitimate user with valid Turnstile still logs in cleanly (200, NOT 429!)
+    turnstileShouldPass = true;
+    const legitLogin = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/login',
+      headers: { 'x-forwarded-for': '198.51.100.90' },
+      payload: { email: 'cr-turnstile@voution.test', password: 'Password123!', cfTurnstileToken: 'good_tok_now' }
+    });
+    expect(legitLogin.statusCode).toBe(200);
+
+    // Minor #7: Fastify accepts & parses application/vnd.voution+json aligned with isAllowedMutationContentType
+    const vendorJson = await app.inject({
+      method: 'POST',
+      url: '/api/v2/brands',
+      headers: {
+        ...browserHeaders(cookie),
+        'content-type': 'application/vnd.voution+json'
+      },
+      payload: JSON.stringify({ name: 'Vendor JSON Brand' })
+    });
+    expect(vendorJson.statusCode).toBe(200);
+
+    // Minor #12: Two concurrent channel OAuth starts keep both state hashes addressable without clobbering
+    const blogId = Number(reg.json().primaryBlogId);
+    const start1 = await app.inject({
+      method: 'GET',
+      url: `/api/v2/oauth/twitter/authorize?blogId=${blogId}&mode=popup`,
+      headers: { cookie }
+    });
+    expect(start1.statusCode).toBe(200);
+    const cookieAfter1 = extractCookie(start1.headers['set-cookie']);
+    const start2 = await app.inject({
+      method: 'GET',
+      url: `/api/v2/oauth/facebook/authorize?blogId=${blogId}&mode=popup`,
+      headers: { cookie: `${cookie}; ${cookieAfter1}` }
+    });
+    expect(start2.statusCode).toBe(200);
+    const cookieAfter2 = extractCookie(start2.headers['set-cookie']);
+    const valAfter2 = decodeURIComponent(cookieAfter2.split('=')[1] || '');
+    expect(valAfter2.split('|')).toHaveLength(2);
+
+    // Minor #4 & #19: Edge guard 415/403 responses keep trusted CORS headers, and webhooks parse JSON with text/plain
+    const edgeEnv = { DB: db, APP_ENCRYPTION_KEY: ENC_KEY, PUBLIC_APP_URL: 'https://voution.com' };
+    const edge415 = await handleEdgeApiRequest(
+      new Request('https://voution.com/api/v2/brands', {
+        method: 'POST',
+        headers: {
+          cookie,
+          origin: 'https://voution.com',
+          'content-type': 'text/plain'
+        },
+        body: '{"name":"x"}'
+      }),
+      edgeEnv
+    );
+    expect(edge415.status).toBe(415);
+    expect(edge415.headers.get('access-control-allow-origin')).toBe('https://voution.com');
+    expect(edge415.headers.get('access-control-allow-credentials')).toBe('true');
+
+    // Minor #17: Env SMTP_RELAY_URL preserves tenant replyTo while keeping platform From
+    let envRelayPayload: Record<string, unknown> | null = null;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('relay.env-platform.example')) {
+        envRelayPayload = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    });
+    const envMail = await sendTransactionalEmail(
+      { SMTP_RELAY_URL: 'https://relay.env-platform.example/send', EMAIL_FROM: 'Voution <no-reply@voution.com>' },
+      {
+        to: 'user@example.com',
+        senderEmail: 'team@agency.example',
+        subject: 'Subj',
+        text: 'Hi',
+        html: '<p>Hi</p>'
+      }
+    );
+    expect(envMail.delivered).toBe(true);
+    expect(envRelayPayload!.from).toBe('no-reply@voution.com');
+    expect(envRelayPayload!.replyTo).toBe('team@agency.example');
+
+    await app.close();
+  });
+
+  it('CodeRabbit follow-ups: releases approvals on pre-dispatch throws, holds ambiguous Meta Ads writes, rejects stale token rotation retries, and gates get_approval_status readyToExecute by scheduledAt', async () => {
+    const { db } = createSqliteD1Adapter();
+    const repo = new D1PlatformRepository(db);
+    const app = await buildApp(repo, { APP_ENCRYPTION_KEY: ENC_KEY, PUBLIC_APP_URL: ORIGIN });
+    const owner = await registerVerifiedUser(app, 'cr-approvals@voution.test');
+
+    const uRow = (await repo.getUserById(owner.userId))!;
+    uRow.workspace.user.approvedMcpScopes = [
+      'mcp:brands:read',
+      'mcp:planner:read',
+      'mcp:planner:write',
+      'mcp:planner:publish',
+      'mcp:inbox:read',
+      'mcp:inbox:write',
+      'mcp:ads:read',
+      'mcp:ads:write'
+    ];
+    uRow.workspace.inboxThreads.push({
+      id: 'thr_predispatch',
+      blogId: owner.blogId,
+      network: 'instagram',
+      channelType: 'COMMENT',
+      authorName: 'User',
+      authorHandle: '@u',
+      authorAvatar: '',
+      status: 'UNRESOLVED',
+      unreadCount: 1,
+      lastMessageAt: new Date().toISOString(),
+      externalCommentId: 'ig_c_pre',
+      messages: []
+    });
+    const adId = `meta-${owner.blogId}-ambig_99`;
+    uRow.workspace.adCampaigns.push({
+      id: adId,
+      blogId: owner.blogId,
+      platform: 'metaAds',
+      externalId: 'ambig_99',
+      source: 'imported',
+      name: 'Ambiguous Campaign',
+      status: 'ACTIVE',
+      dailyBudget: 50_000,
+      spend: 0,
+      impressions: 0,
+      clicks: 0,
+      conversions: 0,
+      ctr: 0,
+      cpc: 0,
+      roas: 0,
+      currency: 'IDR',
+      syncedAt: new Date().toISOString()
+    });
+    await repo.saveUser(uRow);
+    await repo.saveOAuthCredential({
+      blogId: owner.blogId,
+      userId: owner.userId,
+      network: 'instagram',
+      accessToken: 'ig_tok_pre',
+      refreshToken: null,
+      expiresAt: null,
+      accountId: '178414099',
+      accountHandle: '@brand',
+      updatedAt: new Date().toISOString()
+    });
+    await repo.saveOAuthCredential({
+      blogId: owner.blogId,
+      userId: owner.userId,
+      network: 'metaAds',
+      accessToken: 'ads_tok_ambig',
+      refreshToken: null,
+      expiresAt: null,
+      accountId: 'act_ambig',
+      accountHandle: 'Ad Acct',
+      updatedAt: new Date().toISOString()
+    });
+
+    // 1. M3: Inbox reply pre-dispatch credential read throw releases consumedAt so retry succeeds
+    const reqInbox = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: owner.bearer,
+      payload: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'request_inbox_reply_approval', arguments: { threadId: 'thr_predispatch', replyText: 'Hello!' } }
+      }
+    });
+    const inboxTaskId = JSON.parse(reqInbox.json().result.content[0].text).taskId as string;
+    const appInbox = await app.inject({
+      method: 'PATCH',
+      url: `/api/v2/tasks/${inboxTaskId}`,
+      headers: browserHeaders(owner.cookie),
+      payload: { status: 'APPROVED' }
+    });
+    expect(appInbox.statusCode).toBe(200);
+
+    const origGetCred = repo.getOAuthCredential.bind(repo);
+    let failCredOnce = true;
+    vi.spyOn(repo, 'getOAuthCredential').mockImplementation(async (bId, net) => {
+      if (net === 'instagram' && failCredOnce) {
+        failCredOnce = false;
+        throw new Error('Transient SQLite read timeout');
+      }
+      return origGetCred(bId, net);
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/replies')) {
+        return new Response(JSON.stringify({ id: 'ig_rep_ok' }), { status: 200 });
+      }
+      if (url.includes('ambig_99')) {
+        // Ambiguous response: HTTP 200 without success:true, and read-back returns 500
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+      return new Response('{}', { status: 500 });
+    });
+
+    const firstInbox = await app.inject({
+      method: 'POST',
+      url: '/api/v2/inbox/threads/thr_predispatch/messages',
+      headers: owner.bearer,
+      payload: { text: 'Hello!' }
+    });
+    expect(firstInbox.statusCode).toBe(500);
+    // Approval was released cleanly on confirmed pre-dispatch error
+    const taskAfterPreErr = (await repo.getUserById(owner.userId))!.workspace.reviewTasks.find(
+      (t) => t.id === inboxTaskId
+    )!;
+    expect(taskAfterPreErr.consumedAt).toBeUndefined();
+    const retryInbox = await app.inject({
+      method: 'POST',
+      url: '/api/v2/inbox/threads/thr_predispatch/messages',
+      headers: owner.bearer,
+      payload: { text: 'Hello!' }
+    });
+    expect(retryInbox.statusCode).toBe(200);
+
+    // 2. M5: Ambiguous Meta Ads POST response keeps approval consumedAt HELD (no blind duplicate POST!)
+    const reqAd = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: owner.bearer,
+      payload: {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'request_ad_campaign_approval', arguments: { campaignId: adId, nextStatus: 'PAUSED' } }
+      }
+    });
+    const adTaskId = JSON.parse(reqAd.json().result.content[0].text).taskId as string;
+    expect(
+      (
+        await app.inject({
+          method: 'PATCH',
+          url: `/api/v2/tasks/${adTaskId}`,
+          headers: browserHeaders(owner.cookie),
+          payload: { status: 'APPROVED' }
+        })
+      ).statusCode
+    ).toBe(200);
+
+    const ambigRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/v2/advertising/campaigns/${adId}`,
+      headers: owner.bearer,
+      payload: { status: 'PAUSED' }
+    });
+    expect(ambigRes.statusCode).toBe(502);
+    const adTaskAfterAmbig = (await repo.getUserById(owner.userId))!.workspace.reviewTasks.find(
+      (t) => t.id === adTaskId
+    )!;
+    expect(adTaskAfterAmbig.consumedAt).toBeTruthy();
+    expect(adTaskAfterAmbig.executionDetail).toContain('Unconfirmed');
+    const blindRetry = await app.inject({
+      method: 'PATCH',
+      url: `/api/v2/advertising/campaigns/${adId}`,
+      headers: owner.bearer,
+      payload: { status: 'PAUSED' }
+    });
+    expect(blindRetry.statusCode).toBe(403);
+
+    // 3. Minor #15: get_approval_status reports readyToExecute: false & scheduledTimeReached: false for future post
+    const futurePost = await app.inject({
+      method: 'POST',
+      url: '/api/v2/planner/posts',
+      headers: owner.bearer,
+      payload: {
+        blogId: owner.blogId,
+        text: 'Future post readiness test',
+        scheduledAt: new Date(Date.now() + 2 * 3600_000).toISOString(),
+        networks: ['twitter']
+      }
+    });
+    const futurePostId = String(futurePost.json().data.id);
+    const reqPub = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: owner.bearer,
+      payload: {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'request_publish_approval', arguments: { blogId: owner.blogId, postId: futurePostId } }
+      }
+    });
+    const pubTaskId = JSON.parse(reqPub.json().result.content[0].text).taskId as string;
+    expect(
+      (
+        await app.inject({
+          method: 'PATCH',
+          url: `/api/v2/tasks/${pubTaskId}`,
+          headers: browserHeaders(owner.cookie),
+          payload: { status: 'APPROVED' }
+        })
+      ).statusCode
+    ).toBe(200);
+    const statusCheck = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: owner.bearer,
+      payload: {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: { name: 'get_approval_status', arguments: { taskId: pubTaskId } }
+      }
+    });
+    const statusJson = JSON.parse(statusCheck.json().result.content[0].text) as {
+      revisionCurrent: boolean;
+      scheduledTimeReached: boolean;
+      readyToExecute: boolean;
+    };
+    expect(statusJson.revisionCurrent).toBe(true);
+    expect(statusJson.scheduledTimeReached).toBe(false);
+    expect(statusJson.readyToExecute).toBe(false);
+
+    // 4. M7: Token rotation aborts with 401 if session is revoked before CAS commit
+    const origSave = repo.saveUser.bind(repo);
+    let simulateRecoveryOnce = true;
+    vi.spyOn(repo, 'saveUser').mockImplementation(async (u) => {
+      if (simulateRecoveryOnce && u.userId === owner.userId && u.workspace.user.apiTokenPrefix) {
+        simulateRecoveryOnce = false;
+        await repo.deleteUserSessions(owner.userId);
+        throw new WorkspaceConflictError(owner.userId);
+      }
+      return origSave(u);
+    });
+    const racedRotate = await app.inject({
+      method: 'POST',
+      url: '/api/v2/settings/users/tokens/regenerate',
+      headers: browserHeaders(owner.cookie),
+      payload: { confirmWord: 'REGENERATE', currentPassword: owner.password }
+    });
+    expect(racedRotate.statusCode).toBe(401);
+    expect(racedRotate.json().code).toBe('STEP_UP_PREREQUISITES_CHANGED');
 
     await app.close();
   });

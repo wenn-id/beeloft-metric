@@ -106,7 +106,15 @@ export async function updateRemoteAdCampaign(params: {
       confirmedCurrencyOffset?: number;
       providerDetail: string;
     }
-  | { ok: false; status: 400 | 409 | 502 | 503; code: string; error: string; providerManageUrl: string }
+  | {
+      ok: false;
+      status: 400 | 409 | 502 | 503;
+      code: string;
+      error: string;
+      providerManageUrl: string;
+      /** True ONLY when no remote mutation POST was attempted or Meta explicitly rejected it without mutating state. */
+      confirmedNoWrite: boolean;
+    }
 > {
   const manageUrl = getProviderManageUrl(params.campaign.platform);
 
@@ -116,7 +124,8 @@ export async function updateRemoteAdCampaign(params: {
       status: 409,
       code: 'REMOTE_CAMPAIGN_READ_ONLY',
       error: `Imported ${params.campaign.platform} campaigns are read-only in Voution. Manage live status directly in the ad platform so local status never diverges from live spend.`,
-      providerManageUrl: manageUrl
+      providerManageUrl: manageUrl,
+      confirmedNoWrite: true
     };
   }
 
@@ -129,11 +138,27 @@ export async function updateRemoteAdCampaign(params: {
       status: 400,
       code: 'MISSING_REMOTE_CAMPAIGN_ID',
       error: 'Imported Meta campaign is missing its remote Meta campaign ID.',
-      providerManageUrl: manageUrl
+      providerManageUrl: manageUrl,
+      confirmedNoWrite: true
     };
   }
 
-  const storedCred = await params.repo.getOAuthCredential(params.blogId, 'metaAds');
+  let storedCred;
+  try {
+    storedCred = await params.repo.getOAuthCredential(params.blogId, 'metaAds');
+  } catch (err) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'CREDENTIAL_READ_FAILED',
+      error:
+        err instanceof Error
+          ? `Could not read Meta Ads credential before updating campaign (${err.message}).`
+          : 'Could not read Meta Ads credential before updating campaign.',
+      providerManageUrl: manageUrl,
+      confirmedNoWrite: true
+    };
+  }
   if (
     !storedCred?.accessToken ||
     storedCred.accessToken.startsWith('public:') ||
@@ -144,15 +169,31 @@ export async function updateRemoteAdCampaign(params: {
       status: 409,
       code: 'PROVIDER_AUTH_REQUIRED',
       error: 'Connect Meta Ads with write permissions before pausing or resuming an imported campaign.',
-      providerManageUrl: manageUrl
+      providerManageUrl: manageUrl,
+      confirmedNoWrite: true
     };
   }
 
-  const cred = await ensureFreshOAuthCredential({
-    repo: params.repo,
-    env: params.env,
-    cred: storedCred
-  });
+  let cred;
+  try {
+    cred = await ensureFreshOAuthCredential({
+      repo: params.repo,
+      env: params.env,
+      cred: storedCred
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'CREDENTIAL_REFRESH_FAILED',
+      error:
+        err instanceof Error
+          ? `Could not refresh Meta Ads credential before updating campaign (${err.message}).`
+          : 'Could not refresh Meta Ads credential before updating campaign.',
+      providerManageUrl: manageUrl,
+      confirmedNoWrite: true
+    };
+  }
 
   const payload: Record<string, unknown> = {
     access_token: cred.accessToken
@@ -183,7 +224,8 @@ export async function updateRemoteAdCampaign(params: {
         code: 'AD_ACCOUNT_CURRENCY_UNVERIFIED',
         error:
           'Could not verify the Meta ad account currency before submitting the budget change. Daily budget was NOT changed; please retry once Meta responds.',
-        providerManageUrl: manageUrl
+        providerManageUrl: manageUrl,
+        confirmedNoWrite: true
       };
     }
   }
@@ -214,7 +256,8 @@ export async function updateRemoteAdCampaign(params: {
         error:
           body.error?.message ||
           `Meta Ads rejected campaign update (HTTP ${res.status}). Campaign status was NOT changed locally.`,
-        providerManageUrl: manageUrl
+        providerManageUrl: manageUrl,
+        confirmedNoWrite: true
       };
     }
 
@@ -258,7 +301,8 @@ export async function updateRemoteAdCampaign(params: {
           code: 'PROVIDER_BUDGET_UNCONFIRMED',
           error:
             'Meta Ads returned an ambiguous response and read-back did not include daily_budget. Local budget was NOT reported as synchronized; please sync or retry.',
-          providerManageUrl: manageUrl
+          providerManageUrl: manageUrl,
+          confirmedNoWrite: false
         };
       }
 
@@ -284,7 +328,8 @@ export async function updateRemoteAdCampaign(params: {
       code: 'PROVIDER_AMBIGUOUS_RESPONSE',
       error:
         'Meta Ads returned an ambiguous response without explicit confirmation and live state reconciliation failed. Local status was NOT changed.',
-      providerManageUrl: manageUrl
+      providerManageUrl: manageUrl,
+      confirmedNoWrite: false
     };
   } catch (err) {
     return {
@@ -295,7 +340,8 @@ export async function updateRemoteAdCampaign(params: {
         err instanceof Error
           ? `Could not reach Meta Ads to confirm update (${err.message}). Campaign status was NOT changed locally.`
           : 'Could not reach Meta Ads to confirm update. Campaign status was NOT changed locally.',
-      providerManageUrl: manageUrl
+      providerManageUrl: manageUrl,
+      confirmedNoWrite: false
     };
   }
 }
