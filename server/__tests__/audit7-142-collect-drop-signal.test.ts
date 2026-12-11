@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import vm from 'node:vm';
-import { buildApp } from '../app.js';
+import { buildBrowserTestApp as buildApp } from './testBrowserApp.js';
 import { collectDropCheckpoint } from '../services/collectDrops.js';
 import { buildEmbedTrackerScript } from '../services/trackerScript.js';
 import { D1PlatformRepository } from '../storage/d1Repository.js';
@@ -36,7 +36,7 @@ async function ctx(email: string, repo: PlatformRepository) {
     app.inject({
       method: 'POST',
       url: '/s/collect',
-      headers: { 'cf-connecting-ip': ip },
+      headers: { 'x-forwarded-for': ip },
       payload: { trackingKey, eventId: `ev_a142_${String((seq += 1)).padStart(6, '0')}`, visitorId: `vis_${seq}`, sessionId: `ses_${seq}`, eventType: 'pageview', eventName: 'page_view', path: '/' }
     });
   const today = new Date().toISOString().slice(0, 10);

@@ -1,7 +1,10 @@
 import { runScheduledJobs } from '../jobs/scheduler.js';
 import {
   DEFAULT_CONTENT_SECURITY_POLICY,
+  enforceGlobalCookieCsrf,
+  isAllowedMutationContentType,
   isTrustedOrigin,
+  isUnsafeHttpMethod,
   parseCookieHeader
 } from '../security/authGuard.js';
 import { isBinaryHttpPayload } from '../services/media.js';
@@ -360,13 +363,27 @@ export async function handleEdgeApiRequest(
       }
       if (rawBody.length > 0) {
         const reqContentType = (request.headers.get('content-type') || '').toLowerCase();
+        if (
+          isUnsafeHttpMethod(request.method) &&
+          !isAllowedMutationContentType(url.pathname, reqContentType)
+        ) {
+          const unsupHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
+          applySecurityHeaders(unsupHeaders, isHttps);
+          return new Response(
+            JSON.stringify({
+              code: 'UNSUPPORTED_MEDIA_TYPE',
+              error: 'Unsupported Content-Type for this endpoint. Use application/json.'
+            }),
+            { status: 415, headers: unsupHeaders }
+          );
+        }
         if (reqContentType.includes('application/x-www-form-urlencoded')) {
           const formObj: Record<string, string> = {};
           new URLSearchParams(rawBody).forEach((v, k) => {
             formObj[k] = v;
           });
           parsedBody = formObj;
-        } else if (reqContentType.includes('application/json')) {
+        } else if (reqContentType.includes('application/json') || reqContentType.includes('+json')) {
           try {
             parsedBody = JSON.parse(rawBody);
           } catch {
@@ -377,10 +394,44 @@ export async function handleEdgeApiRequest(
               headers: badJsonHeaders
             });
           }
+        } else if (!reqContentType.trim()) {
+          // Empty content-type on public beacons/legacy callers only
+          if (
+            url.pathname === '/s/collect' ||
+            url.pathname === '/s/session' ||
+            url.pathname === '/s' ||
+            url.pathname === '/p'
+          ) {
+            try {
+              parsedBody = JSON.parse(rawBody);
+            } catch {
+              parsedBody = rawBody;
+            }
+          } else {
+            const unsupHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
+            applySecurityHeaders(unsupHeaders, isHttps);
+            return new Response(
+              JSON.stringify({
+                code: 'UNSUPPORTED_MEDIA_TYPE',
+                error: 'Content-Type: application/json is required.'
+              }),
+              { status: 415, headers: unsupHeaders }
+            );
+          }
         } else {
-          try {
-            parsedBody = JSON.parse(rawBody);
-          } catch {
+          // Public beacons (/s/collect, /s/session, /s, /p) may arrive as text/plain from sendBeacon
+          if (
+            url.pathname === '/s/collect' ||
+            url.pathname === '/s/session' ||
+            url.pathname === '/s' ||
+            url.pathname === '/p'
+          ) {
+            try {
+              parsedBody = JSON.parse(rawBody);
+            } catch {
+              parsedBody = rawBody;
+            }
+          } else {
             parsedBody = rawBody;
           }
         }
@@ -420,22 +471,29 @@ export async function handleEdgeApiRequest(
   };
 
   try {
-    const result = await hit.handler(
-      {
-        body: parsedBody,
-        rawBody,
-        rawBytes,
-        query: queryObj,
-        params: hit.params,
-        headers: headersObj,
-        cookies: parseCookieHeader(headersObj.cookie),
-        ip: headersObj['cf-connecting-ip'] || headersObj['x-forwarded-for'],
-        countryCode: request.cf?.country || headersObj['cf-ipcountry'],
-        origin: `${url.protocol}//${url.host}`,
-        env
-      },
-      reply
-    );
+    const routeReq = {
+      method: request.method.toUpperCase(),
+      url: url.pathname,
+      body: parsedBody,
+      rawBody,
+      rawBytes,
+      query: queryObj,
+      params: hit.params,
+      headers: headersObj,
+      cookies: parseCookieHeader(headersObj.cookie),
+      ip: headersObj['cf-connecting-ip'] || undefined,
+      isTrustedProxy: true,
+      countryCode: request.cf?.country || headersObj['cf-ipcountry'],
+      origin: `${url.protocol}//${url.host}`,
+      env
+    };
+    const csrfDenied = enforceGlobalCookieCsrf(routeReq, reply, url.pathname);
+    if (csrfDenied) {
+      const csrfHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
+      applySecurityHeaders(csrfHeaders, isHttps);
+      return new Response(JSON.stringify(csrfDenied), { status: 403, headers: csrfHeaders });
+    }
+    const result = await hit.handler(routeReq, reply);
 
     for (const c of setCookies) {
       responseHeaders.append('Set-Cookie', c);

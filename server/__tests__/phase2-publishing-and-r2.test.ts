@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { buildApp } from '../app.js';
+import { buildBrowserTestApp as buildApp } from './testBrowserApp.js';
 import { parsePlannerBulkCsv } from '../services/csvBulkImport.js';
 import { matchesMediaMagicBytes, parseHttpByteRange } from '../services/media.js';
 import { isValidTelegramBotToken, parseDiscordWebhookUrl } from '../services/oauthFlow.js';

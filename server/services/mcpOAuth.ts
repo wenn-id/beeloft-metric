@@ -876,17 +876,34 @@ export async function rotateRefreshToken(params: {
   const nextAccessHash = await sha256Hex(nextAccess);
   const nextRefreshHash = await sha256Hex(nextRefresh);
 
-  // Verify confidential client secret before mutating if client_id provided
-  if (params.clientId) {
-    const client = await verifyRegisteredOAuthClient(params.env, params.clientId);
-    if (!client || !(await verifyConfidentialSecretIfRequired(client, params.clientSecret))) {
-      return {
-        ok: false,
-        status: 401,
-        error: 'invalid_client',
-        errorDescription: 'Client authentication failed.'
-      };
-    }
+  // Always resolve the client from the grant record itself so a confidential client cannot bypass
+  // authentication by omitting client_id on refresh_token requests (SEC-10).
+  const initialUser = await params.repo.getUserById(parsed.userId, { chunks: 'none' });
+  const initialGrant = initialUser?.workspace.mcpOAuthGrants?.find((g) => g.id === parsed.grantId);
+  if (!initialUser || initialUser.status !== 'ACTIVE' || !initialGrant) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'invalid_grant',
+      errorDescription: 'Invalid refresh_token.'
+    };
+  }
+  if (params.clientId && initialGrant.clientId !== params.clientId) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'invalid_grant',
+      errorDescription: 'client_id mismatch.'
+    };
+  }
+  const resolvedClient = await verifyRegisteredOAuthClient(params.env, initialGrant.clientId);
+  if (!resolvedClient || !(await verifyConfidentialSecretIfRequired(resolvedClient, params.clientSecret))) {
+    return {
+      ok: false,
+      status: 401,
+      error: 'invalid_client',
+      errorDescription: 'Client authentication failed.'
+    };
   }
 
   const updated = await runAtomicUserMutation(params.repo, parsed.userId, (fresh) => {
@@ -903,11 +920,18 @@ export async function rotateRefreshToken(params: {
     if (grant.revokedAt) {
       return { save: false, value: { ok: false as const, error: 'invalid_grant', desc: 'OAuth grant has been revoked.' } };
     }
-    // OAuth 2.1 reuse detection: presenting a previously rotated refresh token revokes the entire grant family
-    if (
-      grant.previousRefreshTokenHash &&
-      timingSafeEqualStr(providedHash, grant.previousRefreshTokenHash)
-    ) {
+    // OAuth 2.1 reuse detection across ALL retired generations: presenting ANY previously rotated
+    // refresh token revokes the entire grant family (SEC-10).
+    const retiredHashes = new Set<string>(grant.retiredRefreshTokenHashes ?? []);
+    if (grant.previousRefreshTokenHash) retiredHashes.add(grant.previousRefreshTokenHash);
+    let reusedRetired = false;
+    for (const h of retiredHashes) {
+      if (timingSafeEqualStr(providedHash, h)) {
+        reusedRetired = true;
+        break;
+      }
+    }
+    if (reusedRetired) {
       grant.revokedAt = nowIso;
       grant.revokeReason = 'Revoked automatically after rotated refresh token reuse was detected.';
       return {
@@ -926,6 +950,16 @@ export async function rotateRefreshToken(params: {
       return { save: false, value: { ok: false as const, error: 'invalid_grant', desc: 'Refresh token expired.' } };
     }
 
+    const nextRetired = Array.isArray(grant.retiredRefreshTokenHashes)
+      ? [...grant.retiredRefreshTokenHashes]
+      : [];
+    if (grant.previousRefreshTokenHash && !nextRetired.includes(grant.previousRefreshTokenHash)) {
+      nextRetired.push(grant.previousRefreshTokenHash);
+    }
+    if (!nextRetired.includes(grant.refreshTokenHash)) {
+      nextRetired.push(grant.refreshTokenHash);
+    }
+    grant.retiredRefreshTokenHashes = nextRetired;
     grant.previousRefreshTokenHash = grant.refreshTokenHash;
     grant.refreshTokenHash = nextRefreshHash;
     grant.accessTokenHash = nextAccessHash;

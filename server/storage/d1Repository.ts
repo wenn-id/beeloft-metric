@@ -21,9 +21,13 @@ import {
   decryptAtRest,
   decryptAtRestWithStatus,
   encryptAtRest,
+  hashStoredToken,
   isEncryptedValue,
+  isNonAuthenticableApiToken,
+  isStoredTokenHash,
   randomToken,
-  sha256Hex
+  sha256Hex,
+  UNISSUED_API_TOKEN_PREFIX
 } from '../security/crypto.js';
 import { zonedLocalToUtcIso } from '../services/timezone.js';
 import {
@@ -1807,9 +1811,10 @@ export class D1PlatformRepository implements PlatformRepository {
 
     for (const row of rows.results) {
       if (row.kind === 'verification') {
+        const hashed = await hashStoredToken(row.token);
         const hit = await this.db
-          .prepare('SELECT user_id FROM users WHERE verification_token = ?')
-          .bind(row.token)
+          .prepare('SELECT user_id FROM users WHERE verification_token = ? OR verification_token = ?')
+          .bind(hashed, row.token)
           .first<{ user_id: number }>();
         if (hit) {
           await this.db
@@ -1832,14 +1837,15 @@ export class D1PlatformRepository implements PlatformRepository {
           invalidated += 1;
         }
       } else if (row.kind === 'invite') {
+        const hashed = await hashStoredToken(row.token);
         const hit = await this.db
-          .prepare("SELECT token FROM invitations WHERE token = ? AND status IN ('PENDING', 'ACCEPTING')")
-          .bind(row.token)
+          .prepare("SELECT token FROM invitations WHERE (token = ? OR token = ?) AND status IN ('PENDING', 'ACCEPTING')")
+          .bind(hashed, row.token)
           .first<{ token: string }>();
         if (hit) {
           await this.db
             .prepare("UPDATE invitations SET status = 'REVOKED' WHERE token = ? AND status IN ('PENDING', 'ACCEPTING')")
-            .bind(row.token)
+            .bind(hit.token)
             .run();
           invalidated += 1;
         }
@@ -2365,14 +2371,19 @@ export class D1PlatformRepository implements PlatformRepository {
     options?: UserHydrationOptions
   ): Promise<UserAccountRow | null> {
     await this.ensureReady();
+    const trimmed = apiToken.trim();
+    if (!trimmed || isStoredTokenHash(trimmed) || isNonAuthenticableApiToken(trimmed)) {
+      return null;
+    }
+    const hashed = await hashStoredToken(trimmed);
     const row = await this.db
       .prepare(
         `SELECT u.*, COALESCE(r.version, 0) AS row_version
          FROM users u
          LEFT JOIN user_revisions r ON r.user_id = u.user_id
-         WHERE u.api_token = ?`
+         WHERE u.api_token = ? OR u.api_token = ?`
       )
-      .bind(apiToken.trim())
+      .bind(hashed, trimmed)
       .first<Record<string, unknown>>();
     if (!row) return null;
     const mapped = await mapUserRow(row, this.encryptionKey, this.previousEncryptionKeys);
@@ -2381,14 +2392,19 @@ export class D1PlatformRepository implements PlatformRepository {
 
   async getUserByVerificationToken(token: string): Promise<UserAccountRow | null> {
     await this.ensureReady();
+    const trimmed = token.trim();
+    if (!trimmed || isStoredTokenHash(trimmed)) {
+      return null;
+    }
+    const hashed = await hashStoredToken(trimmed);
     const row = await this.db
       .prepare(
         `SELECT u.*, COALESCE(r.version, 0) AS row_version
          FROM users u
          LEFT JOIN user_revisions r ON r.user_id = u.user_id
-         WHERE u.verification_token = ?`
+         WHERE u.verification_token = ? OR u.verification_token = ?`
       )
-      .bind(token.trim())
+      .bind(hashed, trimmed)
       .first<Record<string, unknown>>();
     if (!row) return null;
     const mapped = await mapUserRow(row, this.encryptionKey, this.previousEncryptionKeys);
@@ -2491,8 +2507,25 @@ export class D1PlatformRepository implements PlatformRepository {
           pages: packMessagePages(thread.messages ?? [])
         }))
       : [];
+    // SEC-16: Never persist plaintext API tokens inside workspace_json; hash long-lived API and
+    // verification tokens in SQLite/D1 columns while keeping non-authenticable unique placeholders.
+    const storedApiToken = !user.apiToken || !user.apiToken.trim()
+      ? `${UNISSUED_API_TOKEN_PREFIX}${user.userId}:${randomToken('', 12)}`
+      : isNonAuthenticableApiToken(user.apiToken) || isStoredTokenHash(user.apiToken)
+        ? user.apiToken.trim()
+        : await hashStoredToken(user.apiToken);
+    const storedVerificationToken = user.verificationToken?.trim()
+      ? isStoredTokenHash(user.verificationToken)
+        ? user.verificationToken.trim()
+        : await hashStoredToken(user.verificationToken)
+      : null;
+
     const workspaceForUserRow = {
       ...user.workspace,
+      user: {
+        ...user.workspace.user,
+        apiToken: ''
+      },
       plannerPosts: [],
       deletedPosts: [],
       inboxThreads: [],
@@ -2538,13 +2571,13 @@ export class D1PlatformRepository implements PlatformRepository {
             user.name,
             user.passwordHash,
             user.passwordSalt,
-            user.apiToken,
+            storedApiToken,
             storedTotpSecret,
             user.totpEnabled ? 1 : 0,
             user.plan,
             user.status,
             user.emailVerified ? 1 : 0,
-            user.verificationToken,
+            storedVerificationToken,
             user.role,
             workspaceJson,
             user.createdAt,
@@ -2580,13 +2613,13 @@ export class D1PlatformRepository implements PlatformRepository {
           user.name,
           user.passwordHash,
           user.passwordSalt,
-          user.apiToken,
+          storedApiToken,
           storedTotpSecret,
           user.totpEnabled ? 1 : 0,
           user.plan,
           user.status,
           user.emailVerified ? 1 : 0,
-          user.verificationToken,
+          storedVerificationToken,
           user.role,
           workspaceJson,
           now,
@@ -3038,6 +3071,7 @@ export class D1PlatformRepository implements PlatformRepository {
 
   async createInvitation(inv: InvitationRow, memberId?: string): Promise<void> {
     await this.ensureReady();
+    const storedToken = await hashStoredToken(inv.token);
     const stmts: ReturnType<D1DatabaseLike['prepare']>[] = [
       this.db
         .prepare(
@@ -3045,7 +3079,7 @@ export class D1PlatformRepository implements PlatformRepository {
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .bind(
-          inv.token,
+          storedToken,
           inv.ownerUserId,
           inv.email.toLowerCase(),
           inv.name,
@@ -3064,7 +3098,7 @@ export class D1PlatformRepository implements PlatformRepository {
             `INSERT OR REPLACE INTO invitation_links (member_id, owner_user_id, token)
              VALUES (?, ?, ?)`
           )
-          .bind(resolvedMemberId, inv.ownerUserId, inv.token)
+          .bind(resolvedMemberId, inv.ownerUserId, storedToken)
       );
     }
     await this.db.batch(stmts);
@@ -3072,14 +3106,15 @@ export class D1PlatformRepository implements PlatformRepository {
 
   async getInvitation(token: string): Promise<InvitationRow | null> {
     await this.ensureReady();
+    const hashed = await hashStoredToken(token);
     const row = await this.db
       .prepare(
         `SELECT i.*, l.member_id
          FROM invitations i
          LEFT JOIN invitation_links l ON l.token = i.token
-         WHERE i.token = ?`
+         WHERE i.token = ? OR i.token = ?`
       )
-      .bind(token)
+      .bind(hashed, token)
       .first<Record<string, unknown>>();
     if (!row) return null;
     const rawStatus = String(row.status);
@@ -3106,21 +3141,22 @@ export class D1PlatformRepository implements PlatformRepository {
     maxAgeMs = DEFAULT_INVITATION_MAX_AGE_MS
   ): Promise<'claimed' | 'not_found' | 'already_accepted' | 'revoked' | 'expired' | 'in_progress'> {
     await this.ensureReady();
+    const hashed = await hashStoredToken(token);
     const cutoffIso = new Date(Date.now() - maxAgeMs).toISOString();
     const claimedRow = await this.db
       .prepare(
         `UPDATE invitations
          SET status = 'ACCEPTING'
-         WHERE token = ? AND status = 'PENDING' AND created_at > ?
+         WHERE (token = ? OR token = ?) AND status = 'PENDING' AND created_at > ?
          RETURNING token`
       )
-      .bind(token, cutoffIso)
+      .bind(hashed, token, cutoffIso)
       .first<{ token: string }>();
     if (claimedRow?.token) return 'claimed';
 
     const existing = await this.db
-      .prepare('SELECT status, created_at FROM invitations WHERE token = ?')
-      .bind(token)
+      .prepare('SELECT status, created_at FROM invitations WHERE token = ? OR token = ?')
+      .bind(hashed, token)
       .first<{ status: string; created_at: string }>();
     if (!existing) return 'not_found';
     if (existing.status === 'ACCEPTED') return 'already_accepted';
@@ -3132,25 +3168,28 @@ export class D1PlatformRepository implements PlatformRepository {
 
   async releaseInvitationClaim(token: string): Promise<void> {
     await this.ensureReady();
+    const hashed = await hashStoredToken(token);
     await this.db
-      .prepare("UPDATE invitations SET status = 'PENDING' WHERE token = ? AND status = 'ACCEPTING'")
-      .bind(token)
+      .prepare("UPDATE invitations SET status = 'PENDING' WHERE (token = ? OR token = ?) AND status = 'ACCEPTING'")
+      .bind(hashed, token)
       .run();
   }
 
   async markInvitationAccepted(token: string): Promise<void> {
     await this.ensureReady();
+    const hashed = await hashStoredToken(token);
     await this.db
-      .prepare("UPDATE invitations SET status = 'ACCEPTED' WHERE token = ? AND status IN ('PENDING', 'ACCEPTING')")
-      .bind(token)
+      .prepare("UPDATE invitations SET status = 'ACCEPTED' WHERE (token = ? OR token = ?) AND status IN ('PENDING', 'ACCEPTING')")
+      .bind(hashed, token)
       .run();
   }
 
   async revokeInvitation(token: string): Promise<void> {
     await this.ensureReady();
+    const hashed = await hashStoredToken(token);
     await this.db
-      .prepare("UPDATE invitations SET status = 'REVOKED' WHERE token = ? AND status IN ('PENDING', 'ACCEPTING')")
-      .bind(token)
+      .prepare("UPDATE invitations SET status = 'REVOKED' WHERE (token = ? OR token = ?) AND status IN ('PENDING', 'ACCEPTING')")
+      .bind(hashed, token)
       .run();
   }
 
@@ -4706,6 +4745,7 @@ export class D1PlatformRepository implements PlatformRepository {
     rows: BrandMembershipRow[]
   ): Promise<boolean> {
     await this.ensureReady();
+    const hashed = await hashStoredToken(token);
     const stmts: ReturnType<D1DatabaseLike['prepare']>[] = [];
     for (const r of rows) {
       stmts.push(
@@ -4713,19 +4753,19 @@ export class D1PlatformRepository implements PlatformRepository {
           .prepare(
             `INSERT INTO brand_memberships (user_id, owner_user_id, blog_id, role, created_at)
              SELECT ?, ?, ?, ?, ?
-             WHERE EXISTS (SELECT 1 FROM invitations WHERE token = ? AND status = 'ACCEPTING')
+             WHERE EXISTS (SELECT 1 FROM invitations WHERE (token = ? OR token = ?) AND status = 'ACCEPTING')
              ON CONFLICT(user_id, blog_id) DO UPDATE SET
                owner_user_id = excluded.owner_user_id,
                role = excluded.role`
           )
-          .bind(r.userId, r.ownerUserId, r.blogId, r.role, r.createdAt, token)
+          .bind(r.userId, r.ownerUserId, r.blogId, r.role, r.createdAt, hashed, token)
       );
     }
     stmts.push(
       this.db
-        .prepare("UPDATE invitations SET status = 'ACCEPTED' WHERE token = ? AND status = 'ACCEPTING'")
-        .bind(token),
-      this.db.prepare('SELECT status FROM invitations WHERE token = ?').bind(token)
+        .prepare("UPDATE invitations SET status = 'ACCEPTED' WHERE (token = ? OR token = ?) AND status = 'ACCEPTING'")
+        .bind(hashed, token),
+      this.db.prepare('SELECT status FROM invitations WHERE token = ? OR token = ?').bind(hashed, token)
     );
     const results = await this.db.batch(stmts);
     const verifyRes = results[results.length - 1] as { results?: Array<{ status?: string }> } | undefined;

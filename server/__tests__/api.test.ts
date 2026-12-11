@@ -2,7 +2,13 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { buildApp } from '../app.js';
+import {
+  buildBrowserTestApp as buildApp,
+  installVerificationTokenCapture,
+  lastVerificationToken,
+  verifyAndIssueTestApiToken
+} from './testBrowserApp.js';
+installVerificationTokenCapture();
 import { NodeFilePlatformRepository } from '../storage/nodeFileRepository.js';
 import { generateCurrentTotpCode, hmacSha256Hex, sha512Hex } from '../security/crypto.js';
 import workerEntry from '../../worker/index.js';
@@ -37,7 +43,7 @@ async function provisionVerifiedAdmin(
   const ver = await app.inject({
     method: 'POST',
     url: '/api/v2/auth/verify-email',
-    payload: { token: stored!.verificationToken }
+    payload: { token: lastVerificationToken(creds.email) }
   });
   expect(ver.statusCode).toBe(200);
 
@@ -142,7 +148,7 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
     const verFounder = await app.inject({
       method: 'POST',
       url: '/api/v2/auth/verify-email',
-      payload: { token: storedFounder!.verificationToken }
+      payload: { token: lastVerificationToken('founder@beeloftmetric.biz.id') }
     });
     expect(verFounder.statusCode).toBe(200);
 
@@ -239,13 +245,22 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
     });
     const sessionCookie = extractCookieHeader(reg.headers['set-cookie']);
 
+    // SEC-11 & SEC-16: Verify email and rotate once to obtain plaintext token; GET /tokens/current never exposes it
+    const apiToken = await verifyAndIssueTestApiToken({
+      app,
+      cookie: sessionCookie,
+      email: 'sec@beeloftmetric.biz.id',
+      password: 'SecPassword99!'
+    });
+    expect(apiToken).toMatch(/^bm_live_/);
     const tokRes = await app.inject({
       method: 'GET',
       url: '/api/v2/settings/users/tokens/current',
       headers: { cookie: sessionCookie }
     });
-    const apiToken = tokRes.json().data.token as string;
-    expect(apiToken).toMatch(/^bm_live_/);
+    expect(tokRes.statusCode).toBe(200);
+    expect(tokRes.json().data.token).toBeNull();
+    expect(tokRes.json().data.hasToken).toBe(true);
 
     // Authenticate with X-Mc-Auth header without cookies
     const viaToken = await app.inject({
@@ -952,12 +967,22 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
     });
     expect(unverifiedDisable.statusCode).toBe(401);
 
-    // Verified disable with currentPassword succeeds
-    const verifiedDisable = await app.inject({
+    // Password-only disable must also fail with 401 (SEC-13: TOTP code is strictly required)
+    const passwordOnlyDisable = await app.inject({
       method: 'POST',
       url: '/api/v2/settings/users/totp/tokens',
       headers: { cookie: rotatedCookie },
       payload: { disable: true, currentPassword: 'VictimPasswordNew456' }
+    });
+    expect(passwordOnlyDisable.statusCode).toBe(401);
+
+    // Verified disable with valid 6-digit TOTP code succeeds
+    const disableCode = await generateCurrentTotpCode(setup2fa.json().data.secret as string);
+    const verifiedDisable = await app.inject({
+      method: 'POST',
+      url: '/api/v2/settings/users/totp/tokens',
+      headers: { cookie: rotatedCookie },
+      payload: { disable: true, code: disableCode }
     });
     expect(verifiedDisable.statusCode).toBe(200);
     expect(verifiedDisable.json().data.totpEnabled).toBe(false);
@@ -1113,7 +1138,11 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
     expect(popupCb.statusCode).toBe(200);
     expect(String(popupCb.headers['content-type'])).toContain('text/html');
     expect(popupCb.body).toContain('bm-oauth-result');
-    expect(popupCb.body).toContain('window.opener.postMessage');
+    expect(popupCb.body).toContain('/api/v2/oauth/bridge.js');
+    expect(popupCb.body).not.toContain('window.opener.postMessage');
+    const bridgeJs = await app.inject({ method: 'GET', url: '/api/v2/oauth/bridge.js' });
+    expect(bridgeJs.statusCode).toBe(200);
+    expect(bridgeJs.body).toContain('window.opener.postMessage');
 
     // 5. Real tracker.js domain connection + live /s/collect hits reconcile into Website & Brand Summary
     const connWeb = await app.inject({

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildApp } from '../app.js';
+import { buildBrowserTestApp as buildApp } from './testBrowserApp.js';
 import { MemoryPlatformRepository } from '../storage/memoryRepository.js';
 import { extractCookie } from './sqliteD1Helper.js';
 

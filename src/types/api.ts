@@ -986,6 +986,7 @@ export interface AttributionEvent {
 
 export interface AppNotification {
   id: string;
+  blogId?: number;
   title: string;
   body: string;
   category: 'update' | 'unread';
@@ -1145,6 +1146,7 @@ export interface ReviewTask {
   networks?: NetworkKey[];
   firstComment?: string;
   media?: PlannerMediaItem[];
+  networkOverrides?: Partial<Record<NetworkKey, NetworkPostOverride>>;
   scheduledAt: string;
   requesterEmail: string;
   assigneeEmail: string;
@@ -1197,6 +1199,8 @@ export interface McpOAuthAuthorizePreview {
   clientId: string;
   clientName: string;
   redirectUri: string;
+  redirectHost?: string;
+  clientVerified?: boolean;
   state: string | null;
   resource: string | null;
   requestedScopes: string[];

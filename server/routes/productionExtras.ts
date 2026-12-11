@@ -9,9 +9,13 @@ import {
   escapeHtml,
   fetchWithTimeout,
   getClientIp,
+  getCookieValue,
   getRequestOrigin,
+  isHttpsRequest,
+  requireAdminSession,
   requireAuthContext,
   requireUser,
+  resolveAuthContext,
   resolveAuthenticatedUser,
   sanitizeExternalUrl,
   sanitizePublicHttpsUrl
@@ -19,8 +23,12 @@ import {
 import { MCP_SCOPE_CATALOG, validateMcpScopesInput } from '../services/mcpScopes.js';
 import {
   buildTotpUri,
+  formatMaskedApiTokenPrefix,
   generateTotpSecret,
+  hashStoredToken,
+  isNonAuthenticableApiToken,
   randomToken,
+  sha256Hex,
   timingSafeEqualStr,
   verifyPassword,
   verifyTotpCode
@@ -75,7 +83,8 @@ import {
 import {
   buildOAuthAuthorizeUrl,
   buildOAuthPopupBridgeHtml,
-  exchangeOAuthCallback
+  exchangeOAuthCallback,
+  OAUTH_POPUP_BRIDGE_SCRIPT
 } from '../services/oauthFlow.js';
 import {
   dispatchOutboundSocialReply,
@@ -97,9 +106,11 @@ import {
 } from '../security/brandAccess.js';
 import { checkMonthlyPostQuota } from '../services/plannerQuota.js';
 import {
+  canonicalizeOverrides,
   computePlannerContentRevision,
   computePlannerPostRevision,
-  postToRevisionInput
+  postToRevisionInput,
+  sanitizeNetworkOverrides
 } from '../services/plannerRevision.js';
 import { TOKEN_SCHEDULE_HOLD_ERROR, TOKEN_SCHEDULE_HOLD_NOTE } from '../services/publishApproval.js';
 import { resolveZonedLocalDateTime, zonedLocalToUtcIso, type DstGapPolicy } from '../services/timezone.js';
@@ -932,6 +943,15 @@ export function registerProductionExtraRoutes(
   // ==========================================
   // 4. OAuth2 Social Integrations, Webhooks & Scheduler Cron Trigger
   // ==========================================
+  const OAUTH_CONNECT_STATE_COOKIE = '_bm_oauth_connect_state';
+
+  // SEC-18: External same-origin bridge script so popup callbacks work under strict `script-src 'self'` CSP.
+  app.get('/api/v2/oauth/bridge.js', async (_req, reply) => {
+    reply.header('Content-Type', 'application/javascript; charset=utf-8');
+    reply.header('Cache-Control', 'public, max-age=3600');
+    return OAUTH_POPUP_BRIDGE_SCRIPT;
+  });
+
   app.get('/api/v2/oauth/providers', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
@@ -940,8 +960,16 @@ export function registerProductionExtraRoutes(
   });
 
   app.get('/api/v2/oauth/:network/authorize', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    if (auth.authMethod !== 'session') {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Connecting social channels requires a signed-in human browser session.'
+      };
+    }
+    const user = auth.user;
     const { network } = req.params as { network: NetworkKey };
     const q = (req.query ?? {}) as {
       blogId?: string;
@@ -983,6 +1011,16 @@ export function registerProductionExtraRoutes(
       reply.code(400);
       return { error: res.error };
     }
+    // SEC-19: Bind channel-connect state to an HttpOnly cookie on the initiating browser session.
+    const stateHash = await sha256Hex(res.state);
+    reply.setCookie(OAUTH_CONNECT_STATE_COOKIE, stateHash, {
+      path: '/api/v2/oauth',
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: isHttpsRequest(req),
+      maxAge: 900
+    });
+    reply.header('Cache-Control', 'no-store');
     if (q.redirect === '1') {
       return { __redirectUrl: res.authorizeUrl } satisfies RedirectHttpPayload;
     }
@@ -1002,9 +1040,16 @@ export function registerProductionExtraRoutes(
     const stateStr = q.state || '';
     const isPopup = stateStr.startsWith('oasp');
     const authCode = q.code || q.auth_code;
+    const cookieStateHash = getCookieValue(req, OAUTH_CONNECT_STATE_COOKIE) || '';
+    reply.clearCookie(OAUTH_CONNECT_STATE_COOKIE, {
+      path: '/api/v2/oauth',
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: isHttpsRequest(req)
+    });
+    reply.header('Cache-Control', 'no-store');
 
-    if (q.error || !authCode || !q.state) {
-      const reason = q.error_description || q.error || 'cancelled';
+    const renderCallbackError = (reason: string) => {
       const fallbackUrl = `${origin}/brands/connections?oauth=error&network=${encodeURIComponent(network)}&reason=${encodeURIComponent(reason)}`;
       if (isPopup) {
         reply.header('Content-Type', 'text/html; charset=utf-8');
@@ -1017,6 +1062,22 @@ export function registerProductionExtraRoutes(
         });
       }
       return { __redirectUrl: fallbackUrl } satisfies RedirectHttpPayload;
+    };
+
+    if (q.error || !authCode || !q.state) {
+      const reason = q.error_description || q.error || 'cancelled';
+      return renderCallbackError(reason);
+    }
+
+    // SEC-19: Require an active human browser session AND a matching HttpOnly state cookie before
+    // consuming OAuth state or connecting any social account.
+    const auth = await resolveAuthContext(req, repo);
+    if (!auth || auth.authMethod !== 'session') {
+      return renderCallbackError('Active browser sign-in session required to finish connecting this channel.');
+    }
+    const expectedStateHash = await sha256Hex(q.state);
+    if (!cookieStateHash || !timingSafeEqualStr(cookieStateHash, expectedStateHash)) {
+      return renderCallbackError('Invalid or missing OAuth state cookie. Please restart the connection from Voution.');
     }
 
     const res = await exchangeOAuthCallback({
@@ -1024,7 +1085,8 @@ export function registerProductionExtraRoutes(
       env: req.env,
       network,
       code: authCode,
-      state: q.state
+      state: q.state,
+      authenticatedUser: auth.user
     });
 
     if ('error' in res) {
@@ -2228,7 +2290,7 @@ export function registerProductionExtraRoutes(
           const relatedTasks = fresh.workspace.reviewTasks.filter(
             (t) => !t.standalone && t.postId === activePost.id && t.blogId === activePost.blogId
           );
-          const currentRevision = await computePlannerPostRevision(postToRevisionInput(activePost));
+          const currentRevision = await computePlannerPostRevision(postToRevisionInput(activePost, brand));
           const latestTask = relatedTasks[0]; // reviewTasks are prepended (newest first)
           const hasInvalidatedOrRejectedReview =
             relatedTasks.length > 0 &&
@@ -2324,9 +2386,12 @@ export function registerProductionExtraRoutes(
     return { data: merged };
   });
 
+  const VALID_FLOW_NETWORKS = new Set<AutomationFlow['network']>(['instagram', 'tiktok', 'facebook']);
+
   app.post('/api/v2/flows', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    const user = auth.user;
     const meta = await repo.getGlobalMeta();
     if (!isFeatureEnabledForAccount(user, meta, 'ENABLE_FLOWS')) {
       reply.code(403);
@@ -2335,10 +2400,29 @@ export function registerProductionExtraRoutes(
     const body = (req.body ?? {}) as Partial<AutomationFlow>;
     const triggerType = normalizeFlowTriggerType(body.triggerType);
     const isSpamOnly = triggerType === 'spam_guard';
-    const dmText = body.dmText?.trim() || (isSpamOnly ? 'Spam guard (auto-hide only)' : '');
-    if (!body.name?.trim() || !dmText) {
+    const cleanName = typeof body.name === 'string' ? body.name.trim() : '';
+    const dmText = typeof body.dmText === 'string' && body.dmText.trim()
+      ? body.dmText.trim()
+      : isSpamOnly
+        ? 'Spam guard (auto-hide only)'
+        : '';
+    if (!cleanName || !dmText) {
       reply.code(400);
       return { error: 'Flow name and DM message are required.' };
+    }
+    if (cleanName.length > 120 || dmText.length > 2000) {
+      reply.code(400);
+      return { error: 'Flow name (max 120 chars) or DM message (max 2000 chars) exceeds length limits.' };
+    }
+    const rawNetwork = body.network ?? 'instagram';
+    if (typeof rawNetwork !== 'string' || !VALID_FLOW_NETWORKS.has(rawNetwork as AutomationFlow['network'])) {
+      reply.code(400);
+      return { error: 'Flow network must be instagram, tiktok, or facebook.' };
+    }
+    const rawTrigger = body.commentTrigger ?? 'withKeywords';
+    if (rawTrigger !== 'all' && rawTrigger !== 'withKeywords') {
+      reply.code(400);
+      return { error: 'commentTrigger must be "all" or "withKeywords".' };
     }
     const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
     if (!access.ok) {
@@ -2349,7 +2433,7 @@ export function registerProductionExtraRoutes(
     const blogId = access.brand.blogId;
     const firstLink = access.owner.workspace.smartLinks.find((s) => s.blogId === blogId);
     const defaultUrl = firstLink ? `${origin}/bio/${firstLink.slug}` : origin;
-    const rawButtonUrl = body.buttonUrl?.trim() || defaultUrl;
+    const rawButtonUrl = typeof body.buttonUrl === 'string' && body.buttonUrl.trim() ? body.buttonUrl.trim() : defaultUrl;
     const safeButtonUrl = sanitizeExternalUrl(rawButtonUrl);
     if (!safeButtonUrl) {
       reply.code(400);
@@ -2357,47 +2441,73 @@ export function registerProductionExtraRoutes(
     }
 
     const cleanKeywords = Array.isArray(body.keywords)
-      ? body.keywords.map((k) => String(k || '').trim()).filter(Boolean).slice(0, 40)
+      ? body.keywords.map((k) => String(k || '').trim().slice(0, 80)).filter(Boolean).slice(0, 40)
       : [];
     const cleanSpamKeywords = Array.isArray(body.spamKeywords)
-      ? body.spamKeywords.map((k) => String(k || '').trim()).filter(Boolean).slice(0, 50)
+      ? body.spamKeywords.map((k) => String(k || '').trim().slice(0, 80)).filter(Boolean).slice(0, 50)
       : [];
     const cleanPublicReplies = Array.isArray(body.publicReplies)
-      ? body.publicReplies.map((r) => String(r || '').trim()).filter(Boolean).slice(0, 10)
+      ? body.publicReplies.map((r) => String(r || '').trim().slice(0, 500)).filter(Boolean).slice(0, 10)
       : [];
+
+    // SEC-04: API tokens / AI agents cannot create ACTIVE automation flows that send live public
+    // replies or DMs on inbound webhooks. Token-created flows are always created PAUSED.
+    const heldAsPaused = auth.authMethod === 'api_token';
+    const initialStatus: AutomationFlow['status'] = heldAsPaused
+      ? 'PAUSED'
+      : body.status === 'PAUSED'
+        ? 'PAUSED'
+        : 'ACTIVE';
 
     const flow: AutomationFlow = {
       id: randomToken('flw', 4),
       blogId,
-      name: body.name.trim(),
-      network: body.network || 'instagram',
+      name: cleanName,
+      network: rawNetwork as AutomationFlow['network'],
       triggerType,
-      commentTrigger: body.commentTrigger || 'withKeywords',
+      commentTrigger: rawTrigger,
       keywords: cleanKeywords.length ? cleanKeywords : ['INFO'],
       publicReplies: cleanPublicReplies.length ? cleanPublicReplies : ['Check your DM.'],
       dmText,
-      followUpText: body.followUpText?.trim() || '',
-      buttonText: body.buttonText?.trim() || 'Open link',
+      followUpText: typeof body.followUpText === 'string' ? body.followUpText.trim().slice(0, 1000) : '',
+      buttonText: (typeof body.buttonText === 'string' ? body.buttonText.trim().slice(0, 80) : '') || 'Open link',
       buttonUrl: safeButtonUrl,
       requireFollow: Boolean(body.requireFollow),
-      followPromptText: body.followPromptText?.trim() || '',
+      followPromptText: typeof body.followPromptText === 'string' ? body.followPromptText.trim().slice(0, 1000) : '',
       delayPreset: normalizeFlowDelayPreset(body.delayPreset),
       autoHideSpam: Boolean(body.autoHideSpam) || isSpamOnly,
       spamKeywords: cleanSpamKeywords.length ? cleanSpamKeywords : isSpamOnly ? cleanKeywords : [],
       autoLikeComment: Boolean(body.autoLikeComment),
       sendPublicReply: Boolean(body.sendPublicReply),
-      status: 'ACTIVE',
+      status: initialStatus,
       executionsCount: 0,
       executions: []
     };
-    access.owner.workspace.flows.unshift(flow);
-    await repo.saveUser(access.owner);
-    return { data: flow };
+    await runAtomicUserMutation(
+      repo,
+      access.owner.userId,
+      (fresh) => {
+        fresh.workspace.flows.unshift(flow);
+        return { save: true, value: flow };
+      },
+      { initialUser: access.owner }
+    );
+    return {
+      data: flow,
+      ...(heldAsPaused
+        ? {
+            approvalRequired: true,
+            approvalDetail:
+              'Automation flows created via API token are saved as PAUSED. Activate them from a signed-in human browser session.'
+          }
+        : {})
+    };
   });
 
   app.patch('/api/v2/flows/:id', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    const user = auth.user;
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as Partial<AutomationFlow>;
     const found = await findWorkspaceOwnerForItem(
@@ -2413,6 +2523,32 @@ export function registerProductionExtraRoutes(
       reply.code(found.status);
       return { error: found.status === 404 ? 'Flow not found.' : found.error };
     }
+    // SEC-04: API tokens cannot edit an ACTIVE automation flow or activate a flow without a browser session.
+    if (auth.authMethod === 'api_token' && (found.item.status === 'ACTIVE' || body.status === 'ACTIVE')) {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Editing an active automation flow or activating it requires a signed-in human browser session.'
+      };
+    }
+    if (body.network !== undefined) {
+      if (typeof body.network !== 'string' || !VALID_FLOW_NETWORKS.has(body.network as AutomationFlow['network'])) {
+        reply.code(400);
+        return { error: 'Flow network must be instagram, tiktok, or facebook.' };
+      }
+    }
+    if (body.commentTrigger !== undefined && body.commentTrigger !== 'all' && body.commentTrigger !== 'withKeywords') {
+      reply.code(400);
+      return { error: 'commentTrigger must be "all" or "withKeywords".' };
+    }
+    if (typeof body.name === 'string' && body.name.trim().length > 120) {
+      reply.code(400);
+      return { error: 'Flow name must be 120 characters or fewer.' };
+    }
+    if (typeof body.dmText === 'string' && body.dmText.trim().length > 2000) {
+      reply.code(400);
+      return { error: 'DM message must be 2000 characters or fewer.' };
+    }
     if (body.buttonUrl !== undefined) {
       const safeUrl = sanitizeExternalUrl(String(body.buttonUrl || '').trim());
       if (!safeUrl) {
@@ -2426,39 +2562,53 @@ export function registerProductionExtraRoutes(
       found.owner.userId,
       (fresh) => {
         const fl = fresh.workspace.flows.find((f) => f.id === id);
-        if (!fl) return { save: false, value: null };
-        if (typeof body.name === 'string' && body.name.trim()) fl.name = body.name.trim();
+        if (!fl) return { save: false, value: { status: 404 as const, flow: null as AutomationFlow | null } };
+        if (auth.authMethod === 'api_token' && fl.status === 'ACTIVE') {
+          return { save: false, value: { status: 403 as const, flow: null as AutomationFlow | null } };
+        }
+        if (typeof body.name === 'string' && body.name.trim()) fl.name = body.name.trim().slice(0, 120);
+        if (body.network && VALID_FLOW_NETWORKS.has(body.network as AutomationFlow['network'])) {
+          fl.network = body.network as AutomationFlow['network'];
+        }
         if (body.triggerType !== undefined) fl.triggerType = normalizeFlowTriggerType(body.triggerType);
         if (body.commentTrigger === 'all' || body.commentTrigger === 'withKeywords') {
           fl.commentTrigger = body.commentTrigger;
         }
         if (Array.isArray(body.keywords)) {
-          fl.keywords = body.keywords.map((k) => String(k || '').trim()).filter(Boolean).slice(0, 40);
+          fl.keywords = body.keywords.map((k) => String(k || '').trim().slice(0, 80)).filter(Boolean).slice(0, 40);
         }
         if (Array.isArray(body.publicReplies)) {
-          fl.publicReplies = body.publicReplies.map((r) => String(r || '').trim()).filter(Boolean).slice(0, 10);
+          fl.publicReplies = body.publicReplies.map((r) => String(r || '').trim().slice(0, 500)).filter(Boolean).slice(0, 10);
         }
-        if (typeof body.dmText === 'string' && body.dmText.trim()) fl.dmText = body.dmText.trim();
-        if (typeof body.buttonText === 'string') fl.buttonText = body.buttonText.trim() || 'Open link';
+        if (typeof body.dmText === 'string' && body.dmText.trim()) fl.dmText = body.dmText.trim().slice(0, 2000);
+        if (typeof body.followUpText === 'string') fl.followUpText = body.followUpText.trim().slice(0, 1000);
+        if (typeof body.buttonText === 'string') fl.buttonText = body.buttonText.trim().slice(0, 80) || 'Open link';
         if (typeof body.buttonUrl === 'string') fl.buttonUrl = body.buttonUrl;
         if (typeof body.requireFollow === 'boolean') fl.requireFollow = body.requireFollow;
-        if (typeof body.followPromptText === 'string') fl.followPromptText = body.followPromptText.trim();
+        if (typeof body.followPromptText === 'string') fl.followPromptText = body.followPromptText.trim().slice(0, 1000);
         if (body.delayPreset !== undefined) fl.delayPreset = normalizeFlowDelayPreset(body.delayPreset);
         if (typeof body.autoHideSpam === 'boolean') fl.autoHideSpam = body.autoHideSpam;
         if (Array.isArray(body.spamKeywords)) {
-          fl.spamKeywords = body.spamKeywords.map((k) => String(k || '').trim()).filter(Boolean).slice(0, 50);
+          fl.spamKeywords = body.spamKeywords.map((k) => String(k || '').trim().slice(0, 80)).filter(Boolean).slice(0, 50);
         }
         if (typeof body.autoLikeComment === 'boolean') fl.autoLikeComment = body.autoLikeComment;
         if (typeof body.sendPublicReply === 'boolean') fl.sendPublicReply = body.sendPublicReply;
-        return { save: true, value: fl };
+        return { save: true, value: { status: 200 as const, flow: fl } };
       },
       { initialUser: found.owner }
     );
-    if (!updated?.value) {
+    if (updated?.value.status === 403) {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Editing an active automation flow requires a signed-in human browser session.'
+      };
+    }
+    if (!updated?.value.flow) {
       reply.code(404);
       return { error: 'Flow not found.' };
     }
-    return { data: updated.value };
+    return { data: updated.value.flow };
   });
 
   app.delete('/api/v2/flows/:id', async (req, reply) => {
@@ -2503,8 +2653,9 @@ export function registerProductionExtraRoutes(
   });
 
   app.patch('/api/v2/flows/:id/status', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    const user = auth.user;
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as { status?: 'ACTIVE' | 'PAUSED' };
     const found = await findWorkspaceOwnerForItem(
@@ -2521,6 +2672,13 @@ export function registerProductionExtraRoutes(
       return { error: found.status === 404 ? 'Flow not found.' : found.error };
     }
     const nextStatus = body.status ?? (found.item.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE');
+    if (nextStatus === 'ACTIVE' && auth.authMethod === 'api_token') {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Activating an automation flow requires a signed-in human browser session.'
+      };
+    }
     if (nextStatus === 'ACTIVE') {
       const meta = await repo.getGlobalMeta();
       if (!isFeatureEnabledForAccount(user, meta, 'ENABLE_FLOWS')) {
@@ -2921,8 +3079,16 @@ export function registerProductionExtraRoutes(
   });
 
   app.post('/api/v2/inbox/threads/:id/hide-comment', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    if (auth.authMethod !== 'session') {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Hiding external comments requires a signed-in human browser session.'
+      };
+    }
+    const user = auth.user;
     const { id } = req.params as { id: string };
     const found = await findWorkspaceOwnerForItem(
       repo,
@@ -2967,8 +3133,16 @@ export function registerProductionExtraRoutes(
   });
 
   app.post('/api/v2/inbox/threads/:id/like-comment', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    if (auth.authMethod !== 'session') {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Liking external comments requires a signed-in human browser session.'
+      };
+    }
+    const user = auth.user;
     const { id } = req.params as { id: string };
     const found = await findWorkspaceOwnerForItem(
       repo,
@@ -3296,14 +3470,19 @@ export function registerProductionExtraRoutes(
             ? body.media.map((m) => ({ ...m }))
             : [];
         const snapshotScheduledAt = linkedPost?.scheduledAt || body.scheduledAt || defaultScheduled;
+        const snapshotOverrides = sanitizeNetworkOverrides(
+          linkedPost ? linkedPost.networkOverrides : body.networkOverrides
+        );
+        const taskBrand = fresh.workspace.brands.find((b) => b.blogId === access.brand.blogId);
         const contentRevision = linkedPost
-          ? await computePlannerPostRevision(postToRevisionInput(linkedPost))
+          ? await computePlannerPostRevision(postToRevisionInput(linkedPost, taskBrand))
           : await computePlannerPostRevision({
               text: snapshotText,
               firstComment: snapshotFirstComment,
               scheduledAt: snapshotScheduledAt,
               networks: snapshotNetworks,
-              media: snapshotMedia
+              media: snapshotMedia,
+              ...(snapshotOverrides ? { networkOverrides: snapshotOverrides } : {})
             });
 
         const task: ReviewTask = {
@@ -3316,6 +3495,7 @@ export function registerProductionExtraRoutes(
           networks: snapshotNetworks,
           firstComment: snapshotFirstComment,
           media: snapshotMedia,
+          ...(snapshotOverrides ? { networkOverrides: snapshotOverrides } : {}),
           scheduledAt: snapshotScheduledAt,
           requesterEmail: user.email,
           assigneeEmail,
@@ -3477,7 +3657,14 @@ export function registerProductionExtraRoutes(
             };
           }
           if (post) {
-            const currentRevision = await computePlannerPostRevision(postToRevisionInput(post));
+            const postBrand = fresh.workspace.brands.find((b) => b.blogId === post.blogId);
+            const currentRevision = await computePlannerPostRevision(postToRevisionInput(post, postBrand));
+            const postOverridesCanonical = canonicalizeOverrides(post.networkOverrides);
+            const taskOverridesCanonical = canonicalizeOverrides(task.networkOverrides);
+            // SEC-05: Refuse approval when the post carries per-network overrides missing from or
+            // differing from the ReviewTask snapshot rendered to the human reviewer.
+            const overridesMissingFromSnapshot =
+              JSON.stringify(postOverridesCanonical ?? null) !== JSON.stringify(taskOverridesCanonical ?? null);
             // For legacy tasks without contentRevision, require EXACT full destination set and snapshot
             // equivalence (fail closed if an extra destination was added or any field cannot be proved).
             const uniquePostNetworks = Array.from(new Set(post.networks)).sort();
@@ -3497,16 +3684,20 @@ export function registerProductionExtraRoutes(
                 (Boolean(task.scheduledAt) && task.scheduledAt !== post.scheduledAt) ||
                 !destinationsExactMatch ||
                 (post.media?.length ?? 0) > 0 ||
-                Boolean(post.firstComment?.trim()));
+                Boolean(post.firstComment?.trim()) ||
+                Boolean(postOverridesCanonical));
             if (
               task.stale ||
               legacyMismatch ||
+              overridesMissingFromSnapshot ||
               (task.contentRevision && task.contentRevision !== currentRevision)
             ) {
               task.stale = true;
-              task.staleReason = legacyMismatch
-                ? 'Legacy review snapshot no longer matches the current draft; submit a fresh review request.'
-                : 'Post content, media, destinations, or schedule changed after review was requested.';
+              task.staleReason = overridesMissingFromSnapshot
+                ? 'Review snapshot is missing per-network overrides present on the post; submit a fresh review request.'
+                : legacyMismatch
+                  ? 'Legacy review snapshot no longer matches the current draft; submit a fresh review request.'
+                  : 'Post content, media, destinations, connected account, or schedule changed after review was requested.';
               return {
                 save: true,
                 value: {
@@ -4167,13 +4358,22 @@ export function registerProductionExtraRoutes(
       reply.code(403);
       return {
         code: 'HUMAN_SESSION_REQUIRED',
-        error: 'Viewing your static API token requires a signed-in human browser session.'
+        error: 'Viewing API token settings requires a signed-in human browser session.'
       };
     }
     const user = auth.user;
+    const hasToken = !isNonAuthenticableApiToken(user.apiToken);
+    // SEC-16: Never return the plaintext API token on settings load; only return metadata/prefix.
+    // The raw token is revealed strictly once on creation/rotation via POST .../tokens/regenerate.
     return {
       data: {
-        token: user.apiToken,
+        token: null,
+        hasToken,
+        tokenPrefix: hasToken ? user.workspace.user.apiTokenPrefix ?? 'bm_live_••••••••' : null,
+        createdAt: user.workspace.user.apiTokenCreatedAt ?? null,
+        lastUsedAt: user.workspace.user.apiTokenLastUsedAt ?? null,
+        expiresAt: user.workspace.user.apiTokenExpiresAt ?? null,
+        emailVerified: user.emailVerified,
         totpEnabled: user.totpEnabled,
         approvedMcpScopes: user.workspace.user.approvedMcpScopes,
         scopeCatalog: MCP_SCOPE_CATALOG
@@ -4195,6 +4395,14 @@ export function registerProductionExtraRoutes(
       return { error: 'Untrusted request origin.' };
     }
     const user = auth.user;
+    // SEC-11: Do not issue API tokens until the account's email address is verified.
+    if (!user.emailVerified) {
+      reply.code(403);
+      return {
+        code: 'EMAIL_VERIFICATION_REQUIRED',
+        error: 'Verify your email address before generating or rotating an API token.'
+      };
+    }
     const limited = await enforceRateLimit({
       repo,
       reply,
@@ -4205,18 +4413,75 @@ export function registerProductionExtraRoutes(
     });
     if (limited) return limited;
 
-    const body = (req.body ?? {}) as { confirmWord?: string };
+    const body = (req.body ?? {}) as {
+      confirmWord?: string;
+      currentPassword?: string;
+      totpCode?: string;
+      expiresInDays?: number;
+    };
     if (body.confirmWord !== 'REGENERATE') {
       reply.code(400);
       return { error: 'Type REGENERATE in uppercase to confirm token rotation.' };
     }
-    const nextToken = `bm_live_${user.userId}_${randomToken('', 12)}`;
+
+    // SEC-16: Step-up authentication (TOTP code if 2FA enabled, or current password) required to rotate.
+    if (user.totpEnabled && user.totpSecret) {
+      const totpRl = await enforceRateLimit({
+        repo,
+        reply,
+        bucketKey: `rl:totp:u:${user.userId}`,
+        maxHits: 5,
+        windowSeconds: 900,
+        message: 'Too many two-factor verification attempts. Please wait 15 minutes.'
+      });
+      if (totpRl) return totpRl;
+      const totpOk =
+        typeof body.totpCode === 'string' &&
+        body.totpCode.trim().length > 0 &&
+        (await verifyTotpCode(user.totpSecret, body.totpCode.trim()));
+      if (!totpOk) {
+        reply.code(401);
+        return {
+          code: 'STEP_UP_AUTH_REQUIRED',
+          error: 'Enter your current 6-digit authenticator code to generate or rotate your API token.'
+        };
+      }
+    } else {
+      const pwdOk =
+        typeof body.currentPassword === 'string' &&
+        body.currentPassword.length > 0 &&
+        (await verifyPassword(body.currentPassword, user.passwordHash, user.passwordSalt));
+      if (!pwdOk) {
+        reply.code(401);
+        return {
+          code: 'STEP_UP_AUTH_REQUIRED',
+          error: 'Enter your current account password to generate or rotate your API token.'
+        };
+      }
+    }
+
+    const expiryDays =
+      typeof body.expiresInDays === 'number' && Number.isFinite(body.expiresInDays)
+        ? Math.max(1, Math.min(365, Math.round(body.expiresInDays)))
+        : 90;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresAtIso = new Date(nowMs + expiryDays * 86_400_000).toISOString();
+    const nextToken = `bm_live_${user.userId}_${randomToken('', 20)}`;
+    const nextTokenHash = await hashStoredToken(nextToken);
+    const tokenPrefix = formatMaskedApiTokenPrefix(nextToken);
+
     const updated = await runAtomicUserMutation(
       repo,
       user.userId,
       (fresh) => {
-        fresh.apiToken = nextToken;
-        return { save: true, value: fresh.apiToken };
+        fresh.apiToken = nextTokenHash;
+        fresh.workspace.user.apiToken = '';
+        fresh.workspace.user.apiTokenPrefix = tokenPrefix;
+        fresh.workspace.user.apiTokenCreatedAt = nowIso;
+        fresh.workspace.user.apiTokenLastUsedAt = null;
+        fresh.workspace.user.apiTokenExpiresAt = expiresAtIso;
+        return { save: true, value: true };
       },
       { initialUser: user }
     );
@@ -4224,7 +4489,15 @@ export function registerProductionExtraRoutes(
       reply.code(404);
       return { error: 'User account not found.' };
     }
-    return { data: { token: updated.value } };
+    reply.header('Cache-Control', 'no-store');
+    return {
+      data: {
+        token: nextToken,
+        tokenPrefix,
+        createdAt: nowIso,
+        expiresAt: expiresAtIso
+      }
+    };
   });
 
   app.put('/api/v2/settings/users/mcp-scopes', async (req, reply) => {
@@ -4270,8 +4543,30 @@ export function registerProductionExtraRoutes(
   });
 
   app.post('/api/v2/settings/users/totp/setup', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    // SEC-13: TOTP management is strictly browser-session only with Origin verification.
+    if (auth.authMethod !== 'session') {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Managing two-factor authentication requires a signed-in human browser session.'
+      };
+    }
+    if (!assertTrustedBrowserOrigin(req, reply)) {
+      return { error: 'Untrusted request origin.' };
+    }
+    const user = auth.user;
+    const setupRl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:totp:setup:u:${user.userId}`,
+      maxHits: 10,
+      windowSeconds: 900,
+      message: 'Too many two-factor setup requests. Please wait 15 minutes.'
+    });
+    if (setupRl) return setupRl;
+
     const updated = await runAtomicUserMutation(
       repo,
       user.userId,
@@ -4313,54 +4608,94 @@ export function registerProductionExtraRoutes(
   });
 
   app.post('/api/v2/settings/users/totp/tokens', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    // SEC-13: TOTP enable/disable is strictly browser-session only with Origin verification and rate limiting.
+    if (auth.authMethod !== 'session') {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Managing two-factor authentication requires a signed-in human browser session.'
+      };
+    }
+    if (!assertTrustedBrowserOrigin(req, reply)) {
+      return { error: 'Untrusted request origin.' };
+    }
+    const user = auth.user;
+    const totpRl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:totp:u:${user.userId}`,
+      maxHits: 5,
+      windowSeconds: 900,
+      message: 'Too many two-factor authentication attempts. Please wait 15 minutes.'
+    });
+    if (totpRl) return totpRl;
+
     const body = (req.body ?? {}) as { code?: string; currentPassword?: string; disable?: boolean };
 
     if (user.totpEnabled || body.disable) {
       if (!user.totpEnabled) {
         return { data: { totpEnabled: false } };
       }
+      // SEC-13: Require a valid 6-digit TOTP code to disable 2FA (password alone cannot strip 2FA).
       const codeOk =
-        Boolean(body.code?.trim()) &&
+        typeof body.code === 'string' &&
+        body.code.trim().length > 0 &&
         Boolean(user.totpSecret) &&
-        (await verifyTotpCode(user.totpSecret!, body.code!.trim()));
-      const pwdOk =
-        Boolean(body.currentPassword) &&
-        (await verifyPassword(body.currentPassword!, user.passwordHash, user.passwordSalt));
-      if (!codeOk && !pwdOk) {
+        (await verifyTotpCode(user.totpSecret!, body.code.trim()));
+      if (!codeOk) {
         reply.code(401);
         return {
-          error:
-            'Enter your current 6-digit authenticator code or account password to disable two-factor authentication.'
+          error: 'Enter a valid 6-digit authenticator code to disable two-factor authentication.'
         };
       }
-      user.totpEnabled = false;
-      user.totpSecret = null;
-      await repo.saveUser(user);
+      await runAtomicUserMutation(
+        repo,
+        user.userId,
+        (fresh) => {
+          fresh.totpEnabled = false;
+          fresh.totpSecret = null;
+          fresh.workspace.user.totpEnabled = false;
+          return { save: true, value: true };
+        },
+        { initialUser: user }
+      );
       return { data: { totpEnabled: false } };
     }
 
+    // SEC-13: Fix setup flow so a missing secret fails cleanly without returning an unsaved secret in a 400 body.
     if (!user.totpSecret) {
-      user.totpSecret = generateTotpSecret();
-    }
-    if (!body.code) {
       reply.code(400);
       return {
-        error: 'Enter the 6-digit verification code from your authenticator app to enable 2FA.',
-        secret: user.totpSecret,
-        otpauthUri: buildTotpUri(user.email, user.totpSecret)
+        code: 'TOTP_SETUP_REQUIRED',
+        error: 'Initialize 2FA setup via POST /api/v2/settings/users/totp/setup before verifying a code.'
+      };
+    }
+    const cleanCode = typeof body.code === 'string' ? body.code.trim() : '';
+    if (!cleanCode) {
+      reply.code(400);
+      return {
+        error: 'Enter the 6-digit verification code from your authenticator app to enable 2FA.'
       };
     }
 
-    const ok = await verifyTotpCode(user.totpSecret, body.code);
+    const ok = await verifyTotpCode(user.totpSecret, cleanCode);
     if (!ok) {
       reply.code(400);
       return { error: 'Invalid 6-digit TOTP verification code. Check your device clock and try again.' };
     }
 
-    user.totpEnabled = true;
-    await repo.saveUser(user);
+    await runAtomicUserMutation(
+      repo,
+      user.userId,
+      (fresh) => {
+        fresh.totpEnabled = true;
+        fresh.workspace.user.totpEnabled = true;
+        return { save: true, value: true };
+      },
+      { initialUser: user }
+    );
     return { data: { totpEnabled: true } };
   });
 
@@ -4716,6 +5051,19 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const body = (req.body ?? {}) as Partial<BeeloftDatabaseAgencyPatch>;
+    // SEC-15: Explicit allow-list of agency settings fields (no raw ...body spread).
+    const patch: Partial<BeeloftDatabaseAgencyPatch> = {};
+    if (typeof body.organizationName === 'string') {
+      const cleanOrg = body.organizationName.trim().slice(0, 100);
+      if (cleanOrg) patch.organizationName = cleanOrg;
+    }
+    if (typeof body.customDomain === 'string') {
+      patch.customDomain = body.customDomain.trim().slice(0, 120);
+    }
+    if (typeof body.defaultLocale === 'string') {
+      const cleanLoc = body.defaultLocale.trim().slice(0, 20);
+      if (cleanLoc) patch.defaultLocale = cleanLoc;
+    }
     if (typeof body.smtpHost === 'string') {
       const trimmedHost = body.smtpHost.trim();
       if (trimmedHost) {
@@ -4727,19 +5075,67 @@ export function registerProductionExtraRoutes(
               'Custom mail relay URL must be a public https:// endpoint (raw TCP SMTP hosts and private/localhost addresses are not supported on Edge Workers). Leave blank to use the built-in Resend transport.'
           };
         }
-        body.smtpHost = safeRelay;
+        patch.smtpHost = safeRelay;
       } else {
-        body.smtpHost = '';
+        patch.smtpHost = '';
       }
     }
-    user.workspace.agencySettings = { ...user.workspace.agencySettings, ...body };
-    await repo.saveUser(user);
-    return { data: user.workspace.agencySettings };
+    if (typeof body.smtpPort === 'number' && Number.isFinite(body.smtpPort)) {
+      patch.smtpPort = Math.max(1, Math.min(65535, Math.round(body.smtpPort)));
+    }
+    if (typeof body.smtpUser === 'string') {
+      patch.smtpUser = body.smtpUser.trim().slice(0, 160);
+    }
+    if (typeof body.senderEmail === 'string') {
+      const trimmedSender = body.senderEmail.trim().slice(0, 160);
+      if (!trimmedSender) {
+        patch.senderEmail = '';
+      } else if (/^[^\s@<>",;\r\n]+@[^\s@<>",;\r\n]+\.[^\s@<>",;\r\n]{2,}$/.test(trimmedSender)) {
+        patch.senderEmail = trimmedSender;
+      } else {
+        reply.code(400);
+        return { error: 'Sender email must be a plain valid email address (Reply-To on platform transport).' };
+      }
+    }
+
+    const updated = await runAtomicUserMutation(
+      repo,
+      user.userId,
+      (fresh) => {
+        fresh.workspace.agencySettings = { ...fresh.workspace.agencySettings, ...patch };
+        return { save: true, value: fresh.workspace.agencySettings };
+      },
+      { initialUser: user }
+    );
+    return { data: updated?.value ?? user.workspace.agencySettings };
   });
 
   app.post('/api/v2/agency-CK/:id/test-mail', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
+    // SEC-15: Require verified email and only permit test emails to the account's own verified address.
+    if (!user.emailVerified) {
+      reply.code(403);
+      return {
+        code: 'EMAIL_VERIFICATION_REQUIRED',
+        error: 'Verify your email address before sending test emails.'
+      };
+    }
+
+    const body = (req.body ?? {}) as { recipient?: string; to?: string };
+    const requestedRecipient =
+      typeof body.recipient === 'string' && body.recipient.trim()
+        ? body.recipient.trim()
+        : typeof body.to === 'string' && body.to.trim()
+          ? body.to.trim()
+          : '';
+    if (requestedRecipient && requestedRecipient.toLowerCase() !== user.email.trim().toLowerCase()) {
+      reply.code(400);
+      return {
+        code: 'INVALID_TEST_RECIPIENT',
+        error: 'Test emails can only be sent to your own verified account email address.'
+      };
+    }
 
     const rl = await enforceRateLimit({
       repo,
@@ -4751,8 +5147,7 @@ export function registerProductionExtraRoutes(
     });
     if (rl) return rl;
 
-    const body = (req.body ?? {}) as { recipient?: string };
-    const to = body.recipient?.trim() || user.email;
+    const to = user.email;
     const orgName = user.workspace.agencySettings.organizationName;
     const mailTransport = getOwnerMailTransport(user);
 
@@ -4764,11 +5159,19 @@ export function registerProductionExtraRoutes(
       html: `<p>This is a live test email sent from <strong>Voution</strong> for ${escapeHtml(orgName)}.</p>`
     });
 
-    user.workspace.agencySettings.lastTestStatus = `${result.delivered ? 'Delivered' : 'Not delivered'} (${result.provider}): ${result.detail}`;
-    await repo.saveUser(user);
+    const statusLine = `${result.delivered ? 'Delivered' : 'Not delivered'} (${result.provider}): ${result.detail}`;
+    await runAtomicUserMutation(
+      repo,
+      user.userId,
+      (fresh) => {
+        fresh.workspace.agencySettings.lastTestStatus = statusLine;
+        return { save: true, value: statusLine };
+      },
+      { initialUser: user }
+    );
     return {
       data: {
-        status: user.workspace.agencySettings.lastTestStatus,
+        status: statusLine,
         delivered: result.delivered,
         provider: result.provider,
         detail: result.detail
@@ -4798,15 +5201,11 @@ export function registerProductionExtraRoutes(
   });
 
   // ==========================================
-  // 10. Admin Backoffice (ROLE_ADMIN RBAC Enforced)
+  // 10. Admin Backoffice (ROLE_ADMIN + Human Session Only - SEC-03)
   // ==========================================
   app.get('/api/v2/backoffice/overview', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
-    if (user.role !== 'ADMIN') {
-      reply.code(403);
-      return { error: 'Administrator privileges required to access Backoffice.' };
-    }
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
 
     const [meta, usersList, invoicePage, deletedBrands] = await Promise.all([
       repo.getGlobalMeta(),
@@ -4868,12 +5267,8 @@ export function registerProductionExtraRoutes(
   });
 
   app.get('/api/v2/backoffice/invoices', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
-    if (user.role !== 'ADMIN') {
-      reply.code(403);
-      return { error: 'Administrator privileges required to access invoices.' };
-    }
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
     const q = (req.query ?? {}) as { limit?: string; offset?: string };
     const limit = Math.max(1, Math.min(200, Number(q.limit) || 50));
     const offset = Math.max(0, Number(q.offset) || 0);
@@ -4890,12 +5285,8 @@ export function registerProductionExtraRoutes(
   });
 
   app.get('/api/v2/backoffice/oauth-apps', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
-    if (user.role !== 'ADMIN') {
-      reply.code(403);
-      return { error: 'Administrator privileges required.' };
-    }
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
     const meta = await repo.getGlobalMeta();
     const origin = getRequestOrigin(req).replace(/\/+$/, '');
     const specs: Array<{
@@ -5013,12 +5404,8 @@ export function registerProductionExtraRoutes(
   });
 
   app.put('/api/v2/backoffice/oauth-apps', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
-    if (user.role !== 'ADMIN') {
-      reply.code(403);
-      return { error: 'Administrator privileges required.' };
-    }
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
     const body = (req.body ?? {}) as {
       provider?: 'meta' | 'facebook_login' | 'instagram' | 'threads' | 'google' | 'github' | 'tiktok' | 'twitter' | 'linkedin' | 'pinterest' | 'twitch';
       clientId?: string;
@@ -5084,23 +5471,15 @@ export function registerProductionExtraRoutes(
   });
 
   app.get('/api/v2/backoffice/ai-provider', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
-    if (user.role !== 'ADMIN') {
-      reply.code(403);
-      return { error: 'Administrator privileges required.' };
-    }
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
     const meta = await repo.getGlobalMeta();
     return { data: summarizeEffectiveAiConfig(req.env, meta) };
   });
 
   app.put('/api/v2/backoffice/ai-provider', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
-    if (user.role !== 'ADMIN') {
-      reply.code(403);
-      return { error: 'Administrator privileges required.' };
-    }
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
     const body = (req.body ?? {}) as {
       provider?: 'openai_compatible' | 'gemini';
       baseUrl?: string;
@@ -5180,12 +5559,8 @@ export function registerProductionExtraRoutes(
   });
 
   app.post('/api/v2/backoffice/ai-provider/models', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
-    if (user.role !== 'ADMIN') {
-      reply.code(403);
-      return { error: 'Administrator privileges required.' };
-    }
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
     const body = (req.body ?? {}) as {
       provider?: 'openai_compatible' | 'gemini';
       baseUrl?: string;
@@ -5266,12 +5641,8 @@ export function registerProductionExtraRoutes(
   });
 
   app.post('/api/v2/backoffice/ai-provider/test', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
-    if (user.role !== 'ADMIN') {
-      reply.code(403);
-      return { error: 'Administrator privileges required.' };
-    }
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
     const body = (req.body ?? {}) as {
       provider?: 'openai_compatible' | 'gemini';
       baseUrl?: string;
@@ -5409,12 +5780,8 @@ export function registerProductionExtraRoutes(
   });
 
   app.post('/api/v2/backoffice/coupons', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
-    if (user.role !== 'ADMIN') {
-      reply.code(403);
-      return { error: 'Administrator privileges required.' };
-    }
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
 
     const body = (req.body ?? {}) as { code?: string; discountPct?: number; planTarget?: string };
     if (!body.code?.trim()) {
@@ -5446,12 +5813,8 @@ export function registerProductionExtraRoutes(
   });
 
   app.patch('/api/v2/backoffice/coupons/:id', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
-    if (user.role !== 'ADMIN') {
-      reply.code(403);
-      return { error: 'Administrator privileges required.' };
-    }
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
     const { id } = req.params as { id: string };
     const meta = await repo.getGlobalMeta();
     const coupon = meta.coupons.find((c) => c.id === id);
@@ -5465,12 +5828,9 @@ export function registerProductionExtraRoutes(
   });
 
   app.patch('/api/v2/backoffice/users/:userId', async (req, reply) => {
-    const admin = await requireUser(req, reply, repo);
-    if (!admin) return { error: 'Authentication required.' };
-    if (admin.role !== 'ADMIN') {
-      reply.code(403);
-      return { error: 'Administrator privileges required.' };
-    }
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
+    const admin = guard.user;
     const { userId } = req.params as { userId: string };
     const target = await repo.getUserById(Number(userId));
     if (!target) {
@@ -5548,12 +5908,8 @@ export function registerProductionExtraRoutes(
   });
 
   app.patch('/api/v2/backoffice/feature-flags/:key', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
-    if (user.role !== 'ADMIN') {
-      reply.code(403);
-      return { error: 'Administrator privileges required.' };
-    }
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
     const { key } = req.params as { key: string };
     const meta = await repo.getGlobalMeta();
     meta.featureFlags[key] = !meta.featureFlags[key];
@@ -5562,12 +5918,8 @@ export function registerProductionExtraRoutes(
   });
 
   app.post('/api/v2/backoffice/restore-brand/:blogId', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
-    if (user.role !== 'ADMIN') {
-      reply.code(403);
-      return { error: 'Administrator privileges required.' };
-    }
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
     const { blogId } = req.params as { blogId: string };
     const targetBlogId = Number(blogId);
     if (!Number.isFinite(targetBlogId) || targetBlogId <= 0) {

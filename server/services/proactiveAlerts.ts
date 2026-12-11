@@ -381,6 +381,7 @@ export function recordAlertsInWorkspace(
     }
     workspace.notifications.unshift({
       id: `ntf-alert-${alert.category}-${Date.parse(nowIso) || Date.now()}-${added}`,
+      blogId: brand.blogId,
       title: alert.title,
       body: alert.body,
       category: 'unread',

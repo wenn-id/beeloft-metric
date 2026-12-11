@@ -26,7 +26,15 @@ async function metaCallback(h: Harness, fixtures: (url: string) => unknown, env:
     if (body === undefined) return jsonResponse({ error: { message: `Unexpected URL: ${url}` } }, 400);
     return body instanceof Response ? body : jsonResponse(body);
   });
-  return exchangeOAuthCallback({ repo: h.repo, env, network: 'instagram', code: 'auth-code', state });
+  const authenticatedUser = (await h.repo.getUserById(h.userId))!;
+  return exchangeOAuthCallback({
+    repo: h.repo,
+    env,
+    network: 'instagram',
+    code: 'auth-code',
+    state,
+    authenticatedUser
+  });
 }
 
 async function instagramState(h: Harness) {

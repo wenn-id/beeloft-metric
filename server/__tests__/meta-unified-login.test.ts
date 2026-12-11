@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { buildApp } from '../app.js';
+import { buildBrowserTestApp as buildApp } from './testBrowserApp.js';
 import { D1PlatformRepository } from '../storage/d1Repository.js';
 import { createSqliteD1Adapter, extractCookie } from './sqliteD1Helper.js';
 
@@ -139,12 +139,15 @@ describe('Meta Instagram API with Unified Login (config_id + SUAT)', () => {
       });
     });
 
+    const authStateCookie = extractCookie(authRes.headers['set-cookie']);
     const cbRes = await app.inject({
       method: 'GET',
-      url: `/api/v2/oauth/instagram/callback?code=unified-auth-code&state=${encodeURIComponent(state)}`
+      url: `/api/v2/oauth/instagram/callback?code=unified-auth-code&state=${encodeURIComponent(state)}`,
+      headers: { cookie: `${admin.cookie}; ${authStateCookie}` }
     });
     expect(cbRes.statusCode).toBe(200);
-    expect(cbRes.body).toContain('"ok":true');
+    expect(cbRes.body).toContain('/api/v2/oauth/bridge.js');
+    expect(cbRes.body).toContain('&quot;ok&quot;:true');
     expect(cbRes.body).toContain('@beeloft_creator');
     expect(fetchMock).toHaveBeenCalled();
 
@@ -214,12 +217,15 @@ describe('Meta Instagram API with Unified Login (config_id + SUAT)', () => {
       });
     });
 
+    const authStateCookie2 = extractCookie(authRes.headers['set-cookie']);
     const cbRes = await app.inject({
       method: 'GET',
-      url: `/api/v2/oauth/instagram/callback?code=no-asset-code&state=${encodeURIComponent(state)}`
+      url: `/api/v2/oauth/instagram/callback?code=no-asset-code&state=${encodeURIComponent(state)}`,
+      headers: { cookie: `${admin.cookie}; ${authStateCookie2}` }
     });
     expect(cbRes.statusCode).toBe(200);
-    expect(cbRes.body).toContain('"ok":false');
+    expect(cbRes.body).toContain('/api/v2/oauth/bridge.js');
+    expect(cbRes.body).toContain('&quot;ok&quot;:false');
     expect(cbRes.body).toContain('No Instagram professional account was shared');
     expect(await repo.getOAuthCredential(admin.blogId, 'instagram')).toBeNull();
 

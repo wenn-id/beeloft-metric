@@ -87,6 +87,55 @@
           <p v-if="t.firstComment" class="bm-task-comment">
             <strong>First comment:</strong> {{ t.firstComment }}
           </p>
+          <div v-if="overrideEntries(t).length > 0" class="bm-task-payload bm-task-overrides">
+            <div class="bm-task-payload__title">Per-Network Effective Overrides (Published Instead of Base Copy)</div>
+            <div v-for="entry in overrideEntries(t)" :key="`${t.id}-ov-${entry.network}`" class="bm-task-override-item">
+              <div class="bm-task-override-item__head">
+                <NetworkBadge :network="entry.network" />
+                <span v-if="entry.override.postFormat || entry.override.igPlacement || entry.override.fbPlacement" class="bm-task-override-meta">
+                  {{ entry.override.postFormat || entry.override.igPlacement || entry.override.fbPlacement }}
+                </span>
+                <span v-if="entry.override.privacyLevel" class="bm-task-override-meta">
+                  Privacy: {{ entry.override.privacyLevel }}
+                </span>
+                <span v-if="entry.override.mode" class="bm-task-override-meta">
+                  Mode: {{ entry.override.mode }}
+                </span>
+              </div>
+              <div v-if="entry.override.text" class="bm-task-payload__quote">
+                <strong>Effective text:</strong> {{ entry.override.text }}
+              </div>
+              <div v-if="entry.override.firstComment">
+                <strong>First comment:</strong> {{ entry.override.firstComment }}
+              </div>
+              <div v-if="entry.override.title">
+                <strong>Title:</strong> {{ entry.override.title }}
+              </div>
+              <div v-if="entry.override.description">
+                <strong>Description:</strong> {{ entry.override.description }}
+              </div>
+              <div v-if="entry.override.link">
+                <strong>Link:</strong> <code>{{ entry.override.link }}</code>
+              </div>
+              <div v-if="entry.override.chatId">
+                <strong>Destination chatId:</strong> <code>{{ entry.override.chatId }}</code>
+              </div>
+              <div v-if="entry.override.boardId">
+                <strong>Board ID:</strong> <code>{{ entry.override.boardId }}</code>
+              </div>
+              <div v-if="entry.override.collaborators && entry.override.collaborators.length">
+                <strong>Collaborators:</strong> {{ entry.override.collaborators.map((c) => `@${c}`).join(', ') }}
+              </div>
+              <div v-if="entry.override.threadParts && entry.override.threadParts.length">
+                <strong>Thread parts ({{ entry.override.threadParts.length }}):</strong>
+                {{ entry.override.threadParts.join(' | ') }}
+              </div>
+              <div v-if="entry.override.username || entry.override.embedTitle">
+                <span v-if="entry.override.username"><strong>Username:</strong> {{ entry.override.username }} </span>
+                <span v-if="entry.override.embedTitle"><strong>Embed title:</strong> {{ entry.override.embedTitle }}</span>
+              </div>
+            </div>
+          </div>
           <div v-if="t.media && t.media.length > 0" class="bm-task-media">
             <div v-for="(item, idx) in t.media" :key="item.id || `${t.id}-m-${idx}`" class="bm-task-media__item">
               <img
@@ -96,6 +145,15 @@
                 class="bm-task-media__img"
               />
               <span v-else class="bm-task-media__video">VIDEO · {{ item.url }}</span>
+              <small v-if="item.customThumbnail && item.thumbnailUrl" class="bm-task-media__meta">
+                Custom cover: <code>{{ item.thumbnailUrl }}</code>
+              </small>
+              <small
+                v-if="typeof item.coverOffsetMs === 'number' && Number.isFinite(item.coverOffsetMs) && item.coverOffsetMs >= 0"
+                class="bm-task-media__meta"
+              >
+                Cover offset: {{ Math.round(item.coverOffsetMs) }}ms
+              </small>
             </div>
           </div>
           <p class="bm-task-sub">
@@ -169,7 +227,7 @@ import NetworkBadge from '@/components/common/designSystem/atoms/NetworkBadge.vu
 import { useAppStore } from '@/stores/appStore';
 import { apiRequest } from '@/services/api';
 import { createLatestRequestGuard } from '@/utils/latestRequest';
-import type { ReviewTask } from '@/types/api';
+import type { NetworkKey, NetworkPostOverride, ReviewTask } from '@/types/api';
 
 const route = useRoute();
 const router = useRouter();
@@ -194,6 +252,19 @@ function actionKindLabel(kind: NonNullable<ReviewTask['actionKind']>): string {
   if (kind === 'publish_post') return 'Publish Live Post';
   if (kind === 'inbox_reply') return 'Send Inbox Reply';
   return 'Update Ad Campaign';
+}
+
+function overrideEntries(
+  task: ReviewTask
+): Array<{ network: NetworkKey; override: NetworkPostOverride }> {
+  const map = task.networkOverrides;
+  if (!map || typeof map !== 'object') return [];
+  return Object.entries(map)
+    .filter(([, val]) => Boolean(val && typeof val === 'object' && Object.keys(val).length > 0))
+    .map(([net, val]) => ({
+      network: net as NetworkKey,
+      override: val as NetworkPostOverride
+    }));
 }
 
 function statusTone(st: ReviewTask['status']): 'warning' | 'success' | 'danger' {
@@ -247,6 +318,45 @@ onMounted(loadTasks);
   display: flex;
   flex-direction: column;
   gap: 1.25rem;
+}
+
+.bm-task-overrides {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.bm-task-override-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--bm-divider);
+}
+
+.bm-task-override-item:first-of-type {
+  padding-top: 0;
+  border-top: none;
+}
+
+.bm-task-override-item__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.bm-task-override-meta {
+  font-size: 0.74rem;
+  color: var(--bm-text-muted);
+}
+
+.bm-task-media__meta {
+  display: block;
+  margin-top: 0.25rem;
+  font-size: 0.74rem;
+  color: var(--bm-text-muted);
+  word-break: break-all;
 }
 
 .bm-page-head {

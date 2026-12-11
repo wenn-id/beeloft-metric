@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { buildApp } from '../app.js';
+import { buildBrowserTestApp as buildApp } from './testBrowserApp.js';
 import { handleEdgeApiRequest } from '../cloudflare/edgeRouter.js';
 import { runScheduledJobs } from '../jobs/scheduler.js';
 import { hmacSha256Hex } from '../security/crypto.js';

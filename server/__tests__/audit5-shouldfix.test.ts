@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { buildApp } from '../app.js';
+import { buildBrowserTestApp as buildApp } from './testBrowserApp.js';
 import { hmacSha256Hex } from '../security/crypto.js';
 import { processPendingFlowDeliveries } from '../services/socialPublish.js';
 import { syncBrandChannelMetrics } from '../services/socialSync.js';

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { buildApp } from '../app.js';
+import { buildBrowserTestApp as buildApp } from './testBrowserApp.js';
 import { generateCurrentTotpCode, generateTotpSecret } from '../security/crypto.js';
 import { MemoryPlatformRepository } from '../storage/memoryRepository.js';
 

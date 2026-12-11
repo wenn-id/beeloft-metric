@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { buildApp } from '../app.js';
+import { buildBrowserTestApp as buildApp } from './testBrowserApp.js';
 import { exchangeOAuthCallback } from '../services/oauthFlow.js';
 import { publishPostToConnectedNetworks } from '../services/socialPublish.js';
 import { verifyLiveWebsiteTracker } from '../services/socialSync.js';
@@ -195,12 +195,14 @@ describe('Issues #26-#31 Final Hardening, Modularity & Scale Suite', () => {
       return new Response(JSON.stringify({ data: [] }), { status: 200 });
     });
 
+    const authOwner = (await repo.getUserById(regBody.user.userId))!;
     const cbResult = await exchangeOAuthCallback({
       repo,
       env,
       network: 'twitter',
       code: 'auth-code-xyz',
-      state: 'oas_x_contract_1'
+      state: 'oas_x_contract_1',
+      authenticatedUser: authOwner
     });
     expect('error' in cbResult).toBe(false);
     if (!('error' in cbResult)) {

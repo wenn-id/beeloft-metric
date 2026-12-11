@@ -188,6 +188,7 @@ export async function runScheduledJobs(
             al.nextRunAt = computeNextAutoListRunIso(al.scheduleRule, brand.timezone || 'UTC', nowMs, nextMs);
             fresh.workspace.notifications.unshift({
               id: `ntf-al-quota-${al.id}-${nowMs}`,
+              blogId: al.blogId,
               title: 'AutoList skipped: monthly quota reached',
               body: `AutoList "${al.name}" skipped enqueue because ${quotaCheck.error}`,
               category: 'unread',
@@ -318,7 +319,7 @@ export async function runScheduledJobs(
       media: post.media.map((m) => ({ ...m })),
       deliveryResults: post.deliveryResults ? post.deliveryResults.map((d) => ({ ...d })) : undefined
     };
-    const dispatchedRevision = await computePlannerPostRevision(postToRevisionInput(dispatchedSnapshot));
+    const dispatchedRevision = await computePlannerPostRevision(postToRevisionInput(dispatchedSnapshot, brand));
 
     if (scheduledDispatchNeedsHumanApproval(post, dispatchedRevision)) {
       // Last written by an API token / AI agent with no human approval for this exact revision:
@@ -333,6 +334,7 @@ export async function runScheduledJobs(
           targetPost.notes = TOKEN_SCHEDULE_HOLD_NOTE;
           fresh.workspace.notifications.unshift({
             id: `ntf-hold-${targetPost.id}-${nowMs}`,
+            blogId: targetPost.blogId,
             title: 'Scheduled post held for approval',
             body: 'A post scheduled via API token / AI agent was not published because no signed-in human approved it. It was returned to DRAFT.',
             category: 'unread',
@@ -365,7 +367,8 @@ export async function runScheduledJobs(
             async (fresh) => {
               const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
               if (targetPost) {
-                const liveRevision = await computePlannerPostRevision(postToRevisionInput(targetPost));
+                const freshBrand = fresh.workspace.brands.find((b) => b.blogId === targetPost.blogId);
+                const liveRevision = await computePlannerPostRevision(postToRevisionInput(targetPost, freshBrand));
                 if (liveRevision !== dispatchedRevision) {
                   // Do not attach dispatched revision receipts onto a newer concurrent draft
                   return { save: false, value: false };
@@ -403,6 +406,7 @@ export async function runScheduledJobs(
     const notification = res.allSucceeded
       ? {
           id: `ntf-pub-${post.id}-${Date.now()}`,
+          blogId: dispatchedSnapshot.blogId,
           title: 'Scheduled post published',
           body: `"${dispatchedSnapshot.text.slice(0, 64)}" (${res.summaryNote})`,
           category: 'update' as const,
@@ -411,6 +415,7 @@ export async function runScheduledJobs(
         }
       : {
           id: `ntf-fail-${post.id}-${Date.now()}`,
+          blogId: dispatchedSnapshot.blogId,
           title: 'Scheduled post failed',
           body: `"${dispatchedSnapshot.text.slice(0, 64)}" failed: ${res.summaryNote}`,
           category: 'unread' as const,
@@ -431,7 +436,8 @@ export async function runScheduledJobs(
         let rescheduleAtIso: string | null = null;
 
         if (targetPost) {
-          const liveRevision = await computePlannerPostRevision(postToRevisionInput(targetPost));
+          const liveBrandForRev = fresh.workspace.brands.find((b) => b.blogId === targetPost.blogId);
+          const liveRevision = await computePlannerPostRevision(postToRevisionInput(targetPost, liveBrandForRev));
           concurrentlyEdited = liveRevision !== dispatchedRevision;
 
           if (concurrentlyEdited) {
@@ -475,7 +481,8 @@ export async function runScheduledJobs(
           const trashedPost = fresh.workspace.deletedPosts.find((p) => p.id === due.postId);
           if (trashedPost) {
             trashedPost.deliveryResults = mergeDeliveryResults(trashedPost.deliveryResults, res.deliveryResults);
-            const trashedRev = await computePlannerPostRevision(postToRevisionInput(trashedPost));
+            const trashedBrand = fresh.workspace.brands.find((b) => b.blogId === trashedPost.blogId);
+            const trashedRev = await computePlannerPostRevision(postToRevisionInput(trashedPost, trashedBrand));
             if (trashedRev === dispatchedRevision) {
               trashedPost.status = finalStatus;
               trashedPost.notes = res.summaryNote;

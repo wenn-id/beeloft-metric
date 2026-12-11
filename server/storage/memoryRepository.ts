@@ -18,7 +18,14 @@ import {
 } from '../services/webEventProducers.js';
 import { COLLECT_DROP_RETENTION_DAYS, collectDropKey, collectDropPrefix, foldCollectDrops } from '../services/collectDrops.js';
 import type { CollectDropDay } from '../types.js';
-import { randomToken, sha256Hex } from '../security/crypto.js';
+import {
+  hashStoredToken,
+  isNonAuthenticableApiToken,
+  isStoredTokenHash,
+  randomToken,
+  sha256Hex,
+  UNISSUED_API_TOKEN_PREFIX
+} from '../security/crypto.js';
 import { zonedLocalToUtcIso } from '../services/timezone.js';
 import {
   extractExposedAuthTokensFromUrl,
@@ -201,14 +208,24 @@ export class MemoryPlatformRepository implements PlatformRepository {
   async getUserByApiToken(apiToken: string): Promise<UserAccountRow | null> {
     await this.ensureReady();
     const target = apiToken.trim();
-    const hit = this.data.users.find((u) => u.apiToken === target);
+    if (!target || isStoredTokenHash(target) || isNonAuthenticableApiToken(target)) {
+      return null;
+    }
+    const hashed = await hashStoredToken(target);
+    const hit = this.data.users.find((u) => u.apiToken === hashed || u.apiToken === target);
     return hit ? this.cloneUser(hit) : null;
   }
 
   async getUserByVerificationToken(token: string): Promise<UserAccountRow | null> {
     await this.ensureReady();
     const target = token.trim();
-    const hit = this.data.users.find((u) => u.verificationToken === target);
+    if (!target || isStoredTokenHash(target)) {
+      return null;
+    }
+    const hashed = await hashStoredToken(target);
+    const hit = this.data.users.find(
+      (u) => u.verificationToken === hashed || u.verificationToken === target
+    );
     return hit ? this.cloneUser(hit) : null;
   }
 
@@ -251,11 +268,21 @@ export class MemoryPlatformRepository implements PlatformRepository {
     copy.email = copy.email.trim().toLowerCase();
     copy.updatedAt = now;
     copy.version = nextVersion;
+    copy.apiToken = !copy.apiToken || !copy.apiToken.trim()
+      ? `${UNISSUED_API_TOKEN_PREFIX}${copy.userId}:${randomToken('', 12)}`
+      : isNonAuthenticableApiToken(copy.apiToken) || isStoredTokenHash(copy.apiToken)
+        ? copy.apiToken.trim()
+        : await hashStoredToken(copy.apiToken);
+    copy.verificationToken = copy.verificationToken?.trim()
+      ? isStoredTokenHash(copy.verificationToken)
+        ? copy.verificationToken.trim()
+        : await hashStoredToken(copy.verificationToken)
+      : null;
     copy.workspace.user.email = copy.email;
     copy.workspace.user.name = copy.name;
     copy.workspace.user.plan = copy.plan;
     copy.workspace.user.status = copy.status;
-    copy.workspace.user.apiToken = copy.apiToken;
+    copy.workspace.user.apiToken = '';
     copy.workspace.user.totpEnabled = copy.totpEnabled;
     copy.workspace.user.emailVerified = copy.emailVerified;
     copy.workspace.user.role = copy.role;
@@ -430,9 +457,13 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async createInvitation(inv: InvitationRow, memberId?: string): Promise<void> {
     await this.ensureReady();
-    this.data.invitations = this.data.invitations.filter((i) => i.token !== inv.token);
+    const storedToken = await hashStoredToken(inv.token);
+    this.data.invitations = this.data.invitations.filter(
+      (i) => i.token !== storedToken && i.token !== inv.token
+    );
     this.data.invitations.push({
       ...inv,
+      token: storedToken,
       email: inv.email.toLowerCase(),
       memberId: memberId ?? inv.memberId ?? null
     });
@@ -441,7 +472,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async getInvitation(token: string): Promise<InvitationRow | null> {
     await this.ensureReady();
-    const hit = this.data.invitations.find((i) => i.token === token);
+    const hashed = await hashStoredToken(token);
+    const hit = this.data.invitations.find((i) => i.token === hashed || i.token === token);
     return hit ? { ...hit, assignedBrands: [...hit.assignedBrands] } : null;
   }
 
@@ -450,7 +482,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
     maxAgeMs = DEFAULT_INVITATION_MAX_AGE_MS
   ): Promise<'claimed' | 'not_found' | 'already_accepted' | 'revoked' | 'expired' | 'in_progress'> {
     await this.ensureReady();
-    const hit = this.data.invitations.find((i) => i.token === token);
+    const hashed = await hashStoredToken(token);
+    const hit = this.data.invitations.find((i) => i.token === hashed || i.token === token);
     if (!hit) return 'not_found';
     if (hit.status === 'ACCEPTED') return 'already_accepted';
     if (hit.status === 'REVOKED') return 'revoked';
@@ -464,7 +497,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async releaseInvitationClaim(token: string): Promise<void> {
     await this.ensureReady();
-    const hit = this.data.invitations.find((i) => i.token === token);
+    const hashed = await hashStoredToken(token);
+    const hit = this.data.invitations.find((i) => i.token === hashed || i.token === token);
     if (hit && hit.status === 'ACCEPTING') {
       hit.status = 'PENDING';
       await this.flush();
@@ -473,7 +507,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async markInvitationAccepted(token: string): Promise<void> {
     await this.ensureReady();
-    const hit = this.data.invitations.find((i) => i.token === token);
+    const hashed = await hashStoredToken(token);
+    const hit = this.data.invitations.find((i) => i.token === hashed || i.token === token);
     if (hit && (hit.status === 'PENDING' || hit.status === 'ACCEPTING')) {
       hit.status = 'ACCEPTED';
       await this.flush();
@@ -482,7 +517,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async revokeInvitation(token: string): Promise<void> {
     await this.ensureReady();
-    const hit = this.data.invitations.find((i) => i.token === token);
+    const hashed = await hashStoredToken(token);
+    const hit = this.data.invitations.find((i) => i.token === hashed || i.token === token);
     if (hit && (hit.status === 'PENDING' || hit.status === 'ACCEPTING')) {
       hit.status = 'REVOKED';
       await this.flush();
@@ -1384,7 +1420,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
     rows: BrandMembershipRow[]
   ): Promise<boolean> {
     await this.ensureReady();
-    const inv = this.data.invitations.find((i) => i.token === token);
+    const hashed = await hashStoredToken(token);
+    const inv = this.data.invitations.find((i) => i.token === hashed || i.token === token);
     if (!inv || inv.status !== 'ACCEPTING') return false;
     if (!this.data.brandMemberships) this.data.brandMemberships = [];
     for (const row of rows) {
@@ -1788,7 +1825,10 @@ export class MemoryPlatformRepository implements PlatformRepository {
       if (seen.has(k)) continue;
       seen.add(k);
       if (item.kind === 'verification') {
-        const hit = this.data.users.find((u) => u.verificationToken === item.token);
+        const hashed = await hashStoredToken(item.token);
+        const hit = this.data.users.find(
+          (u) => u.verificationToken === hashed || u.verificationToken === item.token
+        );
         if (hit) {
           hit.verificationToken = null;
           invalidatedTokens += 1;
@@ -1801,7 +1841,10 @@ export class MemoryPlatformRepository implements PlatformRepository {
           invalidatedTokens += 1;
         }
       } else if (item.kind === 'invite') {
-        const hit = this.data.invitations.find((i) => i.token === item.token && i.status === 'PENDING');
+        const hashed = await hashStoredToken(item.token);
+        const hit = this.data.invitations.find(
+          (i) => (i.token === hashed || i.token === item.token) && i.status === 'PENDING'
+        );
         if (hit) {
           hit.status = 'REVOKED';
           invalidatedTokens += 1;

@@ -2,7 +2,12 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { buildApp } from '../app.js';
+import {
+  buildBrowserTestApp as buildApp,
+  installVerificationTokenCapture,
+  verifyAndIssueTestApiToken
+} from './testBrowserApp.js';
+installVerificationTokenCapture();
 import { NodeFilePlatformRepository } from '../storage/nodeFileRepository.js';
 import { MCP_PROMPTS, MCP_TOOL_DEFINITIONS } from '../services/mcpServer.js';
 
@@ -24,15 +29,15 @@ async function registerUser(
   expect(reg.statusCode).toBe(200);
   const body = reg.json();
   const cookie = extractCookieHeader(reg.headers['set-cookie']);
-  const tokRes = await app.inject({
-    method: 'GET',
-    url: '/api/v2/settings/users/tokens/current',
-    headers: { cookie }
+  const apiToken = await verifyAndIssueTestApiToken({
+    app,
+    cookie,
+    email: creds.email,
+    password: creds.password
   });
-  expect(tokRes.statusCode).toBe(200);
   return {
     cookie,
-    apiToken: tokRes.json().data.token as string,
+    apiToken,
     userId: body.user.userId as number,
     primaryBlogId: body.primaryBlogId as number
   };
@@ -107,14 +112,14 @@ describe('Hardening & Universal AI Agent Connector (MCP + OpenAPI + 6-Gate Appro
     ]);
     expect(Array.isArray(goodScope.json().data.scopeCatalog)).toBe(true);
 
-    // Token rotation enforces max 5 rotations / 10 min
+    // Token rotation enforces max 5 rotations / 10 min (1 used during initial token issuance above + 4 more = 5)
     let latestToken = owner.apiToken;
-    for (let i = 0; i < 5; i += 1) {
+    for (let i = 0; i < 4; i += 1) {
       const r = await app.inject({
         method: 'POST',
         url: '/api/v2/settings/users/tokens/regenerate',
         headers: { cookie: owner.cookie },
-        payload: { confirmWord: 'REGENERATE' }
+        payload: { confirmWord: 'REGENERATE', currentPassword: 'StrongPassword123!' }
       });
       expect(r.statusCode).toBe(200);
       expect(r.json().data.token).not.toBe(latestToken);
@@ -124,7 +129,7 @@ describe('Hardening & Universal AI Agent Connector (MCP + OpenAPI + 6-Gate Appro
       method: 'POST',
       url: '/api/v2/settings/users/tokens/regenerate',
       headers: { cookie: owner.cookie },
-      payload: { confirmWord: 'REGENERATE' }
+      payload: { confirmWord: 'REGENERATE', currentPassword: 'StrongPassword123!' }
     });
     expect(sixth.statusCode).toBe(429);
 

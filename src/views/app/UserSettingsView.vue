@@ -177,19 +177,31 @@
         <article class="bm-card bm-settings-card bm-wide-card">
           <h2>REST API Access Token</h2>
           <p class="bm-page-sub">
-            Pass this token in <code>Authorization: Bearer &lt;token&gt;</code> or <code>X-Mc-Auth</code> for AI Agents (MCP), automated scripts, and Looker Studio.
+            Pass this token in <code>Authorization: Bearer &lt;token&gt;</code> or <code>X-Mc-Auth</code> for AI Agents (MCP), automated scripts, and Looker Studio. Tokens are stored hashed (SHA-256) and shown strictly once upon generation or rotation.
           </p>
           <div class="bm-token-box">
-            <code>{{ showLiveToken ? apiToken : maskedApiToken }}</code>
+            <code v-if="apiToken">{{ showLiveToken ? apiToken : maskedApiToken }}</code>
+            <code v-else-if="hasApiToken">{{ apiTokenPrefix || 'bm_live_••••••••' }} (stored hashed; rotate to issue a new visible key)</code>
+            <code v-else>No static API token issued yet. Verify your email and generate one below.</code>
           </div>
+          <p v-if="apiToken" class="bm-page-sub">
+            Copy this token now. Once you leave or reload this page, only its masked prefix is shown.
+          </p>
+          <p v-if="hasApiToken" class="bm-page-sub">
+            <span v-if="apiTokenCreatedAt">Created {{ formatAuditTime(apiTokenCreatedAt) }}</span>
+            <span v-if="apiTokenLastUsedAt"> · Last used {{ formatAuditTime(apiTokenLastUsedAt) }}</span>
+            <span v-if="apiTokenExpiresAt"> · Expires {{ formatAuditTime(apiTokenExpiresAt) }}</span>
+          </p>
           <div class="bm-token-actions">
-            <BmButton variant="secondary" size="sm" @click="showLiveToken = !showLiveToken">
+            <BmButton v-if="apiToken" variant="secondary" size="sm" @click="showLiveToken = !showLiveToken">
               {{ showLiveToken ? 'Mask token' : 'Reveal token' }}
             </BmButton>
-            <BmButton variant="secondary" size="sm" @click="copyText(apiToken, 'token')">
+            <BmButton v-if="apiToken" variant="secondary" size="sm" @click="copyText(apiToken, 'token')">
               {{ copiedKey === 'token' ? 'Copied token' : 'Copy token' }}
             </BmButton>
-            <BmButton variant="danger" size="sm" @click="openRegenModal">Regenerate token</BmButton>
+            <BmButton variant="danger" size="sm" @click="openRegenModal">
+              {{ hasApiToken ? 'Regenerate token' : 'Generate token' }}
+            </BmButton>
           </div>
         </article>
 
@@ -528,29 +540,20 @@
       <BmModal :open="disableTotpOpen" title="Confirm disable 2FA" @close="disableTotpOpen = false">
         <form class="bm-form-stack" @submit.prevent="confirmDisableTotp">
           <p class="bm-page-sub">
-            Verify ownership using either your current 6-digit authenticator code or your account password.
+            Enter your current 6-digit authenticator code to disable two-factor authentication.
           </p>
           <div>
-            <label for="disable-totp-code" class="bm-label">6-digit authenticator code (optional if using password)</label>
+            <label for="disable-totp-code" class="bm-label">6-digit authenticator code</label>
             <input
               id="disable-totp-code"
               v-model="disableTotpCode"
               type="text"
               inputmode="numeric"
+              pattern="[0-9]{6}"
               maxlength="6"
               class="bm-input tabular-nums"
               placeholder="000000"
-            />
-          </div>
-          <div>
-            <label for="disable-totp-pwd" class="bm-label">Or account password</label>
-            <input
-              id="disable-totp-pwd"
-              v-model="disableTotpPassword"
-              type="password"
-              autocomplete="current-password"
-              class="bm-input"
-              placeholder="Current password"
+              required
             />
           </div>
           <div class="bm-modal-actions">
@@ -560,12 +563,39 @@
         </form>
       </BmModal>
 
-      <BmModal :open="regenOpen" title="Regenerate API token" @close="regenOpen = false">
+      <BmModal :open="regenOpen" :title="hasApiToken ? 'Regenerate API token' : 'Generate API token'" @close="regenOpen = false">
         <form class="bm-form-stack" @submit.prevent="confirmRegen">
           <p class="bm-page-sub">
-            Your current token will be invalidated immediately. Type <strong>REGENERATE</strong> in
-            uppercase to confirm.
+            Any existing token will be invalidated immediately. Confirm with your
+            {{ totpEnabled ? '6-digit authenticator code' : 'current account password' }} and type
+            <strong>REGENERATE</strong> in uppercase.
           </p>
+          <div v-if="totpEnabled">
+            <label for="regen-totp" class="bm-label">6-digit authenticator code</label>
+            <input
+              id="regen-totp"
+              v-model="regenTotpCode"
+              type="text"
+              inputmode="numeric"
+              pattern="[0-9]{6}"
+              maxlength="6"
+              class="bm-input tabular-nums"
+              placeholder="000000"
+              required
+            />
+          </div>
+          <div v-else>
+            <label for="regen-pwd" class="bm-label">Current account password</label>
+            <input
+              id="regen-pwd"
+              v-model="regenPassword"
+              type="password"
+              autocomplete="current-password"
+              class="bm-input"
+              placeholder="Current password"
+              required
+            />
+          </div>
           <div>
             <label for="regen-word" class="bm-label">Confirmation word</label>
             <input id="regen-word" v-model="regenWord" type="text" class="bm-input" placeholder="REGENERATE" required />
@@ -637,6 +667,11 @@ interface OrderRow {
 const paymentOrders = ref<OrderRow[]>([]);
 
 const apiToken = ref('');
+const hasApiToken = ref(false);
+const apiTokenPrefix = ref<string | null>(null);
+const apiTokenCreatedAt = ref<string | null>(null);
+const apiTokenLastUsedAt = ref<string | null>(null);
+const apiTokenExpiresAt = ref<string | null>(null);
 const showLiveToken = ref(false);
 const includeLiveTokenInSnippet = ref(false);
 const copiedKey = ref('');
@@ -744,9 +779,10 @@ const groupedScopeCatalog = computed(() => {
 });
 const regenOpen = ref(false);
 const regenWord = ref('');
+const regenPassword = ref('');
+const regenTotpCode = ref('');
 const disableTotpOpen = ref(false);
 const disableTotpCode = ref('');
-const disableTotpPassword = ref('');
 const notifPrefs = ref({ weeklyDigest: true, publishFailure: true });
 const savingBrandAlerts = ref(false);
 const testingBrandAlerts = ref(false);
@@ -796,7 +832,12 @@ async function syncInputs(): Promise<void> {
   const [tokRes, ordRes, auditRes] = await Promise.all([
     apiRequest<{
       data: {
-        token: string;
+        token: string | null;
+        hasToken?: boolean;
+        tokenPrefix?: string | null;
+        createdAt?: string | null;
+        lastUsedAt?: string | null;
+        expiresAt?: string | null;
         totpEnabled: boolean;
         approvedMcpScopes: string[];
         scopeCatalog?: McpScopeDefinition[];
@@ -805,7 +846,14 @@ async function syncInputs(): Promise<void> {
     apiRequest<{ data: OrderRow[] }>('/api/v2/billing/orders').catch(() => ({ data: [] })),
     apiRequest<{ data: McpAuditEntry[] }>('/api/v2/settings/users/mcp-audit').catch(() => ({ data: [] }))
   ]);
-  apiToken.value = tokRes.data.token;
+  if (tokRes.data.token) {
+    apiToken.value = tokRes.data.token;
+  }
+  hasApiToken.value = Boolean(tokRes.data.hasToken ?? tokRes.data.token);
+  apiTokenPrefix.value = tokRes.data.tokenPrefix ?? null;
+  apiTokenCreatedAt.value = tokRes.data.createdAt ?? null;
+  apiTokenLastUsedAt.value = tokRes.data.lastUsedAt ?? null;
+  apiTokenExpiresAt.value = tokRes.data.expiresAt ?? null;
   totpEnabled.value = tokRes.data.totpEnabled;
   approvedScopes.value = [...tokRes.data.approvedMcpScopes];
   if (Array.isArray(tokRes.data.scopeCatalog)) {
@@ -977,6 +1025,8 @@ async function startCheckout(planId: string): Promise<void> {
 
 function openRegenModal(): void {
   regenWord.value = '';
+  regenPassword.value = '';
+  regenTotpCode.value = '';
   errMsg.value = '';
   regenOpen.value = true;
 }
@@ -985,16 +1035,31 @@ async function confirmRegen(): Promise<void> {
   errMsg.value = '';
   savedMsg.value = '';
   try {
-    const res = await apiRequest<{ data: { token: string } }>(
+    const res = await apiRequest<{
+      data: { token: string; tokenPrefix?: string; createdAt?: string; expiresAt?: string };
+    }>(
       '/api/v2/settings/users/tokens/regenerate',
       {
         method: 'POST',
-        body: JSON.stringify({ confirmWord: regenWord.value })
+        body: JSON.stringify({
+          confirmWord: regenWord.value,
+          ...(totpEnabled.value
+            ? { totpCode: regenTotpCode.value.trim() }
+            : { currentPassword: regenPassword.value })
+        })
       }
     );
     apiToken.value = res.data.token;
+    hasApiToken.value = true;
+    apiTokenPrefix.value = res.data.tokenPrefix ?? null;
+    apiTokenCreatedAt.value = res.data.createdAt ?? null;
+    apiTokenLastUsedAt.value = null;
+    apiTokenExpiresAt.value = res.data.expiresAt ?? null;
+    showLiveToken.value = true;
+    regenPassword.value = '';
+    regenTotpCode.value = '';
     regenOpen.value = false;
-    savedMsg.value = 'New REST API token issued.';
+    savedMsg.value = 'New REST API token issued. Copy it now because it will not be shown again.';
   } catch (err) {
     errMsg.value = err instanceof Error ? err.message : 'Token regeneration failed.';
   }
@@ -1032,7 +1097,6 @@ async function confirmTotpEnable(): Promise<void> {
 
 function openDisableTotpModal(): void {
   disableTotpCode.value = '';
-  disableTotpPassword.value = '';
   errMsg.value = '';
   disableTotpOpen.value = true;
 }
@@ -1048,8 +1112,7 @@ async function confirmDisableTotp(): Promise<void> {
         method: 'POST',
         body: JSON.stringify({
           disable: true,
-          code: disableTotpCode.value.trim() || undefined,
-          currentPassword: disableTotpPassword.value || undefined
+          code: disableTotpCode.value.trim() || undefined
         })
       }
     );

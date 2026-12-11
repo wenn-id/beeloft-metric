@@ -1,5 +1,5 @@
 import { sha256Hex } from '../security/crypto.js';
-import type { NetworkKey, NetworkPostOverride, PlannerPost } from '../types.js';
+import type { Brand, NetworkKey, NetworkPostOverride, PlannerPost } from '../types.js';
 
 export interface PlannerRevisionInput {
   text: string;
@@ -16,6 +16,8 @@ export interface PlannerRevisionInput {
     customThumbnail?: boolean;
   }>;
   networkOverrides?: Partial<Record<NetworkKey, NetworkPostOverride>>;
+  /** Connected provider account IDs per target network at approval/dispatch time. */
+  destinationAccountIds?: Partial<Record<NetworkKey, string>>;
 }
 
 const VALID_PRIVACY = new Set([
@@ -146,7 +148,7 @@ export function sanitizeNetworkOverrides(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function canonicalizeOverrides(
+export function canonicalizeOverrides(
   overrides?: Partial<Record<NetworkKey, NetworkPostOverride>>
 ): Record<string, Record<string, unknown>> | undefined {
   const clean = sanitizeNetworkOverrides(overrides);
@@ -191,11 +193,41 @@ function outboundCoverFields(m: {
   };
 }
 
+export function resolvePostDestinationAccountIds(
+  brand: Brand | undefined,
+  networks: NetworkKey[] | undefined
+): Partial<Record<NetworkKey, string>> | undefined {
+  if (!brand?.connections || !Array.isArray(networks) || networks.length === 0) return undefined;
+  const out: Partial<Record<NetworkKey, string>> = {};
+  const uniqueSorted = Array.from(new Set(networks)).sort();
+  for (const net of uniqueSorted) {
+    const conn = brand.connections[net];
+    const acct = typeof conn?.accountId === 'string' ? conn.accountId.trim() : '';
+    if (conn?.connected && acct) {
+      out[net] = acct;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function canonicalizeDestinationAccountIds(
+  accounts?: Partial<Record<NetworkKey, string>>
+): Record<string, string> | undefined {
+  if (!accounts || typeof accounts !== 'object') return undefined;
+  const sortedNets = Object.keys(accounts).sort();
+  const out: Record<string, string> = {};
+  for (const net of sortedNets) {
+    const raw = accounts[net as NetworkKey];
+    const val = typeof raw === 'string' ? raw.trim() : '';
+    if (val) out[net] = val;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /**
  * Computes a deterministic SHA-256 revision digest covering all substantive
- * content, attachments, per-network overrides, destinations, and scheduling details.
- * Preserves legacy hash digests whenever networkOverrides is absent/empty and no media item
- * carries a custom cover or cover offset.
+ * content, attachments, per-network overrides, destinations, connected account IDs, and scheduling details.
+ * Preserves legacy hash digests whenever networkOverrides, destinationAccountIds, and custom cover fields are absent.
  */
 export async function computePlannerPostRevision(post: PlannerRevisionInput): Promise<string> {
   const canonical: Record<string, unknown> = {
@@ -219,6 +251,10 @@ export async function computePlannerPostRevision(post: PlannerRevisionInput): Pr
   if (overrides) {
     canonical.networkOverrides = overrides;
   }
+  const destAccounts = canonicalizeDestinationAccountIds(post.destinationAccountIds);
+  if (destAccounts) {
+    canonical.destinationAccountIds = destAccounts;
+  }
   return sha256Hex(JSON.stringify(canonical));
 }
 
@@ -233,7 +269,8 @@ export async function computePlannerContentRevision(
           id: m.id ? String(m.id) : '',
           type: String(m.type ?? ''),
           url: String(m.url ?? '').trim(),
-          ...(m.title ? { title: String(m.title).trim() } : {})
+          ...(m.title ? { title: String(m.title).trim() } : {}),
+          ...outboundCoverFields(m)
         }))
       : []
   };
@@ -244,13 +281,15 @@ export async function computePlannerContentRevision(
   return sha256Hex(JSON.stringify(canonical));
 }
 
-export function postToRevisionInput(post: PlannerPost): PlannerRevisionInput {
+export function postToRevisionInput(post: PlannerPost, brand?: Brand): PlannerRevisionInput {
+  const destinationAccountIds = resolvePostDestinationAccountIds(brand, post.networks);
   return {
     text: post.text,
     firstComment: post.firstComment,
     scheduledAt: post.scheduledAt,
     networks: post.networks,
     media: post.media,
-    ...(post.networkOverrides ? { networkOverrides: post.networkOverrides } : {})
+    ...(post.networkOverrides ? { networkOverrides: post.networkOverrides } : {}),
+    ...(destinationAccountIds ? { destinationAccountIds } : {})
   };
 }

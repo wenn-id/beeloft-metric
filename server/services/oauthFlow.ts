@@ -1,4 +1,5 @@
 import { fetchWithTimeout } from '../security/authGuard.js';
+import { resolveBrandAccess } from '../security/brandAccess.js';
 import { randomToken, sha256Base64Url } from '../security/crypto.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { syncSingleChannel } from './socialSync.js';
@@ -60,8 +61,43 @@ import type {
   EdgeEnv,
   NetworkKey,
   OAuthCredentialRow,
-  PlatformRepository
+  PlatformRepository,
+  UserAccountRow
 } from '../types.js';
+
+function escapeHtmlAttr(raw: string): string {
+  return raw
+    .replaceAll('&', '&amp;')
+    .replaceAll('"', '&quot;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;');
+}
+
+/**
+ * External same-origin popup bridge script served at GET /api/v2/oauth/bridge.js (SEC-18) so the
+ * OAuth callback bridge works cleanly under strict `script-src 'self'` CSP with no inline scripts.
+ */
+export const OAUTH_POPUP_BRIDGE_SCRIPT = `(function () {
+  var el = document.getElementById('voution-oauth-bridge');
+  if (!el) return;
+  var rawPayload = el.getAttribute('data-payload') || '{}';
+  var origin = el.getAttribute('data-origin') || window.location.origin;
+  var fallback = el.getAttribute('data-fallback') || '/brands/connections';
+  var msg = null;
+  try { msg = JSON.parse(rawPayload); } catch (_) { msg = null; }
+  try {
+    if (msg && window.opener && !window.opener.closed) {
+      window.opener.postMessage(msg, origin);
+      window.close();
+      setTimeout(function () { window.close(); }, 180);
+      return;
+    }
+  } catch (_) {}
+  if (fallback.indexOf(origin + '/') === 0 || fallback.charAt(0) === '/') {
+    window.location.replace(fallback);
+  }
+})();
+`;
 
 export function buildOAuthPopupBridgeHtml(params: {
   origin: string;
@@ -77,9 +113,8 @@ export function buildOAuthPopupBridgeHtml(params: {
     network: params.network,
     accountHandle: params.accountHandle || null,
     error: params.error || null
-  }).replace(/</g, '\\u003c');
-  const targetOrigin = JSON.stringify(params.origin.replace(/\/+$/, '')).replace(/</g, '\\u003c');
-  const fallback = JSON.stringify(params.fallbackRedirectUrl).replace(/</g, '\\u003c');
+  });
+  const targetOrigin = params.origin.replace(/\/+$/, '');
   const statusText = params.ok
     ? `Connected ${params.network}${params.accountHandle ? ` (${params.accountHandle})` : ''}. Closing window...`
     : `Authorization did not complete. Returning to Voution...`;
@@ -97,22 +132,8 @@ export function buildOAuthPopupBridgeHtml(params: {
   </style>
 </head>
 <body>
-  <div class="box"><p>${statusText.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p></div>
-  <script>
-    (function () {
-      var msg = ${payload};
-      var origin = ${targetOrigin};
-      try {
-        if (window.opener && !window.opener.closed) {
-          window.opener.postMessage(msg, origin);
-          window.close();
-          setTimeout(function () { window.close(); }, 180);
-          return;
-        }
-      } catch (_) {}
-      window.location.replace(${fallback});
-    })();
-  </script>
+  <div id="voution-oauth-bridge" class="box" data-payload="${escapeHtmlAttr(payload)}" data-origin="${escapeHtmlAttr(targetOrigin)}" data-fallback="${escapeHtmlAttr(params.fallbackRedirectUrl)}"><p>${escapeHtmlAttr(statusText)}</p></div>
+  <script src="/api/v2/oauth/bridge.js" defer></script>
 </body>
 </html>`;
 }
@@ -170,7 +191,7 @@ export async function buildOAuthAuthorizeUrl(params: {
   origin: string;
   mode?: 'popup' | 'redirect';
   authMethod?: 'instagram' | 'facebook';
-}): Promise<{ authorizeUrl: string } | { error: string }> {
+}): Promise<{ authorizeUrl: string; state: string } | { error: string }> {
   const { env, network, origin, userId, blogId, repo } = params;
   const globalMeta = await repo.getGlobalMeta();
   const callbackUri = `${origin.replace(/\/+$/, '')}/api/v2/oauth/${network}/callback`;
@@ -397,7 +418,7 @@ export async function buildOAuthAuthorizeUrl(params: {
     createdAt: new Date().toISOString()
   });
 
-  return { authorizeUrl };
+  return { authorizeUrl, state };
 }
 
 export async function exchangeOAuthCallback(params: {
@@ -406,6 +427,7 @@ export async function exchangeOAuthCallback(params: {
   network: NetworkKey;
   code: string;
   state: string;
+  authenticatedUser: UserAccountRow;
 }): Promise<{ redirectUrl: string; popup: boolean; accountHandle: string; blogId: number } | { error: string; popup: boolean }> {
   const isPopup = params.state.startsWith('oasp');
   const isIgUnified = params.state.startsWith('oaspigun_') || params.state.startsWith('oasigun_');
@@ -413,6 +435,23 @@ export async function exchangeOAuthCallback(params: {
   const stateRow = await params.repo.consumeOAuthState(params.state);
   if (!stateRow || stateRow.network !== params.network) {
     return { error: 'Invalid or expired OAuth state.', popup: isPopup };
+  }
+  // SEC-19: Verify the signed-in browser user owns or has write access to the state's brand before
+  // exchanging the provider code or storing any channel credentials.
+  if (!params.authenticatedUser) {
+    return {
+      error: 'Active browser sign-in session required to finish connecting this channel.',
+      popup: isPopup
+    };
+  }
+  const access = await resolveBrandAccess(params.repo, params.authenticatedUser, stateRow.blogId, {
+    requireWrite: true
+  });
+  if (!access.ok || access.owner.userId !== stateRow.userId) {
+    return {
+      error: 'OAuth callback session does not match the brand workspace that initiated authorization.',
+      popup: isPopup
+    };
   }
 
   const globalMeta = await params.repo.getGlobalMeta();

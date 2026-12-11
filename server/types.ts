@@ -314,6 +314,11 @@ export interface UserProfile {
   brandLimit: number;
   creditedOrderIds?: string[];
   apiToken: string;
+  /** Masked display prefix for static API token (e.g. `bm_live_1001_a1b2...`); raw token is never stored in workspace_json. */
+  apiTokenPrefix?: string | null;
+  apiTokenCreatedAt?: string | null;
+  apiTokenLastUsedAt?: string | null;
+  apiTokenExpiresAt?: string | null;
   totpEnabled: boolean;
   approvedMcpScopes: string[];
   socialIdentities?: LinkedSocialIdentity[];
@@ -1223,6 +1228,7 @@ export interface ReviewTask {
   networks?: NetworkKey[];
   firstComment?: string;
   media?: PlannerMediaItem[];
+  networkOverrides?: Partial<Record<NetworkKey, NetworkPostOverride>>;
   scheduledAt: string;
   requesterEmail: string;
   assigneeEmail: string;
@@ -1275,6 +1281,7 @@ export interface McpOAuthGrant {
   accessTokenHash: string;
   refreshTokenHash: string;
   previousRefreshTokenHash?: string | null;
+  retiredRefreshTokenHashes?: string[];
   accessExpiresAt: string;
   refreshExpiresAt: string;
   createdAt: string;
@@ -1554,6 +1561,7 @@ export interface AttributionEvent {
 
 export interface AppNotification {
   id: string;
+  blogId?: number;
   title: string;
   body: string;
   category: 'update' | 'unread';
@@ -1689,6 +1697,7 @@ export interface EdgeEnv {
   AI?: WorkersAiLike;
   ALLOW_EPHEMERAL_MEMORY_FALLBACK?: string;
   PUBLIC_APP_URL?: string;
+  TRUSTED_PROXY_IPS?: string;
   ADMIN_BOOTSTRAP_TOKEN?: string;
   APP_ENCRYPTION_KEY?: string;
   APP_ENCRYPTION_KEY_PREVIOUS?: string;
@@ -2307,6 +2316,8 @@ export interface PlatformRepository {
 }
 
 export interface RouteRequest {
+  method?: string;
+  url?: string;
   body?: unknown;
   rawBody?: string;
   rawBytes?: Uint8Array;
@@ -2315,6 +2326,10 @@ export interface RouteRequest {
   headers?: Record<string, string | undefined>;
   cookies?: Record<string, string | undefined>;
   ip?: string;
+  /** True only when the immediate transport hop is a trusted reverse proxy or Cloudflare Edge. */
+  isTrustedProxy?: boolean;
+  /** True for in-process Fastify inject() test calls without a network socket. */
+  isInjected?: boolean;
   countryCode?: string;
   origin?: string;
   env?: EdgeEnv;

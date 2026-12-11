@@ -133,23 +133,22 @@ export async function sendTransactionalEmail(
   env: EdgeEnv | undefined,
   params: EmailSendParams
 ): Promise<EmailSendResult> {
-  const parsedParam = parseSenderAddress(params.senderEmail);
-  const parsedEnv = parsedParam ? null : parseSenderAddress(env?.EMAIL_FROM);
-  if (!parsedParam && env?.EMAIL_FROM?.trim() && !parsedEnv) {
+  const parsedTenantSender = parseSenderAddress(params.senderEmail);
+  const parsedEnv = parseSenderAddress(env?.EMAIL_FROM);
+  if (env?.EMAIL_FROM?.trim() && !parsedEnv) {
     // Never log the raw value in case a token or secret was mistakenly stored in EMAIL_FROM.
     console.warn('[mailer] Ignored malformed EMAIL_FROM value; falling back to default sender.');
   }
-  const resolved = parsedParam ?? parsedEnv ?? {
+  const platformSender = parsedEnv ?? {
     formatted: `${BRAND_NAME} <${DEFAULT_FROM_EMAIL}>`,
     email: DEFAULT_FROM_EMAIL
   };
-  const resendFrom = resolved.formatted;
-  const fromEmail = resolved.email;
 
   // Prioritize tenant-configured HTTPS mail relay over global platform providers so org settings and tests actually hit the tenant relay
   const tenantRelay = params.customRelayUrl?.trim();
   if (tenantRelay) {
-    return sendViaWebhookRelay(tenantRelay, fromEmail, params);
+    const relayFromEmail = (parsedTenantSender ?? platformSender).email;
+    return sendViaWebhookRelay(tenantRelay, relayFromEmail, params);
   }
   if (params.requireCustomRelay) {
     return {
@@ -158,6 +157,15 @@ export async function sendTransactionalEmail(
       detail: 'No HTTPS mail relay URL is configured for this organization.'
     };
   }
+
+  // SEC-15: Platform mail providers ALWAYS send from the fixed platform identity, never a
+  // tenant-supplied From header. Put any valid tenant sender address in Reply-To instead.
+  const resendFrom = platformSender.formatted;
+  const fromEmail = platformSender.email;
+  const replyToEmail =
+    parsedTenantSender && parsedTenantSender.email.toLowerCase() !== fromEmail.toLowerCase()
+      ? parsedTenantSender.email
+      : undefined;
 
   if (env?.RESEND_API_KEY) {
     try {
@@ -170,6 +178,7 @@ export async function sendTransactionalEmail(
         body: JSON.stringify({
           from: resendFrom,
           to: [params.to],
+          ...(replyToEmail ? { reply_to: replyToEmail } : {}),
           subject: params.subject,
           text: params.text,
           html: params.html
@@ -211,6 +220,7 @@ export async function sendTransactionalEmail(
         body: JSON.stringify({
           personalizations: [{ to: [{ email: params.to }] }],
           from: { email: fromEmail, name: BRAND_NAME },
+          ...(replyToEmail ? { reply_to: { email: replyToEmail } } : {}),
           subject: params.subject,
           content: [
             { type: 'text/plain', value: params.text },

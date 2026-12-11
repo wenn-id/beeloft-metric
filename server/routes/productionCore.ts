@@ -30,6 +30,7 @@ import {
 } from '../security/authGuard.js';
 import {
   computeActionPayloadHash,
+  hasMcpScope,
   MCP_SCOPE_CATALOG,
   validateMcpScopesInput
 } from '../services/mcpScopes.js';
@@ -59,10 +60,13 @@ import {
   buildTotpUri,
   generateTotpSecret,
   hashPassword,
+  isStoredTokenHash,
   randomToken,
+  REVOKED_API_TOKEN_PREFIX,
   sha256Base64Url,
   sha256Hex,
   timingSafeEqualStr,
+  UNISSUED_API_TOKEN_PREFIX,
   verifyPassword,
   verifyTotpCode
 } from '../security/crypto.js';
@@ -657,7 +661,9 @@ export function registerProductionCoreRoutes(
 
     const { userId, blogId } = await repo.allocateIds();
     const { hashHex, saltHex } = await hashPassword(password);
-    const apiToken = `bm_live_${userId}_${randomToken('', 12)}`;
+    // SEC-11 & SEC-16: Do not issue a usable static API token until email is verified and the user
+    // explicitly generates/rotates one in Settings (shown once).
+    const apiToken = `${UNISSUED_API_TOKEN_PREFIX}${userId}:${randomToken('', 12)}`;
     const verificationToken = randomToken('vrf', 18);
     const origin = getRequestOrigin(req);
 
@@ -669,7 +675,7 @@ export function registerProductionCoreRoutes(
       blogId,
       email,
       name,
-      apiToken,
+      apiToken: '',
       plan: initialPlan,
       startTrial: true,
       isAdmin: false,
@@ -770,6 +776,18 @@ export function registerProductionCoreRoutes(
       return { error: 'Email and password are required.' };
     }
 
+    // SEC-12: Per-account sign-in rate limit in addition to per-IP throttling
+    const emailHash = await sha256Hex(email);
+    const acctRl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:login:acct:${emailHash}`,
+      maxHits: 15,
+      windowSeconds: 900,
+      message: 'Too many sign-in attempts for this account. Please wait 15 minutes before trying again.'
+    });
+    if (acctRl) return acctRl;
+
     const turnstileCheck = await verifyTurnstileToken({
       env: req.env,
       token: body['cf-turnstile-response'] ?? body.cfTurnstileToken,
@@ -801,6 +819,16 @@ export function registerProductionCoreRoutes(
       if (!totpCode) {
         return { ok: false, requiresTwoFactor: true };
       }
+      // SEC-12: Per-account TOTP verification rate limit
+      const totpRl = await enforceRateLimit({
+        repo,
+        reply,
+        bucketKey: `rl:totp:u:${user.userId}`,
+        maxHits: 5,
+        windowSeconds: 900,
+        message: 'Too many two-factor verification attempts. Please wait 15 minutes before trying again.'
+      });
+      if (totpRl) return totpRl;
       const validOtp = await verifyTotpCode(user.totpSecret, totpCode);
       if (!validOtp) {
         reply.code(401);
@@ -1030,8 +1058,9 @@ export function registerProductionCoreRoutes(
 
       const primaryBlogId = existingUser.workspace.brands.find((b) => !b.deleted)?.blogId ?? 0;
 
-      // Never bypass TOTP 2FA via social OAuth; hand off to a bound single-use 2FA challenge.
-      if (existingUser.totpEnabled && existingUser.totpSecret) {
+      // Never bypass TOTP 2FA on an already-verified account; for a pre-squatted unverified account,
+      // the verified social owner reclaims it and clears any squatter-enrolled TOTP below (SEC-11).
+      if (existingUser.emailVerified && existingUser.totpEnabled && existingUser.totpSecret) {
         const challengeToken = randomToken('sauth2fa', 24);
         await repo.saveOAuthState({
           state: challengeToken,
@@ -1060,7 +1089,8 @@ export function registerProductionCoreRoutes(
         };
       }
 
-      // If an unverified account existed with this email, neutralize any pre-squatted password & sessions.
+      // SEC-11: If an unverified account existed with this email, neutralize any pre-squatted
+      // password, sessions, static API token, OAuth 2.1 grants, and TOTP enrollment.
       const wasUnverified = !existingUser.emailVerified;
       const lockedPwd = wasUnverified ? await hashPassword(randomToken('oauth_pwd', 28)) : null;
 
@@ -1076,6 +1106,21 @@ export function registerProductionCoreRoutes(
             if (lockedPwd) {
               fresh.passwordHash = lockedPwd.hashHex;
               fresh.passwordSalt = lockedPwd.saltHex;
+            }
+            fresh.apiToken = `${REVOKED_API_TOKEN_PREFIX}${fresh.userId}:${randomToken('', 12)}`;
+            fresh.workspace.user.apiToken = '';
+            fresh.workspace.user.apiTokenPrefix = null;
+            fresh.workspace.user.apiTokenCreatedAt = null;
+            fresh.workspace.user.apiTokenLastUsedAt = null;
+            fresh.workspace.user.apiTokenExpiresAt = null;
+            fresh.totpEnabled = false;
+            fresh.totpSecret = null;
+            fresh.workspace.user.totpEnabled = false;
+            for (const grant of fresh.workspace.mcpOAuthGrants ?? []) {
+              if (!grant.revokedAt) {
+                grant.revokedAt = nowIso;
+                grant.revokeReason = 'Revoked when verified owner claimed pre-registered unverified account.';
+              }
             }
           }
           return { save: true, value: true };
@@ -1107,7 +1152,7 @@ export function registerProductionCoreRoutes(
 
     const { userId, blogId } = await repo.allocateIds();
     const { hashHex, saltHex } = await hashPassword(randomToken('oauth_pwd', 28));
-    const apiToken = `bm_live_${userId}_${randomToken('', 12)}`;
+    const apiToken = `${UNISSUED_API_TOKEN_PREFIX}${userId}:${randomToken('', 12)}`;
     const initialPlan: UserProfile['plan'] = NEW_USER_TRIAL_PLAN;
 
     const workspace = createCleanUserWorkspace({
@@ -1115,7 +1160,7 @@ export function registerProductionCoreRoutes(
       blogId,
       email: profile.email,
       name: profile.name,
-      apiToken,
+      apiToken: '',
       plan: initialPlan,
       startTrial: true,
       isAdmin: false,
@@ -1232,6 +1277,17 @@ export function registerProductionCoreRoutes(
       return { error: 'Unable to complete two-factor sign-in.' };
     }
 
+    // SEC-12: Per-account TOTP verification rate limit
+    const totpRl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:totp:u:${user.userId}`,
+      maxHits: 5,
+      windowSeconds: 900,
+      message: 'Too many two-factor verification attempts. Please wait 15 minutes before trying again.'
+    });
+    if (totpRl) return totpRl;
+
     const validOtp = await verifyTotpCode(user.totpSecret, totpCode);
     if (!validOtp) {
       const nextAttempts = (Number(meta2fa.attempts) || 0) + 1;
@@ -1298,7 +1354,7 @@ export function registerProductionCoreRoutes(
       req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}
     ) as { token?: unknown };
     const verifyToken = readStringField(body.token).trim();
-    if (!verifyToken) {
+    if (!verifyToken || isStoredTokenHash(verifyToken)) {
       reply.code(400);
       return { error: 'Verification token is required.' };
     }
@@ -1513,9 +1569,34 @@ export function registerProductionCoreRoutes(
     }
 
     const { hashHex, saltHex } = await hashPassword(nextPassword);
-    user.passwordHash = hashHex;
-    user.passwordSalt = saltHex;
-    await repo.saveUser(user);
+    const nowIso = new Date().toISOString();
+    // SEC-11: Password reset must evict any attacker holding a static API token, OAuth grant, or
+    // attacker-enrolled TOTP secret in addition to deleting active browser sessions.
+    await runAtomicUserMutation(
+      repo,
+      user.userId,
+      (fresh) => {
+        fresh.passwordHash = hashHex;
+        fresh.passwordSalt = saltHex;
+        fresh.apiToken = `${REVOKED_API_TOKEN_PREFIX}${fresh.userId}:${randomToken('', 12)}`;
+        fresh.workspace.user.apiToken = '';
+        fresh.workspace.user.apiTokenPrefix = null;
+        fresh.workspace.user.apiTokenCreatedAt = null;
+        fresh.workspace.user.apiTokenLastUsedAt = null;
+        fresh.workspace.user.apiTokenExpiresAt = null;
+        fresh.totpEnabled = false;
+        fresh.totpSecret = null;
+        fresh.workspace.user.totpEnabled = false;
+        for (const grant of fresh.workspace.mcpOAuthGrants ?? []) {
+          if (!grant.revokedAt) {
+            grant.revokedAt = nowIso;
+            grant.revokeReason = 'Revoked automatically on password reset.';
+          }
+        }
+        return { save: true, value: true };
+      },
+      { initialUser: user }
+    );
     await repo.markPasswordResetUsed(tokenHash);
     await repo.deleteUserSessions(user.userId);
 
@@ -1539,7 +1620,7 @@ export function registerProductionCoreRoutes(
     const inviteToken = readStringField(body.token).trim();
     const invitePassword = readStringField(body.password);
     const inviteTotpCode = readStringField(body.totpCode).trim();
-    if (!inviteToken || !invitePassword || invitePassword.length < 6) {
+    if (!inviteToken || isStoredTokenHash(inviteToken) || !invitePassword || invitePassword.length < 6) {
       reply.code(400);
       return { error: 'Invitation token and password (min 6 characters) are required.' };
     }
@@ -1619,14 +1700,14 @@ export function registerProductionCoreRoutes(
       if (!collaborator) {
         const { userId, blogId } = await repo.allocateIds();
         const { hashHex, saltHex } = await hashPassword(invitePassword);
-        const apiToken = `bm_live_${userId}_${randomToken('', 12)}`;
+        const apiToken = `${UNISSUED_API_TOKEN_PREFIX}${userId}:${randomToken('', 12)}`;
         freshVerificationToken = randomToken('vrf', 18);
         const workspace = createCleanUserWorkspace({
           userId,
           blogId,
           email: inv.email,
           name: inv.name,
-          apiToken,
+          apiToken: '',
           plan: NEW_USER_TRIAL_PLAN,
           startTrial: true,
           isAdmin: false,
@@ -3531,17 +3612,31 @@ export function registerProductionCoreRoutes(
         threadId: id,
         replyText
       });
-      const matched = found.owner.workspace.reviewTasks.find(
-        (t) =>
-          t.blogId === found.blogId &&
-          t.actionKind === 'inbox_reply' &&
-          t.status === 'APPROVED' &&
-          t.approvedVia === 'human_session' &&
-          !t.stale &&
-          !t.consumedAt &&
-          t.actionPayloadHash === expectedHash
+      const claimIso = new Date().toISOString();
+      // SEC-07: Atomically reserve consumedAt BEFORE calling the external social API so parallel
+      // REST token requests cannot fan out N replies from a single approved task.
+      const reserved = await runAtomicUserMutation(
+        repo,
+        found.owner.userId,
+        (fresh) => {
+          const matched = fresh.workspace.reviewTasks.find(
+            (t) =>
+              t.blogId === found.blogId &&
+              t.actionKind === 'inbox_reply' &&
+              t.status === 'APPROVED' &&
+              t.approvedVia === 'human_session' &&
+              !t.stale &&
+              !t.consumedAt &&
+              t.actionPayloadHash === expectedHash
+          );
+          if (!matched) return { save: false, value: null as string | null };
+          matched.consumedAt = claimIso;
+          matched.executionDetail = 'Reserved for REST inbox reply dispatch.';
+          return { save: true, value: matched.id };
+        },
+        { initialUser: found.owner }
       );
-      if (!matched) {
+      if (!reserved?.value) {
         reply.code(403);
         return {
           code: 'APPROVAL_REQUIRED',
@@ -3549,7 +3644,7 @@ export function registerProductionCoreRoutes(
             'Sending inbox replies via API token requires an unconsumed human-approved ReviewTask matching the exact SHA-256 reply hash.'
         };
       }
-      approvedInboxTaskId = matched.id;
+      approvedInboxTaskId = reserved.value;
     }
 
     const isDmThread = found.item.channelType === 'DM';
@@ -3593,14 +3688,13 @@ export function registerProductionCoreRoutes(
         thread.updatedAt = msg.sentAt;
         if (approvedInboxTaskId) {
           const task = fresh.workspace.reviewTasks.find((t) => t.id === approvedInboxTaskId);
-          if (task && !task.consumedAt) {
-            task.consumedAt = msg.sentAt;
+          if (task) {
+            if (!task.consumedAt) task.consumedAt = msg.sentAt;
             task.executionDetail = `Inbox reply ${delivery.status}: ${delivery.detail || 'dispatched'}`;
           }
         }
         return { save: true, value: thread };
-      },
-      { initialUser: found.owner }
+      }
     );
     if (!updated?.value) {
       reply.code(404);
@@ -3935,7 +4029,8 @@ export function registerProductionCoreRoutes(
           media: effectiveMedia.map((m) => ({ ...m })),
           ...(nextOverridesPatch ? { networkOverrides: nextOverridesPatch } : { networkOverrides: undefined })
         };
-        const candidateRevision = await computePlannerPostRevision(postToRevisionInput(candidatePost));
+        const candidateBrand = found.owner.workspace.brands.find((b) => b.blogId === existingPost.blogId);
+        const candidateRevision = await computePlannerPostRevision(postToRevisionInput(candidatePost, candidateBrand));
         const matchedTask = found.owner.workspace.reviewTasks.find(
           (t) =>
             t.postId === existingPost.id &&
@@ -3979,7 +4074,8 @@ export function registerProductionCoreRoutes(
         return { error: 'This post is already being published by another process.' };
       }
       try {
-        prePublishBaseRevision = await computePlannerPostRevision(postToRevisionInput(existingPost));
+        const publishBrand = found.owner.workspace.brands.find((b) => b.blogId === existingPost.blogId);
+        prePublishBaseRevision = await computePlannerPostRevision(postToRevisionInput(existingPost, publishBrand));
         prePublishContentRevision = await computePlannerContentRevision(existingPost);
         const nextDraftText = typeof body.text === 'string' ? body.text.trim() : existingPost.text;
         const nextDraftFirstComment =
@@ -4032,7 +4128,9 @@ export function registerProductionCoreRoutes(
           networks: [...draftPost.networks],
           media: draftPost.media.map((m) => ({ ...m }))
         };
-        dispatchedPublishRevision = await computePlannerPostRevision(postToRevisionInput(dispatchedPublishSnapshot));
+        dispatchedPublishRevision = await computePlannerPostRevision(
+          postToRevisionInput(dispatchedPublishSnapshot, publishBrand)
+        );
         const checkpointId = `${id}-rev-${dispatchedPublishRevision.slice(0, 8)}`;
         if (editedOnPublish) {
           const checkpoint = found.owner.workspace.plannerPosts.find((post) => post.id === checkpointId);
@@ -4049,7 +4147,8 @@ export function registerProductionCoreRoutes(
             await runAtomicUserMutation(repo, found.owner.userId, async (fresh) => {
               const target = fresh.workspace.plannerPosts.find((p) => p.id === id);
               if (target) {
-                const liveRev = await computePlannerPostRevision(postToRevisionInput(target));
+                const targetBrand = fresh.workspace.brands.find((b) => b.blogId === target.blogId);
+                const liveRev = await computePlannerPostRevision(postToRevisionInput(target, targetBrand));
                 if (editedOnPublish || liveRev !== prePublishBaseRevision) {
                   const checkpoint = fresh.workspace.plannerPosts.find((p) => p.id === checkpointId);
                   if (checkpoint) {
@@ -4175,7 +4274,8 @@ export function registerProductionCoreRoutes(
             }
             return { save: false, value: null };
           }
-          const prevRevision = await computePlannerPostRevision(postToRevisionInput(post));
+          const postBrand = fresh.workspace.brands.find((b) => b.blogId === post.blogId);
+          const prevRevision = await computePlannerPostRevision(postToRevisionInput(post, postBrand));
           const prevContentRevision = await computePlannerContentRevision(post);
           const preEditSnapshot: PlannerPost = {
             ...post,
@@ -4258,15 +4358,18 @@ export function registerProductionCoreRoutes(
           let tokenHoldExpected = false;
           if (!publishedNow && auth.authMethod === 'api_token' && nextStatus === 'SCHEDULED') {
             const candidateRevision = await computePlannerPostRevision(
-              postToRevisionInput({
-                ...post,
-                text: typeof body.text === 'string' ? body.text.trim() : post.text,
-                scheduledAt: nextScheduledAt,
-                firstComment: typeof body.firstComment === 'string' ? body.firstComment : post.firstComment,
-                networks: Array.isArray(body.networks) && body.networks.length ? body.networks : post.networks,
-                media: Array.isArray(body.media) ? body.media : post.media,
-                networkOverrides: hasOverridesPatch ? nextOverridesPatch : post.networkOverrides
-              })
+              postToRevisionInput(
+                {
+                  ...post,
+                  text: typeof body.text === 'string' ? body.text.trim() : post.text,
+                  scheduledAt: nextScheduledAt,
+                  firstComment: typeof body.firstComment === 'string' ? body.firstComment : post.firstComment,
+                  networks: Array.isArray(body.networks) && body.networks.length ? body.networks : post.networks,
+                  media: Array.isArray(body.media) ? body.media : post.media,
+                  networkOverrides: hasOverridesPatch ? nextOverridesPatch : post.networkOverrides
+                },
+                postBrand
+              )
             );
             tokenHoldExpected =
               (post.status !== 'SCHEDULED' || candidateRevision !== prevRevision) &&
@@ -4294,7 +4397,7 @@ export function registerProductionCoreRoutes(
             if (nextOverridesPatch) post.networkOverrides = nextOverridesPatch;
             else delete post.networkOverrides;
           }
-          const nextRevision = await computePlannerPostRevision(postToRevisionInput(post));
+          const nextRevision = await computePlannerPostRevision(postToRevisionInput(post, postBrand));
           const nextContentRevision = await computePlannerContentRevision(post);
           const contentChanged = nextRevision !== prevRevision;
           let heldForApproval = false;
@@ -5369,17 +5472,31 @@ export function registerProductionCoreRoutes(
         ...(nextStatus !== undefined ? { nextStatus } : {}),
         ...(nextDailyBudget !== undefined ? { nextDailyBudget } : {})
       });
-      const matched = found.owner.workspace.reviewTasks.find(
-        (t) =>
-          t.blogId === cmp.blogId &&
-          t.actionKind === 'ad_campaign_update' &&
-          t.status === 'APPROVED' &&
-          t.approvedVia === 'human_session' &&
-          !t.stale &&
-          !t.consumedAt &&
-          t.actionPayloadHash === expectedHash
+      const claimIso = new Date().toISOString();
+      // SEC-07: Atomically reserve consumedAt BEFORE calling Meta Ads / saving so parallel REST
+      // requests cannot reuse one approved task.
+      const reserved = await runAtomicUserMutation(
+        repo,
+        found.owner.userId,
+        (fresh) => {
+          const matched = fresh.workspace.reviewTasks.find(
+            (t) =>
+              t.blogId === cmp.blogId &&
+              t.actionKind === 'ad_campaign_update' &&
+              t.status === 'APPROVED' &&
+              t.approvedVia === 'human_session' &&
+              !t.stale &&
+              !t.consumedAt &&
+              t.actionPayloadHash === expectedHash
+          );
+          if (!matched) return { save: false, value: null as string | null };
+          matched.consumedAt = claimIso;
+          matched.executionDetail = 'Reserved for REST ad campaign update.';
+          return { save: true, value: matched.id };
+        },
+        { initialUser: found.owner }
       );
-      if (!matched) {
+      if (!reserved?.value) {
         reply.code(403);
         return {
           code: 'APPROVAL_REQUIRED',
@@ -5387,7 +5504,7 @@ export function registerProductionCoreRoutes(
             'Modifying ad campaigns via API token requires an unconsumed human-approved ReviewTask matching the exact SHA-256 payload hash.'
         };
       }
-      approvedAdTaskId = matched.id;
+      approvedAdTaskId = reserved.value;
     }
 
     if (isImportedAdCampaign(cmp)) {
@@ -5444,6 +5561,16 @@ export function registerProductionCoreRoutes(
       });
       if (!remote.ok) {
         await releaseOpTokens();
+        if (approvedAdTaskId) {
+          await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
+            const task = fresh.workspace.reviewTasks.find((t) => t.id === approvedAdTaskId);
+            if (task) {
+              delete task.consumedAt;
+              task.executionDetail = `Upstream rejected: ${remote.error}`;
+            }
+            return { save: true, value: true };
+          }).catch(() => undefined);
+        }
         reply.code(remote.status);
         return {
           error: remote.error,
@@ -5547,8 +5674,8 @@ export function registerProductionCoreRoutes(
         target.providerManageUrl = target.providerManageUrl || getProviderManageUrl(target.platform);
         if (approvedAdTaskId) {
           const task = fresh.workspace.reviewTasks.find((t) => t.id === approvedAdTaskId);
-          if (task && !task.consumedAt) {
-            task.consumedAt = new Date().toISOString();
+          if (task) {
+            if (!task.consumedAt) task.consumedAt = new Date().toISOString();
             task.executionDetail = reconciledDetail || 'Updated imported ad campaign via approved API token.';
           }
         }
@@ -5572,14 +5699,13 @@ export function registerProductionCoreRoutes(
         target.source = 'local';
         if (approvedAdTaskId) {
           const task = fresh.workspace.reviewTasks.find((t) => t.id === approvedAdTaskId);
-          if (task && !task.consumedAt) {
-            task.consumedAt = new Date().toISOString();
+          if (task) {
+            if (!task.consumedAt) task.consumedAt = new Date().toISOString();
             task.executionDetail = 'Updated local ad campaign via approved API token.';
           }
         }
         return { save: true, value: target };
-      },
-      { initialUser: found.owner }
+      }
     );
     if (!savedLocal?.value) {
       reply.code(404);
@@ -5750,6 +5876,13 @@ export function registerProductionCoreRoutes(
         error: 'OAuth 2.1 consent requires a signed-in human browser session.'
       };
     }
+    if (!auth.user.emailVerified) {
+      reply.code(403);
+      return {
+        code: 'EMAIL_VERIFICATION_REQUIRED',
+        error: 'Verify your email address before authorizing OAuth 2.1 AI clients.'
+      };
+    }
     const q = (req.query ?? {}) as Record<string, string | undefined>;
     const checked = await validateAuthorizeRequestParams(req.env, q);
     if (!checked.ok) {
@@ -5757,16 +5890,26 @@ export function registerProductionCoreRoutes(
       return { error: checked.errorDescription, oauthError: checked.error };
     }
     const accessibleBrands = await listAccessibleBrands(repo, auth.user);
+    let redirectHost = checked.redirectUri;
+    try {
+      redirectHost = new URL(checked.redirectUri).host;
+    } catch {
+      redirectHost = checked.redirectUri;
+    }
     return {
       data: {
         clientId: checked.client.clientId,
         clientName: checked.client.clientName,
         redirectUri: checked.redirectUri,
+        redirectHost,
+        clientVerified: false,
         state: checked.state,
         resource: checked.resource,
         requestedScopes: checked.requestedScopes,
         ignoredScopes: checked.ignoredScopes,
-        accountApprovedScopes: [...(auth.user.workspace.user.approvedMcpScopes ?? [])],
+        accountApprovedScopes: MCP_SCOPE_CATALOG.filter((sc) =>
+          hasMcpScope(auth.user.workspace.user.approvedMcpScopes, sc.id)
+        ).map((sc) => sc.id),
         scopeCatalog: MCP_SCOPE_CATALOG,
         accessibleBrands: accessibleBrands.map((b) => ({
           blogId: b.blogId,
@@ -5786,6 +5929,13 @@ export function registerProductionCoreRoutes(
       return {
         code: 'HUMAN_SESSION_REQUIRED',
         error: 'Approving an OAuth 2.1 AI client requires a signed-in human browser session (API tokens cannot self-authorize).'
+      };
+    }
+    if (!auth.user.emailVerified) {
+      reply.code(403);
+      return {
+        code: 'EMAIL_VERIFICATION_REQUIRED',
+        error: 'Verify your email address before authorizing OAuth 2.1 AI clients.'
       };
     }
     if (!assertTrustedBrowserOrigin(req, reply)) {
@@ -5866,23 +6016,18 @@ export function registerProductionCoreRoutes(
       }
     }
 
-    // Sync any newly approved scopes selected explicitly by the signed-in human on the consent screen
-    await runAtomicUserMutation(repo, auth.user.userId, (fresh) => {
-      const cur = Array.isArray(fresh.workspace.user.approvedMcpScopes)
-        ? [...fresh.workspace.user.approvedMcpScopes]
-        : [];
-      let changed = false;
-      for (const sc of finalScopes) {
-        if (!cur.includes(sc)) {
-          cur.push(sc);
-          changed = true;
-        }
-      }
-      if (changed) {
-        fresh.workspace.user.approvedMcpScopes = cur;
-      }
-      return { save: changed, value: true };
-    });
+    // SEC-08: Consent NEVER widens account-wide approvedMcpScopes. Every approved scope on a grant
+    // must already be explicitly enabled in Settings -> API, MCP & 2FA.
+    const disallowedScopes = finalScopes.filter(
+      (sc) => !hasMcpScope(auth.user.workspace.user.approvedMcpScopes, sc)
+    );
+    if (disallowedScopes.length > 0) {
+      reply.code(400);
+      return {
+        code: 'SCOPE_NOT_ENABLED_ON_ACCOUNT',
+        error: `Scope(s) not enabled on your account: ${disallowedScopes.join(', ')}. Enable them in Settings -> API, MCP & 2FA first before granting them to an OAuth client.`
+      };
+    }
 
     const code = await issueAuthorizationCode(req.env, {
       userId: auth.user.userId,
@@ -5989,7 +6134,7 @@ export function registerProductionCoreRoutes(
   });
 
   app.post('/mcp', async (req, reply) => {
-    const auth = await requireAuthContext(req, reply, repo);
+    const auth = await requireAuthContext(req, reply, repo, { allowMcpOAuthToken: true });
     if (!auth) {
       const origin = getRequestOrigin(req) || 'https://voution.com';
       reply.header(
