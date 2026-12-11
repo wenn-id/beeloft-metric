@@ -347,6 +347,7 @@
       <!-- Minimal bottom-right corner controls on inline stage (replaces heavy HUD bar) -->
       <div
         v-if="!isModal"
+        ref="cornerDockEl"
         class="bm-cinema__corner-dock"
         :class="{ 'bm-cinema__corner-dock--dim': stageHovered && !overCornerDock }"
         @pointerenter="overCornerDock = true"
@@ -516,6 +517,7 @@ const chapters = [
 
 const stageRoot = ref<HTMLElement | null>(null);
 const viewportEl = ref<HTMLElement | null>(null);
+const cornerDockEl = ref<HTMLElement | null>(null);
 const introCanvas = ref<HTMLCanvasElement | null>(null);
 
 const prefersReduced =
@@ -536,6 +538,9 @@ const pillY = ref(0);
 let targetPillX = 0;
 let targetPillY = 0;
 let pillInitialized = false;
+let hasGlobalPointer = false;
+let lastPointerClientX = 0;
+let lastPointerClientY = 0;
 
 const useMagneticPill = computed(() => !props.isModal && hasFinePointer && !prefersReduced);
 const showMagneticPill = computed(() => {
@@ -555,37 +560,62 @@ const magneticPillStyle = computed(() => {
   };
 });
 
-function getLocalPointer(event: PointerEvent): { x: number; y: number } | null {
+function getLocalPointFromClient(clientX: number, clientY: number): { x: number; y: number } | null {
   const el = viewportEl.value;
   if (!el) return null;
   const rect = el.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
   const scaleX = rect.width / Math.max(1, el.offsetWidth);
   const scaleY = rect.height / Math.max(1, el.offsetHeight);
   return {
-    x: (event.clientX - rect.left) / Math.max(0.1, scaleX),
-    y: (event.clientY - rect.top) / Math.max(0.1, scaleY)
+    x: (clientX - rect.left) / Math.max(0.1, scaleX),
+    y: (clientY - rect.top) / Math.max(0.1, scaleY)
   };
 }
 
-function onViewportPointerEnter(event: PointerEvent): void {
-  if (!useMagneticPill.value || event.pointerType === 'touch') return;
-  const pt = getLocalPointer(event);
-  if (!pt) return;
-  targetPillX = pt.x;
-  targetPillY = pt.y;
-  pillX.value = pt.x;
-  pillY.value = pt.y;
-  pillInitialized = true;
-  stageHovered.value = true;
-}
+function syncPointerToStage(): void {
+  if (!useMagneticPill.value || !hasGlobalPointer || theaterOpen.value) return;
+  const el = viewportEl.value;
+  if (!el) return;
 
-function onViewportPointerMove(event: PointerEvent): void {
-  if (!useMagneticPill.value || event.pointerType === 'touch') return;
-  const pt = getLocalPointer(event);
+  const rect = el.getBoundingClientRect();
+  const insideBounds =
+    rect.width > 0 &&
+    rect.height > 0 &&
+    lastPointerClientX >= rect.left &&
+    lastPointerClientX <= rect.right &&
+    lastPointerClientY >= rect.top &&
+    lastPointerClientY <= rect.bottom;
+
+  if (!insideBounds) {
+    stageHovered.value = false;
+    overCornerDock.value = false;
+    return;
+  }
+
+  // Respect overlays (sticky header, modals, drawers) covering the stage during scroll
+  const topEl = document.elementFromPoint(lastPointerClientX, lastPointerClientY);
+  if (topEl && !el.contains(topEl)) {
+    stageHovered.value = false;
+    overCornerDock.value = false;
+    return;
+  }
+
+  const dockRect = cornerDockEl.value?.getBoundingClientRect();
+  overCornerDock.value = Boolean(
+    dockRect &&
+      lastPointerClientX >= dockRect.left &&
+      lastPointerClientX <= dockRect.right &&
+      lastPointerClientY >= dockRect.top &&
+      lastPointerClientY <= dockRect.bottom
+  );
+
+  const pt = getLocalPointFromClient(lastPointerClientX, lastPointerClientY);
   if (!pt) return;
+
   targetPillX = pt.x;
   targetPillY = pt.y;
-  if (!stageHovered.value) {
+  if (!stageHovered.value || !pillInitialized) {
     pillX.value = pt.x;
     pillY.value = pt.y;
     pillInitialized = true;
@@ -593,9 +623,43 @@ function onViewportPointerMove(event: PointerEvent): void {
   }
 }
 
+function recordPointerClient(event: PointerEvent): boolean {
+  if (!useMagneticPill.value || event.pointerType === 'touch') return false;
+  hasGlobalPointer = true;
+  lastPointerClientX = event.clientX;
+  lastPointerClientY = event.clientY;
+  return true;
+}
+
+function onWindowPointerMove(event: PointerEvent): void {
+  if (!recordPointerClient(event)) return;
+  syncPointerToStage();
+}
+
+function onWindowScrollOrResize(): void {
+  if (!hasGlobalPointer || !useMagneticPill.value) return;
+  syncPointerToStage();
+}
+
+function onDocumentPointerLeave(): void {
+  hasGlobalPointer = false;
+  stageHovered.value = false;
+  overCornerDock.value = false;
+}
+
+function onViewportPointerEnter(event: PointerEvent): void {
+  if (!recordPointerClient(event)) return;
+  syncPointerToStage();
+}
+
+function onViewportPointerMove(event: PointerEvent): void {
+  if (!recordPointerClient(event)) return;
+  syncPointerToStage();
+}
+
 function onViewportPointerLeave(event: PointerEvent): void {
   if (!useMagneticPill.value) return;
-  const pt = getLocalPointer(event);
+  const pt = getLocalPointFromClient(event.clientX, event.clientY);
   if (pt) {
     targetPillX = pt.x;
     targetPillY = pt.y;
@@ -903,9 +967,14 @@ function tick(ts: number): void {
     playhead.value = (playhead.value + dt) % TOTAL_DURATION;
   }
 
+  if (useMagneticPill.value && hasGlobalPointer && (stageHovered.value || inViewport)) {
+    syncPointerToStage();
+  }
+
   if (useMagneticPill.value && pillInitialized) {
-    pillX.value += (targetPillX - pillX.value) * 0.16;
-    pillY.value += (targetPillY - pillY.value) * 0.16;
+    const follow = 1 - Math.exp(-dt * 14);
+    pillX.value += (targetPillX - pillX.value) * follow;
+    pillY.value += (targetPillY - pillY.value) * follow;
   }
 
   drawCinemaBackdrop(playhead.value);
@@ -1040,6 +1109,12 @@ onMounted(() => {
     visibilityObserver.observe(stageRoot.value);
   }
   window.addEventListener('keydown', onKeyDown);
+  if (!props.isModal) {
+    window.addEventListener('pointermove', onWindowPointerMove, { passive: true });
+    window.addEventListener('scroll', onWindowScrollOrResize, { passive: true });
+    window.addEventListener('resize', onWindowScrollOrResize, { passive: true });
+    document.addEventListener('pointerleave', onDocumentPointerLeave, { passive: true });
+  }
   rafId = requestAnimationFrame(tick);
 });
 
@@ -1048,6 +1123,12 @@ onBeforeUnmount(() => {
   resizeObserver?.disconnect();
   visibilityObserver?.disconnect();
   window.removeEventListener('keydown', onKeyDown);
+  if (!props.isModal) {
+    window.removeEventListener('pointermove', onWindowPointerMove);
+    window.removeEventListener('scroll', onWindowScrollOrResize);
+    window.removeEventListener('resize', onWindowScrollOrResize);
+    document.removeEventListener('pointerleave', onDocumentPointerLeave);
+  }
 });
 </script>
 
