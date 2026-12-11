@@ -1060,15 +1060,17 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async getOAuthCredential(blogId: number, network: NetworkKey): Promise<OAuthCredentialRow | null> {
     await this.ensureReady();
-    const hit = this.data.oauthCredentials.find((c) => c.blogId === blogId && c.network === network);
-    return hit ? { ...hit } : null;
+    return this.withPersistLock(async () => {
+      const hit = this.data.oauthCredentials.find((c) => c.blogId === blogId && c.network === network);
+      return hit ? { ...hit } : null;
+    });
   }
 
   async listOAuthCredentialsByBlog(blogId: number): Promise<OAuthCredentialRow[]> {
     await this.ensureReady();
-    return this.data.oauthCredentials
+    return this.withPersistLock(async () => this.data.oauthCredentials
       .filter((c) => c.blogId === blogId)
-      .map((c) => ({ ...c }));
+      .map((c) => ({ ...c })));
   }
 
   async listStaleOAuthCredentials(
@@ -1077,20 +1079,27 @@ export class MemoryPlatformRepository implements PlatformRepository {
   ): Promise<Array<{ userId: number; blogId: number; network: NetworkKey; updatedAt: string }>> {
     await this.ensureReady();
     const limit = Math.max(1, Math.min(20, Math.floor(options?.limit ?? 1)));
-    return this.data.oauthCredentials
+    return this.withPersistLock(async () => this.data.oauthCredentials
       .filter((c) => c.updatedAt <= cutoffIso && (options?.onlyUserId === undefined || c.userId === options.onlyUserId))
       .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))
       .slice(0, limit)
-      .map((c) => ({ userId: c.userId, blogId: c.blogId, network: c.network, updatedAt: c.updatedAt }));
+      .map((c) => ({ userId: c.userId, blogId: c.blogId, network: c.network, updatedAt: c.updatedAt })));
   }
 
   async touchOAuthCredentialSync(blogId: number, network: NetworkKey, syncedAtIso: string): Promise<void> {
     await this.ensureReady();
-    const hit = this.data.oauthCredentials.find((c) => c.blogId === blogId && c.network === network);
-    if (hit) {
+    await this.withPersistLock(async () => {
+      const hit = this.data.oauthCredentials.find((c) => c.blogId === blogId && c.network === network);
+      if (!hit) return;
+      const previous = hit.updatedAt;
       hit.updatedAt = syncedAtIso;
-      await this.flush();
-    }
+      try {
+        await this.flushUnlocked();
+      } catch (error) {
+        hit.updatedAt = previous;
+        throw error;
+      }
+    });
   }
 
   async deleteOAuthCredential(blogId: number, network: NetworkKey): Promise<void> {
@@ -1117,10 +1126,10 @@ export class MemoryPlatformRepository implements PlatformRepository {
     await this.ensureReady();
     const cleanId = accountId.trim();
     if (!cleanId) return null;
-    const hit = this.data.oauthCredentials.find(
-      (c) => c.network === network && c.accountId === cleanId
-    );
-    return hit ? { ...hit } : null;
+    return this.withPersistLock(async () => {
+      const hit = this.data.oauthCredentials.find((c) => c.network === network && c.accountId === cleanId);
+      return hit ? { ...hit } : null;
+    });
   }
 
   async listDueScheduledPosts(

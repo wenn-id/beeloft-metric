@@ -1,4 +1,7 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { runScheduledJobs } from '../jobs/scheduler.js';
 import { sha256Hex } from '../security/crypto.js';
@@ -8,11 +11,11 @@ import {
 } from '../services/plannerRevision.js';
 import { mergeDeliveryResults, publishPostToConnectedNetworks } from '../services/socialPublish.js';
 import {
-  clearPendingNoWriteApprovalRelease,
   recordPendingNoWriteApprovalRelease
 } from '../services/sync/remoteAdCampaigns.js';
 import { D1PlatformRepository } from '../storage/d1Repository.js';
 import { MemoryPlatformRepository } from '../storage/memoryRepository.js';
+import { createFileSqliteD1Adapter } from '../storage/sqliteD1Adapter.js';
 import type { D1DatabaseLike, D1PreparedStatementLike, PlannerPost, ReviewTask } from '../types.js';
 import { createSqliteD1Adapter, extractCookie } from './sqliteD1Helper.js';
 import { installVerificationTokenCapture, verifyAndIssueTestApiToken } from './testBrowserApp.js';
@@ -123,9 +126,16 @@ describe('PR #241 CodeRabbit round-5 review follow-ups', { timeout: 30000 }, () 
   });
 
   it('R5 approvals: a reconciliation request never approves, and an operator release needs confirmed no-write evidence for that exact attempt', async () => {
-    const { db } = createSqliteD1Adapter();
-    const repo = new D1PlatformRepository(db);
-    const app = await buildApp(repo, { APP_ENCRYPTION_KEY: ENC_KEY, PUBLIC_APP_URL: ORIGIN });
+    const dir = await mkdtemp(join(tmpdir(), 'voution-approval-recovery-'));
+    const file = join(dir, 'platform.sqlite');
+    let handle = createFileSqliteD1Adapter(file);
+    let repo = new D1PlatformRepository(handle.db);
+    let app = await buildApp(repo, { APP_ENCRYPTION_KEY: ENC_KEY, PUBLIC_APP_URL: ORIGIN });
+    onTestFinished(async () => {
+      await app.close();
+      handle.checkpointAndClose();
+      await rm(dir, { recursive: true, force: true });
+    });
     const owner = await registerVerifiedUser(app, 'r5-approvals@voution.test');
 
     const claimIso = '2026-12-01T00:00:00.000Z';
@@ -186,13 +196,13 @@ describe('PR #241 CodeRabbit round-5 review follow-ups', { timeout: 30000 }, () 
     expect((await loadTask('tsk_r5_reserved')).consumedAt).toBe(claimIso);
 
     // [13] Evidence recorded for a different attempt (other claim time / other op token) is refused.
-    recordPendingNoWriteApprovalRelease(owner.userId, 'tsk_r5_reserved', {
+    await recordPendingNoWriteApprovalRelease(repo, owner.userId, 'tsk_r5_reserved', {
       claimIso: '2000-01-01T00:00:00.000Z',
       opToken: 'op_r5',
       reservationDetail: 'Reserved for REST ad campaign update.'
     });
     expect((await release('tsk_r5_reserved')).statusCode).toBe(409);
-    recordPendingNoWriteApprovalRelease(owner.userId, 'tsk_r5_reserved', {
+    await recordPendingNoWriteApprovalRelease(repo, owner.userId, 'tsk_r5_reserved', {
       claimIso,
       opToken: 'op_someone_else',
       reservationDetail: 'Reserved for REST ad campaign update.'
@@ -201,17 +211,25 @@ describe('PR #241 CodeRabbit round-5 review follow-ups', { timeout: 30000 }, () 
     expect((await loadTask('tsk_r5_reserved')).pendingOpToken).toBe('op_r5');
 
     // [13] Matching confirmed no-write evidence for this exact attempt releases the reservation.
-    recordPendingNoWriteApprovalRelease(owner.userId, 'tsk_r5_reserved', {
+    const recorded = await recordPendingNoWriteApprovalRelease(repo, owner.userId, 'tsk_r5_reserved', {
       claimIso,
       opToken: 'op_r5',
       reservationDetail: 'Reserved for REST ad campaign update.'
     });
+    expect(recorded).toBe(true);
+    await app.close();
+    handle.checkpointAndClose();
+    handle = createFileSqliteD1Adapter(file);
+    repo = new D1PlatformRepository(handle.db);
+    app = await buildApp(repo, { APP_ENCRYPTION_KEY: ENC_KEY, PUBLIC_APP_URL: ORIGIN });
+    expect((await loadTask('tsk_r5_reserved')).noWriteEvidence).toMatchObject({ claimIso, opToken: 'op_r5' });
     const released = await release('tsk_r5_reserved');
     expect(released.statusCode).toBe(200);
     expect(released.json().reservationReleased).toBe(true);
     const afterRelease = await loadTask('tsk_r5_reserved');
     expect(afterRelease.consumedAt).toBeUndefined();
     expect(afterRelease.pendingOpToken).toBeUndefined();
+    expect(afterRelease.noWriteEvidence).toBeUndefined();
 
     // [11] Releasing a status-only operation must not clear another operation's budget overlap flag.
     const cmp = (await repo.getUserById(owner.userId))!.workspace.adCampaigns.find((c) => c.id === 'cmp_r5')!;
@@ -219,8 +237,6 @@ describe('PR #241 CodeRabbit round-5 review follow-ups', { timeout: 30000 }, () 
     expect(cmp.activeBudgetOps).toEqual(['op_other_budget']);
     expect(cmp.budgetOverlapDetected).toBe(true);
 
-    clearPendingNoWriteApprovalRelease(owner.userId, 'tsk_r5_reserved');
-    await app.close();
   });
 
   it('R5 approvals: an in-flight ad update cannot be released, an ambiguous outcome stays consumed, and recovering a status-only attempt keeps the budget overlap flag', async () => {
@@ -290,6 +306,7 @@ describe('PR #241 CodeRabbit round-5 review follow-ups', { timeout: 30000 }, () 
     const adTaskId = await requestAndApprove(1);
 
     let providerCalls = 0;
+    let providerRejects = false;
     let signalDispatched!: () => void;
     const dispatched = new Promise<void>((resolve) => {
       signalDispatched = resolve;
@@ -305,6 +322,7 @@ describe('PR #241 CodeRabbit round-5 review follow-ups', { timeout: 30000 }, () 
           signalDispatched();
           return heldProviderCall;
         }
+        if (providerRejects) return Response.json({ success: false, error: { message: 'Rejected by test provider' } });
         // Ambiguous: HTTP 200 without success:true
         return new Response(JSON.stringify({}), { status: 200 });
       }
@@ -348,6 +366,43 @@ describe('PR #241 CodeRabbit round-5 review follow-ups', { timeout: 30000 }, () 
     expect(blindRetry.json().code).toBe('APPROVAL_REQUIRED');
     expect(providerCalls).toBe(callsBeforeRetry);
 
+    const rejectedTask = await requestAndApprove(3);
+    const saveNormally = repo.saveUser.bind(repo);
+    let cleanupFailures = 0;
+    const saveSpy = vi.spyOn(repo, 'saveUser').mockImplementation(async (user, options) => {
+      const task = user.workspace.reviewTasks.find((item) => item.id === rejectedTask);
+      if (task?.executionDetail?.startsWith('Upstream rejected (no write):')) {
+        cleanupFailures += 1;
+        throw new Error('Simulated failure while clearing the reservation');
+      }
+      await saveNormally(user, options);
+    });
+    providerRejects = true;
+    const rejected = await app.inject({
+      method: 'PATCH',
+      url: `/api/v2/advertising/campaigns/${adId}`,
+      headers: owner.bearer,
+      payload: { status: 'PAUSED' }
+    });
+    saveSpy.mockRestore();
+    providerRejects = false;
+    expect(cleanupFailures).toBe(3);
+    expect(rejected.statusCode).toBe(503);
+    expect(rejected.json()).toMatchObject({ code: 'APPROVAL_RELEASE_PENDING', confirmedNoWrite: true });
+    const savedEvidence = await loadTask(rejectedTask);
+    expect(savedEvidence.noWriteEvidence).toEqual({
+      claimIso: savedEvidence.consumedAt,
+      reservationDetail: savedEvidence.executionDetail,
+      opToken: savedEvidence.pendingOpToken
+    });
+    const recovered = await app.inject({
+      method: 'PATCH',
+      url: `/api/v2/tasks/${rejectedTask}`,
+      headers: browserHeaders(owner.cookie),
+      payload: { status: 'APPROVED', releaseUnfinishedReservation: true }
+    });
+    expect(recovered.json().reservationReleased).toBe(true);
+
     // [11] A recovered confirmed-no-write status-only attempt must not clear the budget overlap
     // flag that still protects another in-flight budget operation.
     const healTaskId = await requestAndApprove(2);
@@ -363,7 +418,7 @@ describe('PR #241 CodeRabbit round-5 review follow-ups', { timeout: 30000 }, () 
     healCmp.activeBudgetOps = ['adop_budget_inflight'];
     healCmp.budgetOverlapDetected = true;
     await repo.saveUser(heal);
-    recordPendingNoWriteApprovalRelease(owner.userId, healTaskId, {
+    await recordPendingNoWriteApprovalRelease(repo, owner.userId, healTaskId, {
       claimIso: healClaim,
       opToken: 'adop_healed',
       reservationDetail: 'Reserved for REST ad campaign update.'
@@ -380,7 +435,6 @@ describe('PR #241 CodeRabbit round-5 review follow-ups', { timeout: 30000 }, () 
     expect(cmpAfterHeal.activeBudgetOps).toEqual(['adop_budget_inflight']);
     expect(cmpAfterHeal.budgetOverlapDetected).toBe(true);
 
-    clearPendingNoWriteApprovalRelease(owner.userId, healTaskId);
     await app.close();
   });
 
@@ -523,11 +577,19 @@ describe('PR #241 CodeRabbit round-5 review follow-ups', { timeout: 30000 }, () 
       () => 'failed'
     );
     await vi.waitFor(() => expect(rejectParked).not.toBeNull());
+    let readFinished = false;
+    const duringSave = repo.getOAuthCredential(owner.blogId, 'twitter').then((value) => {
+      readFinished = true;
+      return value;
+    });
     const disconnect = repo.deleteOAuthCredential(owner.blogId, 'twitter');
     await new Promise((r) => setImmediate(r));
+    const finishedBeforeFlush = readFinished;
     rejectParked!(new Error('ENOSPC: disk full'));
     rejectParked = null;
     expect(await pendingSaveOutcome).toBe('failed');
+    expect(finishedBeforeFlush).toBe(false);
+    expect((await duringSave)?.accountId).toBe('tw_A');
     await disconnect;
     expect(await repo.getOAuthCredential(owner.blogId, 'twitter')).toBeNull();
 
@@ -551,7 +613,7 @@ describe('PR #241 CodeRabbit round-5 review follow-ups', { timeout: 30000 }, () 
     await app.close();
   });
 
-  it('R5 storage [17]: draining queued verification invalidations stays within the 3-statements-per-row Edge allowance and still drains everything', async () => {
+  it('drains a durable verification backlog with overdue pruning and newly discovered tokens in one bounded cron tick', async () => {
     const { db: rawDb } = createSqliteD1Adapter();
     const counting = wrapCountingDb(rawDb);
     const repo = new D1PlatformRepository(counting.db);
@@ -561,7 +623,7 @@ describe('PR #241 CodeRabbit round-5 review follow-ups', { timeout: 30000 }, () 
       if (step.completed) break;
     }
     const nowIso = new Date().toISOString();
-    for (let i = 0; i < 10; i += 1) {
+    for (let i = 0; i < 13; i += 1) {
       await rawDb
         .prepare(
           'INSERT INTO pending_token_invalidations (dedup_key, kind, token, created_at) VALUES (?, ?, ?, ?)'
@@ -574,13 +636,22 @@ describe('PR #241 CodeRabbit round-5 review follow-ups', { timeout: 30000 }, () 
         (await rawDb.prepare('SELECT COUNT(*) AS cnt FROM pending_token_invalidations').first<{ cnt: number }>())?.cnt
       );
 
+    const checkpoint = { indexCompleted: true, invoicesMigrated: true, scrubWorkspacesCompleted: true };
+    await rawDb.prepare(
+      "UPDATE platform_meta SET value_json = ? WHERE key = 'index_backfill_v4'"
+    ).bind(JSON.stringify(checkpoint)).run();
+    await rawDb.prepare(
+      `INSERT INTO web_events (id, blog_id, visitor_id, session_id, event_type, path, event_name, created_at)
+       VALUES ('finding-241', 1, 'fixture', 'fixture', 'pageview', ?, 'page_view', ?)`
+    ).bind('/activate-user?token=vrf_new_fixture', nowIso).run();
+
     counting.reset();
-    const first = await repo.runMaintenanceStep({ drainLimit: 10 });
-    // queue read + (<= 3 per queued row) + remaining count, plus checkpoint load/save.
-    expect(counting.count()).toBeLessThanOrEqual(34);
-    expect(first.pending).toBe(true);
-    expect(await queued()).toBeGreaterThan(0);
-    expect(await queued()).toBeLessThan(10);
+    const first = await runScheduledJobs(repo, undefined, { pruneExpired: true, autoSyncStaleChannels: false });
+    expect(counting.count()).toBeLessThan(50);
+    expect(first.prunedRecords).toBeDefined();
+    expect(first.maintenance?.scrubbedWebEvents).toBe(1);
+    expect(first.maintenance?.pendingInvalidationsRemaining).toBe(4);
+    expect(await queued()).toBe(4);
 
     for (let i = 0; i < 5 && (await queued()) > 0; i += 1) {
       counting.reset();
@@ -758,6 +829,29 @@ describe('PR #241 CodeRabbit round-5 review follow-ups', { timeout: 30000 }, () 
     expect(stored[0].status).toBe('FAILED');
     expect(stored[0].accountId).toBe('tw_B');
     expect(stored[0].supersededAccountReceipts?.[0]?.accountId).toBe('tw_A');
+
+    const ownerWithHistory = (await repo.getUserById(owner.userId))!;
+    ownerWithHistory.workspace.plannerPosts.push({
+      ...basePost('twitter', 'pln_r5_missing_credential'),
+      deliveryResults: [receiptA]
+    });
+    await repo.saveUser(ownerWithHistory);
+    await repo.deleteOAuthCredential(owner.blogId, 'twitter');
+    const missing = await app.inject({
+      method: 'PATCH',
+      url: '/api/v2/planner/posts/pln_r5_missing_credential',
+      headers: browserHeaders(owner.cookie),
+      payload: { status: 'PUBLISHED' }
+    });
+    expect(missing.statusCode).toBe(200);
+    const persisted = (await repo.getUserById(owner.userId))!.workspace.plannerPosts
+      .find((item) => item.id === 'pln_r5_missing_credential');
+    expect(persisted?.deliveryResults).toMatchObject([{
+      accountId: 'tw_B',
+      status: 'FAILED',
+      supersededAccountReceipts: [{ accountId: 'tw_A', status: 'PUBLISHED', providerPostId: 'tw_a_post' }]
+    }]);
+    expect(tweetCalls).toBe(1);
     // Same-account (or unknown-account) failures still never overwrite a confirmed delivery.
     expect(
       mergeDeliveryResults([receiptA], [{ network: 'twitter', status: 'FAILED', detail: 'x', attemptedAt, accountId: 'tw_A' }])[0]

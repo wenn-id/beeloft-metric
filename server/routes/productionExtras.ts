@@ -94,7 +94,6 @@ import {
   verifyWebhookSignature
 } from '../services/socialPublish.js';
 import {
-  clearPendingNoWriteApprovalRelease,
   getPendingNoWriteApprovalRelease,
   RELEASABLE_RESERVATION_DETAILS
 } from '../services/sync/remoteAdCampaigns.js';
@@ -3700,17 +3699,11 @@ export function registerProductionExtraRoutes(
         if (task.consumedAt) {
           // Explicit operator reconciliation path: a signed-in human browser session may release
           // an unfinished reservation ONLY when this exact attempt finished with a confirmed
-          // no-write outcome whose release save failed (recorded in the no-write ledger with the
+          // no-write outcome whose release save failed (recorded on the task with the
           // attempt's claim time and operation token). The pre-dispatch marker alone is written
           // BEFORE the provider call, so it is also present while a call is in flight or after an
           // interrupted/ambiguous attempt; those stay held and need a fresh approval.
-          const pendingRelease = getPendingNoWriteApprovalRelease(found.owner.userId, task.id);
-          const hasNoWriteEvidence = Boolean(
-            pendingRelease &&
-              pendingRelease.claimIso === task.consumedAt &&
-              pendingRelease.reservationDetail === task.executionDetail &&
-              (!task.pendingOpToken || pendingRelease.opToken === task.pendingOpToken)
-          );
+          const hasNoWriteEvidence = Boolean(getPendingNoWriteApprovalRelease(task));
           if (
             hasNoWriteEvidence &&
             body.releaseUnfinishedReservation === true &&
@@ -3750,6 +3743,7 @@ export function registerProductionExtraRoutes(
             }
             delete task.consumedAt;
             delete task.pendingOpToken;
+            delete task.noWriteEvidence;
             task.executionDetail =
               'Reservation released by human operator after confirming no upstream write occurred.';
             if (typeof body.reviewerNote === 'string' && body.reviewerNote.trim()) {
@@ -3936,7 +3930,6 @@ export function registerProductionExtraRoutes(
       return { error: updated.value.error, code: updated.value.code };
     }
     if ('reservationReleased' in updated.value && updated.value.reservationReleased) {
-      clearPendingNoWriteApprovalRelease(found.owner.userId, id);
       return { data: updated.value.task, reservationReleased: true };
     }
     return { data: updated.value.task };

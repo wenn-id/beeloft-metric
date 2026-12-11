@@ -3633,7 +3633,7 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
     const reservedTask = (await repo.getUserById(owner.userId))!.workspace.reviewTasks.find(
       (t) => t.id === 'tsk_r4_reserved'
     )!;
-    recordPendingNoWriteApprovalRelease(owner.userId, 'tsk_r4_reserved', {
+    await recordPendingNoWriteApprovalRelease(repo, owner.userId, 'tsk_r4_reserved', {
       claimIso: reservedTask.consumedAt!,
       opToken: 'op_stale_r4',
       reservationDetail: 'Reserved for REST ad campaign update.'

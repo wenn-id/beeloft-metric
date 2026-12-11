@@ -718,6 +718,7 @@ async function dispatchPostToConnectedNetworks(params: {
     // its PUBLISHED status would hide this account's failure.
     if (currentPublished) receiptMap.delete(net);
 
+    currentDispatchAccountId = targetAccountId;
     const capCheck = validatePostDestinationCapabilities(params.post, net);
     if (!capCheck.ok) {
       anyFailure = true;

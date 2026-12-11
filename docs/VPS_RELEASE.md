@@ -22,13 +22,15 @@ Do this only after the release is healthy and the service is running with the ne
 
 ## Re-approval after the destination-account pinning release
 
-From this release the approval digest of a post includes the provider account ID of each connected destination. Approvals recorded before the upgrade do not carry it and are deliberately not accepted, because they cannot prove which account was connected at review time. Nothing publishes without approval, but plan for the following right after deploy:
+The approval digest now includes the provider account ID of each connected destination. A digest from before the upgrade cannot verify which account was connected at review time. Plan for these changes after deployment.
 
 - A pending review task for a post whose destinations have a connected account returns `STALE_REVIEW_REVISION` when approved. Submit a fresh review request for it.
 - A scheduled post last written by an API token or AI agent and approved before the upgrade is returned to DRAFT with a notification when it comes due, instead of publishing. Re-approve it (or schedule it from a browser session) before its publish time.
-- Posts scheduled from a browser session are not affected.
+- Browser-scheduled posts can still publish on schedule. Pending reviews linked to browser-authored posts can also become stale when a destination has a connected account.
 
-Before deploying, review the scheduled queue and pending review tasks for token-authored posts, and re-request approval after the upgrade so no publish time is missed.
+Before deploying, review scheduled posts last written by a token or agent and all pending linked reviews for posts with connected destinations, including browser-authored posts. Request fresh approvals after the upgrade in time for the affected publish dates.
+
+When the provider confirms an approved action made no write, the app saves recovery evidence with the specific reservation. A saved record allows retries or operator release after a restart. If storage could not save that record, or the provider outcome is uncertain, leave the reservation held and reconcile provider state before requesting fresh approval.
 
 ## Rollback
 

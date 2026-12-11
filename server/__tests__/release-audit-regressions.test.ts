@@ -330,6 +330,12 @@ it('scopes VPS YouTube uploadKey to the connected channel ID', async () => {
   expect(seenKeys[0]).toContain('/UC_CHANNEL_A/');
   expect(seenKeys[1]).toContain('/UC_CHANNEL_B/');
   expect(seenKeys[0]).not.toBe(seenKeys[1]);
+  // The pre-upgrade uploader excluded cover metadata from its key.
+  await publishPostToConnectedNetworks({
+    repo, env, workspace: await h.workspace(),
+    post: { ...basePost, media: [{ ...basePost.media[0], coverOffsetMs: 1234 }], deliveryResults: undefined }
+  });
+  expect(seenKeys[2]).toBe(seenKeys[1]);
 });
 
 it('retries coupon count synchronization on repeated failure webhooks without releasing paid coupons', async () => {

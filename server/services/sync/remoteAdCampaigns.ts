@@ -1,5 +1,6 @@
 import { fetchWithTimeout } from '../../security/authGuard.js';
-import type { EdgeEnv, PlatformRepository } from '../../types.js';
+import type { EdgeEnv, PlatformRepository, ReviewTask } from '../../types.js';
+import { runAtomicUserMutation } from '../../storage/concurrency.js';
 import {
   ensureFreshOAuthCredential,
   getMetaCurrencyOffset,
@@ -353,7 +354,7 @@ export async function updateRemoteAdCampaign(params: {
  * Exact pre-dispatch reservation detail strings. They are written BEFORE the provider call, so on
  * their own they do NOT prove that no upstream write happened (the call may be in flight, or the
  * attempt may have been interrupted). A human operator release additionally requires a matching
- * entry in the confirmed no-write ledger below; executed or ambiguous outcomes are never releasable.
+ * confirmed no-write record on the review task; executed or ambiguous outcomes stay held.
  */
 export const RELEASABLE_RESERVATION_DETAILS = new Set<string>([
   'Reserved for REST ad campaign update.',
@@ -362,62 +363,48 @@ export const RELEASABLE_RESERVATION_DETAILS = new Set<string>([
   'Reserved for MCP inbox reply dispatch.'
 ]);
 
-export interface PendingNoWriteApprovalRelease {
-  claimIso: string;
-  reservationDetail: string;
-  opToken?: string;
+type NoWriteEvidence = NonNullable<ReviewTask['noWriteEvidence']>;
+
+function matchesReservation(task: ReviewTask, evidence: NoWriteEvidence): boolean {
+  return Boolean(task.consumedAt && evidence.claimIso === task.consumedAt &&
+    evidence.reservationDetail === task.executionDetail &&
+    evidence.opToken === task.pendingOpToken);
 }
 
-/**
- * Bounded process-local ledger recording ONLY confirmed no-write approval reservations whose
- * storage release save failed transiently, keyed by `${ownerUserId}:${taskId}`.
- * Ambiguous outcomes are NEVER recorded here so they always stay held for reconciliation.
- */
-const pendingNoWriteApprovalReleases = new Map<string, PendingNoWriteApprovalRelease>();
-const MAX_PENDING_NOWRITE_RELEASES = 512;
-
-export function recordPendingNoWriteApprovalRelease(
+export async function recordPendingNoWriteApprovalRelease(
+  repo: PlatformRepository,
   ownerUserId: number,
   taskId: string,
-  record: PendingNoWriteApprovalRelease
-): void {
-  const key = `${ownerUserId}:${taskId}`;
-  pendingNoWriteApprovalReleases.delete(key);
-  pendingNoWriteApprovalReleases.set(key, { ...record });
-  if (pendingNoWriteApprovalReleases.size > MAX_PENDING_NOWRITE_RELEASES) {
-    const oldest = pendingNoWriteApprovalReleases.keys().next().value;
-    if (oldest) pendingNoWriteApprovalReleases.delete(oldest);
+  evidence: NoWriteEvidence
+): Promise<boolean> {
+  try {
+    const saved = await runAtomicUserMutation(repo, ownerUserId, (fresh) => {
+      const task = fresh.workspace.reviewTasks.find((item) => item.id === taskId);
+      if (!task || !matchesReservation(task, evidence) ||
+          !RELEASABLE_RESERVATION_DETAILS.has(evidence.reservationDetail)) {
+        return { save: false, value: false };
+      }
+      task.noWriteEvidence = evidence;
+      return { save: true, value: true };
+    }, { hydration: { chunks: 'none' } });
+    return saved?.value === true;
+  } catch {
+    return false;
   }
 }
 
 export function getPendingNoWriteApprovalRelease(
-  ownerUserId: number,
-  taskId: string
-): PendingNoWriteApprovalRelease | undefined {
-  return pendingNoWriteApprovalReleases.get(`${ownerUserId}:${taskId}`);
+  task: ReviewTask,
+  reservationDetail = task.executionDetail
+): NoWriteEvidence | undefined {
+  const evidence = task.noWriteEvidence;
+  if (evidence && evidence.reservationDetail === reservationDetail && matchesReservation(task, evidence)) {
+    return evidence;
+  }
 }
 
-export function clearPendingNoWriteApprovalRelease(ownerUserId: number, taskId: string): void {
-  pendingNoWriteApprovalReleases.delete(`${ownerUserId}:${taskId}`);
-}
-
-export function recordPendingNoWriteAdRelease(
-  ownerUserId: number,
-  taskId: string,
-  claimIso: string,
-  options?: { opToken?: string; reservationDetail?: string }
-): void {
-  recordPendingNoWriteApprovalRelease(ownerUserId, taskId, {
-    claimIso,
-    reservationDetail: options?.reservationDetail ?? 'Reserved for REST ad campaign update.',
-    ...(options?.opToken ? { opToken: options.opToken } : {})
-  });
-}
-
-export function getPendingNoWriteAdReleaseClaim(ownerUserId: number, taskId: string): string | undefined {
-  return pendingNoWriteApprovalReleases.get(`${ownerUserId}:${taskId}`)?.claimIso;
-}
-
-export function clearPendingNoWriteAdRelease(ownerUserId: number, taskId: string): void {
-  clearPendingNoWriteApprovalRelease(ownerUserId, taskId);
+export function noWriteRecoveryMessage(evidenceSaved: boolean): string {
+  return evidenceSaved
+    ? 'The provider write did not occur. Retry the same action or release its reservation from the review task.'
+    : 'The provider write did not occur, but storage could not record the outcome. The reservation remains held. Request a fresh approval.';
 }

@@ -1873,129 +1873,97 @@ export class D1PlatformRepository implements PlatformRepository {
 
   private async enqueuePendingTokenInvalidations(
     tokens: Array<{ kind: 'verification' | 'reset' | 'invite'; token: string }>
-  ): Promise<void> {
-    if (tokens.length === 0) return;
+  ): Promise<number> {
+    if (tokens.length === 0) return 0;
     const nowIso = new Date().toISOString();
-    const seen = new Set<string>();
-    const stmts: ReturnType<D1DatabaseLike['prepare']>[] = [];
-    for (const item of tokens) {
-      const dedupKey = `${item.kind}:${item.token}`;
-      if (seen.has(dedupKey)) continue;
-      seen.add(dedupKey);
-      stmts.push(
-        this.db
-          .prepare(
-            `INSERT OR IGNORE INTO pending_token_invalidations (dedup_key, kind, token, created_at)
-             VALUES (?, ?, ?, ?)`
-          )
-          .bind(dedupKey, item.kind, item.token, nowIso)
-      );
-    }
-    for (let i = 0; i < stmts.length; i += 60) {
-      await this.db.batch(stmts.slice(i, i + 60));
-    }
+    const unique = new Map(tokens.map((item) => [`${item.kind}:${item.token}`, item]));
+    const statements = chunkArray(Array.from(unique), 25).map((chunk) =>
+      this.db.prepare(
+        `INSERT OR IGNORE INTO pending_token_invalidations (dedup_key, kind, token, created_at)
+         VALUES ${chunk.map(() => '(?, ?, ?, ?)').join(', ')}`
+      ).bind(...chunk.flatMap(([key, item]) => [key, item.kind, item.token, nowIso]))
+    );
+    await this.db.batch(statements);
+    return statements.length;
   }
 
   private async drainPendingTokenInvalidations(limit = 200): Promise<{
     invalidated: number;
     remaining: number;
+    statements: number;
   }> {
-    let invalidated = 0;
     const rows = await this.db
-      .prepare('SELECT dedup_key, kind, token FROM pending_token_invalidations ORDER BY created_at ASC LIMIT ?')
+      .prepare('SELECT dedup_key, kind, token FROM pending_token_invalidations ORDER BY created_at ASC, dedup_key ASC LIMIT ?')
       .bind(limit)
       .all<{ dedup_key: string; kind: string; token: string }>();
+    if (rows.results.length === 0) return { invalidated: 0, remaining: 0, statements: 1 };
 
-    if (rows.results.length === 0) {
-      return { invalidated: 0, remaining: 0 };
-    }
+    let invalidated = 0;
+    let statements = 2;
+    for (const chunk of chunkArray(rows.results, 40)) {
+      const selectTokens = (kind: string) => chunk.filter((row) => row.kind === kind).map((row) => row.token);
+      const tokenValues = (tokens: string[]) => tokens.map(() => '?').join(', ');
+      const verification = selectTokens('verification');
+      const resets = selectTokens('reset');
+      const invites = selectTokens('invite');
+      const batch: ReturnType<D1DatabaseLike['prepare']>[] = [];
+      const countedUpdates: number[] = [];
 
-    // Edge statement budget: a verification row costs 4 statements (3-statement atomic revision
-    // batch + queue delete) while reset/invite rows cost at most 3. Keep one drain within the
-    // 3-per-row allowance the scheduler budget was sized for; rows over the allowance stay queued
-    // (oldest first) and are reported as remaining so the next tick continues.
-    const rowStmtAllowance = rows.results.length * 3;
-    let rowStmts = 0;
-    for (const row of rows.results) {
-      const rowCost = row.kind === 'verification' ? 4 : 3;
-      if (rowStmts > 0 && rowStmts + rowCost > rowStmtAllowance) break;
-      rowStmts += rowCost;
-      if (row.kind === 'verification') {
-        const hashed = await hashStoredToken(row.token);
-        const revNow = new Date().toISOString();
-        const revWriteToken = randomToken('rev', 12);
-        // Commit revision backfill/advance and conditional token clear in one atomic batch so
-        // concurrent pre-invalidation saves fail CAS (including legacy accounts without a revision row)
-        // while saves started after invalidation observe verification_token = NULL and succeed.
-        const batchRes = await this.db.batch([
-          this.db
-            .prepare(
-              `INSERT OR IGNORE INTO user_revisions (user_id, version, write_token, updated_at)
-               SELECT user_id, 0, ?, ?
-               FROM users
-               WHERE verification_token = ? OR verification_token = ?`
-            )
-            .bind(revWriteToken, revNow, hashed, row.token),
-          this.db
-            .prepare(
-              `UPDATE user_revisions
-               SET version = version + 1, write_token = ?, updated_at = ?
-               WHERE user_id IN (
-                 SELECT user_id FROM users WHERE verification_token = ? OR verification_token = ?
-               )`
-            )
-            .bind(revWriteToken, revNow, hashed, row.token),
-          this.db
-            .prepare(
-              `UPDATE users
-               SET verification_token = NULL
-               WHERE verification_token = ? OR verification_token = ?
-               RETURNING user_id`
-            )
-            .bind(hashed, row.token)
-        ]);
-        const cleared = batchRes[2] as { results?: Array<{ user_id: number }> } | undefined;
-        if ((cleared?.results?.length ?? 0) > 0) {
-          invalidated += cleared!.results!.length;
-        }
-      } else if (row.kind === 'reset') {
-        const tokenHash = await sha256Hex(row.token);
-        const hit = await this.db
-          .prepare('SELECT token_hash FROM password_resets WHERE token_hash = ? AND used = 0')
-          .bind(tokenHash)
-          .first<{ token_hash: string }>();
-        if (hit) {
-          await this.db
-            .prepare('UPDATE password_resets SET used = 1 WHERE token_hash = ?')
-            .bind(tokenHash)
-            .run();
-          invalidated += 1;
-        }
-      } else if (row.kind === 'invite') {
-        const hashed = await hashStoredToken(row.token);
-        const hit = await this.db
-          .prepare("SELECT token FROM invitations WHERE (token = ? OR token = ?) AND status IN ('PENDING', 'ACCEPTING')")
-          .bind(hashed, row.token)
-          .first<{ token: string }>();
-        if (hit) {
-          await this.db
-            .prepare("UPDATE invitations SET status = 'REVOKED' WHERE token = ? AND status IN ('PENDING', 'ACCEPTING')")
-            .bind(hit.token)
-            .run();
-          invalidated += 1;
-        }
+      if (verification.length > 0) {
+        const tokens = [...verification, ...await Promise.all(verification.map(hashStoredToken))];
+        const matchingUsers = `SELECT user_id FROM users WHERE verification_token IN (${tokenValues(tokens)})`;
+        const now = new Date().toISOString();
+        const writeToken = randomToken('rev', 12);
+        batch.push(
+          this.db.prepare(
+            `INSERT OR IGNORE INTO user_revisions (user_id, version, write_token, updated_at)
+             SELECT user_id, 0, ?, ? FROM users WHERE user_id IN (${matchingUsers})`
+          ).bind(writeToken, now, ...tokens),
+          this.db.prepare(
+            `UPDATE user_revisions SET version = version + 1, write_token = ?, updated_at = ?
+             WHERE user_id IN (${matchingUsers})`
+          ).bind(writeToken, now, ...tokens)
+        );
+        countedUpdates.push(batch.length);
+        batch.push(this.db.prepare(
+          `UPDATE users SET verification_token = NULL
+           WHERE verification_token IN (${tokenValues(tokens)}) RETURNING user_id`
+        ).bind(...tokens));
       }
-      await this.db
-        .prepare('DELETE FROM pending_token_invalidations WHERE dedup_key = ?')
-        .bind(row.dedup_key)
-        .run();
+
+      if (resets.length > 0) {
+        const hashes = await Promise.all(resets.map(sha256Hex));
+        countedUpdates.push(batch.length);
+        batch.push(this.db.prepare(
+          `UPDATE password_resets SET used = 1
+           WHERE used = 0 AND token_hash IN (${tokenValues(hashes)}) RETURNING token_hash`
+        ).bind(...hashes));
+      }
+
+      if (invites.length > 0) {
+        const tokens = [...invites, ...await Promise.all(invites.map(hashStoredToken))];
+        countedUpdates.push(batch.length);
+        batch.push(this.db.prepare(
+          `UPDATE invitations SET status = 'REVOKED'
+           WHERE status IN ('PENDING', 'ACCEPTING') AND token IN (${tokenValues(tokens)}) RETURNING token`
+        ).bind(...tokens));
+      }
+
+      const keys = chunk.map((row) => row.dedup_key);
+      batch.push(this.db.prepare(
+        `DELETE FROM pending_token_invalidations WHERE dedup_key IN (${tokenValues(keys)})`
+      ).bind(...keys));
+      // Keep verification clears, revision advances and queue removal in the same transaction.
+      const results = await this.db.batch(batch) as Array<{ results?: unknown[] }>;
+      for (const index of countedUpdates) invalidated += results[index]?.results?.length ?? 0;
+      statements += batch.length;
     }
 
-    const remRow = await this.db
-      .prepare('SELECT COUNT(*) AS cnt FROM pending_token_invalidations')
+    const remaining = await this.db.prepare('SELECT COUNT(*) AS cnt FROM pending_token_invalidations')
       .first<{ cnt: number }>();
-    return { invalidated, remaining: Number(remRow?.cnt ?? 0) };
+    return { invalidated, remaining: Number(remaining?.cnt ?? 0), statements };
   }
+
 
   private async runScrubHistoricalTelemetryInternal(options?: {
     batchSize?: number;
@@ -2010,6 +1978,7 @@ export class D1PlatformRepository implements PlatformRepository {
     scrubbedWebEvents: number;
     scrubbedWorkspaces: number;
     invalidatedTokens: number;
+    invalidationStatements: number;
     pendingInvalidationsRemaining: number;
     eventsCompleted: boolean;
     workspacesCompleted: boolean;
@@ -2019,10 +1988,17 @@ export class D1PlatformRepository implements PlatformRepository {
     let invalidatedTokens = 0;
     const drainLimit = Math.max(1, options?.drainLimit ?? 200);
 
-    // 0. Always finish any pending token invalidations left over from an earlier interrupted run
-    const preDrain = await this.drainPendingTokenInvalidations(drainLimit);
-    invalidatedTokens += preDrain.invalidated;
-    let pendingRemaining = preDrain.remaining;
+    // A scheduled maintenance step drains once, after it has discovered any new tokens.
+    const bounded = options?.maxPages !== undefined;
+    let pendingRemaining = 0;
+    let invalidationStatements = 0;
+    const drain = async () => {
+      const result = await this.drainPendingTokenInvalidations(drainLimit);
+      invalidatedTokens += result.invalidated;
+      pendingRemaining = result.remaining;
+      invalidationStatements += result.statements;
+    };
+    if (!bounded) await drain();
 
     const eventBatchSize = Math.max(10, Math.min(200, options?.eventBatchSize ?? 100));
     const userBatchSize = Math.max(5, Math.min(50, options?.batchSize ?? 20));
@@ -2085,13 +2061,11 @@ export class D1PlatformRepository implements PlatformRepository {
         }
       }
 
-      // Persist & invalidate exposed tokens FIRST before redacting the source URL rows
+      // Persist the queue before redacting the source URLs so interrupted work can resume.
       if (pageTokens.length > 0) {
         enqueuedAnyTokens = true;
-        await this.enqueuePendingTokenInvalidations(pageTokens);
-        const drained = await this.drainPendingTokenInvalidations(drainLimit);
-        invalidatedTokens += drained.invalidated;
-        pendingRemaining = drained.remaining;
+        invalidationStatements += await this.enqueuePendingTokenInvalidations(pageTokens);
+        if (!bounded) await drain();
       }
 
       // Compact multi-row CASE updates: 16 rows per SQL statement (<= 80 bind params, under D1 100-param limit)
@@ -2222,13 +2196,11 @@ export class D1PlatformRepository implements PlatformRepository {
         }
       }
 
-      // Persist & invalidate exposed tokens FIRST before redacting workspace URLs
+      // Persist the queue before redacting workspace URLs.
       if (pageUserTokens.length > 0) {
         enqueuedAnyTokens = true;
-        await this.enqueuePendingTokenInvalidations(pageUserTokens);
-        const drained = await this.drainPendingTokenInvalidations(drainLimit);
-        invalidatedTokens += drained.invalidated;
-        pendingRemaining = drained.remaining;
+        invalidationStatements += await this.enqueuePendingTokenInvalidations(pageUserTokens);
+        if (!bounded) await drain();
       }
 
       if (pendingWorkspacePatches.length > 0) {
@@ -2246,11 +2218,7 @@ export class D1PlatformRepository implements PlatformRepository {
       }
     }
 
-    if (enqueuedAnyTokens && pendingRemaining > 0) {
-      const finalDrain = await this.drainPendingTokenInvalidations(drainLimit);
-      invalidatedTokens += finalDrain.invalidated;
-      pendingRemaining = finalDrain.remaining;
-    }
+    if (bounded || (enqueuedAnyTokens && pendingRemaining > 0)) await drain();
 
     if (checkpointDirty && !options?.deferCheckpointSave) {
       await this.saveBackfillCheckpoint(cp);
@@ -2260,6 +2228,7 @@ export class D1PlatformRepository implements PlatformRepository {
       scrubbedWebEvents,
       scrubbedWorkspaces,
       invalidatedTokens,
+      invalidationStatements,
       pendingInvalidationsRemaining: pendingRemaining,
       eventsCompleted: cp.scrubEventsCompleted,
       workspacesCompleted: cp.scrubWorkspacesCompleted
@@ -2296,6 +2265,7 @@ export class D1PlatformRepository implements PlatformRepository {
         scrubbedWebEvents: 0,
         scrubbedWorkspaces: 0,
         invalidatedTokens: drained.invalidated,
+        invalidationStatements: drained.statements,
         pendingInvalidationsRemaining: drained.remaining
       };
     }
@@ -2348,6 +2318,7 @@ export class D1PlatformRepository implements PlatformRepository {
       scrubbedWebEvents: scrubRes.scrubbedWebEvents,
       scrubbedWorkspaces: scrubRes.scrubbedWorkspaces,
       invalidatedTokens: scrubRes.invalidatedTokens,
+      invalidationStatements: scrubRes.invalidationStatements,
       pendingInvalidationsRemaining: scrubRes.pendingInvalidationsRemaining
     };
   }

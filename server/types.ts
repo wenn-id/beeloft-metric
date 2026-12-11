@@ -1280,6 +1280,8 @@ export interface ReviewTask {
   consumedAt?: string;
   /** Active ad-campaign operation token recorded alongside consumedAt for clean retry/reconciliation. */
   pendingOpToken?: string;
+  /** Evidence that the specific reserved attempt completed without an upstream write. */
+  noWriteEvidence?: { claimIso: string; reservationDetail: string; opToken?: string };
   /** Human-readable result summary recorded upon execution. */
   executionDetail?: string;
 }
@@ -2073,6 +2075,7 @@ export interface MaintenanceStepSummary {
   scrubbedWebEvents: number;
   scrubbedWorkspaces: number;
   invalidatedTokens: number;
+  invalidationStatements?: number;
   pendingInvalidationsRemaining: number;
 }
 

@@ -125,6 +125,7 @@ export async function runScheduledJobs(
         (maintenance.scrubbedWebEvents > 0 ? 5 : 0) +
         maintenance.scrubbedWorkspaces * 3;
     }
+    estStmts += Math.max(0, (maintenance.invalidationStatements ?? 0) - 1);
   }
 
   // 1. Query ONLY users whose trial or paid subscription term has expired (indexed lookup, no full-table scan)
