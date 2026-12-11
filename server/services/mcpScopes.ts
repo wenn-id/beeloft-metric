@@ -69,9 +69,9 @@ export const MCP_SCOPE_CATALOG: McpScopeDefinition[] = [
   },
   {
     id: 'mcp:planner:write',
-    label: 'Create Draft & Scheduled Posts (Safe Write)',
+    label: 'Create Draft Posts (Safe Write)',
     group: 'safe_write',
-    description: 'Create DRAFT or SCHEDULED posts in Planner respecting monthly quota. Cannot directly publish.',
+    description: 'Create DRAFT posts in Planner. Cannot schedule or publish; a signed-in human must schedule or approve.',
     defaultEnabled: true
   },
   {

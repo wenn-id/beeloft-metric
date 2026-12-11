@@ -4,6 +4,7 @@ import { processPendingFlowDeliveries, publishPostToConnectedNetworks } from '..
 import { syncSingleChannel, updateRemoteAdCampaign } from '../services/socialSync.js';
 import { D1PlatformRepository } from '../storage/d1Repository.js';
 import { createSqliteD1Adapter, extractCookie } from './sqliteD1Helper.js';
+import { lastInviteToken } from './inviteTokenHelper.js';
 
 async function registerUser(
   app: Awaited<ReturnType<typeof buildApp>>,
@@ -635,7 +636,7 @@ describe('Audit 4 Medium & Actionable Findings (#76-#82 / Audit #10-#16)', () =>
       }
     });
     expect(invRes.statusCode).toBe(200);
-    const inviteToken = new URL(invRes.json().inviteUrl).searchParams.get('token')!;
+    const inviteToken = lastInviteToken();
 
     const accRes = await app.inject({
       method: 'POST',

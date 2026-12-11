@@ -13,6 +13,7 @@ export interface PlannerRevisionInput {
     title?: string;
     thumbnailUrl?: string;
     coverOffsetMs?: number;
+    customThumbnail?: boolean;
   }>;
   networkOverrides?: Partial<Record<NetworkKey, NetworkPostOverride>>;
 }
@@ -165,9 +166,36 @@ function canonicalizeOverrides(
 }
 
 /**
+ * Cover fields the publisher sends to providers (Instagram `cover_url` / `thumb_offset`, TikTok
+ * `video_cover_timestamp_ms`, YouTube custom thumbnail). They are part of the approved revision so
+ * changing them invalidates an approval. Emitted only when they would be sent, so posts without a
+ * custom cover or cover offset keep their existing digest. An auto-generated `thumbnailUrl` without
+ * `customThumbnail` is never sent to a provider and is not hashed.
+ */
+function outboundCoverFields(m: {
+  thumbnailUrl?: string;
+  coverOffsetMs?: number;
+  customThumbnail?: boolean;
+}): { coverUrl?: string; coverOffsetMs?: number } {
+  // Truthiness, not `=== true`: the publisher sends the cover whenever `customThumbnail` is truthy, and
+  // media from the API is not runtime-validated, so a non-boolean value must be hashed the same way.
+  // Hash the raw string without trimming so whitespace-prefixed mutations invalidate prior approval.
+  const coverUrl = m.customThumbnail && m.thumbnailUrl != null ? String(m.thumbnailUrl) : '';
+  const offset =
+    typeof m.coverOffsetMs === 'number' && Number.isFinite(m.coverOffsetMs) && m.coverOffsetMs >= 0
+      ? Math.round(m.coverOffsetMs)
+      : undefined;
+  return {
+    ...(coverUrl ? { coverUrl } : {}),
+    ...(offset !== undefined ? { coverOffsetMs: offset } : {})
+  };
+}
+
+/**
  * Computes a deterministic SHA-256 revision digest covering all substantive
  * content, attachments, per-network overrides, destinations, and scheduling details.
- * Preserves legacy hash digests whenever networkOverrides is absent/empty.
+ * Preserves legacy hash digests whenever networkOverrides is absent/empty and no media item
+ * carries a custom cover or cover offset.
  */
 export async function computePlannerPostRevision(post: PlannerRevisionInput): Promise<string> {
   const canonical: Record<string, unknown> = {
@@ -182,7 +210,8 @@ export async function computePlannerPostRevision(post: PlannerRevisionInput): Pr
           id: m.id ? String(m.id) : '',
           type: String(m.type ?? ''),
           url: String(m.url ?? '').trim(),
-          ...(m.title ? { title: String(m.title).trim() } : {})
+          ...(m.title ? { title: String(m.title).trim() } : {}),
+          ...outboundCoverFields(m)
         }))
       : []
   };

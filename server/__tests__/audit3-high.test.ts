@@ -9,6 +9,7 @@ import { utcIsoToZonedLocal } from '../services/timezone.js';
 import { D1PlatformRepository } from '../storage/d1Repository.js';
 import { createCleanUserWorkspace } from '../workspaceTemplate.js';
 import { createSqliteD1Adapter, extractCookie } from './sqliteD1Helper.js';
+import { lastInviteToken } from './inviteTokenHelper.js';
 
 const MIGRATIONS_DIR = path.resolve(process.cwd(), 'migrations');
 
@@ -440,7 +441,7 @@ describe('Audit 3 High Findings (#48-#57 / Audit #1-#10)', () => {
     });
     expect(invRes.statusCode).toBe(200);
     const memberId = String(invRes.json().data.id);
-    const inviteToken = new URL(invRes.json().inviteUrl).searchParams.get('token')!;
+    const inviteToken = lastInviteToken();
 
     const accRes = await app.inject({
       method: 'POST',
@@ -506,7 +507,7 @@ describe('Audit 3 High Findings (#48-#57 / Audit #1-#10)', () => {
       }
     });
     const memberId2 = String(inv2.json().data.id);
-    const token2 = new URL(inv2.json().inviteUrl).searchParams.get('token')!;
+    const token2 = lastInviteToken();
     const claimState = await repo.claimInvitationAcceptance(token2);
     expect(claimState).toBe('claimed');
     expect((await repo.getInvitation(token2))?.status).toBe('ACCEPTING');

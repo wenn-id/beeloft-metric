@@ -6,6 +6,7 @@ import { buildApp } from '../app.js';
 import { NodeFilePlatformRepository } from '../storage/nodeFileRepository.js';
 import { generateCurrentTotpCode, hmacSha256Hex, sha512Hex } from '../security/crypto.js';
 import workerEntry from '../../worker/index.js';
+import { lastInviteToken } from './inviteTokenHelper.js';
 
 const TEST_BOOTSTRAP_TOKEN = 'bm_test_bootstrap_secret_token_2026_x9k2';
 
@@ -787,8 +788,7 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
       payload: { name: 'Victim', email: 'victim@beeloftmetric.biz.id', role: 'EDITOR' }
     });
     expect(invRes.statusCode).toBe(200);
-    const inviteUrl = new URL(invRes.json().inviteUrl as string);
-    const inviteToken = inviteUrl.searchParams.get('token')!;
+    const inviteToken = lastInviteToken();
 
     const hijackAttempt = await app.inject({
       method: 'POST',

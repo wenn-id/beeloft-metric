@@ -1113,6 +1113,13 @@ export interface PlannerPost {
   heldByBrandDelete?: boolean;
   approvedRevision?: string;
   receiptCheckpoint?: boolean;
+  /** Server-stamped auth method of the request that created this post (never read from client input). */
+  createdVia?: 'session' | 'api_token';
+  /**
+   * Server-stamped auth method of the last request that changed content or status. Posts last written
+   * by an API token / AI agent are never dispatched by the scheduler without a human-approved revision.
+   */
+  lastEditedVia?: 'session' | 'api_token';
 }
 
 export interface DeletedPlannerPost extends PlannerPost {
@@ -1232,6 +1239,8 @@ export interface ReviewTask {
   decidedBy?: string;
   /** True when submitted by an AI Agent via MCP approval queue. */
   requestedByAgent?: boolean;
+  /** Set when the review request was submitted with an API token over REST (never a browser session). */
+  requestedVia?: 'api_token';
   /** High-risk external write action gated behind human review. */
   actionKind?: 'publish_post' | 'inbox_reply' | 'ad_campaign_update';
   /** Immutable snapshot of non-post external write arguments reviewed by the human. */
@@ -1295,7 +1304,16 @@ export interface AutoListEntry {
   id: string;
   text: string;
   firstComment?: string;
-  media?: Array<{ url: string; type: 'IMAGE' | 'VIDEO' | 'DOCUMENT'; title?: string }>;
+  media?: Array<{
+    url: string;
+    type: 'IMAGE' | 'VIDEO' | 'DOCUMENT';
+    title?: string;
+    thumbnailUrl?: string;
+    coverOffsetMs?: number;
+    customThumbnail?: boolean;
+  }>;
+  /** Set when the entry was added or rewritten with an API token; such entries are enqueued as DRAFT. */
+  addedVia?: 'api_token';
 }
 
 export interface AutoList {
@@ -1311,6 +1329,8 @@ export interface AutoList {
   nextRunAt?: string | null;
   lastRunAt?: string | null;
   pausedByBrandDelete?: boolean;
+  /** Server-stamped auth method of the last request that created or reconfigured this AutoList. */
+  lastEditedVia?: 'session' | 'api_token';
 }
 
 export interface SmartLinkButton {
