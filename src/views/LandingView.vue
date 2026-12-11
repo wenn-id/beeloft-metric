@@ -19,6 +19,7 @@
               :key="heroLang"
               :lines="heroLang === 'en' ? ['Run social media with AI.', 'Publish only what you approve.'] : ['Kelola sosmed pakai AI.', 'Tayang hanya yang kamu setujui.']"
               trigger="mount"
+              :active="store.splashComplete"
               :char-delay-ms="22"
               :start-delay-ms="40"
               @complete="heroTyped = true"

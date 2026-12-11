@@ -33,6 +33,70 @@
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="canonical" href="https://voution.com/" />
+    <link rel="preload" as="image" href="/brand/voution-letter-wave.svg" />
+    <script src="/brand/boot-splash.js"></script>
+    <style>
+      #voution-boot-splash {
+        position: fixed;
+        inset: 0;
+        z-index: 99999;
+        display: grid;
+        place-items: center;
+        background: #ffffff;
+        opacity: 1;
+        transform: scale(1);
+        transition:
+          opacity 520ms cubic-bezier(0.22, 1, 0.36, 1),
+          transform 520ms cubic-bezier(0.22, 1, 0.36, 1),
+          visibility 520ms linear;
+      }
+
+      [data-theme='dark'] #voution-boot-splash {
+        background: #0b0c10;
+      }
+
+      .voution-splash__logo {
+        width: min(380px, 76vw);
+        height: auto;
+        display: block;
+        user-select: none;
+        pointer-events: none;
+      }
+
+      .voution-splash__logo--dark {
+        display: none;
+      }
+
+      [data-theme='dark'] .voution-splash__logo--light {
+        display: none;
+      }
+
+      [data-theme='dark'] .voution-splash__logo--dark {
+        display: block;
+      }
+
+      [data-voution-splash='skip'] #voution-boot-splash {
+        display: none !important;
+      }
+
+      [data-voution-splash='done'] #voution-boot-splash {
+        opacity: 0;
+        transform: scale(1.03);
+        pointer-events: none;
+        visibility: hidden;
+      }
+
+      [data-voution-splash='active'] body {
+        overflow: hidden;
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        [data-voution-splash='done'] #voution-boot-splash {
+          transform: none;
+          transition-duration: 200ms;
+        }
+      }
+    </style>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -41,6 +105,26 @@
     />
   </head>
   <body>
+    <div id="voution-boot-splash" role="status" aria-label="Loading Voution">
+      <img
+        class="voution-splash__logo voution-splash__logo--light"
+        src="/brand/voution-letter-wave.svg"
+        width="380"
+        height="159"
+        alt="Voution"
+        fetchpriority="high"
+        decoding="sync"
+      />
+      <img
+        class="voution-splash__logo voution-splash__logo--dark"
+        src="/brand/voution-letter-wave-dark.svg"
+        width="380"
+        height="159"
+        alt="Voution"
+        fetchpriority="high"
+        decoding="sync"
+      />
+    </div>
     <div id="app"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>

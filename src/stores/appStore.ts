@@ -27,7 +27,15 @@ export const useAppStore = defineStore('app', () => {
   );
   const loading = ref(false);
   const bootstrapped = ref(false);
+  const splashComplete = ref<boolean>(
+    typeof document === 'undefined' ||
+      document.documentElement.getAttribute('data-voution-splash') !== 'active'
+  );
   const error = ref<string | null>(null);
+
+  function markSplashComplete(): void {
+    splashComplete.value = true;
+  }
 
   const isAuthenticated = computed(() => Boolean(user.value));
 
@@ -183,10 +191,12 @@ export const useAppStore = defineStore('app', () => {
     features,
     theme,
     loading,
+    splashComplete,
     error,
     applyTheme,
     applyPageTheme,
     toggleTheme,
+    markSplashComplete,
     bootstrap,
     ensureBootstrapped,
     logout,

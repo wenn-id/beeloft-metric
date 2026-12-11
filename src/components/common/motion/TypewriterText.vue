@@ -22,12 +22,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 const props = withDefaults(
   defineProps<{
     lines: string[];
     trigger?: 'mount' | 'scroll';
+    active?: boolean;
     charDelayMs?: number;
     startDelayMs?: number;
     showCaret?: boolean;
@@ -35,6 +36,7 @@ const props = withDefaults(
   }>(),
   {
     trigger: 'mount',
+    active: true,
     charDelayMs: 26,
     startDelayMs: 90,
     showCaret: false,
@@ -103,8 +105,15 @@ function startTyping(): void {
   }, props.startDelayMs);
 }
 
-onMounted(() => {
+let mounted = false;
+
+function armTrigger(): void {
+  if (!mounted || started || !props.active) return;
+
   if (reducedMotion) {
+    started = true;
+    revealedCount.value = totalChars.value;
+    done.value = true;
     emit('complete');
     return;
   }
@@ -114,6 +123,7 @@ onMounted(() => {
     return;
   }
 
+  observer?.disconnect();
   observer = new IntersectionObserver(
     (entries) => {
       for (const entry of entries) {
@@ -126,10 +136,23 @@ onMounted(() => {
     },
     { threshold: 0.25 }
   );
+  if (rootEl.value) observer.observe(rootEl.value);
+}
 
-  if (rootEl.value) {
-    observer.observe(rootEl.value);
+watch(
+  () => props.active,
+  (isActive) => {
+    if (isActive) armTrigger();
   }
+);
+
+onMounted(() => {
+  mounted = true;
+  if (reducedMotion) {
+    emit('complete');
+    return;
+  }
+  armTrigger();
 });
 
 onBeforeUnmount(() => {
