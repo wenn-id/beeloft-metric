@@ -1750,7 +1750,7 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
 }
 
-:global([data-theme='dark']) .bm-agent-chip__logo--mono {
+:global([data-theme='dark'] .bm-agent-chip__logo--mono) {
   filter: invert(1);
 }
 
