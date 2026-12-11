@@ -65,6 +65,27 @@ describe('PR #240 review follow-up (#179 SEC-01)', { timeout: 30000 }, () => {
     vi.restoreAllMocks();
   });
 
+  it('revision digest treats a non-boolean truthy customThumbnail like the publisher does', async () => {
+    const media = { id: 'm1', type: 'VIDEO', url: 'https://cdn.example.com/v.mp4' };
+    const base = { text: 'hello', scheduledAt: '2030-01-01T00:00:00.000Z', networks: ['instagram'] };
+    const plain = await computePlannerPostRevision({ ...base, media: [media] } as never);
+    const truthy = await computePlannerPostRevision({
+      ...base,
+      media: [{ ...media, customThumbnail: 'true', thumbnailUrl: 'https://cdn.example.com/cover-a.jpg' }]
+    } as never);
+    const swapped = await computePlannerPostRevision({
+      ...base,
+      media: [{ ...media, customThumbnail: 'true', thumbnailUrl: 'https://cdn.example.com/cover-b.jpg' }]
+    } as never);
+    const bool = await computePlannerPostRevision({
+      ...base,
+      media: [{ ...media, customThumbnail: true, thumbnailUrl: 'https://cdn.example.com/cover-a.jpg' }]
+    } as never);
+    expect(truthy).not.toBe(plain);
+    expect(swapped).not.toBe(truthy);
+    expect(truthy).toBe(bool);
+  });
+
   it('revision digest covers outbound cover fields and keeps the legacy digest when none are used', async () => {
     const base = {
       text: 'Reel caption',
