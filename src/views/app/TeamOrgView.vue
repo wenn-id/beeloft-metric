@@ -264,11 +264,17 @@ async function saveAgency(): Promise<void> {
 async function sendTestMail(): Promise<void> {
   if (!agency.value) return;
   await saveAgency();
-  const res = await apiRequest<{ data: { status: string } }>(
+  const res = await apiRequest<{ data: { status: string; settingsChangedDuringTest?: boolean } }>(
     `/api/v2/agency-CK/${agency.value.id}/test-mail`,
     { method: 'POST', body: JSON.stringify({}) }
   );
-  agency.value.lastTestStatus = res.data.status;
+  if (res.data.settingsChangedDuringTest) {
+    agency.value.lastTestStatus = '';
+    savedMsg.value =
+      'Relay settings changed while the previous test was in flight. Run Send Test Email again to verify the current relay.';
+  } else {
+    agency.value.lastTestStatus = res.data.status;
+  }
 }
 
 watch(() => route.path, (p) => {

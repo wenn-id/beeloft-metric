@@ -3,6 +3,7 @@ import { OAUTH_ACCESS_PREFIX, verifyOAuthAccessToken } from '../services/mcpOAut
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { evaluateUserTrialStatus } from '../workspaceTemplate.js';
 import {
+  TransientServiceError,
   WorkspaceConflictError,
   type EdgeEnv,
   type PlatformRepository,
@@ -970,27 +971,34 @@ export async function resolveAuthContext(
         }
         // Reload on BOTH UPDATED and SKIP so concurrent requests that lost the last-use touch race
         // receive the bumped account version instead of failing subsequent writes with 409.
+        // Never fall back to the pre-update snapshot if reload fails after the version moved.
         if (touched?.value === 'UPDATED' || touched?.value === 'SKIP') {
-          try {
-            const reloaded = await repo.getUserById(user.userId, options);
-            if (
-              !reloaded ||
-              reloaded.status !== 'ACTIVE' ||
-              !reloaded.emailVerified ||
-              !matchesPersistedToken(reloaded.apiToken) ||
-              isTokenExpiredAt(reloaded, Date.now())
-            ) {
-              return null;
-            }
-            resolvedUser = reloaded;
-          } catch {
-            if (isTokenExpiredAt(resolvedUser, Date.now())) {
-              return null;
-            }
-            if (touched.value === 'UPDATED') {
-              resolvedUser.workspace.user.apiTokenLastUsedAt = nowIso;
+          let reloaded: UserAccountRow | null | undefined;
+          let reloadFailed = false;
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            try {
+              reloaded = await repo.getUserById(user.userId, options);
+              reloadFailed = false;
+              break;
+            } catch {
+              reloadFailed = true;
             }
           }
+          if (reloadFailed) {
+            throw new TransientServiceError(
+              'Unable to reload current account state after token validation. Please retry.'
+            );
+          }
+          if (
+            !reloaded ||
+            reloaded.status !== 'ACTIVE' ||
+            !reloaded.emailVerified ||
+            !matchesPersistedToken(reloaded.apiToken) ||
+            isTokenExpiredAt(reloaded, Date.now())
+          ) {
+            return null;
+          }
+          resolvedUser = reloaded;
         }
       }
       if (isTokenExpiredAt(resolvedUser, Date.now())) {

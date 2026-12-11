@@ -2262,26 +2262,37 @@ export function registerProductionExtraRoutes(
           : null;
         // Consult both embedded deliveryResults AND any immutable revision receipts recorded
         // while this post was in trash (e.g., if trashed mid-flight during manual/cron publish).
+        // When custom cover fields exist, do NOT trust a legacy embedded receipt as proof that the
+        // current cover was sent (a pre-upgrade cover edit could have changed cover A -> B while
+        // keeping A's legacy receipt). Only upgrade a legacy receipt from an immutable dispatch
+        // receiptCheckpoint whose own media snapshot matches the cover-aware currentContentRevision.
         const knownPublishedForRevision = new Map<NetworkKey, PostDeliveryResult>();
+        let hasUnverifiedLegacyCoverReceipt = false;
         for (const r of activePost.deliveryResults ?? []) {
-          const matchesReceipt =
-            !r.contentRevision ||
+          const exactCoverAwareMatch =
             r.contentRevision === currentContentRevision ||
-            (legacyContentRevision !== null && r.contentRevision === legacyContentRevision);
-          if (r.status === 'PUBLISHED' && matchesReceipt) {
+            (!r.contentRevision && legacyContentRevision === null);
+          if (r.status === 'PUBLISHED' && exactCoverAwareMatch) {
             knownPublishedForRevision.set(r.network, { ...r, contentRevision: currentContentRevision });
+          } else if (
+            r.status === 'PUBLISHED' &&
+            legacyContentRevision !== null &&
+            (!r.contentRevision || r.contentRevision === legacyContentRevision)
+          ) {
+            hasUnverifiedLegacyCoverReceipt = true;
           }
         }
         for (const revRec of fresh.workspace.plannerPosts) {
           if (!revRec.id.startsWith(`${activePost.id}-rev-`)) continue;
-          const revRecMatchesCoverAware =
+          const revRecMatchesCheckpointCover =
+            Boolean(revRec.receiptCheckpoint) &&
             legacyContentRevision !== null &&
             (await computePlannerContentRevision(revRec)) === currentContentRevision;
           for (const r of revRec.deliveryResults ?? []) {
             const matchesReceipt =
-              !r.contentRevision ||
               r.contentRevision === currentContentRevision ||
-              (revRecMatchesCoverAware && r.contentRevision === legacyContentRevision);
+              (!r.contentRevision && legacyContentRevision === null) ||
+              (revRecMatchesCheckpointCover && r.contentRevision === legacyContentRevision);
             if (r.status === 'PUBLISHED' && matchesReceipt) {
               knownPublishedForRevision.set(r.network, { ...r, contentRevision: currentContentRevision });
             }
@@ -2292,7 +2303,7 @@ export function registerProductionExtraRoutes(
           activePost.networks.every((net) => knownPublishedForRevision.has(net));
         const someDestinationsAlreadyPublished = knownPublishedForRevision.size > 0;
 
-        if (allDestinationsAlreadyPublished || activePost.status === 'PUBLISHED') {
+        if (allDestinationsAlreadyPublished || (activePost.status === 'PUBLISHED' && !hasUnverifiedLegacyCoverReceipt)) {
           activePost.status = 'PUBLISHED';
           if (knownPublishedForRevision.size > 0) {
             const merged = new Map<NetworkKey, PostDeliveryResult>();
@@ -2310,6 +2321,10 @@ export function registerProductionExtraRoutes(
           activePost.deliveryResults = Array.from(merged.values());
           activePost.notes =
             'Restored as DRAFT because some destinations already have accepted delivery receipts.';
+        } else if (hasUnverifiedLegacyCoverReceipt) {
+          activePost.status = 'DRAFT';
+          activePost.notes =
+            'Restored as DRAFT for review because prior delivery receipt predates cover-image tracking.';
         } else if (!brand) {
           activePost.status = 'DRAFT';
           activePost.heldByBrandDelete = true;

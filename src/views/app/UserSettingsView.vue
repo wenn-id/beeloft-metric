@@ -601,8 +601,10 @@
             <input id="regen-word" v-model="regenWord" type="text" class="bm-input" placeholder="REGENERATE" required />
           </div>
           <div class="bm-modal-actions">
-            <BmButton variant="secondary" @click="regenOpen = false">Cancel</BmButton>
-            <BmButton type="submit" variant="danger">Confirm regeneration</BmButton>
+            <BmButton variant="secondary" :disabled="regeneratingToken" @click="regenOpen = false">Cancel</BmButton>
+            <BmButton type="submit" variant="danger" :loading="regeneratingToken" :disabled="regeneratingToken">
+              Confirm regeneration
+            </BmButton>
           </div>
         </form>
       </BmModal>
@@ -782,6 +784,7 @@ const groupedScopeCatalog = computed(() => {
   ].filter((g) => g.items.length > 0);
 });
 const regenOpen = ref(false);
+const regeneratingToken = ref(false);
 const regenWord = ref('');
 const regenPassword = ref('');
 const regenTotpCode = ref('');
@@ -1058,6 +1061,8 @@ function openRegenModal(): void {
 }
 
 async function confirmRegen(): Promise<void> {
+  if (regeneratingToken.value) return;
+  regeneratingToken.value = true;
   errMsg.value = '';
   savedMsg.value = '';
   const revealDepartureEpoch = apiTabDepartureEpoch;
@@ -1104,6 +1109,8 @@ async function confirmRegen(): Promise<void> {
     }
   } catch (err) {
     errMsg.value = err instanceof Error ? err.message : 'Token regeneration failed.';
+  } finally {
+    regeneratingToken.value = false;
   }
 }
 

@@ -1144,6 +1144,55 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
     expect(bridgeJs.statusCode).toBe(200);
     expect(bridgeJs.body).toContain('window.opener.postMessage');
 
+    // Successful popup callback with initiating session + state cookie delivers success bridge payload targeting app origin
+    const igAuthorizeUrl = new URL(String(igDirectAuth.json().data.authorizeUrl));
+    const igState = igAuthorizeUrl.searchParams.get('state') || '';
+    const igStateCookie = extractCookieHeader(igDirectAuth.headers['set-cookie']);
+    const origFetchForBridge = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('api.instagram.com/oauth/access_token')) {
+        return new Response(JSON.stringify({ access_token: 'ig_short_tok', user_id: 'ig_biz_9001' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      if (url.includes('graph.instagram.com/access_token')) {
+        return new Response(JSON.stringify({ access_token: 'ig_long_tok', expires_in: 5184000 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      if (url.includes('graph.instagram.com/v25.0/me') || url.includes('graph.instagram.com/me')) {
+        return new Response(
+          JSON.stringify({ id: 'ig_biz_9001', username: 'voution_bridge_ig', followers_count: 120 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ data: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    }) as typeof fetch;
+    try {
+      const okPopupCb = await app.inject({
+        method: 'GET',
+        url: `/api/v2/oauth/instagram/callback?code=ig_ok_code&state=${encodeURIComponent(igState)}`,
+        headers: { cookie: `${adminCookie}; ${igStateCookie}` }
+      });
+      expect(okPopupCb.statusCode).toBe(200);
+      expect(String(okPopupCb.headers['content-type'])).toContain('text/html');
+      expect(okPopupCb.body).toContain('bm-oauth-result');
+      expect(okPopupCb.body).toContain('&quot;ok&quot;:true');
+      expect(okPopupCb.body).toContain('&quot;network&quot;:&quot;instagram&quot;');
+      expect(okPopupCb.body).toContain('&quot;accountHandle&quot;:&quot;@voution_bridge_ig&quot;');
+      expect(okPopupCb.body).toContain('data-origin="http://localhost:80"');
+      expect(okPopupCb.body).toContain('/api/v2/oauth/bridge.js');
+      expect(okPopupCb.body).not.toContain('window.opener.postMessage');
+    } finally {
+      globalThis.fetch = origFetchForBridge;
+    }
+
     // 5. Real tracker.js domain connection + live /s/collect hits reconcile into Website & Brand Summary
     const connWeb = await app.inject({
       method: 'POST',

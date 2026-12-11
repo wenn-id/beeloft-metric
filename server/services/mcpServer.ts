@@ -61,6 +61,11 @@ import {
   publishPostToConnectedNetworks
 } from './socialPublish.js';
 import {
+  clearPendingNoWriteAdRelease,
+  getPendingNoWriteAdReleaseClaim,
+  recordPendingNoWriteAdRelease
+} from './sync/remoteAdCampaigns.js';
+import {
   getProviderManageUrl,
   isImportedAdCampaign,
   mergeSyncedBrandState,
@@ -2539,19 +2544,36 @@ export async function handleMcpJsonRpc(params: {
         return rpcResult(req.id, toolErr('APPROVAL_STALE_REVISION', 'Ad campaign payload hash does not match the approved snapshot.'), negotiatedProto);
       }
 
+      let healedMcpAdClaim = false;
       const claimedAd = await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
         const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
         const cmp = fresh.workspace.adCampaigns.find((x) => x.id === campaignId && x.blogId === task.blogId);
-        if (!t || t.consumedAt) return { save: false, value: { ok: false as const, code: 'APPROVAL_ALREADY_CONSUMED' } };
+        if (!t) return { save: false, value: { ok: false as const, code: 'APPROVAL_ALREADY_CONSUMED' } };
+        if (t.consumedAt) {
+          const pendingClaim = getPendingNoWriteAdReleaseClaim(found.owner.userId, t.id);
+          const recoverable = Boolean(
+            pendingClaim &&
+              t.consumedAt === pendingClaim &&
+              t.executionDetail === 'Reserved for MCP ad campaign update.'
+          );
+          if (!recoverable) {
+            return { save: false, value: { ok: false as const, code: 'APPROVAL_ALREADY_CONSUMED' } };
+          }
+          healedMcpAdClaim = true;
+        }
         if (t.status !== 'APPROVED' || t.approvedVia !== 'human_session' || t.stale || t.actionPayloadHash !== expectedHash) {
           return { save: false, value: { ok: false as const, code: 'APPROVAL_STALE_REVISION' } };
         }
         if (!cmp) return { save: false, value: { ok: false as const, code: 'CAMPAIGN_NOT_FOUND' } };
         t.consumedAt = nowIso;
+        t.executionDetail = 'Reserved for MCP ad campaign update.';
         return { save: true, value: { ok: true as const, campaign: structuredClone(cmp) as AdCampaign } };
       });
       if (!claimedAd?.value.ok) {
         return rpcResult(req.id, toolErr(claimedAd?.value.code || 'CLAIM_FAILED', 'Could not reserve ad campaign approval task.'), negotiatedProto);
+      }
+      if (healedMcpAdClaim) {
+        clearPendingNoWriteAdRelease(found.owner.userId, task.id);
       }
 
       const cmpSnap = claimedAd.value.campaign;
@@ -2565,18 +2587,42 @@ export async function handleMcpJsonRpc(params: {
           nextDailyBudget
         });
         if (!remote.ok) {
-          await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
-            const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
-            if (t) {
-              if (remote.confirmedNoWrite) {
-                delete t.consumedAt;
-                t.executionDetail = `Upstream rejected (no write): ${remote.error}`;
-              } else {
-                t.executionDetail = `Unconfirmed upstream Meta Ads outcome (${remote.code}); reconcile live campaign state before retrying.`;
+          let cleanupSaved = false;
+          const cleanupAttempts = remote.confirmedNoWrite ? 3 : 1;
+          for (let attempt = 0; attempt < cleanupAttempts; attempt += 1) {
+            try {
+              await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
+                const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
+                if (t) {
+                  if (remote.confirmedNoWrite) {
+                    delete t.consumedAt;
+                    t.executionDetail = `Upstream rejected (no write): ${remote.error}`;
+                  } else {
+                    t.executionDetail = `Unconfirmed upstream Meta Ads outcome (${remote.code}); reconcile live campaign state before retrying.`;
+                  }
+                }
+                return { save: true, value: true };
+              });
+              cleanupSaved = true;
+              break;
+            } catch {
+              if (attempt < cleanupAttempts - 1) {
+                await new Promise((r) => setTimeout(r, 30 * (attempt + 1)));
               }
             }
-            return { save: true, value: true };
-          }).catch(() => undefined);
+          }
+          if (!cleanupSaved && remote.confirmedNoWrite) {
+            recordPendingNoWriteAdRelease(found.owner.userId, task.id, nowIso);
+            return rpcResult(
+              req.id,
+              toolErr(
+                'APPROVAL_RELEASE_PENDING',
+                'No provider update was sent, but releasing the approval reservation failed transiently. Retry once storage recovers.',
+                { confirmedNoWrite: true, taskId: task.id, providerManageUrl: remote.providerManageUrl }
+              ),
+              negotiatedProto
+            );
+          }
           await recordAudit({ repo, userId: user.userId, tool: toolName, scope: requiredScope, blogId: task.blogId, status: 'error', authMethod: auth.authMethod, detail: remote.error });
           return rpcResult(req.id, toolErr(remote.code || 'REMOTE_AD_ERROR', remote.error, { providerManageUrl: remote.providerManageUrl }), negotiatedProto);
         }

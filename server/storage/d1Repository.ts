@@ -25,6 +25,7 @@ import {
   isEncryptedValue,
   isNonAuthenticableApiToken,
   isStoredTokenHash,
+  MIN_ENCRYPTION_KEY_LENGTH,
   randomToken,
   sha256Hex,
   UNISSUED_API_TOKEN_PREFIX
@@ -655,8 +656,10 @@ export class D1PlatformRepository implements PlatformRepository {
   }> {
     await this.ensureReady();
     const targetKey = (newKey?.trim() || this.encryptionKey || '').trim();
-    if (!targetKey) {
-      throw new Error('APP_ENCRYPTION_KEY is required to encrypt or rotate stored credentials.');
+    if (!targetKey || (this.requireEncryptionKey && targetKey.length < MIN_ENCRYPTION_KEY_LENGTH)) {
+      throw new Error(
+        `APP_ENCRYPTION_KEY (at least ${MIN_ENCRYPTION_KEY_LENGTH} characters) is required to encrypt or rotate stored credentials.`
+      );
     }
     const candidateFallbacks = Array.from(
       new Set(
@@ -1814,16 +1817,28 @@ export class D1PlatformRepository implements PlatformRepository {
     for (const row of rows.results) {
       if (row.kind === 'verification') {
         const hashed = await hashStoredToken(row.token);
-        const hit = await this.db
-          .prepare('SELECT user_id FROM users WHERE verification_token = ? OR verification_token = ?')
+        const cleared = await this.db
+          .prepare(
+            `UPDATE users
+             SET verification_token = NULL
+             WHERE (verification_token = ? OR verification_token = ?)
+             RETURNING user_id`
+          )
           .bind(hashed, row.token)
-          .first<{ user_id: number }>();
-        if (hit) {
-          await this.db
-            .prepare('UPDATE users SET verification_token = NULL WHERE user_id = ?')
-            .bind(Number(hit.user_id))
-            .run();
-          invalidated += 1;
+          .all<{ user_id: number }>();
+        if (cleared.results.length > 0) {
+          const revNow = new Date().toISOString();
+          for (const clearedRow of cleared.results) {
+            await this.db
+              .prepare(
+                `UPDATE user_revisions
+                 SET version = version + 1, write_token = ?, updated_at = ?
+                 WHERE user_id = ?`
+              )
+              .bind(randomToken('rev', 12), revNow, Number(clearedRow.user_id))
+              .run();
+          }
+          invalidated += cleared.results.length;
         }
       } else if (row.kind === 'reset') {
         const tokenHash = await sha256Hex(row.token);
@@ -2545,15 +2560,15 @@ export class D1PlatformRepository implements PlatformRepository {
     const extraBinds: unknown[] = [];
     if (reqSessionHash) {
       extraPredicates.push(
-        `EXISTS (SELECT 1 FROM sessions WHERE token_hash = ? AND user_id = ? AND expires_at > ?)`
+        `EXISTS (SELECT 1 FROM sessions WHERE token_hash = ? AND user_id = ? AND expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`
       );
-      extraBinds.push(reqSessionHash, user.userId, now);
+      extraBinds.push(reqSessionHash, user.userId);
     }
     if (consumeResetHash) {
       extraPredicates.push(
-        `EXISTS (SELECT 1 FROM password_resets WHERE token_hash = ? AND user_id = ? AND used = 0 AND expires_at > ?)`
+        `EXISTS (SELECT 1 FROM password_resets WHERE token_hash = ? AND user_id = ? AND used = 0 AND expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`
       );
-      extraBinds.push(consumeResetHash, user.userId, now);
+      extraBinds.push(consumeResetHash, user.userId);
     }
     const extraWhereClause = extraPredicates.length > 0 ? ` AND ${extraPredicates.join(' AND ')}` : '';
     const revStmt =
@@ -3012,8 +3027,10 @@ export class D1PlatformRepository implements PlatformRepository {
     if (!committed || String(committed.write_token) !== writeToken) {
       if (reqSessionHash) {
         const sess = await this.db
-          .prepare('SELECT 1 AS ok FROM sessions WHERE token_hash = ? AND user_id = ? AND expires_at > ?')
-          .bind(reqSessionHash, user.userId, now)
+          .prepare(
+            `SELECT 1 AS ok FROM sessions WHERE token_hash = ? AND user_id = ? AND expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`
+          )
+          .bind(reqSessionHash, user.userId)
           .first<{ ok: number }>();
         if (!sess) {
           throw new SavePreconditionError('SESSION_REVOKED', 'Session is no longer active.');
@@ -3021,8 +3038,10 @@ export class D1PlatformRepository implements PlatformRepository {
       }
       if (consumeResetHash) {
         const rst = await this.db
-          .prepare('SELECT 1 AS ok FROM password_resets WHERE token_hash = ? AND user_id = ? AND used = 0 AND expires_at > ?')
-          .bind(consumeResetHash, user.userId, now)
+          .prepare(
+            `SELECT 1 AS ok FROM password_resets WHERE token_hash = ? AND user_id = ? AND used = 0 AND expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`
+          )
+          .bind(consumeResetHash, user.userId)
           .first<{ ok: number }>();
         if (!rst) {
           throw new SavePreconditionError('RESET_TOKEN_CONSUMED', 'Password reset token was already used or expired.');

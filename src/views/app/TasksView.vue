@@ -92,8 +92,11 @@
             <div v-for="entry in overrideEntries(t)" :key="`${t.id}-ov-${entry.network}`" class="bm-task-override-item">
               <div class="bm-task-override-item__head">
                 <NetworkBadge :network="entry.network" />
-                <span v-if="effectiveOverridePlacement(entry.network, entry.override)" class="bm-task-override-meta">
-                  {{ effectiveOverridePlacement(entry.network, entry.override) }}
+                <span
+                  v-if="effectiveOverridePlacement(entry.network, entry.override, t.media)"
+                  class="bm-task-override-meta"
+                >
+                  {{ effectiveOverridePlacement(entry.network, entry.override, t.media) }}
                 </span>
                 <span v-if="entry.override.privacyLevel" class="bm-task-override-meta">
                   Privacy: {{ entry.override.privacyLevel }}
@@ -288,13 +291,33 @@ function overrideEntries(
 }
 
 /**
- * Resolve placement using the exact network-specific precedence enforced by socialPublish.ts
- * (igPlacement > postFormat on Instagram; on Facebook, fbPlacement else STORY/REELS from postFormat else FEED).
+ * Resolve placement using the exact network-specific precedence enforced by socialPublish.ts:
+ * - Instagram: igPlacement > STORY/REELS > FEED for FEED/CAROUSEL > REELS if video else FEED.
+ * - Facebook: fbPlacement > STORY/REELS from postFormat > FEED.
  */
-function effectiveOverridePlacement(network: NetworkKey, override: NetworkPostOverride): string {
+function effectiveOverridePlacement(
+  network: NetworkKey,
+  override: NetworkPostOverride,
+  taskMedia?: ReviewTask['media']
+): string {
   if (network === 'instagram') {
-    const chosen = override.igPlacement || override.postFormat || '';
-    if (override.igPlacement && override.postFormat && override.igPlacement !== override.postFormat) {
+    if (!override.igPlacement && !override.postFormat) return '';
+    const overrideMedia = (override as { media?: ReviewTask['media'] }).media;
+    const effectiveMedia =
+      Array.isArray(overrideMedia) && overrideMedia.length > 0 ? overrideMedia : (taskMedia ?? []);
+    const hasVideo = effectiveMedia.some((m) => m.type === 'VIDEO' && Boolean(m.url));
+    const chosen =
+      override.igPlacement ||
+      (override.postFormat === 'STORY'
+        ? 'STORY'
+        : override.postFormat === 'REELS'
+          ? 'REELS'
+          : override.postFormat === 'FEED' || override.postFormat === 'CAROUSEL'
+            ? 'FEED'
+            : hasVideo
+              ? 'REELS'
+              : 'FEED');
+    if (override.postFormat && override.postFormat !== chosen) {
       return `${chosen} (format: ${override.postFormat})`;
     }
     return chosen;

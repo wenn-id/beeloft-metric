@@ -266,11 +266,13 @@ export class MemoryPlatformRepository implements PlatformRepository {
         : await hashStoredToken(copy.verificationToken)
       : null;
 
-    // Validate preconditions and CAS version AFTER all async token hashing so no await sits between check and write.
+    // Validate preconditions and CAS version AFTER all async token hashing using a freshly sampled
+    // timestamp so credentials that expired during hashing are rejected immediately.
+    const checkNow = new Date().toISOString();
     const reqSessionHash = options?.requireActiveSessionHash?.trim() || '';
     if (reqSessionHash) {
       const activeSess = this.data.sessions.find(
-        (s) => s.tokenHash === reqSessionHash && s.userId === copy.userId && s.expiresAt > now
+        (s) => s.tokenHash === reqSessionHash && s.userId === copy.userId && s.expiresAt > checkNow
       );
       if (!activeSess) {
         throw new SavePreconditionError('SESSION_REVOKED', 'Session is no longer active.');
@@ -279,7 +281,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
     const consumeResetHash = options?.consumePasswordResetTokenHash?.trim() || '';
     const resetHit = consumeResetHash
       ? this.data.passwordResets.find(
-          (r) => r.tokenHash === consumeResetHash && r.userId === copy.userId && !r.used && r.expiresAt > now
+          (r) => r.tokenHash === consumeResetHash && r.userId === copy.userId && !r.used && r.expiresAt > checkNow
         )
       : undefined;
     if (consumeResetHash && !resetHit) {
@@ -298,6 +300,21 @@ export class MemoryPlatformRepository implements PlatformRepository {
     } else if (expectedVersion !== 0) {
       throw new WorkspaceConflictError(user.userId);
     }
+
+    // Snapshot ONLY this user's prior state so a failed durable snapshot write (e.g. disk error on
+    // NodeFilePlatformRepository) can roll back this user's password/token mutation cleanly without
+    // discarding unrelated concurrent saves to other users.
+    const prevUserRow = pos >= 0 ? this.data.users[pos] : null;
+    const prevCallerVersion = user.version;
+    const prevCallerUpdatedAt = user.updatedAt;
+    const prevUserBrandsIndex = this.data.brandsIndex.filter((b) => b.userId === copy.userId);
+    const prevUserSmartlinks = this.data.publicSmartlinks.filter((s) => s.userId === copy.userId);
+    const prevUserStudioReports = this.data.publicStudioReports.filter((r) => r.userId === copy.userId);
+    const prevUserAutolists = (this.data.autolistSchedules ?? []).filter((a) => a.userId === copy.userId);
+    const prevUserScheduled = (this.data.scheduledPosts ?? []).filter(
+      (sp) => sp.userId === copy.userId && sp.status !== 'PUBLISHING'
+    );
+    const prevUserExpiries = (this.data.userPlanExpiries ?? []).filter((e) => e.userId === copy.userId);
 
     if (resetHit) {
       resetHit.used = true;
@@ -427,7 +444,56 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
     user.version = nextVersion;
     user.updatedAt = now;
-    await this.flush();
+    try {
+      await this.flush();
+    } catch (flushErr) {
+      // Durable snapshot write failed: revert ONLY this user's mutation & reset consumption if no
+      // newer save superseded it, keeping unrelated concurrent saves intact and the reset retryable.
+      if (resetHit) {
+        resetHit.used = false;
+      }
+      const curIdx = this.data.users.findIndex((u) => u.userId === copy.userId);
+      if (curIdx >= 0 && this.data.users[curIdx] === copy) {
+        if (prevUserRow) {
+          this.data.users[curIdx] = prevUserRow;
+        } else {
+          this.data.users.splice(curIdx, 1);
+        }
+        this.data.brandsIndex = [
+          ...this.data.brandsIndex.filter((b) => b.userId !== copy.userId),
+          ...prevUserBrandsIndex
+        ];
+        this.data.publicSmartlinks = [
+          ...this.data.publicSmartlinks.filter((s) => s.userId !== copy.userId),
+          ...prevUserSmartlinks
+        ];
+        this.data.publicStudioReports = [
+          ...this.data.publicStudioReports.filter((r) => r.userId !== copy.userId),
+          ...prevUserStudioReports
+        ];
+        if (this.data.autolistSchedules) {
+          this.data.autolistSchedules = [
+            ...this.data.autolistSchedules.filter((a) => a.userId !== copy.userId),
+            ...prevUserAutolists
+          ];
+        }
+        if (this.data.scheduledPosts) {
+          this.data.scheduledPosts = [
+            ...this.data.scheduledPosts.filter((sp) => !(sp.userId === copy.userId && sp.status !== 'PUBLISHING')),
+            ...prevUserScheduled
+          ];
+        }
+        if (this.data.userPlanExpiries) {
+          this.data.userPlanExpiries = [
+            ...this.data.userPlanExpiries.filter((e) => e.userId !== copy.userId),
+            ...prevUserExpiries
+          ];
+        }
+        user.version = prevCallerVersion;
+        user.updatedAt = prevCallerUpdatedAt;
+      }
+      throw flushErr;
+    }
   }
 
   async createSession(session: SessionRow): Promise<void> {
@@ -1858,6 +1924,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
         );
         if (hit) {
           hit.verificationToken = null;
+          hit.version = (typeof hit.version === 'number' && Number.isFinite(hit.version) ? hit.version : 0) + 1;
+          hit.updatedAt = new Date().toISOString();
           invalidatedTokens += 1;
         }
       } else if (item.kind === 'reset') {

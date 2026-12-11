@@ -21,6 +21,7 @@ import { isRedirectHttpPayload, registerProductionExtraRoutes } from './routes/p
 import { registerProductionCoreRoutes } from './routes/productionCore.js';
 import { NodeFilePlatformRepository } from './storage/nodeFileRepository.js';
 import {
+  TransientServiceError,
   WorkspaceConflictError,
   type CookieOptions,
   type EdgeEnv,
@@ -198,6 +199,9 @@ export async function buildApp(
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof WorkspaceConflictError) {
       return reply.code(409).send({ error: err.message });
+    }
+    if (err instanceof TransientServiceError) {
+      return reply.code(503).send({ code: err.code, error: err.message });
     }
     const status = (err as { statusCode?: number }).statusCode || 500;
     return reply.code(status).send({

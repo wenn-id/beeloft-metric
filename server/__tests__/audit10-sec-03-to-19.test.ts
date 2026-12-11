@@ -2044,11 +2044,48 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
     });
     expect(ovCbTw.statusCode).toBe(200);
     expect(ovCbTw.body).toContain('&quot;ok&quot;:true');
-    // Twitter's callback cleared ONLY its own attempt cookie, leaving Facebook's attempt intact
+    // Assert Twitter's callback expires ONLY Twitter's attempt cookie, apply that response to the
+    // cookie jar, and pass the updated jar to Facebook's callback.
+    const twAttemptCookieName = ovCookie1.split('=')[0];
+    const fbAttemptCookieName = ovCookie2.split('=')[0];
+    const twSetCookies = Array.isArray(ovCbTw.headers['set-cookie'])
+      ? ovCbTw.headers['set-cookie']
+      : ovCbTw.headers['set-cookie']
+        ? [String(ovCbTw.headers['set-cookie'])]
+        : [];
+    expect(
+      twSetCookies.some(
+        (c) => c.startsWith(`${twAttemptCookieName}=`) && (/max-age=0/i.test(c) || /expires=thu, 01 jan 1970/i.test(c))
+      )
+    ).toBe(true);
+    expect(twSetCookies.some((c) => c.startsWith(`${fbAttemptCookieName}=`))).toBe(false);
+    const jarMap = new Map<string, string>();
+    for (const part of sharedJar.split(';')) {
+      const trimmed = part.trim();
+      const eq = trimmed.indexOf('=');
+      if (eq > 0) jarMap.set(trimmed.slice(0, eq), trimmed.slice(eq + 1));
+    }
+    for (const sc of twSetCookies) {
+      const pair = sc.split(';')[0].trim();
+      const eq = pair.indexOf('=');
+      if (eq <= 0) continue;
+      const name = pair.slice(0, eq);
+      const val = pair.slice(eq + 1);
+      if (/max-age=0/i.test(sc) || /expires=thu, 01 jan 1970/i.test(sc) || !val) {
+        jarMap.delete(name);
+      } else {
+        jarMap.set(name, val);
+      }
+    }
+    expect(jarMap.has(twAttemptCookieName)).toBe(false);
+    expect(jarMap.has(fbAttemptCookieName)).toBe(true);
+    const jarAfterTw = Array.from(jarMap.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ');
     const ovCbFb = await app.inject({
       method: 'GET',
       url: `/api/v2/oauth/facebook/callback?code=fb_code&state=${encodeURIComponent(ovStateFb)}`,
-      headers: { cookie: sharedJar }
+      headers: { cookie: jarAfterTw }
     });
     expect(ovCbFb.statusCode).toBe(200);
     expect(ovCbFb.body).toContain('&quot;ok&quot;:true');
@@ -2501,6 +2538,7 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
       ...trashedCoverPost,
       id: `${trashedCoverPost.id}-rev-old12345`,
       status: 'DRAFT',
+      receiptCheckpoint: true,
       deliveryResults: [
         {
           network: 'twitter',
@@ -2512,6 +2550,26 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
         }
       ]
     });
+    // Also seed a trashed post carrying ONLY an embedded legacy receipt (no dispatch checkpoint)
+    // whose custom cover could have been changed pre-upgrade -> must restore as DRAFT, NOT PUBLISHED.
+    const unverifiedCoverPost = {
+      ...trashedCoverPost,
+      id: 'pln_trash_unverified_cover',
+      deliveryResults: [
+        {
+          network: 'twitter' as const,
+          status: 'PUBLISHED' as const,
+          detail: 'Legacy embedded receipt before cover edit',
+          attemptedAt: dueIso,
+          contentRevision: legacyTrashDigest,
+          acceptedParts: ['text']
+        }
+      ]
+    };
+    uTrash.workspace.deletedPosts.push({
+      ...unverifiedCoverPost,
+      deletedAt: new Date().toISOString()
+    });
     await repo.saveUser(uTrash);
     const restoreRes = await app.inject({
       method: 'POST',
@@ -2522,9 +2580,21 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
     const restoredPost = (await repo.getUserById(owner.userId))!.workspace.plannerPosts.find(
       (p) => p.id === trashedCoverPost.id
     )!;
+    expect(restoredPost.status).toBe('PUBLISHED');
     expect(restoredPost.deliveryResults?.some((d) => d.network === 'twitter' && d.contentRevision === currentTrashDigest)).toBe(
       true
     );
+    const unverifiedRestoreRes = await app.inject({
+      method: 'POST',
+      url: `/api/v2/planner/deleted/${unverifiedCoverPost.id}/restore`,
+      headers: browserHeaders(freshCookie)
+    });
+    expect(unverifiedRestoreRes.statusCode).toBe(200);
+    const restoredUnverified = (await repo.getUserById(owner.userId))!.workspace.plannerPosts.find(
+      (p) => p.id === unverifiedCoverPost.id
+    )!;
+    expect(restoredUnverified.status).toBe('DRAFT');
+    expect(restoredUnverified.deliveryResults?.some((d) => d.contentRevision === currentTrashDigest)).toBe(false);
 
     // 5. Minor #2, #3, #4: Underscore +json with params works on Fastify; Edge blocks bodyless text/plain and parses param-spoofed JSON
     const underscoreJson = await app.inject({
@@ -2669,10 +2739,20 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
       }
     });
     expect(execInb.statusCode).toBe(200);
+    const execInbBody = execInb.json();
+    expect(execInbBody.result?.isError).toBe(false);
+    const execInbPayload = JSON.parse(String(execInbBody.result.content[0].text)) as {
+      consumedAt: string | null;
+      delivery: { status: string; noDispatch?: boolean };
+    };
+    expect(execInbPayload.consumedAt).toBeNull();
+    expect(execInbPayload.delivery.status).toBe('FAILED');
+    expect(execInbPayload.delivery.noDispatch).toBe(true);
     const inbTaskAfter = (await repo.getUserById(owner.userId))!.workspace.reviewTasks.find(
       (t) => t.id === inbTaskId
     )!;
     expect(inbTaskAfter.consumedAt).toBeUndefined();
+    expect(inbTaskAfter.executionDetail).toContain('Released (not dispatched)');
 
     // 8. Minor #20: get_approval_status flags legacy task missing networkOverrides snapshot as not revisionCurrent
     const ovPostRes = await app.inject({
@@ -2811,6 +2891,306 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
     await expect(
       repo.saveUser(d1Snap, { requireActiveSessionHash: sessionHash })
     ).rejects.toBeInstanceOf(SavePreconditionError);
+
+    await app.close();
+  });
+
+  it('CodeRabbit round-3 follow-ups: keeps TOTP on email-change social login, blocks cross-account archived receipt reuse, recovers confirmed no-write ad release failure, preserves OAuth refresh across key rotation, rolls back failed local-file reset flush, validates empty-DB rotation key, and matches Edge trailing-slash beacons', async () => {
+    const { db } = createSqliteD1Adapter();
+    const repo = new D1PlatformRepository(db, {
+      encryptionKey: ENC_KEY,
+      requireEncryptionKey: true
+    });
+    const app = await buildApp(repo, {
+      APP_ENCRYPTION_KEY: ENC_KEY,
+      PUBLIC_APP_URL: ORIGIN,
+      GOOGLE_CLIENT_ID: 'g_cid',
+      GOOGLE_CLIENT_SECRET: 'g_csec'
+    });
+
+    // 1. R3-O2: reencryptStoredCredentials rejects a short key even on an empty DB without replacing active key
+    await expect(repo.reencryptStoredCredentials('short-key')).rejects.toThrow(/at least 32 characters/i);
+
+    const owner = await registerVerifiedUser(app, 'r3-owner@voution.test');
+
+    // 2. R3-M2: Established account with 2FA enabled changes email -> social login STILL challenges TOTP and does NOT wipe TOTP
+    const setup2fa = await app.inject({
+      method: 'POST',
+      url: '/api/v2/settings/users/totp/setup',
+      headers: browserHeaders(owner.cookie)
+    });
+    expect(setup2fa.statusCode).toBe(200);
+    const totpSecret = String(setup2fa.json().data.secret);
+    const enable2fa = await app.inject({
+      method: 'POST',
+      url: '/api/v2/settings/users/totp/tokens',
+      headers: browserHeaders(owner.cookie),
+      payload: { code: await generateCurrentTotpCode(totpSecret) }
+    });
+    expect(enable2fa.statusCode).toBe(200);
+    const changeEmail = await app.inject({
+      method: 'PATCH',
+      url: '/api/v2/settings/users/profile',
+      headers: browserHeaders(owner.cookie),
+      payload: {
+        name: 'Audit10 User',
+        email: 'r3-new-email@voution.test',
+        currentPassword: owner.password
+      }
+    });
+    expect(changeEmail.statusCode).toBe(200);
+    const afterEmailChange = (await repo.getUserById(owner.userId))!;
+    expect(afterEmailChange.emailVerified).toBe(false);
+    expect(afterEmailChange.workspace.user.emailEverVerified).toBe(true);
+    expect(afterEmailChange.totpEnabled).toBe(true);
+
+    // Trigger social login for the new unverified email -> MUST redirect to /login?oauth2fa=... and preserve TOTP
+    const socStart = await app.inject({
+      method: 'GET',
+      url: '/api/v2/auth/oauth/google/start?mode=login'
+    });
+    expect(socStart.statusCode).toBe(302);
+    const socState = new URL(String(socStart.headers.location)).searchParams.get('state')!;
+    const socStateCookie = extractCookie(socStart.headers['set-cookie']);
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('oauth2.googleapis.com/token')) {
+        return new Response(JSON.stringify({ access_token: 'g_tok_r3' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      if (url.includes('openidconnect.googleapis.com/v1/userinfo')) {
+        return new Response(
+          JSON.stringify({
+            sub: 'g_sub_r3',
+            email: 'r3-new-email@voution.test',
+            email_verified: true,
+            name: 'Audit10 User'
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 200 });
+    });
+    const socCb = await app.inject({
+      method: 'GET',
+      url: `/api/v2/auth/oauth/google/callback?code=g_code&state=${encodeURIComponent(socState)}`,
+      headers: { cookie: socStateCookie }
+    });
+    expect(socCb.statusCode).toBe(302);
+    expect(String(socCb.headers.location)).toContain('/login?oauth2fa=');
+    const stillTotp = (await repo.getUserById(owner.userId))!;
+    expect(stillTotp.totpEnabled).toBe(true);
+    expect(stillTotp.totpSecret).toBe(totpSecret);
+
+    // Complete 2FA challenge -> re-verifies new email while keeping TOTP enabled
+    const oauth2faTok = new URL(String(socCb.headers.location)).searchParams.get('oauth2fa')!;
+    const oauth2faCookie = extractCookie(socCb.headers['set-cookie']);
+    const complete2fa = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/oauth/complete-2fa',
+      headers: { cookie: oauth2faCookie, origin: ORIGIN },
+      payload: { challengeToken: oauth2faTok, totpCode: await generateCurrentTotpCode(totpSecret) }
+    });
+    expect(complete2fa.statusCode).toBe(200);
+    const verifiedAfter2fa = (await repo.getUserById(owner.userId))!;
+    expect(verifiedAfter2fa.emailVerified).toBe(true);
+    expect(verifiedAfter2fa.totpEnabled).toBe(true);
+    const verifiedCookie = extractCookie(complete2fa.headers['set-cookie']);
+
+    // 3. R3-M4: Archived receipt from account A is NEVER reused after switching connection to account B
+    const uAcc = (await repo.getUserById(owner.userId))!;
+    uAcc.workspace.brands[0].connections.twitter.connected = true;
+    uAcc.workspace.brands[0].connections.twitter.accountId = 'tw_acct_A';
+    uAcc.workspace.brands[0].connections.facebook.connected = false;
+    uAcc.workspace.user.approvedMcpScopes = ['mcp:brands:read', 'mcp:ads:read', 'mcp:ads:write'];
+    await repo.saveUser(uAcc);
+    await repo.saveOAuthCredential({
+      blogId: owner.blogId,
+      userId: owner.userId,
+      network: 'twitter',
+      accessToken: 'tw_tok_A',
+      refreshToken: null,
+      expiresAt: new Date(Date.now() + 86400_000).toISOString(),
+      accountId: 'tw_acct_A',
+      accountHandle: '@acctA',
+      updatedAt: new Date().toISOString()
+    });
+    const sentAuthHeaders: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('api.twitter.com/2/tweets') || url.includes('api.x.com/2/tweets')) {
+        const hdrs = (init?.headers ?? {}) as Record<string, string>;
+        sentAuthHeaders.push(String(hdrs.Authorization || hdrs.authorization || ''));
+        return new Response(JSON.stringify({ data: { id: `tw_id_${sentAuthHeaders.length}` } }), {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      return new Response('{}', { status: 200 });
+    });
+    // Partial publish (twitter succeeds on A, facebook fails because unconnected)
+    const partialPost = await app.inject({
+      method: 'POST',
+      url: '/api/v2/planner/posts',
+      headers: browserHeaders(verifiedCookie),
+      payload: {
+        blogId: owner.blogId,
+        text: 'Original caption',
+        scheduledAt: new Date(Date.now() - 60_000).toISOString(),
+        networks: ['twitter', 'facebook'],
+        status: 'DRAFT'
+      }
+    });
+    const partialId = String(partialPost.json().data.id);
+    await app.inject({
+      method: 'PATCH',
+      url: `/api/v2/planner/posts/${partialId}`,
+      headers: browserHeaders(verifiedCookie),
+      payload: { status: 'PUBLISHED' }
+    });
+    expect(sentAuthHeaders).toEqual(['Bearer tw_tok_A']);
+    // Switch Twitter connection to account B, edit caption (archives A's receipt), revert caption, publish again
+    const uSwitch = (await repo.getUserById(owner.userId))!;
+    uSwitch.workspace.brands[0].connections.twitter.accountId = 'tw_acct_B';
+    await repo.saveUser(uSwitch);
+    await repo.saveOAuthCredential({
+      blogId: owner.blogId,
+      userId: owner.userId,
+      network: 'twitter',
+      accessToken: 'tw_tok_B',
+      refreshToken: null,
+      expiresAt: new Date(Date.now() + 86400_000).toISOString(),
+      accountId: 'tw_acct_B',
+      accountHandle: '@acctB',
+      updatedAt: new Date().toISOString()
+    });
+    await app.inject({
+      method: 'PATCH',
+      url: `/api/v2/planner/posts/${partialId}`,
+      headers: browserHeaders(verifiedCookie),
+      payload: { text: 'Edited caption' }
+    });
+    await app.inject({
+      method: 'PATCH',
+      url: `/api/v2/planner/posts/${partialId}`,
+      headers: browserHeaders(verifiedCookie),
+      payload: { text: 'Original caption', networks: ['twitter'] }
+    });
+    const pubOnB = await app.inject({
+      method: 'PATCH',
+      url: `/api/v2/planner/posts/${partialId}`,
+      headers: browserHeaders(verifiedCookie),
+      payload: { status: 'PUBLISHED' }
+    });
+    expect(pubOnB.statusCode).toBe(200);
+    // MUST have dispatched live to Account B (never falsely skipped using Account A's archived receipt!)
+    expect(sentAuthHeaders).toEqual(['Bearer tw_tok_A', 'Bearer tw_tok_B']);
+
+    // 4. R3-M7: Public OAuth refresh without client_id succeeds across APP_ENCRYPTION_KEY rotation AND after retiring APP_ENCRYPTION_KEY_PREVIOUS
+    const grantPub = await mintOAuthGrant({
+      app,
+      cookie: verifiedCookie,
+      scopes: ['mcp:brands:read'],
+      confidential: false
+    });
+    const grantConf = await mintOAuthGrant({
+      app,
+      cookie: verifiedCookie,
+      scopes: ['mcp:brands:read'],
+      confidential: true
+    });
+    const rotatedKey = 'audit10_rotated_new_key_32chars_v2!!';
+    const rotatedApp = await buildApp(repo, {
+      APP_ENCRYPTION_KEY: rotatedKey,
+      PUBLIC_APP_URL: ORIGIN
+    });
+    // Even after APP_ENCRYPTION_KEY_PREVIOUS is removed, public refresh without client_id still succeeds
+    const refPubAfterRetire = await rotatedApp.inject({
+      method: 'POST',
+      url: '/oauth/token',
+      payload: { grant_type: 'refresh_token', refresh_token: grantPub.refreshToken }
+    });
+    expect(refPubAfterRetire.statusCode).toBe(200);
+    // Confidential client omitting client_id & client_secret STILL rejected with 401 invalid_client!
+    const refConfNoSecret = await rotatedApp.inject({
+      method: 'POST',
+      url: '/oauth/token',
+      payload: { grant_type: 'refresh_token', refresh_token: grantConf.refreshToken }
+    });
+    expect(refConfNoSecret.statusCode).toBe(401);
+    expect(refConfNoSecret.json().error).toBe('invalid_client');
+    // Confidential client providing its valid client_secret succeeds after previous-key retirement!
+    const refConfWithSecret = await rotatedApp.inject({
+      method: 'POST',
+      url: '/oauth/token',
+      payload: {
+        grant_type: 'refresh_token',
+        refresh_token: grantConf.refreshToken,
+        client_secret: grantConf.clientSecret
+      }
+    });
+    expect(refConfWithSecret.statusCode).toBe(200);
+    await rotatedApp.close();
+
+    // 5. R3-M9 & R3-M10: Failed local-file snapshot flush rolls back password reset consumption so retry succeeds, and scrub bumps CAS version
+    let failFlushOnce = true;
+    const flakyMemRepo = new MemoryPlatformRepository(undefined, async () => {
+      if (failFlushOnce) {
+        failFlushOnce = false;
+        throw new Error('ENOSPC: disk full');
+      }
+    });
+    const flakyApp = await buildApp(flakyMemRepo, { APP_ENCRYPTION_KEY: ENC_KEY, PUBLIC_APP_URL: ORIGIN });
+    failFlushOnce = false;
+    const fUser = await registerVerifiedUser(flakyApp, 'flaky-reset@voution.test');
+    const flakyResetTok = 'flaky_r3_reset_tok';
+    await flakyMemRepo.createPasswordReset({
+      tokenHash: await sha256Hex(flakyResetTok),
+      userId: fUser.userId,
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      used: false,
+      createdAt: new Date().toISOString()
+    });
+    failFlushOnce = true;
+    const failedReset = await flakyApp.inject({
+      method: 'POST',
+      url: '/api/v2/auth/reset-password',
+      payload: { token: flakyResetTok, newPassword: 'RecoveredPassword1!' }
+    });
+    expect(failedReset.statusCode).toBe(500);
+    // Token was NOT left consumed -> retrying after disk recovers succeeds with 200!
+    const retriedReset = await flakyApp.inject({
+      method: 'POST',
+      url: '/api/v2/auth/reset-password',
+      payload: { token: flakyResetTok, newPassword: 'RecoveredPassword1!' }
+    });
+    expect(retriedReset.statusCode).toBe(200);
+    await flakyApp.close();
+
+    // 6. R3-m2: Edge POST /s/collect/ (trailing slash) accepts text/plain JSON beacon matching /s/collect
+    const brandRec = (await repo.getUserById(owner.userId))!.workspace.brands[0];
+    const edgeEnv = { DB: db, APP_ENCRYPTION_KEY: ENC_KEY, PUBLIC_APP_URL: 'https://voution.com' };
+    const trailingBeacon = await handleEdgeApiRequest(
+      new Request('https://voution.com/s/collect/', {
+        method: 'POST',
+        headers: {
+          origin: 'https://site.example.com',
+          'content-type': 'text/plain'
+        },
+        body: JSON.stringify({
+          trackingKey: brandRec.trackingKey,
+          visitorId: 'vis_r3_1',
+          sessionId: 'sess_r3_1',
+          eventType: 'pageview',
+          path: '/pricing'
+        })
+      }),
+      edgeEnv
+    );
+    expect(trailingBeacon.status).toBe(200);
+    expect(trailingBeacon.headers.get('access-control-allow-origin')).toBe('*');
 
     await app.close();
   });

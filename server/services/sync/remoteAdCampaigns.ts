@@ -348,3 +348,29 @@ export async function updateRemoteAdCampaign(params: {
     };
   }
 }
+
+/**
+ * Bounded process-local ledger recording ONLY confirmed no-write ad approval reservations whose
+ * storage release save failed transiently, keyed by `${ownerUserId}:${taskId}` -> exact `claimIso`.
+ * Ambiguous outcomes are NEVER recorded here so they always stay held for reconciliation.
+ */
+const pendingNoWriteAdApprovalReleases = new Map<string, string>();
+const MAX_PENDING_NOWRITE_RELEASES = 512;
+
+export function recordPendingNoWriteAdRelease(ownerUserId: number, taskId: string, claimIso: string): void {
+  const key = `${ownerUserId}:${taskId}`;
+  pendingNoWriteAdApprovalReleases.delete(key);
+  pendingNoWriteAdApprovalReleases.set(key, claimIso);
+  if (pendingNoWriteAdApprovalReleases.size > MAX_PENDING_NOWRITE_RELEASES) {
+    const oldest = pendingNoWriteAdApprovalReleases.keys().next().value;
+    if (oldest) pendingNoWriteAdApprovalReleases.delete(oldest);
+  }
+}
+
+export function getPendingNoWriteAdReleaseClaim(ownerUserId: number, taskId: string): string | undefined {
+  return pendingNoWriteAdApprovalReleases.get(`${ownerUserId}:${taskId}`);
+}
+
+export function clearPendingNoWriteAdRelease(ownerUserId: number, taskId: string): void {
+  pendingNoWriteAdApprovalReleases.delete(`${ownerUserId}:${taskId}`);
+}

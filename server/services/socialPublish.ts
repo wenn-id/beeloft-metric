@@ -508,15 +508,25 @@ async function dispatchPostToConnectedNetworks(params: {
     }
   }
 
+  const publishBrand = params.workspace.brands.find((b) => b.blogId === params.post.blogId);
+  const resolveTargetAccountId = (net: NetworkKey): string =>
+    (params.expectedDestinationAccountIds?.[net] || publishBrand?.connections?.[net]?.accountId || '').trim();
+
+  let currentDispatchAccountId = '';
+
   const recordReceipt = (item: PostDeliveryResult) => {
     const stamped: PostDeliveryResult = {
       ...item,
+      ...(item.status === 'PUBLISHED' && !item.accountId && currentDispatchAccountId
+        ? { accountId: currentDispatchAccountId }
+        : {}),
       contentRevision: item.contentRevision ?? currentContentRevision
     };
     const existing = receiptMap.get(stamped.network);
     if (
       existing?.status === 'PUBLISHED' &&
       existing.contentRevision === stamped.contentRevision &&
+      (!existing.accountId || !stamped.accountId || existing.accountId === stamped.accountId) &&
       stamped.status !== 'PUBLISHED'
     ) {
       return;
@@ -572,8 +582,12 @@ async function dispatchPostToConnectedNetworks(params: {
 
   for (let netIdx = 0; netIdx < params.post.networks.length; netIdx += 1) {
     const net = params.post.networks[netIdx];
+    currentDispatchAccountId = '';
     const existingReceipt = priorPublished.get(net);
-    if (existingReceipt) {
+    const targetAccountId = resolveTargetAccountId(net);
+    const receiptMatchesTargetAccount =
+      !existingReceipt?.accountId || !targetAccountId || existingReceipt.accountId.trim() === targetAccountId;
+    if (existingReceipt && receiptMatchesTargetAccount) {
       recordReceipt(existingReceipt);
       results.push(`${net}: already published (skipped duplicate)`);
       continue;
@@ -620,6 +634,7 @@ async function dispatchPostToConnectedNetworks(params: {
     });
     const expectedAccountId = params.expectedDestinationAccountIds?.[net]?.trim() || '';
     const actualAccountId = (cred.accountId || '').trim();
+    currentDispatchAccountId = actualAccountId;
     if (params.requirePinnedDestinationAccounts && !expectedAccountId) {
       anyFailure = true;
       const detail = `Destination ${net} account was not pinned when approved; reconnect the channel and re-approve before publishing.`;

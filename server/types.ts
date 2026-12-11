@@ -309,6 +309,8 @@ export interface UserProfile {
   plan: 'FREE' | 'STARTER' | 'ADVANCED' | 'ENTERPRISE_CUSTOM';
   status: 'ACTIVE' | 'SUSPENDED';
   emailVerified?: boolean;
+  /** True once this account has ever verified an email address (distinguishes email-change reverification from never-verified pre-squatted accounts). */
+  emailEverVerified?: boolean;
   role?: 'ADMIN' | 'USER';
   validUntil: string;
   brandLimit: number;
@@ -1019,6 +1021,8 @@ export interface PostDeliveryResult {
   detail: string;
   attemptedAt: string;
   providerPostId?: string;
+  /** Destination provider account ID that confirmed this delivery receipt (prevents cross-account receipt reuse). */
+  accountId?: string;
   contentRevision?: string;
   acceptedParts?: string[];
   acceptedAttachmentIds?: string[];
@@ -1275,6 +1279,8 @@ export interface McpOAuthGrant {
   clientId: string;
   clientName: string;
   redirectUri: string;
+  tokenEndpointAuthMethod?: 'none' | 'client_secret_basic' | 'client_secret_post';
+  clientSecretHashPrefix?: string;
   scopes: string[];
   allowedBrandIds?: number[] | null;
   resource?: string | null;
@@ -1783,6 +1789,17 @@ export class SavePreconditionError extends Error {
   constructor(code: 'SESSION_REVOKED' | 'RESET_TOKEN_CONSUMED', message?: string) {
     super(message || code);
     this.name = 'SavePreconditionError';
+    this.code = code;
+  }
+}
+
+export class TransientServiceError extends Error {
+  readonly statusCode = 503;
+  readonly code: string;
+
+  constructor(message = 'Service temporarily unavailable. Please retry.', code = 'TRANSIENT_STORAGE_ERROR') {
+    super(message);
+    this.name = 'TransientServiceError';
     this.code = code;
   }
 }

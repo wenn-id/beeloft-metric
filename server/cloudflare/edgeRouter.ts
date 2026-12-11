@@ -15,6 +15,7 @@ import { registerProductionCoreRoutes } from '../routes/productionCore.js';
 import { D1PlatformRepository } from '../storage/d1Repository.js';
 import { MemoryPlatformRepository } from '../storage/memoryRepository.js';
 import {
+  TransientServiceError,
   WorkspaceConflictError,
   type CookieOptions,
   type D1DatabaseLike,
@@ -36,6 +37,7 @@ export class MalformedUriError extends Error {
 
 interface EdgeRouteEntry {
   method: string;
+  pattern: string;
   segments: string[];
   literalCount: number;
   handler: RouteHandler;
@@ -47,7 +49,8 @@ class EdgeRouteMatcher implements RouteRegistry {
   private add(method: string, path: string, handler: RouteHandler): void {
     const segments = path.split('/').filter(Boolean);
     const literalCount = segments.filter((seg) => !seg.startsWith(':')).length;
-    this.routes.push({ method, segments, literalCount, handler });
+    const pattern = `/${segments.join('/')}`;
+    this.routes.push({ method, pattern, segments, literalCount, handler });
   }
 
   get(path: string, h: RouteHandler): void {
@@ -69,7 +72,7 @@ class EdgeRouteMatcher implements RouteRegistry {
   match(
     method: string,
     pathname: string
-  ): { handler: RouteHandler; params: Record<string, string> } | null {
+  ): { handler: RouteHandler; params: Record<string, string>; pattern: string } | null {
     const targetSegs = pathname.split('/').filter(Boolean);
     const decodedSegs: string[] = [];
     for (const seg of targetSegs) {
@@ -81,8 +84,12 @@ class EdgeRouteMatcher implements RouteRegistry {
     }
 
     const upper = method.toUpperCase();
-    let best: { literalCount: number; handler: RouteHandler; params: Record<string, string> } | null =
-      null;
+    let best: {
+      literalCount: number;
+      handler: RouteHandler;
+      params: Record<string, string>;
+      pattern: string;
+    } | null = null;
 
     for (const route of this.routes) {
       if (route.method !== upper) continue;
@@ -101,11 +108,16 @@ class EdgeRouteMatcher implements RouteRegistry {
         }
       }
       if (ok && (!best || route.literalCount > best.literalCount)) {
-        best = { literalCount: route.literalCount, handler: route.handler, params };
+        best = {
+          literalCount: route.literalCount,
+          handler: route.handler,
+          params,
+          pattern: route.pattern
+        };
       }
     }
 
-    return best ? { handler: best.handler, params: best.params } : null;
+    return best ? { handler: best.handler, params: best.params, pattern: best.pattern } : null;
   }
 }
 
@@ -190,20 +202,22 @@ export async function handleEdgeApiRequest(
   env?: EdgeEnv
 ): Promise<Response> {
   const url = new URL(request.url);
+  const canonicalPath = `/${url.pathname.split('/').filter(Boolean).join('/')}`;
   const isHttps = url.protocol === 'https:';
   const reqOrigin = request.headers.get('origin');
-  const isPublicBeacon =
-    url.pathname === '/s/collect' ||
-    url.pathname === '/tracker.js' ||
-    url.pathname === '/api/v2/openapi.json' ||
-    url.pathname.startsWith('/.well-known/oauth-') ||
-    url.pathname === '/.well-known/openid-configuration' ||
-    url.pathname === '/oauth/register' ||
-    url.pathname === '/oauth/token' ||
-    url.pathname === '/oauth/revoke';
+  const isPublicBeaconForPath = (routePath: string): boolean =>
+    routePath === '/s/collect' ||
+    routePath === '/tracker.js' ||
+    routePath === '/api/v2/openapi.json' ||
+    routePath.startsWith('/.well-known/oauth-') ||
+    routePath === '/.well-known/openid-configuration' ||
+    routePath === '/oauth/register' ||
+    routePath === '/oauth/token' ||
+    routePath === '/oauth/revoke';
+  let activeRoutePath = canonicalPath;
 
   const applyCorsHeaders = (headers: Headers) => {
-    if (isPublicBeacon) {
+    if (isPublicBeaconForPath(activeRoutePath)) {
       headers.set('Access-Control-Allow-Origin', '*');
     } else if (isTrustedOrigin(reqOrigin, env) && reqOrigin) {
       headers.set('Access-Control-Allow-Origin', reqOrigin);
@@ -220,7 +234,7 @@ export async function handleEdgeApiRequest(
       'Access-Control-Expose-Headers':
         'Mcp-Session-Id, MCP-Protocol-Version, X-Idempotent-Replay, Accept-Ranges, Content-Range, WWW-Authenticate'
     });
-    if (isPublicBeacon) {
+    if (isPublicBeaconForPath(canonicalPath)) {
       preflightHeaders.set('Access-Control-Allow-Origin', '*');
     } else if (isTrustedOrigin(reqOrigin, env) && reqOrigin) {
       preflightHeaders.set('Access-Control-Allow-Origin', reqOrigin);
@@ -296,7 +310,7 @@ export async function handleEdgeApiRequest(
   }
   const matcher = resolveRouteMatcher(repo);
 
-  let hit: { handler: RouteHandler; params: Record<string, string> } | null;
+  let hit: { handler: RouteHandler; params: Record<string, string>; pattern: string } | null;
   try {
     hit = matcher.match(request.method, url.pathname);
   } catch (err) {
@@ -322,6 +336,14 @@ export async function handleEdgeApiRequest(
       }
     );
   }
+  const matchedPath = hit.pattern;
+  activeRoutePath = matchedPath;
+  const isBeaconOrWebhookRoute =
+    matchedPath === '/s/collect' ||
+    matchedPath === '/s/session' ||
+    matchedPath === '/s' ||
+    matchedPath === '/p' ||
+    matchedPath.startsWith('/api/v2/webhooks/');
 
   const headersObj: Record<string, string | undefined> = {};
   request.headers.forEach((v, k) => {
@@ -368,7 +390,7 @@ export async function handleEdgeApiRequest(
       if (
         isUnsafeHttpMethod(request.method) &&
         baseMediaType &&
-        !isAllowedMutationContentType(url.pathname, baseMediaType)
+        !isAllowedMutationContentType(matchedPath, baseMediaType)
       ) {
         const unsupHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
         applyCorsHeaders(unsupHeaders);
@@ -411,13 +433,7 @@ export async function handleEdgeApiRequest(
           }
         } else if (!baseMediaType) {
           // Empty content-type on public beacons and signed webhooks only
-          if (
-            url.pathname === '/s/collect' ||
-            url.pathname === '/s/session' ||
-            url.pathname === '/s' ||
-            url.pathname === '/p' ||
-            url.pathname.startsWith('/api/v2/webhooks/')
-          ) {
+          if (isBeaconOrWebhookRoute) {
             try {
               parsedBody = JSON.parse(rawBody);
             } catch {
@@ -437,13 +453,7 @@ export async function handleEdgeApiRequest(
           }
         } else {
           // Public beacons (/s/collect, /s/session, /s, /p) and signed webhooks may arrive as text/plain
-          if (
-            url.pathname === '/s/collect' ||
-            url.pathname === '/s/session' ||
-            url.pathname === '/s' ||
-            url.pathname === '/p' ||
-            url.pathname.startsWith('/api/v2/webhooks/')
-          ) {
+          if (isBeaconOrWebhookRoute) {
             try {
               parsedBody = JSON.parse(rawBody);
             } catch {
@@ -499,7 +509,7 @@ export async function handleEdgeApiRequest(
       origin: `${url.protocol}//${url.host}`,
       env
     };
-    const csrfDenied = enforceGlobalCookieCsrf(routeReq, reply, url.pathname);
+    const csrfDenied = enforceGlobalCookieCsrf(routeReq, reply, matchedPath);
     if (csrfDenied) {
       const csrfHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
       applyCorsHeaders(csrfHeaders);
@@ -546,10 +556,20 @@ export async function handleEdgeApiRequest(
   } catch (err) {
     if (err instanceof WorkspaceConflictError) {
       const conflictHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
+      applyCorsHeaders(conflictHeaders);
       applySecurityHeaders(conflictHeaders, isHttps);
       return new Response(JSON.stringify({ error: err.message }), {
         status: 409,
         headers: conflictHeaders
+      });
+    }
+    if (err instanceof TransientServiceError) {
+      const transientHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
+      applyCorsHeaders(transientHeaders);
+      applySecurityHeaders(transientHeaders, isHttps);
+      return new Response(JSON.stringify({ code: err.code, error: err.message }), {
+        status: 503,
+        headers: transientHeaders
       });
     }
     console.error('[voution-edge] Unhandled route error:', url.pathname, err);

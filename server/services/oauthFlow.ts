@@ -1042,8 +1042,8 @@ export async function exchangeOAuthCallback(params: {
   };
   // Commit the brand connection identity BEFORE storing the new OAuth credential so no concurrent
   // publish dispatch can observe the old brand accountId paired with the new credential (SEC-06).
-  // Capture prior connection state so a failed saveOAuthCredential can compensate without clobbering
-  // any newer concurrent connection.
+  // Defer analytics history and initial follower mutations until AFTER saveOAuthCredential succeeds
+  // so a failed credential write leaves zero stray analytics state when priorConnection is restored.
   const activation = await runAtomicUserMutation(params.repo, stateRow.userId, async (user) => {
     const brand = user.workspace.brands.find((b) => b.blogId === stateRow.blogId);
     if (!brand || !brand.connections[params.network]) {
@@ -1051,7 +1051,6 @@ export async function exchangeOAuthCallback(params: {
     }
     const priorConnection = structuredClone(brand.connections[params.network]);
     const priorGoogleAdsLoginCustomerId = brand.googleAdsLoginCustomerId;
-    beginMetricAccount(user.workspace, brand, params.network, accountId, accountHandle, nowIso);
     brand.connections[params.network].connected = true;
     brand.connections[params.network].verified = true;
     brand.connections[params.network].authMode = 'oauth';
@@ -1060,11 +1059,6 @@ export async function exchangeOAuthCallback(params: {
     brand.connections[params.network].lastSync = nowIso;
     if (params.network === 'googleAds') {
       brand.googleAdsLoginCustomerId = googleAdsLoginCustomerId;
-    }
-    // Only seed a connect-day follower row for channels that actually import followers; paid/local
-    // channels without followers must never seed a synthetic zero row before real daily rows arrive.
-    if (importsMetric(params.network, 'followers', accountId)) {
-      recordInitialMetricSnapshot(user.workspace, brand, params.network, initialFollowers);
     }
     return {
       save: true,
@@ -1101,10 +1095,16 @@ export async function exchangeOAuthCallback(params: {
     if (!brand || !conn || !conn.connected) {
       return { save: false, value: null };
     }
-    // Verify captured credential still matches the fresh brand connection identity before syncing
-    // so an older overlapping callback cannot overwrite handle/metrics of a newer account.
+    // Verify captured credential still matches the fresh brand connection identity before recording
+    // metric account history or syncing so an older overlapping callback cannot corrupt a newer account.
     if ((conn.accountId || '').trim() !== (savedCred.accountId || '').trim()) {
       return { save: false, value: null };
+    }
+    beginMetricAccount(user.workspace, brand, params.network, accountId, accountHandle, nowIso);
+    // Only seed a connect-day follower row for channels that actually import followers; paid/local
+    // channels without followers must never seed a synthetic zero row before real daily rows arrive.
+    if (importsMetric(params.network, 'followers', accountId)) {
+      recordInitialMetricSnapshot(user.workspace, brand, params.network, initialFollowers);
     }
     await syncSingleChannel({
       repo: params.repo,

@@ -60,6 +60,20 @@ function resolveOAuthSigningSecret(env?: EdgeEnv): string | null {
   return ephemeralOAuthSecret;
 }
 
+function resolveOAuthVerificationSecrets(env?: EdgeEnv): string[] {
+  const secrets: string[] = [];
+  const primary = resolveOAuthSigningSecret(env);
+  if (primary) secrets.push(primary);
+  const previousRaw = env?.APP_ENCRYPTION_KEY_PREVIOUS || '';
+  for (const part of previousRaw.split(',')) {
+    const trimmed = part.trim();
+    if (trimmed.length >= 16 && !secrets.includes(trimmed)) {
+      secrets.push(trimmed);
+    }
+  }
+  return secrets;
+}
+
 function toBase64Url(input: string): string {
   const utf8 = new TextEncoder().encode(input);
   let bin = '';
@@ -333,24 +347,14 @@ export async function registerDynamicOAuthClient(
   return { ok: true, response };
 }
 
-export async function verifyRegisteredOAuthClient(
-  env: EdgeEnv | undefined,
-  clientId: string | undefined
-): Promise<RegisteredMcpOAuthClient | null> {
-  if (!clientId || typeof clientId !== 'string') return null;
-  if (!clientId.startsWith(CLIENT_ID_PREFIX) || clientId.length > 2048) return null;
-  const secret = resolveOAuthSigningSecret(env);
-  if (!secret) return null;
-
+function parseVerifiedClientClaimsFromClientId(
+  clientId: string
+): RegisteredMcpOAuthClient | null {
+  if (!clientId || !clientId.startsWith(CLIENT_ID_PREFIX) || clientId.length > 2048) return null;
   const rest = clientId.slice(CLIENT_ID_PREFIX.length);
   const dot = rest.indexOf('.');
   if (dot <= 0 || dot >= rest.length - 1) return null;
-  const payloadB64 = rest.slice(0, dot);
-  const providedSig = rest.slice(dot + 1);
-  const expectedSig = (await hmacSha256Hex(secret, `${CLIENT_HMAC_DOMAIN}${payloadB64}`)).slice(0, 32);
-  if (!timingSafeEqualStr(providedSig, expectedSig)) return null;
-
-  const decoded = fromBase64Url(payloadB64);
+  const decoded = fromBase64Url(rest.slice(0, dot));
   if (!decoded) return null;
   try {
     const parsed = JSON.parse(decoded) as CompactClientClaims;
@@ -376,6 +380,33 @@ export async function verifyRegisteredOAuthClient(
   } catch {
     return null;
   }
+}
+
+export async function verifyRegisteredOAuthClient(
+  env: EdgeEnv | undefined,
+  clientId: string | undefined
+): Promise<RegisteredMcpOAuthClient | null> {
+  if (!clientId || typeof clientId !== 'string') return null;
+  if (!clientId.startsWith(CLIENT_ID_PREFIX) || clientId.length > 2048) return null;
+  const secrets = resolveOAuthVerificationSecrets(env);
+  if (secrets.length === 0) return null;
+
+  const rest = clientId.slice(CLIENT_ID_PREFIX.length);
+  const dot = rest.indexOf('.');
+  if (dot <= 0 || dot >= rest.length - 1) return null;
+  const payloadB64 = rest.slice(0, dot);
+  const providedSig = rest.slice(dot + 1);
+  let matchedSecret = false;
+  for (const secret of secrets) {
+    const expectedSig = (await hmacSha256Hex(secret, `${CLIENT_HMAC_DOMAIN}${payloadB64}`)).slice(0, 32);
+    if (timingSafeEqualStr(providedSig, expectedSig)) {
+      matchedSecret = true;
+      break;
+    }
+  }
+  if (!matchedSecret) return null;
+
+  return parseVerifiedClientClaimsFromClientId(clientId);
 }
 
 export function parseRequestedOAuthScopes(rawScope: unknown): {
@@ -792,6 +823,8 @@ export async function exchangeAuthorizationCodeForTokens(params: {
       clientId: claims.cid,
       clientName: claims.cname,
       redirectUri: claims.ruri,
+      tokenEndpointAuthMethod: client.tokenEndpointAuthMethod,
+      ...(client.clientSecretHashPrefix ? { clientSecretHashPrefix: client.clientSecretHashPrefix } : {}),
       scopes: [...claims.sc],
       allowedBrandIds: claims.br ? [...claims.br] : null,
       resource: claims.res,
@@ -896,7 +929,27 @@ export async function rotateRefreshToken(params: {
       errorDescription: 'client_id mismatch.'
     };
   }
-  const resolvedClient = await verifyRegisteredOAuthClient(params.env, initialGrant.clientId);
+  // Verify client registration against primary or previous signing keys. If encryption keys were
+  // rotated and APP_ENCRYPTION_KEY_PREVIOUS was already retired, fall back to the server-trusted
+  // grant metadata persisted at authorization time so valid refreshes keep working while still
+  // enforcing confidential client_secret verification (SEC-10).
+  let resolvedClient = await verifyRegisteredOAuthClient(params.env, initialGrant.clientId);
+  if (!resolvedClient) {
+    const parsedFromTrustedGrant = parseVerifiedClientClaimsFromClientId(initialGrant.clientId);
+    if (initialGrant.tokenEndpointAuthMethod) {
+      resolvedClient = {
+        clientId: initialGrant.clientId,
+        clientName: initialGrant.clientName,
+        redirectUris: [initialGrant.redirectUri],
+        tokenEndpointAuthMethod: initialGrant.tokenEndpointAuthMethod,
+        clientSecretHashPrefix:
+          initialGrant.clientSecretHashPrefix ?? parsedFromTrustedGrant?.clientSecretHashPrefix,
+        issuedAt: parsedFromTrustedGrant?.issuedAt ?? 0
+      };
+    } else if (parsedFromTrustedGrant) {
+      resolvedClient = parsedFromTrustedGrant;
+    }
+  }
   if (!resolvedClient || !(await verifyConfidentialSecretIfRequired(resolvedClient, params.clientSecret))) {
     return {
       ok: false,

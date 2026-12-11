@@ -99,6 +99,11 @@ import {
   publishPostToConnectedNetworks
 } from '../services/socialPublish.js';
 import {
+  clearPendingNoWriteAdRelease,
+  getPendingNoWriteAdReleaseClaim,
+  recordPendingNoWriteAdRelease
+} from '../services/sync/remoteAdCampaigns.js';
+import {
   getProviderManageUrl,
   isImportedAdCampaign,
   mergeSyncedBrandState,
@@ -1063,9 +1068,12 @@ export function registerProductionCoreRoutes(
 
       const primaryBlogId = existingUser.workspace.brands.find((b) => !b.deleted)?.blogId ?? 0;
 
-      // Never bypass TOTP 2FA on an already-verified account; for a pre-squatted unverified account,
-      // the verified social owner reclaims it and clears any squatter-enrolled TOTP below (SEC-11).
-      if (existingUser.emailVerified && existingUser.totpEnabled && existingUser.totpSecret) {
+      // Never bypass TOTP 2FA on an established account (including one reverifying a changed email).
+      // Only a never-verified pre-squatted account gets neutralized and reset below (SEC-11).
+      const isEstablishedAccount = Boolean(
+        existingUser.emailVerified || existingUser.workspace.user.emailEverVerified
+      );
+      if (isEstablishedAccount && existingUser.totpEnabled && existingUser.totpSecret) {
         const challengeToken = randomToken('sauth2fa', 24);
         await repo.saveOAuthState({
           state: challengeToken,
@@ -1094,45 +1102,52 @@ export function registerProductionCoreRoutes(
         };
       }
 
-      // SEC-11: If an unverified account existed with this email, neutralize any pre-squatted
+      // SEC-11: If a never-verified account existed with this email, neutralize any pre-squatted
       // password, sessions, static API token, OAuth 2.1 grants, and TOTP enrollment.
-      const wasUnverified = !existingUser.emailVerified;
-      const lockedPwd = wasUnverified ? await hashPassword(randomToken('oauth_pwd', 28)) : null;
+      // An established account that only changed its email keeps its existing credentials intact.
+      const wasNeverVerified = !isEstablishedAccount;
+      const lockedPwd = wasNeverVerified ? await hashPassword(randomToken('oauth_pwd', 28)) : null;
 
       await runAtomicUserMutation(
         repo,
         existingUser.userId,
         (fresh) => {
           upsertSocialIdentity(fresh, profile, nowIso);
+          const freshNeverVerified = !fresh.emailVerified && !fresh.workspace.user.emailEverVerified;
           if (!fresh.emailVerified) {
             fresh.emailVerified = true;
             fresh.workspace.user.emailVerified = true;
+            fresh.workspace.user.emailEverVerified = true;
             fresh.verificationToken = null;
-            if (lockedPwd) {
-              fresh.passwordHash = lockedPwd.hashHex;
-              fresh.passwordSalt = lockedPwd.saltHex;
-            }
-            fresh.apiToken = `${REVOKED_API_TOKEN_PREFIX}${fresh.userId}:${randomToken('', 12)}`;
-            fresh.workspace.user.apiToken = '';
-            fresh.workspace.user.apiTokenPrefix = null;
-            fresh.workspace.user.apiTokenCreatedAt = null;
-            fresh.workspace.user.apiTokenLastUsedAt = null;
-            fresh.workspace.user.apiTokenExpiresAt = null;
-            fresh.totpEnabled = false;
-            fresh.totpSecret = null;
-            fresh.workspace.user.totpEnabled = false;
-            for (const grant of fresh.workspace.mcpOAuthGrants ?? []) {
-              if (!grant.revokedAt) {
-                grant.revokedAt = nowIso;
-                grant.revokeReason = 'Revoked when verified owner claimed pre-registered unverified account.';
+            if (freshNeverVerified) {
+              if (lockedPwd) {
+                fresh.passwordHash = lockedPwd.hashHex;
+                fresh.passwordSalt = lockedPwd.saltHex;
+              }
+              fresh.apiToken = `${REVOKED_API_TOKEN_PREFIX}${fresh.userId}:${randomToken('', 12)}`;
+              fresh.workspace.user.apiToken = '';
+              fresh.workspace.user.apiTokenPrefix = null;
+              fresh.workspace.user.apiTokenCreatedAt = null;
+              fresh.workspace.user.apiTokenLastUsedAt = null;
+              fresh.workspace.user.apiTokenExpiresAt = null;
+              fresh.totpEnabled = false;
+              fresh.totpSecret = null;
+              fresh.workspace.user.totpEnabled = false;
+              for (const grant of fresh.workspace.mcpOAuthGrants ?? []) {
+                if (!grant.revokedAt) {
+                  grant.revokedAt = nowIso;
+                  grant.revokeReason = 'Revoked when verified owner claimed pre-registered unverified account.';
+                }
               }
             }
+          } else if (!fresh.workspace.user.emailEverVerified) {
+            fresh.workspace.user.emailEverVerified = true;
           }
           return { save: true, value: true };
         },
         { initialUser: existingUser }
       );
-      if (wasUnverified) {
+      if (wasNeverVerified) {
         await repo.deleteUserSessions(existingUser.userId);
       }
 
@@ -1173,6 +1188,7 @@ export function registerProductionCoreRoutes(
       origin: savedState.redirectOrigin || origin
     });
 
+    workspace.user.emailEverVerified = true;
     const newUser: UserAccountRow = {
       userId,
       email: profile.email,
@@ -1310,7 +1326,15 @@ export function registerProductionCoreRoutes(
         };
       }
       await repo.saveOAuthState(saved);
-      return totpRl;
+      const waitSec = Math.max(1, Math.ceil(retryWaitMs / 1000));
+      const waitText =
+        waitSec >= 60
+          ? `${Math.ceil(waitSec / 60)} minute${Math.ceil(waitSec / 60) === 1 ? '' : 's'}`
+          : `${waitSec} second${waitSec === 1 ? '' : 's'}`;
+      return {
+        ...totpRl,
+        error: `Too many two-factor verification attempts. Please wait ${waitText} before trying again.`
+      };
     }
 
     const validOtp = await verifyTotpCode(user.totpSecret, totpCode);
@@ -1347,6 +1371,11 @@ export function registerProductionCoreRoutes(
         user.userId,
         (fresh) => {
           upsertSocialIdentity(fresh, meta2fa.profile!, nowIso);
+          if (!fresh.emailVerified && fresh.workspace.user.emailEverVerified) {
+            fresh.emailVerified = true;
+            fresh.workspace.user.emailVerified = true;
+            fresh.verificationToken = null;
+          }
           return { save: true, value: true };
         },
         { initialUser: user }
@@ -1396,6 +1425,7 @@ export function registerProductionCoreRoutes(
         : null;
     user.emailVerified = true;
     user.workspace.user.emailVerified = true;
+    user.workspace.user.emailEverVerified = true;
     user.verificationToken = null;
     if (pendingRefUid && user.workspace.affiliation) {
       user.workspace.affiliation.referralCredited = true;
@@ -1777,6 +1807,34 @@ export function registerProductionCoreRoutes(
         await repo.saveUser(collaborator);
       }
 
+      // On invitation retry for an existing unverified account, persist the fresh raw verification
+      // token BEFORE activating the owner's roster entry or committing the invitation grant, so any
+      // transient save failure releases the ACCEPTING claim without leaving an ACTIVE roster row.
+      // Bind to the invitation email so a concurrent email change cannot leak a token across emails.
+      let tokenToVerify = freshVerificationToken;
+      let verifyRecipientEmail = collaborator.email;
+      const invitedEmailLower = inv.email.trim().toLowerCase();
+      if (!tokenToVerify && !collaborator.emailVerified) {
+        const retryRawToken = randomToken('ver', 24);
+        const persistedVerify = await runAtomicUserMutation(
+          repo,
+          collaborator.userId,
+          (fresh) => {
+            if (fresh.emailVerified) return { save: false, value: null as string | null };
+            if (fresh.email.trim().toLowerCase() !== invitedEmailLower) {
+              return { save: false, value: null as string | null };
+            }
+            fresh.verificationToken = retryRawToken;
+            return { save: true, value: fresh.email };
+          },
+          { hydration: { chunks: 'none' } }
+        );
+        if (persistedVerify?.value) {
+          tokenToVerify = retryRawToken;
+          verifyRecipientEmail = persistedVerify.value;
+        }
+      }
+
       const collabUserId = collaborator.userId;
       const ownerMutation = await runAtomicUserMutation(repo, inv.ownerUserId, (owner) => {
         const member = owner.workspace.teamMembers.find((m) =>
@@ -1812,34 +1870,6 @@ export function registerProductionCoreRoutes(
               createdAt: nowGrantIso
             }))
           : [];
-
-      // On invitation retry for an existing unverified account, generate and persist a fresh raw
-      // verification token BEFORE committing the invitation accepted status so any transient save
-      // error still releases the ACCEPTING claim and stays retryable. Bind to the invitation email
-      // so a concurrent email change cannot leak a new address's token to the old invitation address.
-      let tokenToVerify = freshVerificationToken;
-      let verifyRecipientEmail = collaborator.email;
-      const invitedEmailLower = inv.email.trim().toLowerCase();
-      if (!tokenToVerify && !collaborator.emailVerified) {
-        const retryRawToken = randomToken('ver', 24);
-        const persistedVerify = await runAtomicUserMutation(
-          repo,
-          collaborator.userId,
-          (fresh) => {
-            if (fresh.emailVerified) return { save: false, value: null as string | null };
-            if (fresh.email.trim().toLowerCase() !== invitedEmailLower) {
-              return { save: false, value: null as string | null };
-            }
-            fresh.verificationToken = retryRawToken;
-            return { save: true, value: fresh.email };
-          },
-          { hydration: { chunks: 'none' } }
-        );
-        if (persistedVerify?.value) {
-          tokenToVerify = retryRawToken;
-          verifyRecipientEmail = persistedVerify.value;
-        }
-      }
 
       // Atomically grant brand memberships ONLY if invitation is still actively ACCEPTING (not concurrently revoked)
       const acceptedAtomically = await repo.grantBrandMembershipsAndMarkAccepted(inv.token, grantRows);
@@ -1944,6 +1974,9 @@ export function registerProductionCoreRoutes(
         if (conflict && conflict.userId !== user.userId) {
           reply.code(409);
           return { error: 'That email address is already registered to another account.' };
+        }
+        if (user.emailVerified) {
+          user.workspace.user.emailEverVerified = true;
         }
         freshVerificationToken = randomToken('vfy', 20);
         user.email = nextEmail;
@@ -4220,17 +4253,27 @@ export function registerProductionCoreRoutes(
         dispatchedPublishRevision = await computePlannerPostRevision(
           postToRevisionInput(dispatchedPublishSnapshot, publishBrand)
         );
+        const expectedDestinationAccountIds = resolvePostDestinationAccountIds(publishBrand, draftPost.networks);
         const checkpointId = `${id}-rev-${dispatchedPublishRevision.slice(0, 8)}`;
-        // Load receipts recorded for this exact dispatched revision (which already includes
-        // destinationAccountIds) even when editedOnPublish is false, so reconnecting account A
-        // reuses A's receipt without ever reusing A's receipt for account B.
+        // Load receipts recorded for this exact dispatched revision even when editedOnPublish is
+        // false, but reuse an archived receipt ONLY when its recorded dispatch accountId explicitly
+        // matches the current destination account (never inferring the account from the revision).
         const checkpoint = found.owner.workspace.plannerPosts.find((post) => post.id === checkpointId);
+        const matchingCheckpointReceipts = (checkpoint?.deliveryResults ?? []).filter((r) => {
+          if (r.status !== 'PUBLISHED') return false;
+          const expectedAcc = (expectedDestinationAccountIds?.[r.network] || '').trim();
+          const recordedAcc = (r.accountId || '').trim();
+          if (expectedAcc) {
+            return Boolean(recordedAcc && recordedAcc === expectedAcc);
+          }
+          return !recordedAcc;
+        });
         if (editedOnPublish) {
-          draftPost.deliveryResults = checkpoint?.deliveryResults;
-        } else if (checkpoint?.deliveryResults?.length) {
+          draftPost.deliveryResults = matchingCheckpointReceipts.length ? matchingCheckpointReceipts : undefined;
+        } else if (matchingCheckpointReceipts.length) {
           draftPost.deliveryResults = mergeDeliveryResults(
             draftPost.deliveryResults,
-            checkpoint.deliveryResults
+            matchingCheckpointReceipts
           );
         }
 
@@ -4240,7 +4283,7 @@ export function registerProductionCoreRoutes(
           workspace: found.owner.workspace,
           post: draftPost,
           claimToken,
-          expectedDestinationAccountIds: resolvePostDestinationAccountIds(publishBrand, draftPost.networks),
+          expectedDestinationAccountIds,
           requirePinnedDestinationAccounts: auth.authMethod === 'api_token',
           onDestinationResult: async (partialResults) => {
             await runAtomicUserMutation(repo, found.owner.userId, async (fresh) => {
@@ -5578,11 +5621,14 @@ export function registerProductionCoreRoutes(
       const wantsStatus = nextStatus !== undefined;
       const wantsBudget = nextDailyBudget !== undefined;
       let approvedAdTaskId: string | null = null;
+      let approvedClaimIso = '';
 
       // Atomically reserve approval consumption (when api_token) AND register in-flight operation
       // markers in ONE mutation so a registration failure never strands a consumed approval.
       if (auth.authMethod === 'api_token' || wantsStatus || wantsBudget) {
         const claimIso = new Date().toISOString();
+        approvedClaimIso = claimIso;
+        let healedTaskId: string | null = null;
         const prep = await runAtomicUserMutation(
           repo,
           found.owner.userId,
@@ -5591,17 +5637,28 @@ export function registerProductionCoreRoutes(
             if (!target) return { save: false, value: { kind: 'not_found' as const } };
             let matchedId: string | null = null;
             if (auth.authMethod === 'api_token') {
-              const matched = fresh.workspace.reviewTasks.find(
-                (t) =>
-                  t.blogId === cmp.blogId &&
-                  t.actionKind === 'ad_campaign_update' &&
-                  t.status === 'APPROVED' &&
-                  t.approvedVia === 'human_session' &&
-                  !t.stale &&
-                  !t.consumedAt &&
-                  t.actionPayloadHash === expectedAdHash
-              );
+              const matched = fresh.workspace.reviewTasks.find((t) => {
+                if (
+                  t.blogId !== cmp.blogId ||
+                  t.actionKind !== 'ad_campaign_update' ||
+                  t.status !== 'APPROVED' ||
+                  t.approvedVia !== 'human_session' ||
+                  t.stale ||
+                  t.actionPayloadHash !== expectedAdHash
+                ) {
+                  return false;
+                }
+                if (!t.consumedAt) return true;
+                // Recover ONLY an exact prior confirmed no-write reservation whose cleanup save failed transiently.
+                const pendingClaim = getPendingNoWriteAdReleaseClaim(found.owner.userId, t.id);
+                return Boolean(
+                  pendingClaim &&
+                    t.consumedAt === pendingClaim &&
+                    t.executionDetail === 'Reserved for REST ad campaign update.'
+                );
+              });
               if (!matched) return { save: false, value: { kind: 'approval_required' as const } };
+              if (matched.consumedAt) healedTaskId = matched.id;
               matched.consumedAt = claimIso;
               matched.executionDetail = 'Reserved for REST ad campaign update.';
               matchedId = matched.id;
@@ -5635,6 +5692,9 @@ export function registerProductionCoreRoutes(
           };
         }
         approvedAdTaskId = prep.value.taskId;
+        if (healedTaskId) {
+          clearPendingNoWriteAdRelease(found.owner.userId, healedTaskId);
+        }
       }
 
       const releaseOpTokens = async () => {
@@ -5669,21 +5729,57 @@ export function registerProductionCoreRoutes(
         throw err;
       }
       if (!remote.ok) {
-        await releaseOpTokens();
         if (approvedAdTaskId) {
-          await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
-            const task = fresh.workspace.reviewTasks.find((t) => t.id === approvedAdTaskId);
-            if (task) {
-              if (remote.confirmedNoWrite) {
-                delete task.consumedAt;
-                task.executionDetail = `Upstream rejected (no write): ${remote.error}`;
-              } else {
-                // Keep consumedAt held when the remote POST may have succeeded; reconcile first.
-                task.executionDetail = `Unconfirmed upstream Meta Ads outcome (${remote.code}); reconcile live campaign state before retrying.`;
+          let cleanupSaved = false;
+          const cleanupAttempts = remote.confirmedNoWrite ? 3 : 1;
+          for (let attempt = 0; attempt < cleanupAttempts; attempt += 1) {
+            try {
+              await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
+                const target = fresh.workspace.adCampaigns.find((c) => c.id === id);
+                if (target) {
+                  if (wantsStatus && Array.isArray(target.activeStatusOps)) {
+                    target.activeStatusOps = target.activeStatusOps.filter((t) => t !== opToken);
+                    if (target.activeStatusOps.length === 0) target.statusOverlapDetected = false;
+                  }
+                  if (wantsBudget && Array.isArray(target.activeBudgetOps)) {
+                    target.activeBudgetOps = target.activeBudgetOps.filter((t) => t !== opToken);
+                    if (target.activeBudgetOps.length === 0) target.budgetOverlapDetected = false;
+                  }
+                }
+                const task = fresh.workspace.reviewTasks.find((t) => t.id === approvedAdTaskId);
+                if (task) {
+                  if (remote.confirmedNoWrite) {
+                    delete task.consumedAt;
+                    task.executionDetail = `Upstream rejected (no write): ${remote.error}`;
+                  } else {
+                    // Keep consumedAt held when the remote POST may have succeeded; reconcile first.
+                    task.executionDetail = `Unconfirmed upstream Meta Ads outcome (${remote.code}); reconcile live campaign state before retrying.`;
+                  }
+                }
+                return { save: true, value: true };
+              });
+              cleanupSaved = true;
+              break;
+            } catch {
+              if (attempt < cleanupAttempts - 1) {
+                await new Promise((r) => setTimeout(r, 30 * (attempt + 1)));
               }
             }
-            return { save: true, value: true };
-          }).catch(() => undefined);
+          }
+          if (!cleanupSaved && remote.confirmedNoWrite) {
+            recordPendingNoWriteAdRelease(found.owner.userId, approvedAdTaskId, approvedClaimIso);
+            reply.code(503);
+            return {
+              error:
+                'No provider update was sent, but releasing the approval reservation failed transiently. Retry this request once storage recovers.',
+              code: 'APPROVAL_RELEASE_PENDING',
+              confirmedNoWrite: true,
+              taskId: approvedAdTaskId,
+              providerManageUrl: remote.providerManageUrl
+            };
+          }
+        } else {
+          await releaseOpTokens();
         }
         reply.code(remote.status);
         return {
