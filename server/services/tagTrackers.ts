@@ -109,7 +109,17 @@ export function indexTaggedPublications(
       const plannerRowProviderId = plannerRow ? providerPostIdOf(plannerRow) : undefined;
       const telegramMatch = (!destination || plannerRowChat === destination) &&
         (!providerPostId || !plannerRowProviderId || plannerRowProviderId === providerPostId);
-      const row = providerRow ?? (!isHistory && (network !== 'telegram' || telegramMatch) ? plannerRow : undefined);
+      // The planner-ID fallback row may have been written for a different provider account (the
+      // brand was reconnected) or a different provider post. Attaching it would count that
+      // delivery's impressions and clicks a second time, so on every network a known account or
+      // provider post ID that differs leaves this publication counted but unmeasured.
+      const plannerRowAccount = plannerRow?.accountId?.trim();
+      const receiptAccount = accountId?.trim();
+      const accountMatch =
+        (!receiptAccount || !plannerRowAccount || plannerRowAccount === receiptAccount) &&
+        (!providerPostId || !plannerRowProviderId || plannerRowProviderId === providerPostId);
+      const row = providerRow ??
+        (!isHistory && (network === 'telegram' ? telegramMatch : accountMatch) ? plannerRow : undefined);
       const entry: TaggedPublication = {
         plannerPostId: post.id,
         network,

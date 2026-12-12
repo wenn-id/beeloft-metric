@@ -210,6 +210,43 @@ import {
   type UserProfile
 } from '../types.js';
 
+/**
+ * Revision records (`<postId>-rev-*`) of one brand grouped by the post they belong to. A record
+ * is listed under every prefix that ends before a `-rev-` marker, which is exactly the set of
+ * post IDs whose `startsWith(`${post.id}-rev-`)` test it would pass.
+ */
+function indexRevisionRecordsByParent(collections: PlannerPost[][], blogId: number): Map<string, PlannerPost[]> {
+  const byParent = new Map<string, PlannerPost[]>();
+  for (const collection of collections) {
+    for (const rec of collection) {
+      if (rec.blogId !== blogId) continue;
+      for (let at = rec.id.indexOf('-rev-'); at >= 0; at = rec.id.indexOf('-rev-', at + 1)) {
+        const parentId = rec.id.slice(0, at);
+        const list = byParent.get(parentId);
+        if (list) list.push(rec);
+        else byParent.set(parentId, [rec]);
+      }
+    }
+  }
+  return byParent;
+}
+
+/**
+ * A PUBLISHED receipt as stored on the revision record that archives an edited post. A receipt
+ * with no content digest on a custom-cover post predates cover-image tracking: it never
+ * established which cover was sent, so it must stay unstamped. Stamping it with the cover-aware
+ * digest would later read as proof that the current cover was delivered. Without cover fields
+ * the cover-aware and cover-less digests are the same value, so the stamp is exact.
+ */
+function archiveReceiptForRevision(
+  receipt: PostDeliveryResult,
+  archivedMedia: PlannerPost['media'],
+  archivedContentRevision: string
+): PostDeliveryResult {
+  if (receipt.contentRevision || hasOutboundCoverFields(archivedMedia)) return { ...receipt };
+  return { ...receipt, contentRevision: archivedContentRevision };
+}
+
 function computeBestTimesMatrix(workspace: BeeloftDatabase, blogId: number, network: string): number[][] {
   const matrix: number[][] = Array.from({ length: 7 }, () => Array(24).fill(0));
   const published = workspace.plannerPosts.filter(
@@ -4010,11 +4047,17 @@ export function registerProductionCoreRoutes(
     // Surface why a post cannot be published right now (derived at read time, never stored): the
     // same hold the manual publish route enforces, so the planner can show the reason on a DRAFT.
     const withHolds: Array<PlannerPost & { publishHold?: LegacyCoverPublishHold }> = [];
+    // Index this brand's revision records (active and Trash) by parent post once per request, so
+    // each hold check only reads the records that can belong to that post.
+    const revisionRecords = indexRevisionRecordsByParent(
+      [access.owner.workspace.plannerPosts, access.owner.workspace.deletedPosts],
+      access.brand.blogId
+    );
     for (const p of posts) {
       const hold =
         p.status !== 'PUBLISHED' && hasOutboundCoverFields(p.media)
           ? await resolveLegacyCoverPublishHold({
-              plannerPosts: [...access.owner.workspace.plannerPosts, ...access.owner.workspace.deletedPosts],
+              plannerPosts: revisionRecords.get(p.id) ?? [],
               post: p,
               expectedDestinationAccountIds: resolvePostDestinationAccountIds(access.brand, p.networks)
             })
@@ -4350,6 +4393,55 @@ export function registerProductionCoreRoutes(
         return { error: 'This post is already being published by another process.' };
       }
       try {
+        // The hold above was evaluated before this request owned the publish claim. Re-read the
+        // post, its brand and the receipt history (active and Trash) now that it does, and check
+        // the exact publish candidate again: a matching unverified receipt committed in between
+        // must stop the dispatch. Release the claim without calling any provider.
+        const claimedOwner = await repo.getUserById(found.owner.userId);
+        const claimedPost = claimedOwner?.workspace.plannerPosts.find(
+          (p) => p.id === existingPost.id && p.blogId === existingPost.blogId
+        );
+        const claimedBrand = claimedOwner?.workspace.brands.find(
+          (b) => b.blogId === existingPost.blogId && !b.deleted
+        );
+        const heldClaimToken = claimToken;
+        const releaseClaimWithoutDispatch = async () => {
+          const liveAt =
+            claimedPost?.status === 'SCHEDULED' && claimedBrand
+              ? zonedLocalToUtcIso(claimedPost.scheduledAt, claimedBrand.timezone || 'UTC')
+              : null;
+          await repo.finalizeScheduledPost(
+            existingPost.id,
+            heldClaimToken,
+            liveAt ? 'SCHEDULED' : 'FAILED',
+            liveAt ?? undefined
+          );
+        };
+        if (!claimedOwner || !claimedPost || !claimedBrand) {
+          await releaseClaimWithoutDispatch();
+          claimToken = null;
+          reply.code(409);
+          return { error: 'This post changed while publishing was starting. Refresh the post and try again.' };
+        }
+        const claimedCandidate: PlannerPost = {
+          ...holdCandidate,
+          deliveryResults: claimedPost.deliveryResults?.map((d) => ({ ...d }))
+        };
+        if (hasOutboundCoverFields(claimedCandidate.media) &&
+            await computeLegacyPlannerContentRevision(claimedCandidate) !== await computeLegacyPlannerContentRevision(claimedPost)) {
+          claimedCandidate.deliveryResults = claimedCandidate.deliveryResults?.filter((r) => r.contentRevision);
+        }
+        const claimedHold = await resolveLegacyCoverPublishHold({
+          plannerPosts: [...claimedOwner.workspace.plannerPosts, ...claimedOwner.workspace.deletedPosts],
+          post: claimedCandidate,
+          expectedDestinationAccountIds: resolvePostDestinationAccountIds(claimedBrand, effectiveNetworks)
+        });
+        if (claimedHold) {
+          await releaseClaimWithoutDispatch();
+          claimToken = null;
+          reply.code(409);
+          return { code: claimedHold.code, error: claimedHold.reason, networks: claimedHold.networks };
+        }
         const publishBrand = found.owner.workspace.brands.find((b) => b.blogId === existingPost.blogId);
         prePublishBaseRevision = await computePlannerPostRevision(postToRevisionInput(existingPost, publishBrand));
         prePublishContentRevision = await computePlannerContentRevision(existingPost);
@@ -4379,10 +4471,7 @@ export function registerProductionCoreRoutes(
             notes: `Earlier published revision (${oldShort}) preserved separately before retry edit.`,
             deliveryResults: existingPost.deliveryResults
               .filter((d) => d.status === 'PUBLISHED')
-              .map((d) => ({
-                ...d,
-                contentRevision: d.contentRevision ?? prePublishContentRevision!
-              }))
+              .map((d) => archiveReceiptForRevision(d, existingPost.media, prePublishContentRevision!))
           };
         }
         const draftPost: PlannerPost = {
@@ -4509,7 +4598,7 @@ export function registerProductionCoreRoutes(
             error: 'Publishing lock expired while dispatching. Refresh the post to verify delivery status before retrying.'
           };
         }
-        await repo.finalizeScheduledPost(existingPost.id, claimToken, 'FAILED');
+        await repo.finalizeScheduledPost(existingPost.id, claimToken!, 'FAILED');
         throw err;
       }
     }
@@ -4746,10 +4835,7 @@ export function registerProductionCoreRoutes(
               notes: `Earlier published revision (${oldShort}) preserved separately after post edit.`,
               deliveryResults: preEditSnapshot.deliveryResults
                 .filter((d) => d.status === 'PUBLISHED')
-                .map((d) => ({
-                  ...d,
-                  contentRevision: d.contentRevision ?? prevContentRevision
-                }))
+                .map((d) => archiveReceiptForRevision(d, preEditSnapshot.media, prevContentRevision))
             };
             const existingOldIdx = fresh.workspace.plannerPosts.findIndex((p) => p.id === oldRevId);
             if (existingOldIdx >= 0) fresh.workspace.plannerPosts[existingOldIdx] = oldRevRecord;
@@ -5724,6 +5810,123 @@ export function registerProductionCoreRoutes(
     };
   });
 
+  // Explicit recovery for operation markers that no request will ever clean up (the request that
+  // registered them ended without saving its completion, e.g. storage failed after Meta confirmed
+  // the write). Signed-in browser session only. It reads the campaign's live state from Meta
+  // first and changes nothing when that read fails. It then applies the live state, removes only
+  // the markers it saw before the read, and leaves every linked approval consumed: completion is
+  // tracked here, replay eligibility is not restored. A request that is in fact still in flight
+  // stays fenced: when it finishes it no longer finds its own marker last in the list, treats the
+  // update as overlapped and reconciles from Meta instead of applying its own acknowledgement.
+  app.post('/api/v2/advertising/campaigns/:id/reconcile-operations', async (req, reply) => {
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    if (auth.authMethod === 'api_token') {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Reconciling campaign operation markers requires a signed-in human browser session.'
+      };
+    }
+    if (!assertTrustedBrowserOrigin(req, reply)) {
+      return { error: 'Untrusted request origin.' };
+    }
+    const { id } = req.params as { id: string };
+    const found = await findWorkspaceOwnerForItem(
+      repo,
+      auth.user,
+      (owner) => {
+        const hit = owner.workspace.adCampaigns.find((c) => c.id === id);
+        return hit ? { item: hit, blogId: hit.blogId } : null;
+      },
+      { requireWrite: true }
+    );
+    if (!found.ok) {
+      reply.code(found.status);
+      return { error: found.status === 404 ? 'Campaign not found.' : found.error };
+    }
+    const cmp = found.item;
+    if (cmp.source !== 'imported' || cmp.platform !== 'metaAds') {
+      reply.code(400);
+      return { error: 'Only imported Meta Ads campaigns keep provider operation markers.' };
+    }
+    const seenStatusOps = Array.isArray(cmp.activeStatusOps) ? [...cmp.activeStatusOps] : [];
+    const seenBudgetOps = Array.isArray(cmp.activeBudgetOps) ? [...cmp.activeBudgetOps] : [];
+    if (seenStatusOps.length === 0 && seenBudgetOps.length === 0) {
+      return { data: cmp, clearedMarkers: 0, detail: 'No unfinished operation markers on this campaign.' };
+    }
+    const live = await reconcileRemoteAdCampaignState({ repo, env: req.env, blogId: cmp.blogId, campaign: cmp });
+    if (
+      !live ||
+      (seenStatusOps.length > 0 && !live.status) ||
+      (seenBudgetOps.length > 0 && live.dailyBudget === undefined)
+    ) {
+      reply.code(502);
+      return {
+        error:
+          'The live campaign state could not be read from Meta Ads. Operation markers were left unchanged.',
+        code: 'PROVIDER_RECONCILIATION_FAILED',
+        providerManageUrl: getProviderManageUrl(cmp.platform)
+      };
+    }
+    const saved = await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
+      const target = fresh.workspace.adCampaigns.find((c) => c.id === id);
+      if (!target) return { save: false, value: null };
+      const cleared = new Set<string>();
+      // The lists are kept as arrays (never deleted) even when empty: an in-flight request detects
+      // that its marker was removed by finding the list without its own token at the end.
+      const clearField = (
+        seen: string[],
+        current: string[] | undefined
+      ): { remaining: string[]; removedAny: boolean } => {
+        const remaining = (Array.isArray(current) ? current : []).filter((tok) => !seen.includes(tok));
+        for (const tok of seen) if ((current ?? []).includes(tok)) cleared.add(tok);
+        return { remaining, removedAny: remaining.length !== (current ?? []).length };
+      };
+      if (seenStatusOps.length > 0) {
+        const { remaining, removedAny } = clearField(seenStatusOps, target.activeStatusOps);
+        target.activeStatusOps = remaining;
+        // A marker registered after the read-back belongs to a newer request: keep its overlap
+        // flag so that request reconciles for itself, and do not apply the older read.
+        if (remaining.length === 0) {
+          target.statusOverlapDetected = false;
+          if (removedAny && live.status) target.status = live.status;
+        }
+      }
+      if (seenBudgetOps.length > 0) {
+        const { remaining, removedAny } = clearField(seenBudgetOps, target.activeBudgetOps);
+        target.activeBudgetOps = remaining;
+        if (remaining.length === 0) {
+          target.budgetOverlapDetected = false;
+          if (removedAny && live.dailyBudget !== undefined) target.dailyBudget = live.dailyBudget;
+        }
+      }
+      if (cleared.size === 0) return { save: false, value: { target, cleared: 0 } };
+      if (live.currency) target.currency = live.currency;
+      if (live.currencyOffset) target.currencyOffset = live.currencyOffset;
+      for (const task of fresh.workspace.reviewTasks) {
+        if (!task.pendingOpToken || !cleared.has(task.pendingOpToken)) continue;
+        // A recorded no-write outcome keeps its own retry/release path; leave that task as is.
+        if (getPendingNoWriteApprovalRelease(task)) continue;
+        delete task.pendingOpToken;
+        if (!task.consumedAt) task.consumedAt = new Date().toISOString();
+        task.executionDetail =
+          'Operation marker cleared by a signed-in operator after reading the live Meta Ads campaign state. The approval stays consumed; request a fresh approval for another change.';
+      }
+      return { save: true, value: { target, cleared: cleared.size } };
+    });
+    if (!saved?.value) {
+      reply.code(404);
+      return { error: 'Campaign not found.' };
+    }
+    return {
+      data: saved.value.target,
+      clearedMarkers: saved.value.cleared,
+      providerSynced: true,
+      detail: 'Reconciled live Meta Ads state and cleared unfinished operation markers.'
+    };
+  });
+
   app.post('/api/v2/advertising/campaigns', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
@@ -6077,7 +6280,13 @@ export function registerProductionCoreRoutes(
 
       // Merge ONLY fields confirmed by THIS operation (or authoritative reconciliation) against a
       // fresh workspace revision, and clear this request's in-flight operation token.
-      const saved = await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
+      // The provider write is confirmed at this point, so this save is what records completion:
+      // it applies the confirmed state, removes this operation's marker and keeps the approval
+      // consumed. A storage error here used to end the request with the marker still registered
+      // and nothing able to retire it (a successful write has no no-write evidence). Retry the
+      // same idempotent save before giving up; if every attempt fails the marker stays (fail
+      // closed) until a signed-in person reconciles the campaign.
+      const completeConfirmedUpdate = () => runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
         const target = fresh.workspace.adCampaigns.find((c) => c.id === id);
         if (!target) return { save: false, value: null };
         if (applyStatus !== undefined) target.status = applyStatus;
@@ -6104,6 +6313,17 @@ export function registerProductionCoreRoutes(
         }
         return { save: true, value: target };
       });
+      let saved: Awaited<ReturnType<typeof completeConfirmedUpdate>> | undefined;
+      const completionAttempts = 3;
+      for (let attempt = 0; attempt < completionAttempts; attempt += 1) {
+        try {
+          saved = await completeConfirmedUpdate();
+          break;
+        } catch (err) {
+          if (attempt === completionAttempts - 1) throw err;
+          await new Promise((r) => setTimeout(r, 30 * (attempt + 1)));
+        }
+      }
       if (!saved?.value) {
         reply.code(404);
         return { error: 'Campaign not found.' };

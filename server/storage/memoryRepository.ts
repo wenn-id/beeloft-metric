@@ -1158,34 +1158,53 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async claimScheduledPost(postId: string, staleSeconds = 120): Promise<string | null> {
     await this.ensureReady();
-    if (!this.data.scheduledPosts) this.data.scheduledPosts = [];
-    const row = this.data.scheduledPosts.find((p) => p.postId === postId);
-    if (!row) return null;
-    const nowMs = Date.now();
-    const nowIso = new Date(nowMs).toISOString();
-    const staleIso = new Date(nowMs - staleSeconds * 1000).toISOString();
-    const claimable =
-      row.status === 'SCHEDULED' ||
-      (row.status === 'PUBLISHING' && Boolean(row.claimedAt) && row.claimedAt! <= staleIso);
-    if (!claimable) return null;
-    const claimToken = randomToken('pub', 10);
-    row.status = 'PUBLISHING';
-    row.claimedAt = nowIso;
-    row.claimToken = claimToken;
-    row.updatedAt = nowIso;
-    await this.flush();
-    return claimToken;
+    // Claims are taken, renewed and finalized under the same persist lock. A finalize whose flush
+    // fails restores its own snapshot of the row; a claim changed outside the lock while that
+    // flush was pending would be overwritten by the restore.
+    return this.withPersistLock(async () => {
+      if (!this.data.scheduledPosts) this.data.scheduledPosts = [];
+      const row = this.data.scheduledPosts.find((p) => p.postId === postId);
+      if (!row) return null;
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const staleIso = new Date(nowMs - staleSeconds * 1000).toISOString();
+      const claimable =
+        row.status === 'SCHEDULED' ||
+        (row.status === 'PUBLISHING' && Boolean(row.claimedAt) && row.claimedAt! <= staleIso);
+      if (!claimable) return null;
+      const prior = { ...row };
+      const claimToken = randomToken('pub', 10);
+      row.status = 'PUBLISHING';
+      row.claimedAt = nowIso;
+      row.claimToken = claimToken;
+      row.updatedAt = nowIso;
+      try {
+        await this.flushUnlocked();
+      } catch (error) {
+        Object.assign(row, prior);
+        throw error;
+      }
+      return claimToken;
+    });
   }
 
   async renewPublishClaim(postId: string, claimToken: string): Promise<boolean> {
     await this.ensureReady();
-    const row = this.data.scheduledPosts?.find((post) =>
-      post.postId === postId && post.claimToken === claimToken && post.status === 'PUBLISHING'
-    );
-    if (!row) return false;
-    row.claimedAt = row.updatedAt = new Date().toISOString();
-    await this.flush();
-    return true;
+    return this.withPersistLock(async () => {
+      const row = this.data.scheduledPosts?.find((post) =>
+        post.postId === postId && post.claimToken === claimToken && post.status === 'PUBLISHING'
+      );
+      if (!row) return false;
+      const prior = { ...row };
+      row.claimedAt = row.updatedAt = new Date().toISOString();
+      try {
+        await this.flushUnlocked();
+      } catch (error) {
+        Object.assign(row, prior);
+        throw error;
+      }
+      return true;
+    });
   }
 
   async claimManualPostPublish(params: {
@@ -1196,35 +1215,46 @@ export class MemoryPlatformRepository implements PlatformRepository {
     staleSeconds?: number;
   }): Promise<string | null> {
     await this.ensureReady();
-    if (!this.data.scheduledPosts) this.data.scheduledPosts = [];
-    const staleSeconds = params.staleSeconds ?? 120;
-    const nowMs = Date.now();
-    const nowIso = new Date(nowMs).toISOString();
-    const staleIso = new Date(nowMs - staleSeconds * 1000).toISOString();
+    return this.withPersistLock(async () => {
+      if (!this.data.scheduledPosts) this.data.scheduledPosts = [];
+      const scheduledPosts = this.data.scheduledPosts;
+      const staleSeconds = params.staleSeconds ?? 120;
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const staleIso = new Date(nowMs - staleSeconds * 1000).toISOString();
 
-    let row = this.data.scheduledPosts.find((p) => p.postId === params.postId);
-    if (!row) {
-      row = {
+      const existing = scheduledPosts.find((p) => p.postId === params.postId);
+      if (existing?.status === 'PUBLISHED') return null;
+      if (existing?.status === 'PUBLISHING' && existing.claimedAt && existing.claimedAt > staleIso) return null;
+      const row = existing ?? {
         postId: params.postId,
         userId: params.userId,
         blogId: params.blogId,
         scheduledAt: params.scheduledAt,
-        status: 'FAILED',
+        status: 'FAILED' as const,
         claimedAt: null,
         claimToken: null,
         updatedAt: nowIso
       };
-      this.data.scheduledPosts.push(row);
-    }
-    if (row.status === 'PUBLISHED') return null;
-    if (row.status === 'PUBLISHING' && row.claimedAt && row.claimedAt > staleIso) return null;
-    const claimToken = randomToken('pub', 10);
-    row.status = 'PUBLISHING';
-    row.claimedAt = nowIso;
-    row.claimToken = claimToken;
-    row.updatedAt = nowIso;
-    await this.flush();
-    return claimToken;
+      const prior = existing ? { ...existing } : null;
+      if (!existing) scheduledPosts.push(row);
+      const claimToken = randomToken('pub', 10);
+      row.status = 'PUBLISHING';
+      row.claimedAt = nowIso;
+      row.claimToken = claimToken;
+      row.updatedAt = nowIso;
+      try {
+        await this.flushUnlocked();
+      } catch (error) {
+        if (prior) Object.assign(row, prior);
+        else {
+          const at = scheduledPosts.indexOf(row);
+          if (at >= 0) scheduledPosts.splice(at, 1);
+        }
+        throw error;
+      }
+      return claimToken;
+    });
   }
 
   async finalizeScheduledPost(

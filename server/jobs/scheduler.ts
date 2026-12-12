@@ -401,6 +401,7 @@ export async function runScheduledJobs(
       // Workspace saves preserve active claims. Compare the committed version at the point the
       // claim is released so an edit in that window cannot leave the previous schedule queued.
       let latest = holdOutcome?.user ?? null;
+      let claimReleased = !latest;
       for (let attempt = 0; latest && attempt < 3; attempt += 1) {
         const livePost = latest.workspace.plannerPosts.find((p) => p.id === due.postId);
         const liveBrand = latest.workspace.brands.find((b) => b.blogId === livePost?.blogId && !b.deleted);
@@ -412,9 +413,23 @@ export async function runScheduledJobs(
           due.postId, claimToken, finalStatus, nextAt ?? undefined, latest.version ?? 0
         );
         estStmts += 1;
-        if (finalized !== false || attempt === 2 || (isGlobalCron && estStmts + 3 + flowReserve > stmtBudget)) break;
+        if (finalized !== false) {
+          claimReleased = true;
+          break;
+        }
+        if (attempt === 2 || (isGlobalCron && estStmts + 4 + flowReserve > stmtBudget)) break;
         latest = await repo.getUserById(due.userId, { chunks: ['plannerPosts'] });
         estStmts += 2;
+      }
+      if (!claimReleased && holdOutcome?.user) {
+        // Every versioned release lost to a newer workspace save (or the statement budget ran
+        // out). Nothing was dispatched, so give the claim back now instead of leaving the row in
+        // PUBLISHING until the claim expires. This release is not tied to a workspace version and
+        // writes no schedule or outcome of its own: the row keeps its stored time and goes back to
+        // SCHEDULED, and the next tick reads the committed workspace and decides (publish, hold
+        // again, or drop a post that is no longer scheduled).
+        await repo.finalizeScheduledPost(due.postId, claimToken, 'SCHEDULED');
+        estStmts += 1;
       }
       continue;
     }

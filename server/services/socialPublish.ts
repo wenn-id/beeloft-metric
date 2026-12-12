@@ -327,6 +327,27 @@ function receiptMatchesDestination(receipt: PostDeliveryResult, expectedAccount?
   return !expected || !recorded || recorded === expected;
 }
 
+/**
+ * Whether a delivery receipt is for the destination this post would be sent to now. This is the
+ * single rule shared by the publisher (skip an already-delivered destination), the legacy-cover
+ * publish hold and Trash restore, so they can never disagree about what counts as "already there".
+ *
+ * A Telegram post that overrides the destination chat is sent to that chat whatever the
+ * credential's default chat is, and the receipt's `accountId` records the default chat, not the
+ * chat that received the message. The override is part of the content revision, so a receipt for
+ * the same revision is for the same chat: it matches even after the default chat was changed.
+ * Every other destination is matched by provider account (an unrecorded account on either side
+ * counts as the same account).
+ */
+export function receiptMatchesPostDestination(
+  post: Pick<PlannerPost, 'networkOverrides'>,
+  receipt: PostDeliveryResult,
+  expectedAccount?: string
+): boolean {
+  if (receipt.network === 'telegram' && post.networkOverrides?.telegram?.chatId?.trim()) return true;
+  return receiptMatchesDestination(receipt, expectedAccount);
+}
+
 export async function resolveTrustedLegacyCoverNetworks(params: LegacyCoverEvidenceInput): Promise<Set<NetworkKey>> {
   const receipts = await resolveVerifiedLegacyCoverReceipts(params);
   return new Set(receipts.map((r) => r.network));
@@ -367,14 +388,25 @@ export async function findUnverifiedLegacyCoverReceipts(
   const currentDigest = await computePlannerContentRevision(post);
   const legacyDigest = await computeLegacyPlannerContentRevision(post);
   if (legacyDigest === currentDigest) return [];
-  return (post.deliveryResults ?? []).filter(
-    (d) =>
-      post.networks.includes(d.network) &&
-      (!d.contentRevision || d.contentRevision === legacyDigest) &&
-      (d.status === 'PUBLISHED' || Boolean(d.threadPartIds?.length) || Boolean(d.storySlideIds?.length)) &&
-      receiptMatchesDestination(d, expectedDestinationAccountIds?.[d.network]) &&
-      !trustedLegacyCoverNetworks.has(d.network)
-  );
+  const unverified = (d: PostDeliveryResult): boolean =>
+    post.networks.includes(d.network) &&
+    (!d.contentRevision || d.contentRevision === legacyDigest) &&
+    (d.status === 'PUBLISHED' || Boolean(d.threadPartIds?.length) || Boolean(d.storySlideIds?.length)) &&
+    receiptMatchesPostDestination(post, d, expectedDestinationAccountIds?.[d.network]) &&
+    !trustedLegacyCoverNetworks.has(d.network);
+  const found: PostDeliveryResult[] = [];
+  for (const d of post.deliveryResults ?? []) {
+    if (unverified(d)) found.push(d);
+    // An earlier account's delivery kept as history on a later account's result is still a
+    // delivery to that earlier account. The publisher only reuses history that carries the
+    // current cover-aware revision, so after a reconnect back to that account it would send
+    // again. History always records its account, and it only counts for that same account.
+    for (const h of d.supersededAccountReceipts ?? []) {
+      const flat: PostDeliveryResult = { ...h, network: d.network };
+      if (receiptAccountKey(flat) && unverified(flat)) found.push(flat);
+    }
+  }
+  return found;
 }
 
 export const UNVERIFIED_LEGACY_COVER_RECEIPT_CODE = 'UNVERIFIED_LEGACY_COVER_RECEIPT';
@@ -419,7 +451,7 @@ export async function resolveLegacyCoverPublishHold(params: LegacyCoverEvidenceI
       if (r.contentRevision ? r.contentRevision !== legacyDigest : !recHasSameLegacyContent) continue;
       if (!post.networks.includes(r.network) || trusted.has(r.network)) continue;
       // A delivery recorded for a different, known account is not this destination.
-      if (!receiptMatchesDestination(r, params.expectedDestinationAccountIds?.[r.network])) continue;
+      if (!receiptMatchesPostDestination(post, r, params.expectedDestinationAccountIds?.[r.network])) continue;
       held.add(r.network);
     }
   }
@@ -430,7 +462,7 @@ export async function resolveLegacyCoverPublishHold(params: LegacyCoverEvidenceI
     const alreadyPublished = [d, ...history].some((receipt) =>
       receipt.status === 'PUBLISHED' &&
       receipt.contentRevision === currentDigest &&
-      receiptMatchesDestination(receipt, params.expectedDestinationAccountIds?.[d.network])
+      receiptMatchesPostDestination(post, { ...receipt, network: d.network }, params.expectedDestinationAccountIds?.[d.network])
     );
     if (alreadyPublished) held.delete(d.network);
   }
@@ -439,7 +471,7 @@ export async function resolveLegacyCoverPublishHold(params: LegacyCoverEvidenceI
   return {
     code: UNVERIFIED_LEGACY_COVER_RECEIPT_CODE,
     networks,
-    reason: `Publishing is on hold for ${networks.join(', ')}: an earlier delivery of this custom-cover post predates cover-image tracking and cannot be verified, so publishing now could post it there a second time. Check the destination first. If it is already live there, remove that destination from the post; changing the text or media makes it a new revision that can be published.`
+    reason: `Publishing is on hold for ${networks.join(', ')}: an earlier delivery of this custom-cover post predates cover-image tracking and cannot be verified, so publishing now could post it there a second time. Check the destination first. If the post is already live there, do not publish it again: move this post to Trash when it has no other destination left to send, or remove that destination through the API or a connected agent. If it is not live there, create a new post with the same content and publish that one; a new post, or changed text or media, is a new revision that is not held.`
   };
 }
 
@@ -787,7 +819,7 @@ async function dispatchPostToConnectedNetworks(params: {
     currentDispatchAccountId = '';
     const targetAccountId = resolveTargetAccountId(net);
     const matchesTargetAccount = (r: PostDeliveryResult | undefined): boolean =>
-      r !== undefined && receiptMatchesDestination(r, targetAccountId);
+      r !== undefined && receiptMatchesPostDestination(params.post, { ...r, network: net }, targetAccountId);
     const currentPublished = priorPublished.get(net);
     // A confirmed delivery to the target account skips the destination, whether it is the current
     // result or history kept from before a reconnect to another account.

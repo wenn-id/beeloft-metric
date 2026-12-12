@@ -90,6 +90,7 @@ import {
 import {
   dispatchOutboundSocialReply,
   processPendingFlowDeliveries,
+  receiptMatchesPostDestination,
   validatePostDestinationCapabilities,
   verifyWebhookSignature
 } from '../services/socialPublish.js';
@@ -117,6 +118,7 @@ import {
   computePlannerPostRevision,
   hasOutboundCoverFields,
   postToRevisionInput,
+  resolvePostDestinationAccountIds,
   sanitizeNetworkOverrides
 } from '../services/plannerRevision.js';
 import { TOKEN_SCHEDULE_HOLD_ERROR, TOKEN_SCHEDULE_HOLD_NOTE } from '../services/publishApproval.js';
@@ -2272,12 +2274,21 @@ export function registerProductionExtraRoutes(
         // receiptCheckpoint whose own media snapshot matches the cover-aware currentContentRevision.
         const knownPublishedForRevision = new Map<NetworkKey, PostDeliveryResult>();
         let hasUnverifiedLegacyCoverReceipt = false;
+        // A receipt only speaks for the destination the post would be sent to now. One recorded
+        // for a different, known provider account (the brand was reconnected since) stays on its
+        // record as history: it neither marks the restored post published nor holds it. Same rule
+        // as the publisher, so restore and dispatch agree on what is already delivered.
+        const destinationAccountIds = resolvePostDestinationAccountIds(brand, activePost.networks);
+        const forCurrentDestination = (r: PostDeliveryResult): boolean =>
+          receiptMatchesPostDestination(activePost, r, destinationAccountIds?.[r.network]);
         for (const r of activePost.deliveryResults ?? []) {
           const exactCoverAwareMatch =
             r.contentRevision === currentContentRevision ||
             (!r.contentRevision && legacyContentRevision === null);
           if (r.status === 'PUBLISHED' && exactCoverAwareMatch) {
-            knownPublishedForRevision.set(r.network, { ...r, contentRevision: currentContentRevision });
+            if (forCurrentDestination(r)) {
+              knownPublishedForRevision.set(r.network, { ...r, contentRevision: currentContentRevision });
+            }
           } else if (
             r.status === 'PUBLISHED' &&
             legacyContentRevision !== null &&
@@ -2300,6 +2311,7 @@ export function registerProductionExtraRoutes(
               ? (await computeLegacyPlannerContentRevision(revRec)) === legacyContentRevision
               : (await computePlannerContentRevision(revRec)) === currentContentRevision);
           for (const r of revRec.deliveryResults ?? []) {
+            if (!forCurrentDestination(r)) continue;
             const matchesReceipt =
               r.contentRevision === currentContentRevision ||
               (!r.contentRevision && legacyContentRevision === null && revRecHasSameUnstampedContent) ||
