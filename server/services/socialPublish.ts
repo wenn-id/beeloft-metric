@@ -223,7 +223,7 @@ async function pollInstagramVideoContainer(params: {
   ).catch(() => null);
   const body = res?.ok ? await res.json().catch(() => null) as { status_code?: string } | null : null;
   const code = body?.status_code;
-  if (code === 'FINISHED') return { ok: true };
+  if (code === 'FINISHED' || code === 'PUBLISHED') return { ok: true };
   if (code === 'ERROR' || code === 'EXPIRED') return { ok: false, detail: 'Instagram container ' + code };
   throw new Processing();
 }
@@ -2042,6 +2042,8 @@ async function dispatchPostToConnectedNetworks(params: {
           }
         }
       } else if (net === 'tiktok') {
+        const mode = override.mode || 'DIRECT_POST';
+        const isDraft = mode === 'DRAFT_INBOX';
         const confirmTikTok = async (id?: string) => {
           if (!id) throw new Error('Missing provider post ID');
           jobId = id;
@@ -2055,6 +2057,16 @@ async function dispatchPostToConnectedNetworks(params: {
           const data = json?.data;
           if (data?.status === 'FAILED') return recordFail('TikTok rejected the upload.');
           const postId = data?.publicaly_available_post_id?.[0] ?? data?.publicly_available_post_id?.[0];
+          if (isDraft) {
+            if (data?.status !== 'SEND_TO_USER_INBOX' && data?.status !== 'PUBLISH_COMPLETE') throw new Processing();
+            recordReceipt({
+              network: net, status: 'PUBLISHED', detail: 'Sent to TikTok creator inbox',
+              attemptedAt: attemptIso, providerPostId: String(postId || id),
+              acceptedParts: capCheck.acceptedParts, acceptedAttachmentIds: capCheck.acceptedAttachmentIds
+            });
+            results.push('tiktok: sent to creator inbox');
+            return;
+          }
           if (data?.status !== 'PUBLISH_COMPLETE' || !postId) throw new Processing();
           recordReceipt({
             network: net, status: 'PUBLISHED', detail: 'TikTok confirmed publication',
@@ -2068,7 +2080,6 @@ async function dispatchPostToConnectedNetworks(params: {
           await emitProgress();
           continue;
         }
-        const mode = override.mode || 'DIRECT_POST';
         const privacy =
           override.privacyLevel === 'PUBLIC_TO_EVERYONE' ||
           override.privacyLevel === 'MUTUAL_FOLLOW_FRIENDS' ||
@@ -2080,7 +2091,6 @@ async function dispatchPostToConnectedNetworks(params: {
         if (videoItems.length === 0 && imageItems.length === 0) {
           recordFail('TikTok requires at least 1 video or image attachment');
         } else if (videoItems.length > 0) {
-          const isDraft = mode === 'DRAFT_INBOX';
           const endpoint = isDraft
             ? 'https://open.tiktokapis.com/v2/post/publish/inbox/video/init/'
             : 'https://open.tiktokapis.com/v2/post/publish/video/init/';
@@ -2128,7 +2138,6 @@ async function dispatchPostToConnectedNetworks(params: {
             await confirmTikTok(body.data?.publish_id);
           }
         } else {
-          const isDraft = mode === 'DRAFT_INBOX';
           const res = await fetchWithTimeout(
             'https://open.tiktokapis.com/v2/post/publish/content/init/',
             {

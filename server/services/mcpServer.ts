@@ -2321,7 +2321,8 @@ export async function handleMcpJsonRpc(params: {
         if (!claimToken) {
           return rpcResult(req.id, toolErr('PUBLISH_IN_PROGRESS', 'This post is already being published by another process.'), negotiatedProto);
         }
-        let finalStatus: 'PUBLISHED' | 'FAILED' = 'FAILED';
+        let finalStatus: 'PUBLISHED' | 'FAILED' | 'SCHEDULED' = 'FAILED';
+        let finalRescheduleAtIso: string | undefined;
         try {
           const freshOwner = await repo.getUserById(found.owner.userId);
           const freshTask = freshOwner?.workspace.reviewTasks.find((t) => t.id === task.id);
@@ -2393,7 +2394,20 @@ export async function handleMcpJsonRpc(params: {
           });
           const anyPublished =
             draftPost.status === 'PUBLISHED' || pubRes.deliveryResults.some((d) => d.status === 'PUBLISHED');
-          finalStatus = draftPost.status === 'PUBLISHED' ? 'PUBLISHED' : 'FAILED';
+          const anyPendingOrUncertain =
+            draftPost.status === 'SCHEDULED' ||
+            pubRes.deliveryResults.some(
+              (d) => d.status === 'PROCESSING' || d.status === 'RETRY' || d.status === 'UNCONFIRMED'
+            );
+          if (draftPost.status === 'PUBLISHED') {
+            finalStatus = 'PUBLISHED';
+          } else if (draftPost.status === 'SCHEDULED') {
+            finalStatus = 'SCHEDULED';
+            finalRescheduleAtIso =
+              pubRes.deliveryResults.map((r) => r.retryAt || '').filter(Boolean).sort()[0] || undefined;
+          } else {
+            finalStatus = 'FAILED';
+          }
           const execDetail = draftPost.notes || `Dispatched with status ${draftPost.status}`;
 
           await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
@@ -2414,7 +2428,7 @@ export async function handleMcpJsonRpc(params: {
             }
             const targetTask = fresh.workspace.reviewTasks.find((t) => t.id === task.id);
             if (targetTask) {
-              if (anyPublished && !targetTask.consumedAt) {
+              if ((anyPublished || anyPendingOrUncertain) && !targetTask.consumedAt) {
                 targetTask.consumedAt = nowIso;
               }
               targetTask.executionDetail = execDetail;
@@ -2424,7 +2438,7 @@ export async function handleMcpJsonRpc(params: {
                 tool: toolName,
                 scope: requiredScope,
                 blogId: task.blogId,
-                status: anyPublished ? 'ok' : 'error',
+                status: anyPublished || draftPost.status === 'SCHEDULED' ? 'ok' : 'error',
                 authMethod: auth.authMethod,
                 detail: `Executed publish task ${task.id} -> ${draftPost.status}`
               });
@@ -2438,7 +2452,7 @@ export async function handleMcpJsonRpc(params: {
               tool: toolName,
               scope: requiredScope,
               blogId: task.blogId,
-              status: anyPublished ? 'ok' : 'error',
+              status: anyPublished || draftPost.status === 'SCHEDULED' ? 'ok' : 'error',
               authMethod: auth.authMethod,
               detail: `Executed publish task ${task.id} -> ${draftPost.status}`
             });
@@ -2451,7 +2465,7 @@ export async function handleMcpJsonRpc(params: {
               taskId: task.id,
               postId: existingPost.id,
               postStatus: draftPost.status,
-              consumedAt: anyPublished ? nowIso : null,
+              consumedAt: anyPublished || anyPendingOrUncertain ? nowIso : null,
               detail: execDetail,
               deliveryResults: pubRes.deliveryResults
             }),
@@ -2470,7 +2484,9 @@ export async function handleMcpJsonRpc(params: {
           }
           throw err;
         } finally {
-          await repo.finalizeScheduledPost(existingPost.id, claimToken, finalStatus).catch(() => undefined);
+          await repo
+            .finalizeScheduledPost(existingPost.id, claimToken, finalStatus, finalRescheduleAtIso)
+            .catch(() => undefined);
         }
       }
 

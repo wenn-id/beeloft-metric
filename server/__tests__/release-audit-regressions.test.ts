@@ -618,3 +618,48 @@ it.each(['instagram', 'tiktok'] as const)('resumes %s video without reinitializi
   expect(second.deliveryResults[0]).toMatchObject({ status: 'PUBLISHED', providerPostId: 'confirmed' });
   expect(starts).toBe(1);
 });
+
+it('confirms TikTok DRAFT_INBOX on SEND_TO_USER_INBOX and accepts Instagram PUBLISHED container status', async () => {
+  const repo = REPOS[0][1]();
+  const hTt = await workspace(repo, 'tiktok', 'tiktok-draft');
+  const ttState = await hTt.workspace();
+  const ttPost = scheduledPost(hTt.blogId, 'tiktok', 'draft-video');
+  ttPost.media = [{ id: 'clip', type: 'VIDEO', url: 'https://media.example/clip.mp4' }];
+  ttPost.networkOverrides = { tiktok: { mode: 'DRAFT_INBOX' } };
+  vi.useFakeTimers({ toFake: ['Date'] });
+  let ttReady = false;
+  let ttStarts = 0;
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+    const url = String(input);
+    if (url.includes('status/fetch')) {
+      return Response.json({ data: { status: ttReady ? 'SEND_TO_USER_INBOX' : 'PROCESSING_UPLOAD' } });
+    }
+    if (url.includes('status_code')) {
+      return Response.json({ status_code: 'PUBLISHED' });
+    }
+    if (url.includes('media_publish')) {
+      return Response.json({ id: 'ig-pub-1' });
+    }
+    ttStarts += 1;
+    return Response.json({ id: 'ig-container-1', data: { publish_id: 'tt-inbox-job-1' } });
+  });
+
+  const ttFirst = await publishPostToConnectedNetworks({ repo, workspace: ttState, post: ttPost });
+  expect(ttFirst.deliveryResults[0].status).toBe('PROCESSING');
+  ttReady = true;
+  vi.setSystemTime(Date.now() + 61000);
+  const ttSecond = await publishPostToConnectedNetworks({ repo, workspace: ttState, post: ttPost });
+  expect(ttSecond.deliveryResults[0]).toMatchObject({
+    status: 'PUBLISHED',
+    providerPostId: 'tt-inbox-job-1'
+  });
+  expect(ttStarts).toBe(1);
+
+  const hIg = await workspace(repo, 'instagram', 'ig-published-container');
+  const igState = await hIg.workspace();
+  const igPost = scheduledPost(hIg.blogId, 'instagram', 'reel-video');
+  igPost.media = [{ id: 'clip2', type: 'VIDEO', url: 'https://media.example/clip2.mp4' }];
+  igPost.networkOverrides = { instagram: { igPlacement: 'REELS' } };
+  const igRes = await publishPostToConnectedNetworks({ repo, workspace: igState, post: igPost });
+  expect(igRes.deliveryResults[0]).toMatchObject({ status: 'PUBLISHED', providerPostId: 'ig-pub-1' });
+});
