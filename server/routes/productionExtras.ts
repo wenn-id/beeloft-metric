@@ -2288,6 +2288,7 @@ export function registerProductionExtraRoutes(
         // this, a record whose current result is for account B hides account A's confirmed
         // delivery and the restored post would be sent to A again.
         for (const { receipt: r, isHistory } of expandAccountHistoryReceipts(activePost.deliveryResults)) {
+          if (!activePost.networks.includes(r.network)) continue;
           const exactCoverAwareMatch =
             r.contentRevision === currentContentRevision ||
             (!r.contentRevision && legacyContentRevision === null);
@@ -2320,7 +2321,13 @@ export function registerProductionExtraRoutes(
               ? (await computeLegacyPlannerContentRevision(revRec)) === legacyContentRevision
               : (await computePlannerContentRevision(revRec)) === currentContentRevision);
           for (const { receipt: r, isHistory } of revRecReceipts) {
-            if (!forCurrentDestination(r)) continue;
+            if (!activePost.networks.includes(r.network) || !forCurrentDestination(r)) continue;
+            const ambiguousCover = legacyContentRevision === null && hasOutboundCoverFields(revRec.media) &&
+              r.contentRevision === currentContentRevision;
+            if (ambiguousCover && r.status === 'PUBLISHED') {
+              hasUnverifiedLegacyCoverReceipt = true;
+              continue;
+            }
             const matchesReceipt =
               r.contentRevision === currentContentRevision ||
               (!r.contentRevision && legacyContentRevision === null && revRecHasSameUnstampedContent) ||

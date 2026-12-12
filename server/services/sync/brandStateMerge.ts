@@ -10,7 +10,8 @@ export function mergeSyncedBrandState(
   targetWorkspace: BeeloftDatabase,
   syncedWorkspace: BeeloftDatabase,
   blogId: number,
-  touchedNetworks: NetworkKey[]
+  touchedNetworks: NetworkKey[],
+  originalCampaigns?: BeeloftDatabase['adCampaigns']
 ): void {
   const touched = new Set<NetworkKey>(touchedNetworks);
   if (touched.size === 0) return;
@@ -67,12 +68,45 @@ export function mergeSyncedBrandState(
   if (touched.has('googleAds')) adPlatforms.add('googleAds');
   if (touched.has('tiktokAds')) adPlatforms.add('tiktokAds');
   if (adPlatforms.size > 0) {
+    const baseline = new Map(originalCampaigns?.filter((c) => c.blogId === blogId).map((c) => [c.id, c]));
+    const liveMeta = new Map(targetWorkspace.adCampaigns
+      .filter((c) => c.blogId === blogId && c.platform === 'metaAds')
+      .map((c) => [c.id, c]));
     targetWorkspace.adCampaigns = targetWorkspace.adCampaigns.filter(
       (c) => !(c.blogId === blogId && adPlatforms.has(c.platform))
     );
     const syncedAds = syncedWorkspace.adCampaigns.filter(
       (c) => c.blogId === blogId && adPlatforms.has(c.platform)
     );
-    targetWorkspace.adCampaigns.push(...syncedAds);
+    for (const synced of syncedAds) {
+      const live = synced.platform === 'metaAds' ? liveMeta.get(synced.id) : undefined;
+      if (!live) {
+        targetWorkspace.adCampaigns.push(synced);
+        continue;
+      }
+      liveMeta.delete(synced.id);
+      // A failed insights request leaves the scratch copy at its previous observation.
+      if (!synced.metricsAsOf || synced.metricsAsOf <= (live.metricsAsOf ?? '')) {
+        targetWorkspace.adCampaigns.push(live);
+        continue;
+      }
+      const before = baseline.get(live.id);
+      const statusCurrent = synced.statusOpGeneration === live.statusOpGeneration && !live.activeStatusOps?.length &&
+        (!originalCampaigns || before?.status === live.status);
+      const budgetCurrent = synced.budgetOpGeneration === live.budgetOpGeneration && !live.activeBudgetOps?.length &&
+        (!originalCampaigns || before?.dailyBudget === live.dailyBudget);
+      targetWorkspace.adCampaigns.push({
+        ...synced,
+        status: statusCurrent ? synced.status : live.status,
+        dailyBudget: budgetCurrent ? synced.dailyBudget : live.dailyBudget,
+        statusOpGeneration: live.statusOpGeneration,
+        budgetOpGeneration: live.budgetOpGeneration,
+        activeStatusOps: live.activeStatusOps,
+        activeBudgetOps: live.activeBudgetOps,
+        statusOverlapDetected: live.statusOverlapDetected,
+        budgetOverlapDetected: live.budgetOverlapDetected
+      });
+    }
+    if (adPlatforms.has('metaAds')) targetWorkspace.adCampaigns.push(...liveMeta.values());
   }
 }

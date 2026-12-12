@@ -65,7 +65,7 @@ import {
   getPendingNoWriteApprovalRelease,
   noWriteRecoveryMessage,
   recordPendingNoWriteApprovalRelease,
-  stampAdCampaignFieldGenerations
+  trackAdOperation
 } from './sync/remoteAdCampaigns.js';
 import {
   getProviderManageUrl,
@@ -1694,7 +1694,7 @@ export async function handleMcpJsonRpc(params: {
           repo,
           access.owner.userId,
           (fresh) => {
-            mergeSyncedBrandState(fresh.workspace, scratch, access.brand.blogId, touchedNetworks);
+            mergeSyncedBrandState(fresh.workspace, scratch, access.brand.blogId, touchedNetworks, access.owner.workspace.adCampaigns);
             const freshBrand = fresh.workspace.brands.find((b) => b.blogId === access.brand.blogId && !b.deleted);
             let emitted: GeneratedAlert[] = [];
             if (freshBrand) {
@@ -2668,6 +2668,8 @@ export async function handleMcpJsonRpc(params: {
         return rpcResult(req.id, toolErr('APPROVAL_STALE_REVISION', 'Ad campaign payload hash does not match the approved snapshot.'), negotiatedProto);
       }
 
+      const adToken = randomToken('adop', 12);
+      const adFields = { status: nextStatus !== undefined, budget: nextDailyBudget !== undefined };
       const claimedAd = await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
         const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
         const cmp = fresh.workspace.adCampaigns.find((x) => x.id === campaignId && x.blogId === task.blogId);
@@ -2682,6 +2684,11 @@ export async function handleMcpJsonRpc(params: {
         delete t.noWriteEvidence;
         t.consumedAt = nowIso;
         t.executionDetail = 'Reserved for MCP ad campaign update.';
+        if (isImportedAdCampaign(cmp)) {
+          if (t.pendingOpToken) trackAdOperation(cmp, t.pendingOpToken, adFields, false);
+          t.pendingOpToken = adToken;
+          trackAdOperation(cmp, adToken, adFields, true);
+        }
         return { save: true, value: { ok: true as const, campaign: structuredClone(cmp) as AdCampaign } };
       });
       if (!claimedAd?.value.ok) {
@@ -2705,7 +2712,10 @@ export async function handleMcpJsonRpc(params: {
             try {
               await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
                 const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
-                if (t) {
+                const target = fresh.workspace.adCampaigns.find((c) => c.id === campaignId && c.blogId === task.blogId);
+                if (target) trackAdOperation(target, adToken, adFields, !remote.confirmedNoWrite);
+                if (t && t.pendingOpToken === adToken) {
+                  delete t.pendingOpToken;
                   if (remote.confirmedNoWrite) {
                     delete t.consumedAt;
                     t.executionDetail = `Upstream rejected (no write): ${remote.error}`;
@@ -2727,6 +2737,7 @@ export async function handleMcpJsonRpc(params: {
           if (!cleanupSaved && remote.confirmedNoWrite) {
             const evidenceSaved = await recordPendingNoWriteApprovalRelease(repo, found.owner.userId, task.id, {
               claimIso: nowIso,
+              opToken: adToken,
               reservationDetail: 'Reserved for MCP ad campaign update.'
             });
             return rpcResult(
@@ -2748,12 +2759,7 @@ export async function handleMcpJsonRpc(params: {
           if (target) {
             if (remote.confirmedStatus !== undefined) target.status = remote.confirmedStatus;
             if (remote.confirmedDailyBudget !== undefined) target.dailyBudget = remote.confirmedDailyBudget;
-            // This path registers no operation marker; the generation is what tells a concurrent
-            // operator reconciliation that the field was written after its provider read.
-            stampAdCampaignFieldGenerations(target, {
-              status: remote.confirmedStatus !== undefined,
-              budget: remote.confirmedDailyBudget !== undefined
-            });
+            trackAdOperation(target, adToken, adFields, false);
             if (remote.confirmedCurrency) target.currency = remote.confirmedCurrency;
             if (remote.confirmedCurrencyOffset) target.currencyOffset = remote.confirmedCurrencyOffset;
             target.source = 'imported';
@@ -2762,6 +2768,7 @@ export async function handleMcpJsonRpc(params: {
           const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
           if (t) {
             if (!t.consumedAt) t.consumedAt = nowIso;
+            delete t.pendingOpToken;
             t.executionDetail = execDetail;
           }
           if (fresh.userId === user.userId) {

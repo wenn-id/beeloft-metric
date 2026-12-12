@@ -5,7 +5,8 @@ import {
   computeLegacyPlannerContentRevision,
   computePlannerContentRevision
 } from '../services/plannerRevision.js';
-import { findArchivedReceiptsForCurrentContent, resolveLegacyCoverPublishHold } from '../services/socialPublish.js';
+import { mergeSyncedBrandState } from '../services/sync/brandStateMerge.js';
+import { publishPostToConnectedNetworks, findArchivedReceiptsForCurrentContent, resolveLegacyCoverPublishHold } from '../services/socialPublish.js';
 import { D1PlatformRepository } from '../storage/d1Repository.js';
 import { MemoryPlatformRepository } from '../storage/memoryRepository.js';
 import type { NetworkKey, PlannerPost, PlatformRepository, PostDeliveryResult } from '../types.js';
@@ -354,6 +355,8 @@ describe('PR #241 CodeRabbit review of 410ea11 (round 9 follow-ups)', { timeout:
     const cover = (id: string) => coverPost(owner.blogId, id, futureIso);
     const legacy = await computeLegacyPlannerContentRevision(cover('x'));
     await addPosts(repo, owner, [], [
+      { ...plain('removed'), deliveryResults: [on('fb', { network: 'facebook' })] },
+      { ...plain('removed-rev-old'), deliveryResults: [on('fb', { network: 'facebook' })] },
       // A's confirmed delivery sits under B's result on the archived record.
       plain('pln_r9_nested'),
       { ...plain('pln_r9_nested-rev-abcd1234'), status: 'PUBLISHED', deliveryResults: [on('th_B', { supersededAccountReceipts: [on('th_A')] })] },
@@ -376,6 +379,7 @@ describe('PR #241 CodeRabbit review of 410ea11 (round 9 follow-ups)', { timeout:
       expect(res.statusCode).toBe(200);
       return (await repo.getUserById(owner.userId))!.workspace.plannerPosts.find((p) => p.id === id)!;
     };
+    expect((await restore('removed')).status).toBe('SCHEDULED');
     const nested = await restore('pln_r9_nested');
     expect(nested.status).toBe('PUBLISHED');
     expect(nested.deliveryResults?.map((r) => `${r.network}:${r.accountId}:${r.status}`)).toEqual(['threads:th_A:PUBLISHED']);
@@ -680,5 +684,141 @@ describe('PR #241 CodeRabbit review of 410ea11 (round 9 follow-ups)', { timeout:
     // Pre-upgrade and unstamped archive receipts on a custom-cover post are never read as proof.
     expect(await findArchivedReceiptsForCurrentContent({ post, plannerPosts: [archive([on('account-a', legacy)]), archive([on('account-a', undefined)])] })).toEqual([]);
     expect((await findArchivedReceiptsForCurrentContent({ post, plannerPosts: [archive([on('account-a', current)])] })).map((r) => r.accountId)).toEqual(['account-a']);
+  });
+
+  it.each(['REST', 'MCP'])('keeps an ambiguous %s write recoverable after concurrent reconciliation', async (mode) => {
+    const { repo, app } = await newApp();
+    const owner = await registerVerifiedUser(app, 'ambiguous@voution.test');
+    const adId = await seedImportedCampaign(repo, owner, 'ambiguous');
+    const queued = await mcpCall(app, owner, 1, 'request_ad_campaign_approval', { campaignId: adId, nextStatus: 'PAUSED' });
+    const taskId = queued.taskId as string;
+    const approval = await app.inject({
+      method: 'PATCH', url: `/api/v2/tasks/${taskId}`, headers: browserHeaders(owner.cookie), payload: { status: 'APPROVED' }
+    });
+    expect(approval.statusCode).toBe(200);
+    const reconcile = () => app.inject({
+      method: 'POST', url: `/api/v2/advertising/campaigns/${adId}/reconcile-operations`, headers: browserHeaders(owner.cookie)
+    });
+    const load = async () => (await repo.getUserById(owner.userId))!.workspace;
+    let live = 'ACTIVE';
+    let cleared = 0;
+    let generation: string | undefined;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      if (init?.method !== 'POST') return Response.json({ status: live });
+      cleared = (await reconcile()).json().clearedMarkers;
+      generation = (await load()).adCampaigns.find((c) => c.id === adId)?.statusOpGeneration;
+      live = 'PAUSED';
+      return new Response('', { status: 502 });
+    });
+    if (mode === 'REST') {
+      const response = await app.inject({
+        method: 'PATCH', url: `/api/v2/advertising/campaigns/${adId}`, headers: owner.bearer, payload: { status: 'PAUSED' }
+      });
+      expect(response.statusCode).toBe(502);
+    } else {
+      expect((await mcpCall(app, owner, 2, 'execute_approved_action', { taskId })).ok).toBe(false);
+    }
+    expect(cleared).toBe(1);
+    const state = await load();
+    const campaign = state.adCampaigns.find((c) => c.id === adId)!;
+    expect(campaign.activeStatusOps).toHaveLength(1);
+    expect(campaign.statusOpGeneration).not.toBe(generation);
+    expect(state.reviewTasks.find((t) => t.id === taskId)?.consumedAt).toBeTruthy();
+    vi.spyOn(repo, 'getOAuthCredential').mockRejectedValueOnce(new Error('Credential unavailable'));
+    const failed = await reconcile();
+    expect(failed.statusCode).toBe(502);
+    expect(failed.json()).toMatchObject({ code: 'PROVIDER_RECONCILIATION_FAILED', providerManageUrl: expect.any(String) });
+    const fixed = await reconcile();
+    expect(fixed.json()).toMatchObject({ clearedMarkers: 1, data: { status: 'PAUSED' } });
+    expect((await load()).reviewTasks.find((t) => t.id === taskId)?.consumedAt).toBeTruthy();
+    vi.restoreAllMocks();
+  });
+
+  it('preserves newer campaign fields and markers across a stale Meta sync', async () => {
+    const { repo, app } = await newApp();
+    const owner = await registerVerifiedUser(app, 'sync-race@voution.test');
+    const id = await seedImportedCampaign(repo, owner, 'race');
+    const workspace = (await repo.getUserById(owner.userId))!.workspace;
+    const scratch = structuredClone(workspace);
+    const baseline = structuredClone(workspace.adCampaigns);
+    const live = workspace.adCampaigns.find((c) => c.id === id)!;
+    Object.assign(live, { status: 'PAUSED', statusOpGeneration: 'new', activeStatusOps: ['pending'], dailyBudget: 123 });
+    mergeSyncedBrandState(workspace, scratch, owner.blogId, ['metaAds'], baseline);
+    expect(workspace.adCampaigns.find((c) => c.id === id)).toMatchObject({ status: 'PAUSED', dailyBudget: 123 });
+    scratch.adCampaigns.find((c) => c.id === id)!.metricsAsOf = new Date().toISOString();
+    mergeSyncedBrandState(workspace, scratch, owner.blogId, ['metaAds'], baseline);
+    expect(workspace.adCampaigns.find((c) => c.id === id)).toMatchObject({
+      status: 'PAUSED', statusOpGeneration: 'new', activeStatusOps: ['pending'], dailyBudget: 123
+    });
+  });
+
+  it('distinguishes a removed custom cover from a genuinely coverless archive', async () => {
+    const covered = coverPost(1, 'old-rev-one', new Date().toISOString());
+    const post: PlannerPost = { ...covered, id: 'old', media: [{ type: 'VIDEO', id: 'vid_r9', url: covered.media[0].url }] };
+    covered.deliveryResults = [{
+      network: 'threads', status: 'PUBLISHED', attemptedAt: covered.scheduledAt,
+      detail: 'Legacy delivery', contentRevision: await computeLegacyPlannerContentRevision(covered)
+    }];
+    const input = { post, plannerPosts: [covered] };
+    expect(await findArchivedReceiptsForCurrentContent(input)).toEqual([]);
+    expect(await resolveLegacyCoverPublishHold(input)).toMatchObject({ networks: ['threads'] });
+    covered.media = post.media;
+    expect(await findArchivedReceiptsForCurrentContent(input)).toHaveLength(1);
+    expect(await resolveLegacyCoverPublishHold(input)).toBeNull();
+  });
+
+  it('requires the approved pin and updates only the thumbnail when a reused video changed', async () => {
+    const { repo, app } = await newApp();
+    const owner = await registerVerifiedUser(app, 'thumbnail@voution.test');
+    await connect(repo, owner, 'youtube', 'channel', 'yt-token');
+    const workspace = (await repo.getUserById(owner.userId))!.workspace;
+    const post = coverPost(owner.blogId, 'video', '2025-01-01T00:00:00Z');
+    post.networks = ['youtube'];
+    for (const [index, url] of [post.media[0].thumbnailUrl, 'https://cdn.example.com/other.jpg'].entries()) {
+      const record = { ...post, id: `video-rev-${index}`, media: [{ ...post.media[0], thumbnailUrl: url }] };
+      record.deliveryResults = [{
+        network: 'youtube', status: 'PUBLISHED', providerPostId: 'same-id', accountId: 'channel',
+        detail: 'custom thumbnail applied', attemptedAt: `2025-01-0${index + 1}T00:00:00Z`,
+        contentRevision: await computePlannerContentRevision(record)
+      }];
+      workspace.plannerPosts.push(record);
+    }
+    const publish = (pin?: string) => publishPostToConnectedNetworks({
+      repo, workspace, post: structuredClone(post), requirePinnedDestinationAccounts: true,
+      expectedDestinationAccountIds: { youtube: pin }
+    });
+    const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response('image', { headers: { 'Content-Type': 'image/jpeg' } }));
+    expect((await publish()).deliveryResults[0].status).toBe('FAILED');
+    expect(fetcher).not.toHaveBeenCalled();
+    const result = await publish('channel');
+    expect(result.deliveryResults[0]).toMatchObject({ status: 'PUBLISHED', providerPostId: 'same-id' });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(urlOf(fetcher.mock.calls[1][0])).toContain('thumbnails/set?videoId=same-id');
+    post.deliveryResults = result.deliveryResults;
+    expect((await publish('channel')).summaryNote).toContain('already published');
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    vi.restoreAllMocks();
+  });
+
+  it('archives account history even when the last attempt failed', async () => {
+    const { repo, app } = await newApp();
+    const owner = await registerVerifiedUser(app, 'archive-history@voution.test');
+    await connect(repo, owner, 'telegram', 'B', null);
+    const post = tgPlain(owner.blogId, 'history-only', new Date(Date.now() + 3600_000).toISOString());
+    const digest = await computePlannerContentRevision(post);
+    post.deliveryResults = [{
+      ...tgReceipt('B', digest, post.scheduledAt), status: 'FAILED',
+      supersededAccountReceipts: [tgReceipt('A', digest, post.scheduledAt)]
+    }];
+    await addPosts(repo, owner, [post]);
+    const edit = await app.inject({
+      method: 'PATCH', url: `/api/v2/planner/posts/${post.id}`, headers: browserHeaders(owner.cookie),
+      payload: { text: 'Another caption', status: 'DRAFT' }
+    });
+    expect(edit.statusCode).toBe(200);
+    const posts = (await repo.getUserById(owner.userId))!.workspace.plannerPosts;
+    expect(posts.find((p) => p.id.startsWith('history-only-rev-'))?.deliveryResults)
+      .toEqual([expect.objectContaining({ status: 'PUBLISHED', accountId: 'A', contentRevision: digest })]);
   });
 });

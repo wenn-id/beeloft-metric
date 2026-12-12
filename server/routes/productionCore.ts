@@ -97,6 +97,7 @@ import {
   PreDispatchReplyError,
   PublishClaimLostError,
   publishPostToConnectedNetworks,
+  expandAccountHistoryReceipts,
   resolveLegacyCoverPublishHold,
   type LegacyCoverPublishHold
 } from '../services/socialPublish.js';
@@ -105,7 +106,8 @@ import {
   noWriteRecoveryMessage,
   recordPendingNoWriteApprovalRelease,
   retireFinishedAdOperationMarkers,
-  stampAdCampaignFieldGenerations
+  stampAdCampaignFieldGenerations,
+  trackAdOperation
 } from '../services/sync/remoteAdCampaigns.js';
 import {
   getProviderManageUrl,
@@ -246,6 +248,12 @@ function archiveReceiptForRevision(
 ): PostDeliveryResult {
   if (receipt.contentRevision || hasOutboundCoverFields(archivedMedia)) return { ...receipt };
   return { ...receipt, contentRevision: archivedContentRevision };
+}
+
+function confirmedDeliveries(post: PlannerPost): PostDeliveryResult[] {
+  return expandAccountHistoryReceipts(post.deliveryResults)
+    .filter(({ receipt }) => receipt.status === 'PUBLISHED')
+    .map(({ receipt: { supersededAccountReceipts, ...flat } }) => flat);
 }
 
 function computeBestTimesMatrix(workspace: BeeloftDatabase, blogId: number, network: string): number[][] {
@@ -2530,7 +2538,7 @@ export function registerProductionCoreRoutes(
         repo,
         access.owner.userId,
         (fresh) => {
-          mergeSyncedBrandState(fresh.workspace, scratch, access.brand.blogId, touchedNetworks);
+          mergeSyncedBrandState(fresh.workspace, scratch, access.brand.blogId, touchedNetworks, access.owner.workspace.adCampaigns);
           const freshBrand = fresh.workspace.brands.find((b) => b.blogId === access.brand.blogId && !b.deleted);
           let emitted: GeneratedAlert[] = [];
           if (freshBrand) {
@@ -4056,7 +4064,7 @@ export function registerProductionCoreRoutes(
     );
     for (const p of posts) {
       const hold =
-        p.status !== 'PUBLISHED' && hasOutboundCoverFields(p.media)
+        p.status !== 'PUBLISHED' && (hasOutboundCoverFields(p.media) || revisionRecords.has(p.id))
           ? await resolveLegacyCoverPublishHold({
               plannerPosts: revisionRecords.get(p.id) ?? [],
               post: p,
@@ -4459,20 +4467,18 @@ export function registerProductionCoreRoutes(
         const editedOnPublish = dispatchedContentRevision !== prePublishContentRevision;
         // Never inherit prior PUBLISHED receipts onto newly edited copy! Preserve earlier
         // dispatched receipts on their own immutable revision record instead.
-        if (editedOnPublish && existingPost.deliveryResults?.some((d) => d.status === 'PUBLISHED')) {
+        const priorDeliveries = editedOnPublish
+          ? confirmedDeliveries(existingPost) : [];
+        if (priorDeliveries.length) {
           const oldShort = prePublishBaseRevision.slice(0, 8);
           archivedPriorRevisionPost = {
             ...existingPost,
             id: `${existingPost.id}-rev-${oldShort}`,
-            networks: existingPost.deliveryResults
-              .filter((d) => d.status === 'PUBLISHED')
-              .map((d) => d.network),
+            networks: [...new Set(priorDeliveries.map((d) => d.network))],
             media: existingPost.media.map((m) => ({ ...m })),
             status: 'PUBLISHED',
             notes: `Earlier published revision (${oldShort}) preserved separately before retry edit.`,
-            deliveryResults: existingPost.deliveryResults
-              .filter((d) => d.status === 'PUBLISHED')
-              .map((d) => archiveReceiptForRevision(d, existingPost.media, prePublishContentRevision!))
+            deliveryResults: priorDeliveries.map((d) => archiveReceiptForRevision(d, existingPost.media, prePublishContentRevision!))
           };
         }
         const draftPost: PlannerPost = {
@@ -4823,20 +4829,18 @@ export function registerProductionCoreRoutes(
           // If a partially published post's outbound copy/media/firstComment changed, move its
           // earlier PUBLISHED receipts to a separate historical revision record and clear deliveryResults
           // on the edited post so retries never claim PUBLISHED for copy that was never sent!
-          if (outboundPayloadChanged && preEditSnapshot.deliveryResults?.some((d) => d.status === 'PUBLISHED')) {
+          const priorDeliveries = outboundPayloadChanged
+            ? confirmedDeliveries(preEditSnapshot) : [];
+          if (priorDeliveries.length) {
             const oldShort = prevRevision.slice(0, 8);
             const oldRevId = `${post.id}-rev-${oldShort}`;
             const oldRevRecord: PlannerPost = {
               ...preEditSnapshot,
               id: oldRevId,
-              networks: preEditSnapshot.deliveryResults
-                .filter((d) => d.status === 'PUBLISHED')
-                .map((d) => d.network),
+              networks: [...new Set(priorDeliveries.map((d) => d.network))],
               status: 'PUBLISHED',
               notes: `Earlier published revision (${oldShort}) preserved separately after post edit.`,
-              deliveryResults: preEditSnapshot.deliveryResults
-                .filter((d) => d.status === 'PUBLISHED')
-                .map((d) => archiveReceiptForRevision(d, preEditSnapshot.media, prevContentRevision))
+              deliveryResults: priorDeliveries.map((d) => archiveReceiptForRevision(d, preEditSnapshot.media, prevContentRevision))
             };
             const existingOldIdx = fresh.workspace.plannerPosts.findIndex((p) => p.id === oldRevId);
             if (existingOldIdx >= 0) fresh.workspace.plannerPosts[existingOldIdx] = oldRevRecord;
@@ -5942,6 +5946,7 @@ export function registerProductionCoreRoutes(
           }
         }
         if (cleared.size === 0) return { save: false, value: { kind: 'done' as const, target, cleared: 0 } };
+        stampAdCampaignFieldGenerations(target, { status: status.removedAny, budget: budget.removedAny });
         if (live.currency) target.currency = live.currency;
         if (live.currencyOffset) target.currencyOffset = live.currencyOffset;
         for (const task of fresh.workspace.reviewTasks) {
@@ -6124,19 +6129,7 @@ export function registerProductionCoreRoutes(
             }
             // Durable no-write evidence allows marker cleanup before registering another edit.
             retireFinishedAdOperationMarkers(fresh.workspace.reviewTasks, target);
-            if (wantsStatus) {
-              const ops = Array.isArray(target.activeStatusOps) ? [...target.activeStatusOps] : [];
-              ops.push(opToken);
-              target.activeStatusOps = ops.slice(-16);
-              if (target.activeStatusOps.length > 1) target.statusOverlapDetected = true;
-            }
-            if (wantsBudget) {
-              const ops = Array.isArray(target.activeBudgetOps) ? [...target.activeBudgetOps] : [];
-              ops.push(opToken);
-              target.activeBudgetOps = ops.slice(-16);
-              if (target.activeBudgetOps.length > 1) target.budgetOverlapDetected = true;
-            }
-            stampAdCampaignFieldGenerations(target, { status: wantsStatus, budget: wantsBudget });
+            trackAdOperation(target, opToken, { status: wantsStatus, budget: wantsBudget }, true);
             return { save: true, value: { kind: 'ok' as const, taskId: matchedId } };
           },
           { initialUser: found.owner }
@@ -6156,21 +6149,13 @@ export function registerProductionCoreRoutes(
         approvedAdTaskId = prep.value.taskId;
       }
 
-      const releaseOpTokens = async () => {
-        if (!wantsStatus && !wantsBudget) return;
+      const retainForReconciliation = async () => {
         await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
           const target = fresh.workspace.adCampaigns.find((c) => c.id === id);
           if (!target) return { save: false, value: false };
-          if (wantsStatus && Array.isArray(target.activeStatusOps)) {
-            target.activeStatusOps = target.activeStatusOps.filter((t) => t !== opToken);
-            if (target.activeStatusOps.length === 0) target.statusOverlapDetected = false;
-          }
-          if (wantsBudget && Array.isArray(target.activeBudgetOps)) {
-            target.activeBudgetOps = target.activeBudgetOps.filter((t) => t !== opToken);
-            if (target.activeBudgetOps.length === 0) target.budgetOverlapDetected = false;
-          }
+          trackAdOperation(target, opToken, { status: wantsStatus, budget: wantsBudget }, true);
           return { save: true, value: true };
-        }).catch(() => {});
+        });
       };
 
       let remote: Awaited<ReturnType<typeof updateRemoteAdCampaign>>;
@@ -6184,68 +6169,57 @@ export function registerProductionCoreRoutes(
           nextDailyBudget
         });
       } catch (err) {
-        await releaseOpTokens();
+        await retainForReconciliation();
         throw err;
       }
       if (!remote.ok) {
-        if (approvedAdTaskId) {
-          let cleanupSaved = false;
-          const cleanupAttempts = remote.confirmedNoWrite ? 3 : 1;
-          for (let attempt = 0; attempt < cleanupAttempts; attempt += 1) {
-            try {
-              await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
-                const target = fresh.workspace.adCampaigns.find((c) => c.id === id);
-                if (target) {
-                  if (wantsStatus && Array.isArray(target.activeStatusOps)) {
-                    target.activeStatusOps = target.activeStatusOps.filter((t) => t !== opToken);
-                    if (target.activeStatusOps.length === 0) target.statusOverlapDetected = false;
-                  }
-                  if (wantsBudget && Array.isArray(target.activeBudgetOps)) {
-                    target.activeBudgetOps = target.activeBudgetOps.filter((t) => t !== opToken);
-                    if (target.activeBudgetOps.length === 0) target.budgetOverlapDetected = false;
-                  }
-                }
-                const task = fresh.workspace.reviewTasks.find((t) => t.id === approvedAdTaskId);
-                if (task) {
-                  delete task.pendingOpToken;
-                  if (remote.confirmedNoWrite) {
-                    delete task.consumedAt;
-                    task.executionDetail = `Upstream rejected (no write): ${remote.error}`;
-                  } else {
-                    // Keep consumedAt held when the remote POST may have succeeded; reconcile first.
-                    // Re-hold it if the reservation was released while this call was in flight.
-                    if (!task.consumedAt) task.consumedAt = approvedClaimIso;
-                    task.executionDetail = `Unconfirmed upstream Meta Ads outcome (${remote.code}); reconcile live campaign state before retrying.`;
-                  }
-                }
-                return { save: true, value: true };
-              });
-              cleanupSaved = true;
-              break;
-            } catch {
-              if (attempt < cleanupAttempts - 1) {
-                await new Promise((r) => setTimeout(r, 30 * (attempt + 1)));
+        let cleanupSaved = false;
+        const cleanupAttempts = remote.confirmedNoWrite ? 3 : 1;
+        for (let attempt = 0; attempt < cleanupAttempts; attempt += 1) {
+          try {
+            await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
+              const target = fresh.workspace.adCampaigns.find((c) => c.id === id);
+              if (target) {
+                trackAdOperation(target, opToken, { status: wantsStatus, budget: wantsBudget }, !remote.confirmedNoWrite);
               }
+              const task = fresh.workspace.reviewTasks.find((t) => t.id === approvedAdTaskId);
+              if (task) {
+                delete task.pendingOpToken;
+                if (remote.confirmedNoWrite) {
+                  delete task.consumedAt;
+                  task.executionDetail = `Upstream rejected (no write): ${remote.error}`;
+                } else {
+                  // Keep consumedAt held when the remote POST may have succeeded; reconcile first.
+                  // Re-hold it if the reservation was released while this call was in flight.
+                  if (!task.consumedAt) task.consumedAt = approvedClaimIso;
+                  task.executionDetail = `Unconfirmed upstream Meta Ads outcome (${remote.code}); reconcile live campaign state before retrying.`;
+                }
+              }
+              return { save: true, value: true };
+            });
+            cleanupSaved = true;
+            break;
+          } catch {
+            if (attempt < cleanupAttempts - 1) {
+              await new Promise((r) => setTimeout(r, 30 * (attempt + 1)));
             }
           }
-          if (!cleanupSaved && remote.confirmedNoWrite) {
-            const evidenceSaved = await recordPendingNoWriteApprovalRelease(repo, found.owner.userId, approvedAdTaskId, {
-              claimIso: approvedClaimIso,
-              opToken,
-              reservationDetail: 'Reserved for REST ad campaign update.'
-            });
-            reply.code(503);
-            return {
-              error:
-                noWriteRecoveryMessage(evidenceSaved),
-              code: 'APPROVAL_RELEASE_PENDING',
-              confirmedNoWrite: true,
-              taskId: approvedAdTaskId,
-              providerManageUrl: remote.providerManageUrl
-            };
-          }
-        } else {
-          await releaseOpTokens();
+        }
+        if (!cleanupSaved && remote.confirmedNoWrite && approvedAdTaskId) {
+          const evidenceSaved = await recordPendingNoWriteApprovalRelease(repo, found.owner.userId, approvedAdTaskId, {
+            claimIso: approvedClaimIso,
+            opToken,
+            reservationDetail: 'Reserved for REST ad campaign update.'
+          });
+          reply.code(503);
+          return {
+            error:
+              noWriteRecoveryMessage(evidenceSaved),
+            code: 'APPROVAL_RELEASE_PENDING',
+            confirmedNoWrite: true,
+            taskId: approvedAdTaskId,
+            providerManageUrl: remote.providerManageUrl
+          };
         }
         reply.code(remote.status);
         return {
@@ -6293,7 +6267,7 @@ export function registerProductionCoreRoutes(
           }
         });
         if (!live) {
-          await releaseOpTokens();
+          await retainForReconciliation();
           reply.code(502);
           return {
             error:
@@ -6304,7 +6278,7 @@ export function registerProductionCoreRoutes(
         }
         if (statusOverlapped) {
           if (!live.status) {
-            await releaseOpTokens();
+            await retainForReconciliation();
             reply.code(502);
             return {
               error: 'Meta Ads reconciliation response omitted campaign status.',
@@ -6316,7 +6290,7 @@ export function registerProductionCoreRoutes(
         }
         if (budgetOverlapped) {
           if (live.dailyBudget === undefined) {
-            await releaseOpTokens();
+            await retainForReconciliation();
             reply.code(502);
             return {
               error: 'Meta Ads reconciliation response omitted daily_budget.',

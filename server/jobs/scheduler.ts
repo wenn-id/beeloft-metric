@@ -683,7 +683,7 @@ export async function runScheduledJobs(
                 repo,
                 owner.userId,
                 (fresh) => {
-                  mergeSyncedBrandState(fresh.workspace, scratch, candidate.blogId, [candidate.network]);
+                  mergeSyncedBrandState(fresh.workspace, scratch, candidate.blogId, [candidate.network], owner.workspace.adCampaigns);
                   const freshBrand = fresh.workspace.brands.find((b) => b.blogId === candidate.blogId && !b.deleted);
                   let emitted: GeneratedAlert[] = [];
                   if (freshBrand) {

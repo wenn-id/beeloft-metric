@@ -41,11 +41,12 @@ export async function reconcileRemoteAdCampaignState(params: {
     params.campaign.externalId ||
     params.campaign.id.replace(/^meta-\d+-/i, '').replace(/^meta-/i, '');
   if (!remoteId) return null;
-  const storedCred = await params.repo.getOAuthCredential(params.blogId, 'metaAds');
+  const storedCred = await params.repo.getOAuthCredential(params.blogId, 'metaAds').catch(() => null);
   if (!storedCred?.accessToken || storedCred.accessToken.startsWith('public:') || storedCred.accessToken.startsWith('apikey:')) {
     return null;
   }
-  const cred = await ensureFreshOAuthCredential({ repo: params.repo, env: params.env, cred: storedCred });
+  const cred = await ensureFreshOAuthCredential({ repo: params.repo, env: params.env, cred: storedCred }).catch(() => null);
+  if (!cred) return null;
   let resolvedCurrency = params.campaign.currency?.trim().toUpperCase() || '';
   if (!resolvedCurrency && cred.accountId) {
     const accRes = await fetchWithTimeout(
@@ -438,6 +439,31 @@ export function stampAdCampaignFieldGenerations(
 ): void {
   if (fields.status) campaign.statusOpGeneration = randomToken('adgen', 8);
   if (fields.budget) campaign.budgetOpGeneration = randomToken('adgen', 8);
+}
+
+// Re-register on an uncertain outcome even if an operator cleared the original marker
+// during the provider request. A concurrent read must observe a new generation.
+export function trackAdOperation(
+  campaign: AdCampaign,
+  token: string,
+  fields: { status: boolean; budget: boolean },
+  pending: boolean
+): void {
+  const update = (tokens: string[] = []) => {
+    const others = tokens.filter((item) => item !== token);
+    return pending ? [...others, token] : others;
+  };
+  if (fields.status) {
+    campaign.activeStatusOps = update(campaign.activeStatusOps);
+    if (!campaign.activeStatusOps.length) campaign.statusOverlapDetected = false;
+    else if (campaign.activeStatusOps.length > 1) campaign.statusOverlapDetected = true;
+  }
+  if (fields.budget) {
+    campaign.activeBudgetOps = update(campaign.activeBudgetOps);
+    if (!campaign.activeBudgetOps.length) campaign.budgetOverlapDetected = false;
+    else if (campaign.activeBudgetOps.length > 1) campaign.budgetOverlapDetected = true;
+  }
+  stampAdCampaignFieldGenerations(campaign, fields);
 }
 
 /**

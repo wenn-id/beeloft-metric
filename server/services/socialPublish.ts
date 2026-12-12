@@ -422,6 +422,7 @@ export async function findArchivedReceiptsForCurrentContent(params: {
     const receipts = expandAccountHistoryReceipts(rec.deliveryResults).filter(({ receipt }) => receipt.status === 'PUBLISHED');
     if (receipts.length === 0) continue;
     currentDigest ??= await computePlannerContentRevision(post);
+    if (!hasCover && hasOutboundCoverFields(rec.media)) continue;
     const recHasSameUnstampedContent =
       !hasCover &&
       receipts.some(({ receipt }) => !receipt.contentRevision) &&
@@ -494,10 +495,12 @@ export interface LegacyCoverPublishHold {
  */
 export async function resolveLegacyCoverPublishHold(params: LegacyCoverEvidenceInput): Promise<LegacyCoverPublishHold | null> {
   const { post } = params;
-  if (!hasOutboundCoverFields(post.media)) return null;
+  const hasCover = hasOutboundCoverFields(post.media);
+  if (!hasCover && !params.plannerPosts.some((rec) =>
+    rec.blogId === post.blogId && rec.id.startsWith(`${post.id}-rev-`) && hasOutboundCoverFields(rec.media)
+  )) return null;
   const currentDigest = await computePlannerContentRevision(post);
   const legacyDigest = await computeLegacyPlannerContentRevision(post);
-  if (legacyDigest === currentDigest) return null;
   const trusted = await resolveTrustedLegacyCoverNetworks(params);
   const held = new Set<NetworkKey>();
   for (const d of await findUnverifiedLegacyCoverReceipts(post, trusted, params.expectedDestinationAccountIds)) {
@@ -505,6 +508,7 @@ export async function resolveLegacyCoverPublishHold(params: LegacyCoverEvidenceI
   }
   for (const rec of params.plannerPosts) {
     if (rec.blogId !== post.blogId || !rec.id.startsWith(`${post.id}-rev-`)) continue;
+    if (!hasCover && !hasOutboundCoverFields(rec.media)) continue;
     // An unstamped receipt is tied to this content by the revision record's own snapshot, the
     // same rule the Trash-restore hold uses. Deliveries to an earlier account that were kept as
     // history on a later account's result are archived with it, so they are read here as well:
@@ -548,7 +552,7 @@ export async function resolveLegacyCoverPublishHold(params: LegacyCoverEvidenceI
   return {
     code: UNVERIFIED_LEGACY_COVER_RECEIPT_CODE,
     networks,
-    reason: `Publishing is on hold for ${networks.join(', ')}: an earlier delivery of this custom-cover post predates cover-image tracking and cannot be verified, so publishing now could post it there a second time. Check each destination of this post first. If the post is already live at a held destination, do not publish this post again: move this post to Trash, and if other destinations still need the post, create a new post for only those destinations. If it is not live there, create a new post with the same content and publish that one. Changing only the cover image of this post does not release the hold.`
+    reason: `Publishing is on hold for ${networks.join(', ')}: an earlier delivery of this custom-cover post predates cover-image tracking and cannot be verified, so publishing now could post it there a second time. Check each destination of this post first. If the post is already live at a held destination, do not publish this post again: move this post to Trash, and if other destinations still need the post, create a new post for only those destinations. If it is not live there, create a new post and publish only to destinations where the original is absent. Exclude every destination where it is already live. Changing only the cover image of this post does not release the hold.`
   };
 }
 
@@ -825,7 +829,9 @@ async function dispatchPostToConnectedNetworks(params: {
     plannerPosts: [...params.workspace.plannerPosts, ...params.workspace.deletedPosts],
     post: params.post
   })) {
-    archivedPublished.set(receipt.network, [...(archivedPublished.get(receipt.network) ?? []), receipt]);
+    const bucket = archivedPublished.get(receipt.network);
+    if (bucket) bucket.push(receipt);
+    else archivedPublished.set(receipt.network, [receipt]);
   }
 
   const publishBrand = params.workspace.brands.find((b) => b.blogId === params.post.blogId);
@@ -908,6 +914,21 @@ async function dispatchPostToConnectedNetworks(params: {
     const targetAccountId = resolveTargetAccountId(net);
     const matchesTargetAccount = (r: PostDeliveryResult | undefined): boolean =>
       r !== undefined && receiptMatchesPostDestination(params.post, { ...r, network: net }, targetAccountId);
+    const expectedAccountId = params.expectedDestinationAccountIds?.[net]?.trim() || '';
+    if (params.requirePinnedDestinationAccounts && !expectedAccountId) {
+      receiptMap.delete(net);
+      anyFailure = true;
+      const detail = `Destination ${net} account was not pinned when approved; reconnect the channel and re-approve before publishing.`;
+      recordReceipt({
+        network: net,
+        status: 'FAILED',
+        detail,
+        attemptedAt: nowIso,
+        acceptedParts: []
+      });
+      results.push(`${net}: failed (${detail})`);
+      continue;
+    }
     const currentPublished = priorPublished.get(net);
     // A confirmed delivery to the target account skips the destination, whether it is the current
     // result, history kept from before a reconnect to another account, or a delivery of this same
@@ -921,7 +942,27 @@ async function dispatchPostToConnectedNetworks(params: {
       ...(priorAccountHistory.get(net) ?? []),
       ...(archivedPublished.get(net) ?? [])
     ]);
-    if (existingReceipt) {
+    // VPS upload keys survive cover edits. The last successful thumbnail write for
+    // this video determines whether an older receipt still describes its cover.
+    let thumbnailVideoId: string | undefined;
+    if (net === 'youtube' && existingReceipt?.providerPostId) {
+      let latest: PostDeliveryResult | undefined;
+      for (const record of [params.post, ...params.workspace.plannerPosts, ...params.workspace.deletedPosts]) {
+        if (record.blogId !== params.post.blogId ||
+            (record.id !== params.post.id && !record.id.startsWith(`${params.post.id}-rev-`))) continue;
+        for (const { receipt } of expandAccountHistoryReceipts(record.deliveryResults)) {
+          if (receipt.network !== net || receipt.status !== 'PUBLISHED' ||
+              receipt.providerPostId !== existingReceipt.providerPostId || !matchesTargetAccount(receipt) ||
+              !receipt.detail?.includes('custom thumbnail applied')) continue;
+          if (!latest || Date.parse(receipt.attemptedAt) > Date.parse(latest.attemptedAt)) latest = receipt;
+        }
+      }
+      const wantsThumbnail = params.post.media.some((m) => m.type === 'VIDEO' && m.customThumbnail && m.thumbnailUrl);
+      if (latest ? latest.contentRevision !== currentContentRevision : wantsThumbnail) {
+        thumbnailVideoId = existingReceipt.providerPostId;
+      }
+    }
+    if (existingReceipt && !thumbnailVideoId) {
       if (existingReceipt !== currentPublished) receiptMap.delete(net);
       recordReceipt(existingReceipt);
       results.push(`${net}: already published (skipped duplicate)`);
@@ -972,7 +1013,6 @@ async function dispatchPostToConnectedNetworks(params: {
       env: params.env,
       cred: storedCred
     });
-    const expectedAccountId = params.expectedDestinationAccountIds?.[net]?.trim() || '';
     const actualAccountId = (cred.accountId || '').trim();
     currentDispatchAccountId = actualAccountId;
     // Partial progress recorded on a different account than the credential about to be used is
@@ -981,19 +1021,6 @@ async function dispatchPostToConnectedNetworks(params: {
     const carriedProgressAccount = (carriedProgress?.accountId || '').trim();
     if (carriedProgress && carriedProgressAccount && actualAccountId && carriedProgressAccount !== actualAccountId) {
       receiptMap.delete(net);
-    }
-    if (params.requirePinnedDestinationAccounts && !expectedAccountId) {
-      anyFailure = true;
-      const detail = `Destination ${net} account was not pinned when approved; reconnect the channel and re-approve before publishing.`;
-      recordReceipt({
-        network: net,
-        status: 'FAILED',
-        detail,
-        attemptedAt: nowIso,
-        acceptedParts: []
-      });
-      results.push(`${net}: failed (${detail})`);
-      continue;
     }
     if (expectedAccountId && actualAccountId !== expectedAccountId) {
       anyFailure = true;
@@ -1032,7 +1059,36 @@ async function dispatchPostToConnectedNetworks(params: {
     };
 
     try {
-      if (net === 'twitter') {
+      if (thumbnailVideoId && existingReceipt) {
+        const url = videoItems[0]?.customThumbnail && videoItems[0].thumbnailUrl?.trim();
+        if (!url) {
+          recordFail('This video already has a custom thumbnail. Review the thumbnail in YouTube Studio.');
+          continue;
+        }
+        const image = await loadMediaBytesForUpload(url, params.repo, params.env, 2 * 1024 * 1024);
+        if ('error' in image) {
+          recordFail(image.error);
+          continue;
+        }
+        await params.checkClaim?.();
+        const result = await fetchWithTimeout(
+          `https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(thumbnailVideoId)}&uploadType=media`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${cred.accessToken}`,
+              'Content-Type': image.contentType.startsWith('image/') ? image.contentType : 'image/jpeg'
+            },
+            body: image.bytes as BodyInit
+          }
+        );
+        if (!result.ok) {
+          recordFail(`YouTube thumbnail update failed (HTTP ${result.status})`);
+          continue;
+        }
+        recordReceipt({ ...existingReceipt, attemptedAt: attemptIso, detail: 'YouTube custom thumbnail applied' });
+        results.push('youtube: updated thumbnail on existing video');
+      } else if (net === 'twitter') {
         const res = await fetchWithTimeout('https://api.twitter.com/2/tweets', {
           method: 'POST',
           headers: {
