@@ -1,5 +1,5 @@
 import { recordPublishedDeliveries } from './postInventory.js';
-import { downloadPublicMedia, readBoundedBody } from '../security/publicHttps.js';
+import { downloadPublicMedia, mediaTransferTimeout, readBoundedBody } from '../security/publicHttps.js';
 import { fetchWithTimeout } from '../security/authGuard.js';
 import { hmacSha256Hex, randomToken, sha256Hex, timingSafeEqualStr } from '../security/crypto.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
@@ -178,7 +178,14 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function loadMediaBytesForUpload(
+export function uploadMediaBytes(url: string, init: Omit<RequestInit, 'body'> & { body: Uint8Array }) {
+  // Leave the signal attached while the caller reads the provider acknowledgement.
+  return fetch(url, {
+    ...init, body: init.body as BodyInit, signal: AbortSignal.timeout(mediaTransferTimeout(init.body.byteLength))
+  });
+}
+
+export async function loadMediaBytesForUpload(
   url: string,
   repo: PlatformRepository,
   env: EdgeEnv | undefined,
@@ -198,6 +205,28 @@ async function loadMediaBytesForUpload(
         const bytes = obj.bytes ?? await readBoundedBody(new Response(obj.stream), maxBytes);
         return { bytes, contentType: obj.contentType };
       }
+    }
+  }
+  const vps = resolveVpsMediaConfig(env);
+  const prefix = vps && vps.baseUrl + '/m/';
+  if (prefix && url.startsWith(prefix)) {
+    // Reconstruct only public object and thumbnail routes on the configured origin.
+    const object = /^(med_[a-zA-Z0-9_-]{4,64}(?:\.[a-zA-Z0-9]+|\/thumb\.jpg)?)(?:\?.*)?$/.exec(url.slice(prefix.length));
+    if (!object) return { error: 'Invalid media object path.' };
+    try {
+      const response = await fetch(prefix + object[1], {
+        redirect: 'error', signal: AbortSignal.timeout(mediaTransferTimeout(maxBytes))
+      });
+      if (response.status !== 200) {
+        await response.body?.cancel();
+        return { error: 'Media server download failed.' };
+      }
+      return {
+        bytes: await readBoundedBody(response, maxBytes),
+        contentType: response.headers.get('content-type') || 'application/octet-stream'
+      };
+    } catch {
+      return { error: 'Media server download failed or exceeded the transfer limit.' };
     }
   }
   return downloadPublicMedia(url, maxBytes);
@@ -1054,7 +1083,7 @@ async function dispatchPostToConnectedNetworks(params: {
           continue;
         }
         await params.checkClaim?.();
-        const result = await fetchWithTimeout(
+        const result = await uploadMediaBytes(
           `https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(thumbnailVideoId)}&uploadType=media`,
           {
             method: 'POST',
@@ -1062,7 +1091,7 @@ async function dispatchPostToConnectedNetworks(params: {
               Authorization: `Bearer ${cred.accessToken}`,
               'Content-Type': image.contentType.startsWith('image/') ? image.contentType : 'image/jpeg'
             },
-            body: image.bytes as BodyInit
+            body: image.bytes
           }
         );
         if (!result.ok) {
@@ -1918,13 +1947,13 @@ async function dispatchPostToConnectedNetworks(params: {
             if (!initRes.ok || !uploadUrl || !mediaUrn) {
               recordFail(`${isPdf ? 'document' : 'image'} init HTTP ${initRes.status}`);
             } else {
-              const putRes = await fetchWithTimeout(uploadUrl, {
+              const putRes = await uploadMediaBytes(uploadUrl, {
                 method: 'PUT',
                 headers: {
                   Authorization: `Bearer ${cred.accessToken}`,
                   'Content-Type': isPdf ? 'application/pdf' : loaded.contentType
                 },
-                body: loaded.bytes as BodyInit
+                body: loaded.bytes
               });
               if (!putRes.ok) {
                 recordFail(`${isPdf ? 'document' : 'image'} upload HTTP ${putRes.status}`);
@@ -2196,7 +2225,7 @@ async function dispatchPostToConnectedNetworks(params: {
                   2 * 1024 * 1024
                 );
                 if (!('error' in thumbLoaded)) {
-                  const thumbRes = await fetchWithTimeout(
+                  const thumbRes = await uploadMediaBytes(
                     `https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(streamed.data.id)}&uploadType=media`,
                     {
                       method: 'POST',
@@ -2206,7 +2235,7 @@ async function dispatchPostToConnectedNetworks(params: {
                           ? thumbLoaded.contentType
                           : 'image/jpeg'
                       },
-                      body: thumbLoaded.bytes as BodyInit
+                      body: thumbLoaded.bytes
                     }
                   );
                   detail += thumbRes.ok
@@ -2264,7 +2293,7 @@ async function dispatchPostToConnectedNetworks(params: {
               if (!initRes.ok || !uploadSessionUrl) {
                 recordFail(`resumable init HTTP ${initRes.status}`);
               } else {
-                const putRes = await fetchWithTimeout(uploadSessionUrl, {
+                const putRes = await uploadMediaBytes(uploadSessionUrl, {
                   method: 'PUT',
                   headers: {
                     Authorization: `Bearer ${cred.accessToken}`,
@@ -2273,7 +2302,7 @@ async function dispatchPostToConnectedNetworks(params: {
                       : 'video/mp4',
                     'Content-Length': String(loaded.bytes.byteLength)
                   },
-                  body: loaded.bytes as BodyInit
+                  body: loaded.bytes
                 });
                 const putJson = (await putRes.json().catch(() => ({}))) as { id?: string };
                 if (!putRes.ok) {
@@ -2296,7 +2325,7 @@ async function dispatchPostToConnectedNetworks(params: {
                       2 * 1024 * 1024
                     );
                     if (!('error' in thumbLoaded)) {
-                      const thumbRes = await fetchWithTimeout(
+                      const thumbRes = await uploadMediaBytes(
                         `https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(putJson.id)}&uploadType=media`,
                         {
                           method: 'POST',
@@ -2306,7 +2335,7 @@ async function dispatchPostToConnectedNetworks(params: {
                               ? thumbLoaded.contentType
                               : 'image/jpeg'
                           },
-                          body: thumbLoaded.bytes as BodyInit
+                          body: thumbLoaded.bytes
                         }
                       );
                       detail += thumbRes.ok
