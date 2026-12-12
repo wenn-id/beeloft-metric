@@ -5512,13 +5512,11 @@ export function registerProductionCoreRoutes(
     }
 
     const bot = isAutomatedClient({ userAgent: req.headers?.['user-agent'] });
-    if (!bot) {
-      const limited = await enforceRateLimit({
-        repo, reply, bucketKey: 'rl:smart:' + getClientIp(req) + ':' + ownerRef.linkId,
-        maxHits: 60, windowSeconds: 60, message: 'Too many SmartLink requests.'
-      });
-      if (limited) return limited;
-    }
+    const limited = await enforceRateLimit({
+      repo, reply, bucketKey: 'rl:smart:' + getClientIp(req) + ':' + ownerRef.linkId,
+      maxHits: 60, windowSeconds: 60, message: 'Too many SmartLink requests.'
+    });
+    if (limited) return limited;
     const owner = await repo.getUserById(ownerRef.userId, { chunks: 'none' });
     const link = owner?.workspace.smartLinks.find(s => s.id === ownerRef.linkId && s.slug === slug.trim().toLowerCase());
     if (!link) {
@@ -5564,13 +5562,11 @@ export function registerProductionCoreRoutes(
     }
 
     const bot = isAutomatedClient({ userAgent: req.headers?.['user-agent'] });
-    if (!bot) {
-      const limited = await enforceRateLimit({
-        repo, reply, bucketKey: 'rl:smart:' + getClientIp(req) + ':' + ownerRef.linkId,
-        maxHits: 60, windowSeconds: 60, message: 'Too many SmartLink requests.'
-      });
-      if (limited) return limited;
-    }
+    const limited = await enforceRateLimit({
+      repo, reply, bucketKey: 'rl:smart:' + getClientIp(req) + ':' + ownerRef.linkId,
+      maxHits: 60, windowSeconds: 60, message: 'Too many SmartLink requests.'
+    });
+    if (limited) return limited;
     const owner = await repo.getUserById(ownerRef.userId, { chunks: 'none' });
     const link = owner?.workspace.smartLinks.find(s => s.id === ownerRef.linkId && s.slug === slug.trim().toLowerCase());
     if (!link) {

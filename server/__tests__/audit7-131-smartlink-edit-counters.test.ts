@@ -131,3 +131,19 @@ it('ignores bots and records public metrics without saving the workspace (#205)'
   expect(save).not.toHaveBeenCalled();
   await c.app.close();
 });
+
+it('still rate limits automated bot user agents on public SmartLink endpoints', async () => {
+  const c = await ctx('bot-rl@example.com');
+  await c.put({ buttons: [button('shop')] });
+  const url = '/api/v2/public/smart-links/' + c.link.slug;
+  let lastStatus = 200;
+  for (let i = 0; i < 61; i += 1) {
+    const res = await c.app.inject({ method: 'GET', url, headers: { 'user-agent': 'Googlebot/2.1' } });
+    lastStatus = res.statusCode;
+    if (res.statusCode === 200) {
+      expect(res.json().data.views).toBe(0);
+    }
+  }
+  expect(lastStatus).toBe(429);
+  await c.app.close();
+});
