@@ -961,6 +961,7 @@ export interface StudioReport {
   title: string;
   updatedAt: string;
   publicEnabled: boolean;
+  shareToken?: string;
   blocks: StudioBlock[];
 }
 
@@ -1021,7 +1022,11 @@ export interface InboxThread {
 
 export interface PostDeliveryResult {
   network: NetworkKey;
-  status: 'PUBLISHED' | 'FAILED' | 'UNSUPPORTED';
+  status: 'PUBLISHED' | 'FAILED' | 'UNSUPPORTED' | 'UNCONFIRMED' | 'PROCESSING' | 'RETRY';
+  providerJobId?: string;
+  containerIds?: Record<string, string>;
+  retryAt?: string;
+  attempts?: number;
   detail: string;
   attemptedAt: string;
   providerPostId?: string;
@@ -1363,6 +1368,7 @@ export interface AutoList {
 }
 
 export interface SmartLinkButton {
+  counterId?: string;
   id: string;
   label: string;
   url: string;
@@ -2149,6 +2155,7 @@ export interface PlatformRepository {
   getBrandOwner(blogId: number): Promise<BrandIndexRow | null>;
   getBrandByTrackingKey(trackingKey: string): Promise<BrandIndexRow | null>;
 
+  smartLinkCounts(userId: number, linkId: string, increment?: string): Promise<Map<string, number>>;
   getPublicSmartLinkOwner(slug: string): Promise<{ userId: number; blogId: number; linkId: string } | null>;
   getPublicStudioReportOwner(reportId: string): Promise<{ userId: number; blogId: number } | null>;
 
@@ -2349,6 +2356,8 @@ export interface PlatformRepository {
   revokeBrandMembership(userId: number, blogId: number): Promise<void>;
   revokeBrandMembershipsByOwnerAndUser(ownerUserId: number, userId: number): Promise<void>;
 
+  reserveMediaBytes(id: string, userId: number, size: number, expires: number): Promise<boolean>;
+  releaseMediaHold(id: string): Promise<void>;
   saveMediaAsset(row: MediaAssetRow): Promise<void>;
   getMediaAsset(id: string): Promise<MediaAssetRow | null>;
   listMediaAssets(blogId: number): Promise<Array<Omit<MediaAssetRow, 'dataBase64'>>>;

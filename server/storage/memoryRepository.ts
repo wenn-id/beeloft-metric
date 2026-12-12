@@ -73,6 +73,7 @@ export interface PlatformSnapshot {
   invitations: InvitationRow[];
   brandsIndex: BrandIndexRow[];
   publicSmartlinks: Array<{ slug: string; userId: number; blogId: number; linkId: string; updatedAt: string }>;
+  smartLinkCounts?: Record<string, Record<string, number>>;
   publicStudioReports: Array<{ reportId: string; userId: number; blogId: number; updatedAt: string }>;
   webEvents: WebEventRow[];
   /** Additive facts of removed raw web events, keyed `${blogId}|${bucketIso}` (see webEventFacts.ts). */
@@ -82,6 +83,7 @@ export interface PlatformSnapshot {
   postInventory?: Record<string, EvolutionPostRow>;
   oauthStates: OAuthStateRow[];
   oauthCredentials: OAuthCredentialRow[];
+  mediaHolds?: Array<{ id: string; userId: number; size: number; expires: number }>;
   mediaAssets: MediaAssetRow[];
   paymentOrders: PaymentOrderRow[];
   couponRedemptions?: Array<{ orderId: string; couponCode: string; userId: number; createdAt: string }>;
@@ -312,6 +314,9 @@ export class MemoryPlatformRepository implements PlatformRepository {
       }
 
       const pos = this.data.users.findIndex((u) => u.userId === copy.userId);
+      if (pos < 0 && this.data.users.some((u) => u.email.trim().toLowerCase() === copy.email)) {
+        throw new Error('Email already registered.');
+      }
       if (pos >= 0) {
         const currentVersion =
           typeof this.data.users[pos].version === 'number' && Number.isFinite(this.data.users[pos].version)
@@ -399,13 +404,13 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
       this.data.publicStudioReports = this.data.publicStudioReports.filter((r) => r.userId !== copy.userId);
       for (const rep of copy.workspace.studioReports) {
-        if (rep.publicEnabled) {
+        if (rep.publicEnabled && rep.shareToken) {
           const takenByOther = this.data.publicStudioReports.some(
-            (r) => r.reportId === rep.id && r.userId !== copy.userId
+            (r) => r.reportId === rep.shareToken && r.userId !== copy.userId
           );
           if (takenByOther) continue;
           this.data.publicStudioReports.push({
-            reportId: rep.id,
+            reportId: rep.shareToken,
             userId: copy.userId,
             blogId: rep.blogId,
             updatedAt: now
@@ -710,6 +715,19 @@ export class MemoryPlatformRepository implements PlatformRepository {
     await this.ensureReady();
     const hit = this.data.brandsIndex.find((b) => b.trackingKey === trackingKey);
     return hit ? { ...hit } : null;
+  }
+
+  async smartLinkCounts(userId: number, linkId: string, increment?: string) {
+    await this.ensureReady();
+    return this.withPersistLock(async () => {
+      const key = userId + ':' + linkId;
+      const counts = (this.data.smartLinkCounts ??= {})[key] ??= {};
+      if (increment) {
+        counts[increment] = (counts[increment] ?? 0) + 1;
+        await this.flushUnlocked();
+      }
+      return new Map(Object.entries(counts));
+    });
   }
 
   async getPublicSmartLinkOwner(slug: string) {
@@ -1735,6 +1753,32 @@ export class MemoryPlatformRepository implements PlatformRepository {
     await this.flush();
   }
 
+  async reserveMediaBytes(id: string, userId: number, size: number, expires: number): Promise<boolean> {
+    await this.ensureReady();
+    return this.withPersistLock(async () => {
+      const assets = this.data.mediaAssets;
+      const holds = (this.data.mediaHolds ?? []).filter(h => h.expires > Date.now() && !assets.some(a => a.id === h.id));
+      const total = assets.reduce((n, a) => n + (a.userId === userId ? a.sizeBytes : 0), 0)
+        + holds.reduce((n, h) => n + (h.userId === userId ? h.size : 0), 0);
+      if (total + size > 5 * 1024 ** 3) return false;
+      this.data.mediaHolds = [...holds, { id, userId, size, expires }];
+      await this.flushUnlocked();
+      return true;
+    });
+  }
+
+  async releaseMediaHold(id: string): Promise<void> {
+    await this.ensureReady();
+    return this.withPersistLock(async () => {
+      if (!this.data.mediaHolds?.length) return;
+      const next = this.data.mediaHolds.filter((h) => h.id !== id);
+      if (next.length !== this.data.mediaHolds.length) {
+        this.data.mediaHolds = next;
+        await this.flushUnlocked();
+      }
+    });
+  }
+
   async saveMediaAsset(row: MediaAssetRow): Promise<void> {
     await this.ensureReady();
     this.data.mediaAssets = this.data.mediaAssets.filter((m) => m.id !== row.id);
@@ -1852,24 +1896,34 @@ export class MemoryPlatformRepository implements PlatformRepository {
     maxRedemptions: number;
   }): Promise<{ reserved: boolean; count: number }> {
     await this.ensureReady();
-    if (!this.data.couponRedemptions) this.data.couponRedemptions = [];
-    const normalized = params.code.trim().toUpperCase();
-    const existingForOrder = this.data.couponRedemptions.find((r) => r.orderId === params.orderId);
-    const currentCount = this.data.couponRedemptions.filter((r) => r.couponCode === normalized).length;
-    if (existingForOrder) {
-      return { reserved: true, count: currentCount };
-    }
-    if (currentCount >= params.maxRedemptions) {
-      return { reserved: false, count: currentCount };
-    }
-    this.data.couponRedemptions.push({
-      orderId: params.orderId,
-      couponCode: normalized,
-      userId: params.userId,
-      createdAt: new Date().toISOString()
+    return this.withPersistLock(async () => {
+      const code = params.code.trim().toUpperCase();
+      const cutoff = new Date(Date.now() - 24 * 3600_000).toISOString();
+      const previous = this.data.couponRedemptions ?? [];
+      const active = previous.filter(row => row.couponCode !== code || row.createdAt > cutoff ||
+        this.data.paymentOrders.some(order => order.orderId === row.orderId && order.status === 'PAID') ||
+        this.data.billingFulfillmentLocks?.some(lock => lock.orderId === row.orderId));
+      const existing = active.find(row => row.orderId === params.orderId);
+      const sameCode = active.filter(row => row.couponCode === code);
+      const insert = !existing && sameCode.length < params.maxRedemptions &&
+        !sameCode.some(row => row.userId === params.userId);
+      if (insert) active.push({
+        orderId: params.orderId, couponCode: code, userId: params.userId, createdAt: new Date().toISOString()
+      });
+      if (insert || active.length !== previous.length) {
+        this.data.couponRedemptions = active;
+        try {
+          await this.flushUnlocked();
+        } catch (error) {
+          this.data.couponRedemptions = previous;
+          throw error;
+        }
+      }
+      return {
+        reserved: insert || (existing?.couponCode === code && existing.userId === params.userId),
+        count: sameCode.length + Number(insert)
+      };
     });
-    await this.flush();
-    return { reserved: true, count: currentCount + 1 };
   }
 
   async releaseCouponRedemption(orderId: string): Promise<void> {

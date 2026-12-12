@@ -729,7 +729,11 @@ export interface InboxThread {
 
 export interface PostDeliveryResult {
   network: NetworkKey;
-  status: 'PUBLISHED' | 'FAILED' | 'UNSUPPORTED';
+  status: 'PUBLISHED' | 'FAILED' | 'UNSUPPORTED' | 'UNCONFIRMED' | 'PROCESSING' | 'RETRY';
+  providerJobId?: string;
+  containerIds?: Record<string, string>;
+  retryAt?: string;
+  attempts?: number;
   detail: string;
   attemptedAt: string;
   providerPostId?: string;
@@ -1306,6 +1310,7 @@ export interface StudioReport {
   title: string;
   updatedAt: string;
   publicEnabled: boolean;
+  shareToken?: string;
   blocks: StudioBlock[];
 }
 

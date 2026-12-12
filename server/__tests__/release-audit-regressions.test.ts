@@ -67,6 +67,29 @@ for (const [label, makeRepo] of REPOS) {
     expect((await h.workspace()).plannerPosts[0].status).toBe('PUBLISHED');
   });
 
+  it(`limits coupon holds by user and expires abandoned reservations (#208, ${label})`, async () => {
+    const repo = makeRepo();
+    const reserve = (orderId: string, userId = 1) =>
+      repo.reserveCouponRedemption({ orderId, userId, code: 'save', maxRedemptions: 3 });
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      expect((await reserve('first')).reserved).toBe(true);
+      expect((await reserve('first')).reserved).toBe(true);
+      expect((await reserve('second')).reserved).toBe(false);
+      expect((await reserve('other', 2)).reserved).toBe(true);
+      clock.mockReturnValue(now + 25 * 3600_000);
+      expect(await reserve('replacement')).toEqual({ reserved: true, count: 1 });
+      // An expired hold for a deleted coupon must not be revived with a fallback capacity of 1.
+      const deletedHold = await repo.reserveCouponRedemption({
+        orderId: 'deleted-expired', userId: 3, code: 'REMOVED', maxRedemptions: 0
+      });
+      expect(deletedHold.reserved).toBe(false);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it(`preserves a settled order and its coupon after a stale failure (${label})`, async () => {
     const repo = makeRepo();
     const makeOrder = (orderId: string): PaymentOrderRow => ({
@@ -87,6 +110,9 @@ for (const [label, makeRepo] of REPOS) {
     expect(await repo.failPendingPaymentOrder(settled.orderId, 'EXPIRED')).toBeNull();
     expect(await repo.getPaymentOrder(settled.orderId)).toMatchObject({ status: 'PAID' });
     expect(await repo.countCouponRedemptions('SAVE')).toBe(1);
+    expect((await repo.reserveCouponRedemption({
+      orderId: 'duplicate', userId: 1, code: 'SAVE', maxRedemptions: 3
+    })).reserved).toBe(false);
     await reserve(earlyFailure);
     expect(await repo.failPendingPaymentOrder(earlyFailure.orderId, 'FAILED')).toBe('SAVE');
     expect(await repo.getPaymentOrder(earlyFailure.orderId)).toMatchObject({ status: 'FAILED' });
@@ -562,4 +588,104 @@ it('publishes multi-slide Facebook Stories sequentially (mixed images/videos) an
     storySlideIds: ['story-ph-1', 'story-vid-2', 'story-ph-3']
   }]);
   expect(publishedSlides).toEqual(['story-ph-1', 'story-vid-2', 'story-ph-3']);
+});
+
+it('holds ambiguous writes across retry and honors bounded 429 backoff (#223, #231)', async () => {
+  const repo = REPOS[0][1]();
+  const h = await workspace(repo, 'twitter', 'delayed');
+  const state = await h.workspace();
+  const post = scheduledPost(h.blogId, 'twitter', 'delayed');
+  const dispatch = () => publishPostToConnectedNetworks({ repo, workspace: state, post });
+  const send = vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new DOMException('timeout', 'AbortError'));
+  expect((await dispatch()).deliveryResults[0].status).toBe('UNCONFIRMED');
+  expect((await dispatch()).allSucceeded).toBe(false);
+  expect(send).toHaveBeenCalledTimes(1);
+  vi.useFakeTimers({ toFake: ['Date'] });
+  post.text = 'New revision';
+  send.mockImplementation(async () => new Response('private', { status: 429, headers: { 'Retry-After': '180' } }));
+  for (let attempt = 1; attempt < 3; attempt++) {
+    const receipt = (await dispatch()).deliveryResults[0];
+    expect(receipt.status).toBe('RETRY');
+    expect(Date.parse(receipt.retryAt!) - Date.now()).toBe(180000);
+    await dispatch();
+    expect(send).toHaveBeenCalledTimes(1 + attempt);
+    vi.setSystemTime(Date.now() + 180001);
+  }
+  expect((await dispatch()).deliveryResults[0]).toMatchObject({ status: 'FAILED', attempts: 3 });
+  expect(post.notes).not.toContain('private');
+});
+
+it.each(['instagram', 'tiktok'] as const)('resumes %s video without reinitializing it (#228)', async network => {
+  const repo = REPOS[0][1]();
+  const h = await workspace(repo, network, 'processing-' + network);
+  const state = await h.workspace();
+  const post = scheduledPost(h.blogId, network, 'video');
+  post.media = [{ id: 'clip', type: 'VIDEO', url: 'https://media.example/clip.mp4' }];
+  post.networkOverrides = { instagram: { igPlacement: 'REELS' }, tiktok: { mode: 'DIRECT_POST' } };
+  vi.useFakeTimers({ toFake: ['Date'] });
+  let ready = false;
+  let starts = 0;
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+    const url = String(input);
+    if (url.includes('status_code')) return Response.json({ status_code: ready ? 'FINISHED' : 'IN_PROGRESS' });
+    if (url.includes('media_publish')) return Response.json({ id: 'confirmed' });
+    if (url.includes('status/fetch')) return Response.json({ data: ready
+      ? { status: 'PUBLISH_COMPLETE', publicaly_available_post_id: ['confirmed'] }
+      : { status: 'PROCESSING_UPLOAD' } });
+    starts++;
+    return Response.json({ id: 'container', data: { publish_id: 'job' } });
+  });
+  const first = await publishPostToConnectedNetworks({ repo, workspace: state, post });
+  expect(first.deliveryResults[0].status).toBe('PROCESSING');
+  expect(first.allSucceeded).toBe(false);
+  ready = true;
+  vi.setSystemTime(Date.now() + 61000);
+  const second = await publishPostToConnectedNetworks({ repo, workspace: state, post });
+  expect(second.deliveryResults[0]).toMatchObject({ status: 'PUBLISHED', providerPostId: 'confirmed' });
+  expect(starts).toBe(1);
+});
+
+it('confirms TikTok DRAFT_INBOX on SEND_TO_USER_INBOX and accepts Instagram PUBLISHED container status', async () => {
+  const repo = REPOS[0][1]();
+  const hTt = await workspace(repo, 'tiktok', 'tiktok-draft');
+  const ttState = await hTt.workspace();
+  const ttPost = scheduledPost(hTt.blogId, 'tiktok', 'draft-video');
+  ttPost.media = [{ id: 'clip', type: 'VIDEO', url: 'https://media.example/clip.mp4' }];
+  ttPost.networkOverrides = { tiktok: { mode: 'DRAFT_INBOX' } };
+  vi.useFakeTimers({ toFake: ['Date'] });
+  let ttReady = false;
+  let ttStarts = 0;
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+    const url = String(input);
+    if (url.includes('status/fetch')) {
+      return Response.json({ data: { status: ttReady ? 'SEND_TO_USER_INBOX' : 'PROCESSING_UPLOAD' } });
+    }
+    if (url.includes('status_code')) {
+      return Response.json({ status_code: 'PUBLISHED' });
+    }
+    if (url.includes('media_publish')) {
+      return Response.json({ id: 'ig-pub-1' });
+    }
+    ttStarts += 1;
+    return Response.json({ id: 'ig-container-1', data: { publish_id: 'tt-inbox-job-1' } });
+  });
+
+  const ttFirst = await publishPostToConnectedNetworks({ repo, workspace: ttState, post: ttPost });
+  expect(ttFirst.deliveryResults[0].status).toBe('PROCESSING');
+  ttReady = true;
+  vi.setSystemTime(Date.now() + 61000);
+  const ttSecond = await publishPostToConnectedNetworks({ repo, workspace: ttState, post: ttPost });
+  expect(ttSecond.deliveryResults[0]).toMatchObject({
+    status: 'PUBLISHED',
+    providerPostId: 'tt-inbox-job-1'
+  });
+  expect(ttStarts).toBe(1);
+
+  const hIg = await workspace(repo, 'instagram', 'ig-published-container');
+  const igState = await hIg.workspace();
+  const igPost = scheduledPost(hIg.blogId, 'instagram', 'reel-video');
+  igPost.media = [{ id: 'clip2', type: 'VIDEO', url: 'https://media.example/clip2.mp4' }];
+  igPost.networkOverrides = { instagram: { igPlacement: 'REELS' } };
+  const igRes = await publishPostToConnectedNetworks({ repo, workspace: igState, post: igPost });
+  expect(igRes.deliveryResults[0]).toMatchObject({ status: 'PUBLISHED', providerPostId: 'ig-pub-1' });
 });
