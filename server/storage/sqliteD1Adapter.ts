@@ -14,14 +14,23 @@ export interface FileSqliteD1Handle {
  * Production SQLite WAL adapter implementing `D1DatabaseLike` over Node 22+ built-in `node:sqlite`.
  * Keeps 100% SQL schema, encryption-at-rest, and batch transaction parity with Cloudflare D1.
  */
-export function createFileSqliteD1Adapter(dbPath: string): FileSqliteD1Handle {
-  if (dbPath !== ':memory:') {
+export function createFileSqliteD1Adapter(
+  dbPath: string,
+  options?: { readOnly?: boolean }
+): FileSqliteD1Handle {
+  // Read-only: SQLite itself refuses every write on this connection. Nothing is created, the
+  // journal mode is left as it is, and no checkpoint is run on close.
+  const readOnly = options?.readOnly === true;
+  if (readOnly && dbPath === ':memory:') {
+    throw new Error('A read-only SQLite adapter needs an existing database file.');
+  }
+  if (dbPath !== ':memory:' && !readOnly) {
     const dir = path.dirname(path.resolve(dbPath));
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
 
-  const sqlite = new DatabaseSync(dbPath);
-  if (dbPath !== ':memory:') {
+  const sqlite = readOnly ? new DatabaseSync(dbPath, { readOnly: true }) : new DatabaseSync(dbPath);
+  if (dbPath !== ':memory:' && !readOnly) {
     sqlite.exec('PRAGMA journal_mode = WAL;');
     sqlite.exec('PRAGMA synchronous = NORMAL;');
   }
@@ -106,7 +115,7 @@ export function createFileSqliteD1Adapter(dbPath: string): FileSqliteD1Handle {
     if (closed) return;
     closed = true;
     try {
-      if (dbPath !== ':memory:') {
+      if (dbPath !== ':memory:' && !readOnly) {
         sqlite.exec('PRAGMA wal_checkpoint(TRUNCATE);');
       }
     } catch {

@@ -58,7 +58,8 @@ import {
   mergeDeliveryResults,
   PreDispatchReplyError,
   PublishClaimLostError,
-  publishPostToConnectedNetworks
+  publishPostToConnectedNetworks,
+  resolveLegacyCoverPublishHold
 } from './socialPublish.js';
 import {
   getPendingNoWriteApprovalRelease,
@@ -532,6 +533,24 @@ function toolErr(code: string, message: string, extra?: Record<string, unknown>)
     structuredContent: payload,
     isError: true
   };
+}
+
+/**
+ * True when a consumed task may be executed again through MCP: its reservation was made by the MCP
+ * path for this action kind and the task carries confirmed no-write evidence for that exact attempt
+ * (claim time, reservation detail and operation token). Missing or mismatched evidence stays blocked.
+ */
+function hasRecoverableMcpNoWriteReservation(
+  task: ReviewTask,
+  kind: ReviewTask['actionKind'] | undefined
+): boolean {
+  const expectedDetail =
+    kind === 'ad_campaign_update'
+      ? 'Reserved for MCP ad campaign update.'
+      : kind === 'inbox_reply'
+        ? 'Reserved for MCP inbox reply dispatch.'
+        : null;
+  return Boolean(expectedDetail && getPendingNoWriteApprovalRelease(task, expectedDetail));
 }
 
 function actionScopeFor(kind: ReviewTask['actionKind']): McpScopeId | null {
@@ -1319,11 +1338,15 @@ export async function handleMcpJsonRpc(params: {
           });
           revisionCurrent = check === task.actionPayloadHash && !task.stale;
         }
+        // Same single-use rule as execute_approved_action (Gate 6): a consumed task is ready again
+        // only when this exact MCP attempt left matching confirmed no-write evidence.
+        const statusKind: ReviewTask['actionKind'] | undefined =
+          task.actionKind || (!task.standalone && task.postId ? 'publish_post' : undefined);
         const readyToExecute =
           task.status === 'APPROVED' &&
           task.approvedVia === 'human_session' &&
           !task.stale &&
-          !task.consumedAt &&
+          (!task.consumedAt || hasRecoverableMcpNoWriteReservation(task, statusKind)) &&
           revisionCurrent !== false &&
           scheduledTimeReached !== false;
         await recordAudit({
@@ -2180,14 +2203,7 @@ export async function handleMcpJsonRpc(params: {
       // Gate 6: Single-use consumption check (permit ONLY an exact persisted confirmed no-write
       // recovery claim to proceed to the atomic reservation check in Branch B/C).
       if (task.consumedAt) {
-        const expectedMcpReservationDetail =
-          inferredKind === 'ad_campaign_update'
-            ? 'Reserved for MCP ad campaign update.'
-            : inferredKind === 'inbox_reply'
-              ? 'Reserved for MCP inbox reply dispatch.'
-              : null;
-        const recoverableNoWrite = expectedMcpReservationDetail &&
-          getPendingNoWriteApprovalRelease(task, expectedMcpReservationDetail);
+        const recoverableNoWrite = hasRecoverableMcpNoWriteReservation(task, inferredKind);
         if (!recoverableNoWrite) {
           await recordAudit({ repo, userId: user.userId, tool: toolName, scope: requiredScope, blogId: task.blogId, status: 'denied', authMethod: auth.authMethod, detail: `Replay blocked for ${task.id}` });
           return rpcResult(req.id, toolErr('APPROVAL_ALREADY_CONSUMED', `Task ${task.id} was already executed at ${task.consumedAt}. Submit a new approval request if another action is needed.`), negotiatedProto);
@@ -2269,6 +2285,20 @@ export async function handleMcpJsonRpc(params: {
         });
         if (!preQuota.allowed) {
           return rpcResult(req.id, toolErr('QUOTA_EXCEEDED', preQuota.error), negotiatedProto);
+        }
+        // Same hold as the REST manual publish route: never re-send a custom-cover destination
+        // whose earlier delivery predates cover-image tracking and cannot be verified.
+        const legacyCoverHold = await resolveLegacyCoverPublishHold({
+          plannerPosts: found.owner.workspace.plannerPosts,
+          post: existingPost,
+          expectedDestinationAccountIds: resolvePostDestinationAccountIds(
+            found.owner.workspace.brands.find((b) => b.blogId === existingPost.blogId),
+            existingPost.networks
+          )
+        });
+        if (legacyCoverHold) {
+          await recordAudit({ repo, userId: user.userId, tool: toolName, scope: requiredScope, blogId: task.blogId, status: 'denied', authMethod: auth.authMethod, detail: `Publish held (${legacyCoverHold.code}) for ${task.id}` });
+          return rpcResult(req.id, toolErr(legacyCoverHold.code, legacyCoverHold.reason, { networks: legacyCoverHold.networks }), negotiatedProto);
         }
         const claimToken = await repo.claimManualPostPublish({
           postId: existingPost.id,

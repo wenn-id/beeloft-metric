@@ -1,5 +1,5 @@
 import { fetchWithTimeout } from '../../security/authGuard.js';
-import type { EdgeEnv, PlatformRepository, ReviewTask } from '../../types.js';
+import type { AdCampaign, EdgeEnv, PlatformRepository, ReviewTask } from '../../types.js';
 import { runAtomicUserMutation } from '../../storage/concurrency.js';
 import {
   ensureFreshOAuthCredential,
@@ -81,6 +81,23 @@ export async function reconcileRemoteAdCampaignState(params: {
     currency: resolvedCurrency || undefined,
     currencyOffset: offset
   };
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * A Graph API rejection is an object carrying at least one of the documented error fields
+ * (`message`, `type`, `code`). Anything else (null, a string, an array, an empty object) does not
+ * say the request was refused, so it must not count as proof that no write happened.
+ */
+function isStructuredProviderError(value: unknown): value is { message?: string } {
+  if (!isPlainObject(value)) return false;
+  const hasMessage = typeof value.message === 'string' && value.message.trim().length > 0;
+  const hasType = typeof value.type === 'string' && value.type.trim().length > 0;
+  const hasCode = typeof value.code === 'number' && Number.isFinite(value.code);
+  return hasMessage || hasType || hasCode;
 }
 
 export async function updateRemoteAdCampaign(params: {
@@ -245,20 +262,23 @@ export async function updateRemoteAdCampaign(params: {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
     });
-    const body = (await res.json().catch(() => ({}))) as {
+    const parsed: unknown = await res.json().catch(() => ({}));
+    const body = (isPlainObject(parsed) ? parsed : {}) as {
       success?: boolean;
       error?: { message?: string };
     };
     if (!res.ok || body.success === false) {
       // Only treat as confirmed no-write when Meta explicitly returned a structured error or
       // success=false; a bodyless 502 leaves write state ambiguous and holds approval for reconciliation.
-      const explicitRejection = body.error !== undefined || body.success === false;
+      // `error: null`, a bare string, an array or an empty object is not a structured rejection.
+      const structuredError = isStructuredProviderError(body.error) ? body.error : undefined;
+      const explicitRejection = structuredError !== undefined || body.success === false;
       return {
         ok: false,
         status: 502,
         code: 'PROVIDER_UPDATE_REJECTED',
         error:
-          body.error?.message ||
+          (typeof structuredError?.message === 'string' && structuredError.message) ||
           `Meta Ads rejected campaign update (HTTP ${res.status}). Campaign status was NOT changed locally.`,
         providerManageUrl: manageUrl,
         confirmedNoWrite: explicitRejection
@@ -401,6 +421,61 @@ export function getPendingNoWriteApprovalRelease(
   if (evidence && evidence.reservationDetail === reservationDetail && matchesReservation(task, evidence)) {
     return evidence;
   }
+}
+
+/**
+ * How long after its reservation an ad-campaign attempt can still be running. One attempt makes at
+ * most three provider calls of 10 seconds each plus short local retries, so a reservation older
+ * than this belongs to an attempt that has ended, whether or not its cleanup was saved.
+ */
+export const FINISHED_AD_OPERATION_MARKER_AGE_MS = 5 * 60_000;
+
+/**
+ * Retires in-flight operation markers left on a campaign by review-task attempts that have ended
+ * without their cleanup being saved (for example every cleanup save and the no-write evidence save
+ * failed). Such a marker would otherwise make every later update of that field look like an
+ * overlapping edit forever.
+ *
+ * Only the campaign's marker lists are touched. The owning review task is left exactly as it is:
+ * it stays consumed, keeps its operation token, and still needs matching no-write evidence to be
+ * released or retried, so retiring a marker never reopens an approval.
+ */
+export function retireFinishedAdOperationMarkers(
+  reviewTasks: ReviewTask[],
+  campaign: Pick<
+    AdCampaign,
+    'id' | 'blogId' | 'activeStatusOps' | 'activeBudgetOps' | 'statusOverlapDetected' | 'budgetOverlapDetected'
+  >,
+  nowMs: number
+): string[] {
+  const retired: string[] = [];
+  for (const task of reviewTasks) {
+    const marker = task.pendingOpToken;
+    if (
+      !marker ||
+      task.actionKind !== 'ad_campaign_update' ||
+      task.blogId !== campaign.blogId ||
+      task.actionPayload?.campaignId !== campaign.id ||
+      !task.consumedAt
+    ) {
+      continue;
+    }
+    const claimedMs = Date.parse(task.consumedAt);
+    if (!Number.isFinite(claimedMs) || nowMs - claimedMs < FINISHED_AD_OPERATION_MARKER_AGE_MS) continue;
+    let removed = false;
+    if (Array.isArray(campaign.activeStatusOps) && campaign.activeStatusOps.includes(marker)) {
+      campaign.activeStatusOps = campaign.activeStatusOps.filter((tok) => tok !== marker);
+      if (campaign.activeStatusOps.length === 0) campaign.statusOverlapDetected = false;
+      removed = true;
+    }
+    if (Array.isArray(campaign.activeBudgetOps) && campaign.activeBudgetOps.includes(marker)) {
+      campaign.activeBudgetOps = campaign.activeBudgetOps.filter((tok) => tok !== marker);
+      if (campaign.activeBudgetOps.length === 0) campaign.budgetOverlapDetected = false;
+      removed = true;
+    }
+    if (removed) retired.push(marker);
+  }
+  return retired;
 }
 
 export function noWriteRecoveryMessage(evidenceSaved: boolean): string {

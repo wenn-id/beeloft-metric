@@ -374,13 +374,37 @@ export async function runScheduledJobs(
       trustedLegacyCoverNetworks
     );
     if (unverifiedLegacyCoverReceipts.length > 0) {
-      const heldNetworks = unverifiedLegacyCoverReceipts.map((d) => d.network).join(', ');
-      await runAtomicUserMutation(
+      const holdOutcome = await runAtomicUserMutation(
         repo,
         due.userId,
-        (fresh) => {
+        async (fresh) => {
           const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
-          if (!targetPost || targetPost.status !== 'SCHEDULED') return { save: false, value: false };
+          if (!targetPost || targetPost.status !== 'SCHEDULED') {
+            return { save: false, value: { held: false, requeueAtIso: null as string | null } };
+          }
+          // Revalidate against the post as it is now: an edit or reschedule saved after this tick
+          // read the post may have cleared the legacy receipt (or a checkpoint may now verify it).
+          // The hold only applies to the revision whose receipt is still unverified.
+          const liveBrand = fresh.workspace.brands.find((b) => b.blogId === targetPost.blogId && !b.deleted);
+          const liveTrusted = await resolveTrustedLegacyCoverNetworks({
+            plannerPosts: fresh.workspace.plannerPosts,
+            post: targetPost,
+            expectedDestinationAccountIds: resolvePostDestinationAccountIds(liveBrand, targetPost.networks)
+          });
+          const liveUnverified = await findUnverifiedLegacyCoverReceipts(targetPost, liveTrusted);
+          if (liveUnverified.length === 0) {
+            // Keep the newer schedule untouched and hand it back to the queue; the next tick runs
+            // every dispatch check again on that revision.
+            return {
+              save: false,
+              value: {
+                held: false,
+                requeueAtIso:
+                  zonedLocalToUtcIso(targetPost.scheduledAt, liveBrand?.timezone || 'UTC') || targetPost.scheduledAt
+              }
+            };
+          }
+          const heldNetworks = liveUnverified.map((d) => d.network).join(', ');
           targetPost.status = 'DRAFT';
           targetPost.notes = `${LEGACY_COVER_RECEIPT_HOLD_NOTE} (${heldNetworks})`;
           fresh.workspace.notifications.unshift({
@@ -393,11 +417,16 @@ export async function runScheduledJobs(
             read: false
           });
           fresh.workspace.notifications = fresh.workspace.notifications.slice(0, 50);
-          return { save: true, value: true };
+          return { save: true, value: { held: true, requeueAtIso: null as string | null } };
         },
         { hydration: { chunks: ['plannerPosts'] } }
       );
-      await repo.finalizeScheduledPost(due.postId, claimToken, 'FAILED');
+      const requeueAtIso = holdOutcome?.value?.held ? null : holdOutcome?.value?.requeueAtIso ?? null;
+      if (requeueAtIso) {
+        await repo.finalizeScheduledPost(due.postId, claimToken, 'SCHEDULED', requeueAtIso);
+      } else {
+        await repo.finalizeScheduledPost(due.postId, claimToken, 'FAILED');
+      }
       estStmts += 14;
       continue;
     }

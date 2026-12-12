@@ -36,14 +36,16 @@ async function main(): Promise<number> {
     .map((k) => k.trim())
     .filter(Boolean);
 
-  const handle = createFileSqliteD1Adapter(dbPath);
+  // --verify-only opens the database read-only: SQLite rejects any write, and the adapter skips
+  // directory creation, journal-mode changes and the checkpoint on close.
+  const handle = createFileSqliteD1Adapter(dbPath, { readOnly: verifyOnly });
   try {
     const repo = new D1PlatformRepository(handle.db, {
       encryptionKey: enc.encryptionKey,
       previousEncryptionKeys: previousKeys,
       requireEncryptionKey: true
     });
-    let report = await repo.verifyStoredCredentialEncryption();
+    let report = await repo.verifyStoredCredentialEncryption({ readOnly: verifyOnly });
     const remaining = () =>
       report.notOnPrimaryKey.oauthCredentials + report.notOnPrimaryKey.totpSecrets + report.notOnPrimaryKey.oauthApps;
 

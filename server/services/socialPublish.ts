@@ -360,6 +360,70 @@ export async function findUnverifiedLegacyCoverReceipts(
   );
 }
 
+export const UNVERIFIED_LEGACY_COVER_RECEIPT_CODE = 'UNVERIFIED_LEGACY_COVER_RECEIPT';
+
+export interface LegacyCoverPublishHold {
+  code: typeof UNVERIFIED_LEGACY_COVER_RECEIPT_CODE;
+  networks: NetworkKey[];
+  reason: string;
+}
+
+/**
+ * Publish hold for a custom-cover post: destinations that an earlier delivery (recorded before
+ * cover-image tracking, so with the cover-less digest) may already have reached, where no
+ * immutable checkpoint proves which cover was sent. The evidence can sit on the post itself or
+ * on a plain `${post.id}-rev-*` revision record (the Trash-restore case). The publisher ignores
+ * both, so publishing would send those destinations again. Returns null when nothing is held.
+ *
+ * Evaluate it on the exact content about to be dispatched: a text or media change produces a new
+ * digest and is a new revision, so it is not held; a cover-only change keeps the legacy digest
+ * and stays held.
+ */
+export async function resolveLegacyCoverPublishHold(params: {
+  plannerPosts: PlannerPost[];
+  post: PlannerPost;
+  expectedDestinationAccountIds?: Partial<Record<NetworkKey, string>>;
+}): Promise<LegacyCoverPublishHold | null> {
+  const { post } = params;
+  if (!hasOutboundCoverFields(post.media)) return null;
+  const currentDigest = await computePlannerContentRevision(post);
+  const legacyDigest = await computeLegacyPlannerContentRevision(post);
+  if (legacyDigest === currentDigest) return null;
+  const trusted = await resolveTrustedLegacyCoverNetworks(params);
+  const held = new Set<NetworkKey>();
+  for (const d of await findUnverifiedLegacyCoverReceipts(post, trusted)) held.add(d.network);
+  for (const rec of params.plannerPosts) {
+    if (!rec.id.startsWith(`${post.id}-rev-`)) continue;
+    // An unstamped receipt is tied to this content by the revision record's own snapshot, the
+    // same rule the Trash-restore hold uses.
+    const recHasSameLegacyContent =
+      (rec.deliveryResults ?? []).some((r) => r.status === 'PUBLISHED' && !r.contentRevision) &&
+      (await computeLegacyPlannerContentRevision(rec)) === legacyDigest;
+    for (const r of rec.deliveryResults ?? []) {
+      if (r.status !== 'PUBLISHED') continue;
+      if (r.contentRevision ? r.contentRevision !== legacyDigest : !recHasSameLegacyContent) continue;
+      if (!post.networks.includes(r.network) || trusted.has(r.network)) continue;
+      // A delivery recorded for a different, known account is not this destination.
+      const expectedAcc = (params.expectedDestinationAccountIds?.[r.network] || '').trim();
+      const recordedAcc = receiptAccountKey(r);
+      if (expectedAcc && recordedAcc && recordedAcc !== expectedAcc) continue;
+      held.add(r.network);
+    }
+  }
+  // A destination the publisher will skip (confirmed delivery of this exact cover-aware content)
+  // is not re-sent, so it is not held.
+  for (const d of post.deliveryResults ?? []) {
+    if (d.status === 'PUBLISHED' && d.contentRevision === currentDigest) held.delete(d.network);
+  }
+  if (held.size === 0) return null;
+  const networks = post.networks.filter((n) => held.has(n));
+  return {
+    code: UNVERIFIED_LEGACY_COVER_RECEIPT_CODE,
+    networks,
+    reason: `Publishing is on hold for ${networks.join(', ')}: an earlier delivery of this custom-cover post predates cover-image tracking and cannot be verified, so publishing now could post it there a second time. Check the destination first. If it is already live there, remove that destination from the post; changing the text or media makes it a new revision that can be published.`
+  };
+}
+
 export function validatePostDestinationCapabilities(
   post: Pick<PlannerPost, 'text' | 'firstComment' | 'media' | 'networkOverrides'>,
   net: NetworkKey
@@ -591,10 +655,16 @@ async function dispatchPostToConnectedNetworks(params: {
   const supersededForNetwork = new Map<NetworkKey, PostDeliveryResult[]>();
   for (const prev of params.post.deliveryResults ?? []) {
     const exactMatch = !prev.contentRevision || prev.contentRevision === currentContentRevision;
+    // The trust set is keyed by network, and its checkpoint evidence was verified for the expected
+    // destination account only. A receipt recorded for another account keeps its legacy revision:
+    // upgrading it would later read as "account A already has the current cover".
+    const prevAccount = receiptAccountKey(prev);
+    const verifiedCoverAccount = (params.expectedDestinationAccountIds?.[prev.network] || '').trim();
     const verifiedLegacyCoverMatch =
       legacyContentRevision !== null &&
       prev.contentRevision === legacyContentRevision &&
-      Boolean(params.trustedLegacyCoverNetworks?.has(prev.network));
+      Boolean(params.trustedLegacyCoverNetworks?.has(prev.network)) &&
+      (!prevAccount || prevAccount === verifiedCoverAccount);
     if (!exactMatch && !verifiedLegacyCoverMatch) continue;
     const upgradedRevision = verifiedLegacyCoverMatch
       ? currentContentRevision
@@ -642,28 +712,24 @@ async function dispatchPostToConnectedNetworks(params: {
     ) {
       return;
     }
-    if (existing?.contentRevision === stamped.contentRevision && existing?.threadPartIds && !stamped.threadPartIds) {
+    // Thread/story progress is only carried onto a result for the same provider account: part IDs
+    // recorded on another account must never be stamped with this attempt's account ID, where a
+    // later retry would resume after parts this account never published.
+    const existingProgressAccount = receiptAccountKey(existing);
+    const stampedAccount = receiptAccountKey(stamped);
+    const sameProgressAccount =
+      !existingProgressAccount || !stampedAccount || existingProgressAccount === stampedAccount;
+    const carriesProgress = sameProgressAccount && existing?.contentRevision === stamped.contentRevision;
+    if (carriesProgress && existing?.threadPartIds && !stamped.threadPartIds) {
       stamped.threadPartIds = existing.threadPartIds;
     }
-    if (
-      existing?.contentRevision === stamped.contentRevision &&
-      existing?.threadRootAttemptedAt &&
-      !stamped.threadRootAttemptedAt
-    ) {
+    if (carriesProgress && existing?.threadRootAttemptedAt && !stamped.threadRootAttemptedAt) {
       stamped.threadRootAttemptedAt = existing.threadRootAttemptedAt;
     }
-    if (
-      existing?.contentRevision === stamped.contentRevision &&
-      existing?.storySlideIds &&
-      !stamped.storySlideIds
-    ) {
+    if (carriesProgress && existing?.storySlideIds && !stamped.storySlideIds) {
       stamped.storySlideIds = existing.storySlideIds;
     }
-    if (
-      existing?.contentRevision === stamped.contentRevision &&
-      existing?.storyRootAttemptedAt &&
-      !stamped.storyRootAttemptedAt
-    ) {
+    if (carriesProgress && existing?.storyRootAttemptedAt && !stamped.storyRootAttemptedAt) {
       stamped.storyRootAttemptedAt = existing.storyRootAttemptedAt;
     }
     receiptMap.set(stamped.network, stamped);

@@ -2292,6 +2292,12 @@ export function registerProductionExtraRoutes(
             Boolean(revRec.receiptCheckpoint) &&
             legacyContentRevision !== null &&
             (await computePlannerContentRevision(revRec)) === currentContentRevision;
+          // An unstamped receipt carries no digest of its own, so it is tied to this content by the
+          // revision record's snapshot (text, comment, media and overrides, cover fields aside).
+          const revRecHasSameLegacyContent =
+            legacyContentRevision !== null &&
+            (revRec.deliveryResults ?? []).some((r) => r.status === 'PUBLISHED' && !r.contentRevision) &&
+            (await computeLegacyPlannerContentRevision(revRec)) === legacyContentRevision;
           for (const r of revRec.deliveryResults ?? []) {
             const matchesReceipt =
               r.contentRevision === currentContentRevision ||
@@ -2302,11 +2308,13 @@ export function registerProductionExtraRoutes(
             } else if (
               r.status === 'PUBLISHED' &&
               legacyContentRevision !== null &&
-              r.contentRevision === legacyContentRevision
+              (r.contentRevision === legacyContentRevision ||
+                (!r.contentRevision && revRecHasSameLegacyContent))
             ) {
               // Pre-upgrade receipt on a revision record that is not an immutable checkpoint with
               // matching cover content: it cannot prove which cover was sent, but the destination
-              // may already be published. Hold for review instead of re-queueing.
+              // may already be published. Hold for review instead of re-queueing. An unstamped
+              // receipt is treated the same way as on the embedded receipts above.
               hasUnverifiedLegacyCoverReceipt = true;
             }
           }

@@ -79,27 +79,70 @@ export function indexTaggedPublications(
 
   const index = new Map<string, TaggedPublication[]>();
   const seen = new Set<string>();
+  // Provider posts already reported by a current receipt on some planner record (the active post
+  // or one of its revision records), so the same delivery kept as history is not counted twice.
+  const currentDeliveryIds = new Set<string>();
+  for (const post of [...(workspace.plannerPosts ?? []), ...(workspace.deletedPosts ?? [])]) {
+    if (post.blogId !== blogId || !Array.isArray(post.deliveryResults)) continue;
+    for (const r of post.deliveryResults) {
+      const pid = (r.providerPostId || '').trim();
+      if (r.status === 'PUBLISHED' && pid) currentDeliveryIds.add(`${r.network}|${pid}`);
+    }
+  }
   for (const post of [...(workspace.plannerPosts ?? []), ...(workspace.deletedPosts ?? [])]) {
     if (post.blogId !== blogId) continue;
     const tokens = extractHashtagTokens(`${post.text ?? ''}\n${post.firstComment ?? ''}`);
     if (tokens.size === 0) continue;
     const receipts = Array.isArray(post.deliveryResults) ? post.deliveryResults : [];
-    const publications: Array<{ network: NetworkKey; at: string; providerPostId?: string }> = [];
+    const publications: Array<{
+      network: NetworkKey;
+      at: string;
+      providerPostId?: string;
+      /** Set for a confirmed delivery to an earlier provider account kept as history. */
+      supersededIdentity?: string;
+    }> = [];
     if (receipts.length > 0) {
       for (const r of receipts) {
         if (r.status === 'PUBLISHED') publications.push({ network: r.network, at: r.attemptedAt, providerPostId: r.providerPostId });
+        // A confirmed delivery to an earlier account stays a publication after a retry to another
+        // account replaced it as the current result (whatever that current result is).
+        for (const h of r.supersededAccountReceipts ?? []) {
+          if (h.status !== 'PUBLISHED') continue;
+          const historyPid = (h.providerPostId || '').trim();
+          const historyAccount = (h.accountId || '').trim();
+          if (historyPid ? currentDeliveryIds.has(`${h.network}|${historyPid}`) : !historyAccount) continue;
+          publications.push({
+            network: h.network,
+            at: h.attemptedAt,
+            providerPostId: h.providerPostId,
+            supersededIdentity: historyPid ? `pid:${historyPid}` : `acct:${historyAccount}`
+          });
+        }
       }
     } else if (post.status === 'PUBLISHED') {
       // Published before receipts were recorded: one publication per targeted channel.
       for (const network of post.networks) publications.push({ network, at: post.scheduledAt });
     }
     for (const pub of publications) {
-      const key = `${post.id}|${pub.network}`;
+      // Current results keep one entry per post and channel; history is one entry per delivery.
+      // History with a provider post id is one delivery wherever it is recorded, so its key is not
+      // tied to the planner record that happens to carry it.
+      const key = pub.supersededIdentity
+        ? pub.supersededIdentity.startsWith('pid:')
+          ? `history|${pub.network}|${pub.supersededIdentity}`
+          : `${post.id}|${pub.network}|${pub.supersededIdentity}`
+        : `${post.id}|${pub.network}`;
       if (seen.has(key)) continue;
       seen.add(key);
       const day = brandDayOfTimestamp(pub.at, brand.timezone);
       if (!day) continue;
-      const row = findRow(post.id, pub.network, pub.providerPostId);
+      // History is matched to its own provider post only: the planner-id fallback would attach the
+      // current account's row (and its measured values) to the earlier account's delivery.
+      const row = pub.supersededIdentity
+        ? pub.providerPostId
+          ? rowByProviderId.get(`${pub.network}|${pub.providerPostId}`)
+          : undefined
+        : findRow(post.id, pub.network, pub.providerPostId);
       const entry: TaggedPublication = {
         plannerPostId: post.id,
         network: pub.network,

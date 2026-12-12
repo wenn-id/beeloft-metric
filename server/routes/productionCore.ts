@@ -96,12 +96,15 @@ import {
   NETWORK_PUBLISH_CAPABILITIES,
   PreDispatchReplyError,
   PublishClaimLostError,
-  publishPostToConnectedNetworks
+  publishPostToConnectedNetworks,
+  resolveLegacyCoverPublishHold,
+  type LegacyCoverPublishHold
 } from '../services/socialPublish.js';
 import {
   getPendingNoWriteApprovalRelease,
   noWriteRecoveryMessage,
-  recordPendingNoWriteApprovalRelease
+  recordPendingNoWriteApprovalRelease,
+  retireFinishedAdOperationMarkers
 } from '../services/sync/remoteAdCampaigns.js';
 import {
   getProviderManageUrl,
@@ -4004,7 +4007,21 @@ export function registerProductionCoreRoutes(
         if (Number.isFinite(msA) && Number.isFinite(msB)) return msA - msB;
         return a.scheduledAt.localeCompare(b.scheduledAt);
       });
-    return { data: posts };
+    // Surface why a post cannot be published right now (derived at read time, never stored): the
+    // same hold the manual publish route enforces, so the planner can show the reason on a DRAFT.
+    const withHolds: Array<PlannerPost & { publishHold?: LegacyCoverPublishHold }> = [];
+    for (const p of posts) {
+      const hold =
+        p.status !== 'PUBLISHED' && hasOutboundCoverFields(p.media)
+          ? await resolveLegacyCoverPublishHold({
+              plannerPosts: access.owner.workspace.plannerPosts,
+              post: p,
+              expectedDestinationAccountIds: resolvePostDestinationAccountIds(access.brand, p.networks)
+            })
+          : null;
+      withHolds.push(hold ? { ...p, publishHold: hold } : p);
+    }
+    return { data: withHolds };
   });
 
   app.post('/api/v2/planner/posts', async (req, reply) => {
@@ -4294,6 +4311,26 @@ export function registerProductionCoreRoutes(
       if (!preQuota.allowed) {
         reply.code(403);
         return { error: preQuota.error };
+      }
+      // A custom-cover post whose earlier delivery predates cover-image tracking (on the post or on
+      // a plain revision record, e.g. after a Trash restore) is held: the publisher ignores that
+      // receipt and would send the destination again. Refuse before claiming or dispatching
+      // anything, for browser sessions and tokens alike, on the exact content about to be sent.
+      const legacyCoverHold = await resolveLegacyCoverPublishHold({
+        plannerPosts: found.owner.workspace.plannerPosts,
+        post: {
+          ...existingPost,
+          text: typeof body.text === 'string' ? body.text.trim() : existingPost.text,
+          firstComment: typeof body.firstComment === 'string' ? body.firstComment : existingPost.firstComment,
+          networks: [...effectiveNetworks],
+          media: effectiveMedia.map((m) => ({ ...m })),
+          ...(nextOverridesPatch ? { networkOverrides: nextOverridesPatch } : { networkOverrides: undefined })
+        },
+        expectedDestinationAccountIds: resolvePostDestinationAccountIds(targetBrand, effectiveNetworks)
+      });
+      if (legacyCoverHold) {
+        reply.code(409);
+        return { code: legacyCoverHold.code, error: legacyCoverHold.reason, networks: legacyCoverHold.networks };
       }
       claimToken = await repo.claimManualPostPublish({
         postId: existingPost.id,
@@ -5826,6 +5863,10 @@ export function registerProductionCoreRoutes(
                 if (target.activeBudgetOps.length === 0) target.budgetOverlapDetected = false;
               }
             }
+            // Markers left by review-task attempts that ended long ago without a saved cleanup are
+            // not in flight: retire them before registering this operation so it is not treated as
+            // an overlapping edit. Their review tasks stay consumed and untouched.
+            retireFinishedAdOperationMarkers(fresh.workspace.reviewTasks, target, Date.parse(claimIso));
             if (wantsStatus) {
               const ops = Array.isArray(target.activeStatusOps) ? [...target.activeStatusOps] : [];
               ops.push(opToken);

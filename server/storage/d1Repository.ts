@@ -657,11 +657,28 @@ export class D1PlatformRepository implements PlatformRepository {
    * rewrote and silently leaves a row behind when its compare-and-swap retries are exhausted, so
    * `APP_ENCRYPTION_KEY_PREVIOUS` may be removed only after every `notOnPrimaryKey` count is 0.
    */
-  async verifyStoredCredentialEncryption(options?: { batchSize?: number }): Promise<{
+  async verifyStoredCredentialEncryption(options?: { batchSize?: number; readOnly?: boolean }): Promise<{
     checked: number;
     notOnPrimaryKey: { oauthCredentials: number; totpSecrets: number; oauthApps: number };
   }> {
-    await this.ensureReady();
+    if (options?.readOnly) {
+      // Read-only check: no schema creation, migration or maintenance. An absent table means this
+      // is not an initialised Voution database, which must not be reported as "nothing left".
+      const present = await this.db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('oauth_credentials', 'users', 'platform_meta')"
+        )
+        .all<{ name: string }>();
+      const names = new Set(present.results.map((row) => String(row.name)));
+      const missing = ['oauth_credentials', 'users', 'platform_meta'].filter((name) => !names.has(name));
+      if (missing.length > 0) {
+        throw new Error(
+          `Read-only credential check needs an initialised database; missing table(s): ${missing.join(', ')}.`
+        );
+      }
+    } else {
+      await this.ensureReady();
+    }
     const primaryKey = (this.encryptionKey || '').trim();
     if (!primaryKey || primaryKey.length < MIN_ENCRYPTION_KEY_LENGTH) {
       throw new Error(
