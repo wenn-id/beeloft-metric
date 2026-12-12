@@ -825,14 +825,25 @@ export function returnedNumber(value: unknown): number | undefined {
   return undefined;
 }
 
+// JWT claims are a scheduling hint only, never an authentication decision.
+export function blueskyExpiry(token: string): string {
+  const now = Date.now();
+  try {
+    const payload = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    const exp = Number(JSON.parse(atob(payload)).exp) * 1000;
+    if (Number.isFinite(exp)) return new Date(Math.min(exp, now + 7200000)).toISOString();
+  } catch { /* Opaque session token */ }
+  return new Date(now + 3600000).toISOString();
+}
+
 export async function ensureFreshOAuthCredential(params: {
   repo: PlatformRepository;
   env?: EdgeEnv;
   cred: OAuthCredentialRow;
 }): Promise<OAuthCredentialRow> {
   const { cred, env, repo } = params;
-  if (!cred.refreshToken || !cred.expiresAt) return cred;
-  const expiresMs = Date.parse(cred.expiresAt);
+  if (!cred.refreshToken || (!cred.expiresAt && cred.network !== 'bluesky')) return cred;
+  const expiresMs = Date.parse(cred.expiresAt || '');
   if (Number.isFinite(expiresMs) && expiresMs - Date.now() > 5 * 60 * 1000) {
     return cred;
   }
@@ -976,7 +987,7 @@ export async function ensureFreshOAuthCredential(params: {
         ...cred,
         accessToken: nextAccess,
         refreshToken: nextRefresh,
-        expiresAt: new Date(Date.now() + expiresInSec * 1000).toISOString(),
+        expiresAt: cred.network === 'bluesky' ? blueskyExpiry(nextAccess) : new Date(Date.now() + expiresInSec * 1000).toISOString(),
         updatedAt: new Date().toISOString()
       };
       await repo.saveOAuthCredential(updated);
