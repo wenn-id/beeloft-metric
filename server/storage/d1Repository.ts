@@ -2635,8 +2635,12 @@ export class D1PlatformRepository implements PlatformRepository {
           if (!vps) throw new Error('No media server');
           const response = await fetch(`${vps.baseUrl}/internal/objects/${encodeURIComponent(id)}`, {
             method: 'DELETE', headers: { 'X-Voutio-Media-Secret': vps.secret },
-            redirect: 'error', signal: AbortSignal.timeout(5000)
+            redirect: 'manual', signal: AbortSignal.timeout(5000)
           });
+          if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+            await response.body?.cancel?.().catch(() => {});
+            throw new Error('Media deletion redirected');
+          }
           if (!response.ok || (await response.json() as { ok?: boolean }).ok !== true) {
             throw new Error('Media deletion failed');
           }

@@ -71,13 +71,15 @@ it('keeps VPS work until the daemon confirms deletion', async () => {
   sqlite.prepare("UPDATE media_assets SET r2_key = 'vps:' || id || '.jpg' WHERE user_id = ?").run(h.userId);
   const env = { MEDIA_SERVER_URL: 'https://media.example.test', MEDIA_SERVER_SECRET: 'x'.repeat(32) };
   const request = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(new Response(null, { status: 302, headers: { Location: 'https://evil.example' } }))
     .mockResolvedValueOnce(new Response(null, { status: 404 }))
     .mockResolvedValueOnce(Response.json({ ok: true }));
   try {
     expect(await repo.deleteUser(h.userId, env)).toBe(1);
+    expect(await repo.drainMediaErasure(env)).toBe(1);
     expect(await repo.drainMediaErasure(env)).toBe(0);
     expect(request).toHaveBeenCalledWith(env.MEDIA_SERVER_URL + '/internal/objects/med_' + h.blogId,
-      expect.objectContaining({ method: 'DELETE', redirect: 'error' }));
+      expect.objectContaining({ method: 'DELETE', redirect: 'manual' }));
   } finally {
     request.mockRestore();
   }
