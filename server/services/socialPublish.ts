@@ -315,27 +315,42 @@ export function mergeDeliveryResults(
  * immutable dispatch checkpoint with the same cover-aware content and the expected destination
  * account. Same evidence rule as the manual publish route.
  */
-export async function resolveTrustedLegacyCoverNetworks(params: {
+type LegacyCoverEvidenceInput = {
   plannerPosts: PlannerPost[];
   post: PlannerPost;
   expectedDestinationAccountIds?: Partial<Record<NetworkKey, string>>;
-}): Promise<Set<NetworkKey>> {
-  const trusted = new Set<NetworkKey>();
-  if (!hasOutboundCoverFields(params.post.media)) return trusted;
+};
+
+function receiptMatchesDestination(receipt: PostDeliveryResult, expectedAccount?: string): boolean {
+  const expected = expectedAccount?.trim();
+  const recorded = receiptAccountKey(receipt);
+  return !expected || !recorded || recorded === expected;
+}
+
+export async function resolveTrustedLegacyCoverNetworks(params: LegacyCoverEvidenceInput): Promise<Set<NetworkKey>> {
+  const receipts = await resolveVerifiedLegacyCoverReceipts(params);
+  return new Set(receipts.map((r) => r.network));
+}
+
+async function resolveVerifiedLegacyCoverReceipts(params: LegacyCoverEvidenceInput): Promise<PostDeliveryResult[]> {
+  const verified: PostDeliveryResult[] = [];
+  if (!hasOutboundCoverFields(params.post.media)) return verified;
   const currentDigest = await computePlannerContentRevision(params.post);
   const legacyDigest = await computeLegacyPlannerContentRevision(params.post);
   for (const cp of params.plannerPosts) {
-    if (cp.receiptCheckpoint !== true || !cp.id.startsWith(`${params.post.id}-rev-`)) continue;
+    if (cp.blogId !== params.post.blogId || cp.receiptCheckpoint !== true || !cp.id.startsWith(`${params.post.id}-rev-`)) continue;
     if ((await computePlannerContentRevision(cp)) !== currentDigest) continue;
     for (const r of cp.deliveryResults ?? []) {
       if (r.status !== 'PUBLISHED') continue;
       const expectedAcc = (params.expectedDestinationAccountIds?.[r.network] || '').trim();
       const recordedAcc = receiptAccountKey(r);
       if (expectedAcc ? recordedAcc !== expectedAcc : Boolean(recordedAcc)) continue;
-      if (r.contentRevision === legacyDigest || r.contentRevision === currentDigest) trusted.add(r.network);
+      if (r.contentRevision === legacyDigest || r.contentRevision === currentDigest) {
+        verified.push({ ...r, contentRevision: currentDigest });
+      }
     }
   }
-  return trusted;
+  return verified;
 }
 
 /**
@@ -345,7 +360,8 @@ export async function resolveTrustedLegacyCoverNetworks(params: {
  */
 export async function findUnverifiedLegacyCoverReceipts(
   post: PlannerPost,
-  trustedLegacyCoverNetworks: ReadonlySet<NetworkKey>
+  trustedLegacyCoverNetworks: ReadonlySet<NetworkKey>,
+  expectedDestinationAccountIds?: Partial<Record<NetworkKey, string>>
 ): Promise<PostDeliveryResult[]> {
   if (!hasOutboundCoverFields(post.media)) return [];
   const currentDigest = await computePlannerContentRevision(post);
@@ -354,8 +370,9 @@ export async function findUnverifiedLegacyCoverReceipts(
   return (post.deliveryResults ?? []).filter(
     (d) =>
       post.networks.includes(d.network) &&
-      d.contentRevision === legacyDigest &&
+      (!d.contentRevision || d.contentRevision === legacyDigest) &&
       (d.status === 'PUBLISHED' || Boolean(d.threadPartIds?.length) || Boolean(d.storySlideIds?.length)) &&
+      receiptMatchesDestination(d, expectedDestinationAccountIds?.[d.network]) &&
       !trustedLegacyCoverNetworks.has(d.network)
   );
 }
@@ -379,11 +396,7 @@ export interface LegacyCoverPublishHold {
  * digest and is a new revision, so it is not held; a cover-only change keeps the legacy digest
  * and stays held.
  */
-export async function resolveLegacyCoverPublishHold(params: {
-  plannerPosts: PlannerPost[];
-  post: PlannerPost;
-  expectedDestinationAccountIds?: Partial<Record<NetworkKey, string>>;
-}): Promise<LegacyCoverPublishHold | null> {
+export async function resolveLegacyCoverPublishHold(params: LegacyCoverEvidenceInput): Promise<LegacyCoverPublishHold | null> {
   const { post } = params;
   if (!hasOutboundCoverFields(post.media)) return null;
   const currentDigest = await computePlannerContentRevision(post);
@@ -391,9 +404,11 @@ export async function resolveLegacyCoverPublishHold(params: {
   if (legacyDigest === currentDigest) return null;
   const trusted = await resolveTrustedLegacyCoverNetworks(params);
   const held = new Set<NetworkKey>();
-  for (const d of await findUnverifiedLegacyCoverReceipts(post, trusted)) held.add(d.network);
+  for (const d of await findUnverifiedLegacyCoverReceipts(post, trusted, params.expectedDestinationAccountIds)) {
+    held.add(d.network);
+  }
   for (const rec of params.plannerPosts) {
-    if (!rec.id.startsWith(`${post.id}-rev-`)) continue;
+    if (rec.blogId !== post.blogId || !rec.id.startsWith(`${post.id}-rev-`)) continue;
     // An unstamped receipt is tied to this content by the revision record's own snapshot, the
     // same rule the Trash-restore hold uses.
     const recHasSameLegacyContent =
@@ -404,16 +419,20 @@ export async function resolveLegacyCoverPublishHold(params: {
       if (r.contentRevision ? r.contentRevision !== legacyDigest : !recHasSameLegacyContent) continue;
       if (!post.networks.includes(r.network) || trusted.has(r.network)) continue;
       // A delivery recorded for a different, known account is not this destination.
-      const expectedAcc = (params.expectedDestinationAccountIds?.[r.network] || '').trim();
-      const recordedAcc = receiptAccountKey(r);
-      if (expectedAcc && recordedAcc && recordedAcc !== expectedAcc) continue;
+      if (!receiptMatchesDestination(r, params.expectedDestinationAccountIds?.[r.network])) continue;
       held.add(r.network);
     }
   }
   // A destination the publisher will skip (confirmed delivery of this exact cover-aware content)
   // is not re-sent, so it is not held.
   for (const d of post.deliveryResults ?? []) {
-    if (d.status === 'PUBLISHED' && d.contentRevision === currentDigest) held.delete(d.network);
+    const history = (d.supersededAccountReceipts ?? []).filter((receipt) => receiptAccountKey(receipt));
+    const alreadyPublished = [d, ...history].some((receipt) =>
+      receipt.status === 'PUBLISHED' &&
+      receipt.contentRevision === currentDigest &&
+      receiptMatchesDestination(receipt, params.expectedDestinationAccountIds?.[d.network])
+    );
+    if (alreadyPublished) held.delete(d.network);
   }
   if (held.size === 0) return null;
   const networks = post.networks.filter((n) => held.has(n));
@@ -653,8 +672,15 @@ async function dispatchPostToConnectedNetworks(params: {
   const priorAccountHistory = new Map<NetworkKey, PostDeliveryResult[]>();
   // Earlier-account deliveries to keep as history on whatever this run records per destination.
   const supersededForNetwork = new Map<NetworkKey, PostDeliveryResult[]>();
-  for (const prev of params.post.deliveryResults ?? []) {
-    const exactMatch = !prev.contentRevision || prev.contentRevision === currentContentRevision;
+  const verifiedCheckpointReceipts = await resolveVerifiedLegacyCoverReceipts({
+    plannerPosts: [...params.workspace.plannerPosts, ...params.workspace.deletedPosts],
+    post: params.post,
+    expectedDestinationAccountIds: params.expectedDestinationAccountIds
+  });
+  const priorReceipts = mergeDeliveryResults(params.post.deliveryResults, verifiedCheckpointReceipts);
+  for (const prev of priorReceipts) {
+    const exactMatch = prev.contentRevision === currentContentRevision ||
+      (!prev.contentRevision && legacyContentRevision === null);
     // The trust set is keyed by network, and its checkpoint evidence was verified for the expected
     // destination account only. A receipt recorded for another account keeps its legacy revision:
     // upgrading it would later read as "account A already has the current cover".
@@ -665,6 +691,10 @@ async function dispatchPostToConnectedNetworks(params: {
       prev.contentRevision === legacyContentRevision &&
       Boolean(params.trustedLegacyCoverNetworks?.has(prev.network)) &&
       (!prevAccount || prevAccount === verifiedCoverAccount);
+    const history = (prev.supersededAccountReceipts ?? []).filter(
+      (h) => h.status === 'PUBLISHED' && Boolean(h.accountId?.trim()) && h.contentRevision === currentContentRevision
+    );
+    if (history.length > 0) priorAccountHistory.set(prev.network, history);
     if (!exactMatch && !verifiedLegacyCoverMatch) continue;
     const upgradedRevision = verifiedLegacyCoverMatch
       ? currentContentRevision
@@ -676,11 +706,6 @@ async function dispatchPostToConnectedNetworks(params: {
         contentRevision: upgradedRevision
       });
     }
-    // Confirmed deliveries of this exact content to earlier provider accounts (history only).
-    const history = (prev.supersededAccountReceipts ?? []).filter(
-      (h) => h.status === 'PUBLISHED' && Boolean(h.accountId?.trim()) && h.contentRevision === upgradedRevision
-    );
-    if (history.length > 0) priorAccountHistory.set(prev.network, history);
   }
 
   const publishBrand = params.workspace.brands.find((b) => b.blogId === params.post.blogId);
@@ -762,7 +787,7 @@ async function dispatchPostToConnectedNetworks(params: {
     currentDispatchAccountId = '';
     const targetAccountId = resolveTargetAccountId(net);
     const matchesTargetAccount = (r: PostDeliveryResult | undefined): boolean =>
-      Boolean(r) && (!r!.accountId || !targetAccountId || r!.accountId.trim() === targetAccountId);
+      r !== undefined && receiptMatchesDestination(r, targetAccountId);
     const currentPublished = priorPublished.get(net);
     // A confirmed delivery to the target account skips the destination, whether it is the current
     // result or history kept from before a reconnect to another account.
@@ -2262,23 +2287,24 @@ async function dispatchPostToConnectedNetworks(params: {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(tgPayload)
           });
+          type TelegramMessage = { message_id?: number; chat?: { id?: number } };
           const body = (await res.json().catch(() => ({}))) as {
             ok?: boolean;
             description?: string;
-            result?: { message_id?: number } | Array<{ message_id?: number }>;
+            result?: TelegramMessage | TelegramMessage[];
           };
           if (!res.ok || body.ok === false) {
             recordFail(body.description || `HTTP ${res.status}`);
           } else {
-            const msgId = Array.isArray(body.result)
-              ? body.result[0]?.message_id
-              : body.result?.message_id;
+            const message = Array.isArray(body.result) ? body.result[0] : body.result;
+            const msgId = message?.message_id;
             recordReceipt({
               network: net,
               status: 'PUBLISHED',
               detail: `Posted live (${tgMethod})`,
               attemptedAt: attemptIso,
               providerPostId: msgId !== undefined ? String(msgId) : undefined,
+              telegramChatId: message?.chat?.id !== undefined ? String(message.chat.id) : chatId,
               acceptedParts: capCheck.acceptedParts,
               ...(capCheck.acceptedAttachmentIds.length
                 ? { acceptedAttachmentIds: capCheck.acceptedAttachmentIds }

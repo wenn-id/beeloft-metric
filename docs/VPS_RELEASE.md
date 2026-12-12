@@ -30,7 +30,9 @@ The approval digest now includes the provider account ID of each connected desti
 
 Before deploying, review scheduled posts last written by a token or agent and all pending linked reviews for posts with connected destinations, including browser-authored posts. Request fresh approvals after the upgrade in time for the affected publish dates.
 
-When the provider confirms an approved action made no write, the app saves recovery evidence with the specific reservation. A saved record allows retries or operator release after a restart. If storage could not save that record, or the provider outcome is uncertain, leave the reservation held and reconcile provider state before requesting fresh approval.
+When the provider confirms an approved action made no write, the app saves recovery evidence with the specific reservation. A saved record allows retries or operator release after a restart. For Meta Ads, a transient rejection or a read-back that shows the opposite status leaves the approval consumed. If recovery evidence could not be saved, leave the reservation held and verify the campaign state directly in Meta before requesting fresh approval. Campaign operation markers remain active until cleanup commits or the stored no-write evidence proves the attempt finished.
+
+A custom-cover post with an unverifiable older delivery receipt is held before publishing. This includes matching receipts on revisions in Trash. The Planner shows the reason, and MCP returns it in `get_approval_status` with `readyToExecute: false`. A due scheduled post on hold returns to Draft. Verify the affected destinations directly before trying again. If a destination already has the post, remove that destination from the pending publication.
 
 ## Rollback
 

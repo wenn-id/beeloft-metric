@@ -3951,6 +3951,8 @@ export class D1PlatformRepository implements PlatformRepository {
                        json_extract(${storedPayload}, '$.plannerPostId')),
                      'accountId', COALESCE(excluded.account_id, post_inventory.account_id),
                      'providerPostId', COALESCE(excluded.provider_post_id, post_inventory.provider_post_id),
+                     'telegramChatId', COALESCE(json_extract(excluded.payload_json, '$.telegramChatId'),
+                       json_extract(${storedPayload}, '$.telegramChatId')),
                      'publishedTime', COALESCE(json_extract(excluded.payload_json, '$.publishedTime'),
                        json_extract(${storedPayload}, '$.publishedTime'))
                    ))
@@ -4439,10 +4441,22 @@ export class D1PlatformRepository implements PlatformRepository {
     postId: string,
     claimToken: string,
     finalStatus: 'PUBLISHED' | 'FAILED' | 'SCHEDULED',
-    rescheduleAtIso?: string
-  ): Promise<void> {
+    rescheduleAtIso?: string,
+    expectedWorkspaceVersion?: number
+  ): Promise<void | boolean> {
     await this.ensureReady();
     const nowIso = new Date().toISOString();
+    if (expectedWorkspaceVersion !== undefined) {
+      const committed = await this.db.prepare(
+        `UPDATE scheduled_posts
+         SET status = ?, scheduled_at = COALESCE(?, scheduled_at),
+             claimed_at = NULL, claim_token = NULL, updated_at = ?
+         WHERE post_id = ? AND claim_token = ?
+           AND COALESCE((SELECT version FROM user_revisions WHERE user_id = scheduled_posts.user_id), 0) = ?
+         RETURNING post_id`
+      ).bind(finalStatus, rescheduleAtIso ?? null, nowIso, postId, claimToken, expectedWorkspaceVersion).first();
+      return committed !== null;
+    }
     if (finalStatus === 'SCHEDULED' && rescheduleAtIso) {
       await this.db
         .prepare(

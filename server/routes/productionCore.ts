@@ -3989,11 +3989,11 @@ export function registerProductionCoreRoutes(
   });
 
   app.get('/api/v2/planner/posts', async (req, reply) => {
-    const user = await requireUser(req, reply, repo, { chunks: ['plannerPosts'] });
+    const user = await requireUser(req, reply, repo, { chunks: ['plannerPosts', 'deletedPosts'] });
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string };
     const access = await resolveBrandAccess(repo, user, q.blogId, {
-      ownerChunks: ['plannerPosts']
+      ownerChunks: ['plannerPosts', 'deletedPosts']
     });
     if (!access.ok) {
       reply.code(access.status);
@@ -4014,7 +4014,7 @@ export function registerProductionCoreRoutes(
       const hold =
         p.status !== 'PUBLISHED' && hasOutboundCoverFields(p.media)
           ? await resolveLegacyCoverPublishHold({
-              plannerPosts: access.owner.workspace.plannerPosts,
+              plannerPosts: [...access.owner.workspace.plannerPosts, ...access.owner.workspace.deletedPosts],
               post: p,
               expectedDestinationAccountIds: resolvePostDestinationAccountIds(access.brand, p.networks)
             })
@@ -4316,16 +4316,22 @@ export function registerProductionCoreRoutes(
       // a plain revision record, e.g. after a Trash restore) is held: the publisher ignores that
       // receipt and would send the destination again. Refuse before claiming or dispatching
       // anything, for browser sessions and tokens alike, on the exact content about to be sent.
+      const holdCandidate: PlannerPost = {
+        ...existingPost,
+        text: typeof body.text === 'string' ? body.text.trim() : existingPost.text,
+        firstComment: typeof body.firstComment === 'string' ? body.firstComment : existingPost.firstComment,
+        networks: [...effectiveNetworks],
+        media: effectiveMedia.map((m) => ({ ...m })),
+        networkOverrides: nextOverridesPatch
+      };
+      // An unstamped receipt on the parent is tied to the saved content.
+      if (hasOutboundCoverFields(holdCandidate.media) &&
+          await computeLegacyPlannerContentRevision(holdCandidate) !== await computeLegacyPlannerContentRevision(existingPost)) {
+        holdCandidate.deliveryResults = holdCandidate.deliveryResults?.filter((r) => r.contentRevision);
+      }
       const legacyCoverHold = await resolveLegacyCoverPublishHold({
-        plannerPosts: found.owner.workspace.plannerPosts,
-        post: {
-          ...existingPost,
-          text: typeof body.text === 'string' ? body.text.trim() : existingPost.text,
-          firstComment: typeof body.firstComment === 'string' ? body.firstComment : existingPost.firstComment,
-          networks: [...effectiveNetworks],
-          media: effectiveMedia.map((m) => ({ ...m })),
-          ...(nextOverridesPatch ? { networkOverrides: nextOverridesPatch } : { networkOverrides: undefined })
-        },
+        plannerPosts: [...found.owner.workspace.plannerPosts, ...found.owner.workspace.deletedPosts],
+        post: holdCandidate,
         expectedDestinationAccountIds: resolvePostDestinationAccountIds(targetBrand, effectiveNetworks)
       });
       if (legacyCoverHold) {
@@ -5863,10 +5869,8 @@ export function registerProductionCoreRoutes(
                 if (target.activeBudgetOps.length === 0) target.budgetOverlapDetected = false;
               }
             }
-            // Markers left by review-task attempts that ended long ago without a saved cleanup are
-            // not in flight: retire them before registering this operation so it is not treated as
-            // an overlapping edit. Their review tasks stay consumed and untouched.
-            retireFinishedAdOperationMarkers(fresh.workspace.reviewTasks, target, Date.parse(claimIso));
+            // Durable no-write evidence allows marker cleanup before registering another edit.
+            retireFinishedAdOperationMarkers(fresh.workspace.reviewTasks, target);
             if (wantsStatus) {
               const ops = Array.isArray(target.activeStatusOps) ? [...target.activeStatusOps] : [];
               ops.push(opToken);

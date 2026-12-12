@@ -15,12 +15,11 @@ import {
   TOKEN_SCHEDULE_HOLD_NOTE
 } from '../services/publishApproval.js';
 import {
-  findUnverifiedLegacyCoverReceipts,
   mergeDeliveryResults,
   processPendingFlowDeliveries,
   PublishClaimLostError,
   publishPostToConnectedNetworks,
-  resolveTrustedLegacyCoverNetworks
+  resolveLegacyCoverPublishHold
 } from '../services/socialPublish.js';
 import { mergeSyncedBrandState, syncBrandChannelMetrics } from '../services/socialSync.js';
 import {
@@ -266,7 +265,7 @@ export async function runScheduledJobs(
     if (!claimToken) continue;
 
     touchedUserIds.add(due.userId);
-    const user = await repo.getUserById(due.userId, { chunks: ['plannerPosts'] });
+    const user = await repo.getUserById(due.userId, { chunks: ['plannerPosts', 'deletedPosts'] });
     estStmts += 2;
     if (!user || user.status !== 'ACTIVE') {
       await repo.finalizeScheduledPost(due.postId, claimToken, 'FAILED');
@@ -361,50 +360,27 @@ export async function runScheduledJobs(
       continue;
     }
 
-    // Pre-upgrade receipts on a custom-cover post carry the cover-less digest. The publisher only
-    // honours them with immutable checkpoint evidence; without it they would be dropped and the
-    // destination sent again. Never auto-dispatch in that state: hold the post for a human.
-    const trustedLegacyCoverNetworks = await resolveTrustedLegacyCoverNetworks({
-      plannerPosts: user.workspace.plannerPosts,
+    const legacyCoverHold = await resolveLegacyCoverPublishHold({
+      plannerPosts: [...user.workspace.plannerPosts, ...user.workspace.deletedPosts],
       post: dispatchedSnapshot,
       expectedDestinationAccountIds
     });
-    const unverifiedLegacyCoverReceipts = await findUnverifiedLegacyCoverReceipts(
-      dispatchedSnapshot,
-      trustedLegacyCoverNetworks
-    );
-    if (unverifiedLegacyCoverReceipts.length > 0) {
+    if (legacyCoverHold) {
       const holdOutcome = await runAtomicUserMutation(
         repo,
         due.userId,
         async (fresh) => {
           const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
-          if (!targetPost || targetPost.status !== 'SCHEDULED') {
-            return { save: false, value: { held: false, requeueAtIso: null as string | null } };
-          }
-          // Revalidate against the post as it is now: an edit or reschedule saved after this tick
-          // read the post may have cleared the legacy receipt (or a checkpoint may now verify it).
-          // The hold only applies to the revision whose receipt is still unverified.
+          if (!targetPost || targetPost.status !== 'SCHEDULED') return { save: false, value: null };
           const liveBrand = fresh.workspace.brands.find((b) => b.blogId === targetPost.blogId && !b.deleted);
-          const liveTrusted = await resolveTrustedLegacyCoverNetworks({
-            plannerPosts: fresh.workspace.plannerPosts,
+          const liveHold = await resolveLegacyCoverPublishHold({
+            plannerPosts: [...fresh.workspace.plannerPosts, ...fresh.workspace.deletedPosts],
             post: targetPost,
             expectedDestinationAccountIds: resolvePostDestinationAccountIds(liveBrand, targetPost.networks)
           });
-          const liveUnverified = await findUnverifiedLegacyCoverReceipts(targetPost, liveTrusted);
-          if (liveUnverified.length === 0) {
-            // Keep the newer schedule untouched and hand it back to the queue; the next tick runs
-            // every dispatch check again on that revision.
-            return {
-              save: false,
-              value: {
-                held: false,
-                requeueAtIso:
-                  zonedLocalToUtcIso(targetPost.scheduledAt, liveBrand?.timezone || 'UTC') || targetPost.scheduledAt
-              }
-            };
-          }
-          const heldNetworks = liveUnverified.map((d) => d.network).join(', ');
+          if (!liveHold) return { save: false, value: null };
+
+          const heldNetworks = liveHold.networks.join(', ');
           targetPost.status = 'DRAFT';
           targetPost.notes = `${LEGACY_COVER_RECEIPT_HOLD_NOTE} (${heldNetworks})`;
           fresh.workspace.notifications.unshift({
@@ -417,17 +393,29 @@ export async function runScheduledJobs(
             read: false
           });
           fresh.workspace.notifications = fresh.workspace.notifications.slice(0, 50);
-          return { save: true, value: { held: true, requeueAtIso: null as string | null } };
+          return { save: true, value: null };
         },
-        { hydration: { chunks: ['plannerPosts'] } }
+        { hydration: { chunks: ['plannerPosts', 'deletedPosts'] } }
       );
-      const requeueAtIso = holdOutcome?.value?.held ? null : holdOutcome?.value?.requeueAtIso ?? null;
-      if (requeueAtIso) {
-        await repo.finalizeScheduledPost(due.postId, claimToken, 'SCHEDULED', requeueAtIso);
-      } else {
-        await repo.finalizeScheduledPost(due.postId, claimToken, 'FAILED');
+      estStmts += 13;
+      // Workspace saves preserve active claims. Compare the committed version at the point the
+      // claim is released so an edit in that window cannot leave the previous schedule queued.
+      let latest = holdOutcome?.user ?? null;
+      for (let attempt = 0; latest && attempt < 3; attempt += 1) {
+        const livePost = latest.workspace.plannerPosts.find((p) => p.id === due.postId);
+        const liveBrand = latest.workspace.brands.find((b) => b.blogId === livePost?.blogId && !b.deleted);
+        const nextAt = livePost?.status === 'SCHEDULED' && liveBrand
+          ? zonedLocalToUtcIso(livePost.scheduledAt, liveBrand.timezone || 'UTC')
+          : null;
+        const finalStatus = nextAt ? 'SCHEDULED' : livePost?.status === 'PUBLISHED' ? 'PUBLISHED' : 'FAILED';
+        const finalized = await repo.finalizeScheduledPost(
+          due.postId, claimToken, finalStatus, nextAt ?? undefined, latest.version ?? 0
+        );
+        estStmts += 1;
+        if (finalized !== false || attempt === 2 || (isGlobalCron && estStmts + 3 + flowReserve > stmtBudget)) break;
+        latest = await repo.getUserById(due.userId, { chunks: ['plannerPosts'] });
+        estStmts += 2;
       }
-      estStmts += 14;
       continue;
     }
 
@@ -443,7 +431,6 @@ export async function runScheduledJobs(
         deferPostInventory: true,
         expectedDestinationAccountIds,
         requirePinnedDestinationAccounts: isApprovalGatedDispatch,
-        trustedLegacyCoverNetworks,
         onDestinationResult: async (partialResults) => {
           await runAtomicUserMutation(
             repo,

@@ -1231,21 +1231,35 @@ export class MemoryPlatformRepository implements PlatformRepository {
     postId: string,
     claimToken: string,
     finalStatus: 'PUBLISHED' | 'FAILED' | 'SCHEDULED',
-    rescheduleAtIso?: string
-  ): Promise<void> {
+    rescheduleAtIso?: string,
+    expectedWorkspaceVersion?: number
+  ): Promise<boolean> {
     await this.ensureReady();
-    const row = (this.data.scheduledPosts ?? []).find(
-      (p) => p.postId === postId && p.claimToken === claimToken
-    );
-    if (!row) return;
-    row.status = finalStatus;
-    if (finalStatus === 'SCHEDULED' && rescheduleAtIso) {
-      row.scheduledAt = rescheduleAtIso;
-      row.claimedAt = null;
-    }
-    row.claimToken = null;
-    row.updatedAt = new Date().toISOString();
-    await this.flush();
+    return this.withPersistLock(async () => {
+      const row = (this.data.scheduledPosts ?? []).find(
+        (p) => p.postId === postId && p.claimToken === claimToken
+      );
+      if (!row) return false;
+      if (expectedWorkspaceVersion !== undefined) {
+        const version = this.data.users.find((u) => u.userId === row.userId)?.version ?? 0;
+        if (version !== expectedWorkspaceVersion) return false;
+      }
+      const prior = { ...row };
+      row.status = finalStatus;
+      if (finalStatus === 'SCHEDULED' && rescheduleAtIso) {
+        row.scheduledAt = rescheduleAtIso;
+        row.claimedAt = null;
+      }
+      row.claimToken = null;
+      row.updatedAt = new Date().toISOString();
+      try {
+        await this.flushUnlocked();
+      } catch (error) {
+        Object.assign(row, prior);
+        throw error;
+      }
+      return true;
+    });
   }
 
   async listDueAutoLists(

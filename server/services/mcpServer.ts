@@ -1307,6 +1307,7 @@ export async function handleMcpJsonRpc(params: {
         const task = found.item;
         let revisionCurrent: boolean | null = null;
         let scheduledTimeReached: boolean | null = null;
+        let publishHold: Awaited<ReturnType<typeof resolveLegacyCoverPublishHold>> = null;
         if (task.actionKind === 'publish_post' || (!task.standalone && task.postId)) {
           const linked = found.owner.workspace.plannerPosts.find(
             (p) => p.id === task.postId && p.blogId === task.blogId
@@ -1320,6 +1321,13 @@ export async function handleMcpJsonRpc(params: {
             revisionCurrent = liveRev === task.contentRevision && overridesMatch && !task.stale;
             const schedMs = Date.parse(linked.scheduledAt);
             scheduledTimeReached = !Number.isFinite(schedMs) || schedMs <= Date.now() + 60_000;
+            if (revisionCurrent && scheduledTimeReached && task.status === 'APPROVED' && !task.consumedAt) {
+              publishHold = await resolveLegacyCoverPublishHold({
+                plannerPosts: [...found.owner.workspace.plannerPosts, ...found.owner.workspace.deletedPosts],
+                post: linked,
+                expectedDestinationAccountIds: resolvePostDestinationAccountIds(linkedBrand, linked.networks)
+              });
+            }
           } else {
             revisionCurrent = false;
             scheduledTimeReached = false;
@@ -1348,7 +1356,8 @@ export async function handleMcpJsonRpc(params: {
           !task.stale &&
           (!task.consumedAt || hasRecoverableMcpNoWriteReservation(task, statusKind)) &&
           revisionCurrent !== false &&
-          scheduledTimeReached !== false;
+          scheduledTimeReached !== false &&
+          !publishHold;
         await recordAudit({
           repo,
           userId: user.userId,
@@ -1366,6 +1375,7 @@ export async function handleMcpJsonRpc(params: {
             task,
             revisionCurrent,
             ...(scheduledTimeReached !== null ? { scheduledTimeReached } : {}),
+            ...(publishHold ? { publishHold } : {}),
             readyToExecute
           }),
           negotiatedProto
@@ -2289,7 +2299,7 @@ export async function handleMcpJsonRpc(params: {
         // Same hold as the REST manual publish route: never re-send a custom-cover destination
         // whose earlier delivery predates cover-image tracking and cannot be verified.
         const legacyCoverHold = await resolveLegacyCoverPublishHold({
-          plannerPosts: found.owner.workspace.plannerPosts,
+          plannerPosts: [...found.owner.workspace.plannerPosts, ...found.owner.workspace.deletedPosts],
           post: existingPost,
           expectedDestinationAccountIds: resolvePostDestinationAccountIds(
             found.owner.workspace.brands.find((b) => b.blogId === existingPost.blogId),
@@ -2335,6 +2345,14 @@ export async function handleMcpJsonRpc(params: {
             media: freshPost.media.map((m) => ({ ...m })),
             deliveryResults: freshPost.deliveryResults ? freshPost.deliveryResults.map((d) => ({ ...d })) : undefined
           };
+          const freshHold = await resolveLegacyCoverPublishHold({
+            plannerPosts: [...freshOwner.workspace.plannerPosts, ...freshOwner.workspace.deletedPosts],
+            post: draftPost,
+            expectedDestinationAccountIds
+          });
+          if (freshHold) {
+            return rpcResult(req.id, toolErr(freshHold.code, freshHold.reason, { networks: freshHold.networks }), negotiatedProto);
+          }
           const pubRes = await publishPostToConnectedNetworks({
             repo,
             env,

@@ -1311,6 +1311,7 @@
                     v-if="post.status === 'SCHEDULED'"
                     type="button"
                     class="bm-slot-link"
+                    :disabled="Boolean(post.publishHold)"
                     @click="markPublished(post)"
                   >
                     Publish now
@@ -1368,6 +1369,7 @@
                       v-if="post.status === 'SCHEDULED'"
                       variant="secondary"
                       size="sm"
+                      :disabled="Boolean(post.publishHold)"
                       @click="markPublished(post)"
                     >
                       Mark published

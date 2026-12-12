@@ -48,9 +48,25 @@ export function providerPostIdOf(row: Pick<EvolutionPostRow, 'id' | 'providerPos
 }
 
 /** Stable primary key inside a (blogId, network) post inventory partition. */
-export function postInventoryKeyOf(row: Pick<EvolutionPostRow, 'id' | 'providerPostId'>): string {
-  const pid = providerPostIdOf(row);
-  return pid ? `pid:${pid}` : `row:${row.id}`;
+export function providerDeliveryKey(
+  network: NetworkKey,
+  providerPostId: string | undefined,
+  accountId?: string,
+  telegramChatId?: string
+): string | undefined {
+  const pid = providerPostId?.trim();
+  if (!pid) return undefined;
+  if (network === 'telegram') {
+    const chatId = telegramChatId?.trim() || accountId?.trim();
+    return chatId ? `chat:${JSON.stringify([chatId, pid])}` : undefined;
+  }
+  return `pid:${pid}`;
+}
+
+export function postInventoryKeyOf(
+  row: Pick<EvolutionPostRow, 'id' | 'providerPostId' | 'network' | 'accountId' | 'telegramChatId'>
+): string {
+  return providerDeliveryKey(row.network, providerPostIdOf(row), row.accountId, row.telegramChatId) ?? `row:${row.id}`;
 }
 
 /** Stamps connected account and provider post identity onto rows observed from a connector. */
@@ -98,13 +114,14 @@ function isUnmeasuredReceipt(row: EvolutionPostRow): boolean {
 
 function findExistingIndex(rows: EvolutionPostRow[], incoming: EvolutionPostRow): number {
   const pid = providerPostIdOf(incoming);
-  if (pid) {
+  const key = providerDeliveryKey(incoming.network, pid, incoming.accountId, incoming.telegramChatId);
+  if (key) {
     const byProvider = rows.findIndex(
       (row) =>
         row.blogId === incoming.blogId &&
         row.network === incoming.network &&
-        providerPostIdOf(row) === pid &&
-        sameAccount(row.accountId, incoming.accountId)
+        providerDeliveryKey(row.network, providerPostIdOf(row), row.accountId, row.telegramChatId) === key &&
+        (row.network === 'telegram' || sameAccount(row.accountId, incoming.accountId))
     );
     if (byProvider >= 0) return byProvider;
   }
@@ -113,7 +130,9 @@ function findExistingIndex(rows: EvolutionPostRow[], incoming: EvolutionPostRow)
       row.blogId === incoming.blogId &&
       row.network === incoming.network &&
       row.id === incoming.id &&
-      sameAccount(row.accountId, incoming.accountId)
+      sameAccount(row.accountId, incoming.accountId) &&
+      (row.network !== 'telegram' ||
+        sameAccount(row.telegramChatId || row.accountId, incoming.telegramChatId || incoming.accountId))
   );
 }
 
@@ -180,6 +199,7 @@ export function mergePostRowPair(prev: EvolutionPostRow, incoming: EvolutionPost
     plannerPostId: incoming.plannerPostId ?? prev.plannerPostId,
     accountId: incoming.accountId ?? prev.accountId,
     providerPostId: incoming.providerPostId ?? prev.providerPostId,
+    telegramChatId: incoming.telegramChatId ?? prev.telegramChatId,
     publishedTime: incoming.publishedTime ?? prev.publishedTime
   };
   const priorMeasured = !isUnmeasuredReceipt(prev);
@@ -319,7 +339,7 @@ export function recordPublishedDeliveries(
   const observedAt = new Date().toISOString();
   const rows = published.map((dest) => {
     const publishedTime = dest.attemptedAt && Number.isFinite(Date.parse(dest.attemptedAt)) ? dest.attemptedAt : params.fallbackIso;
-    const accountId = connectedAccountKey(brand, dest.network);
+    const accountId = dest.accountId || connectedAccountKey(brand, dest.network);
     const row = buildUnmeasuredPostRow(
       {
         id: `${params.rowIdStem}-${dest.network}`,
@@ -334,6 +354,7 @@ export function recordPublishedDeliveries(
     row.publishedTime = publishedTime;
     row.plannerPostId = params.plannerPostId;
     if (dest.providerPostId) row.providerPostId = String(dest.providerPostId);
+    if (dest.telegramChatId) row.telegramChatId = dest.telegramChatId;
     if (accountId) row.accountId = accountId;
     return row;
   });

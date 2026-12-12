@@ -89,15 +89,15 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 /**
  * A Graph API rejection is an object carrying at least one of the documented error fields
- * (`message`, `type`, `code`). Anything else (null, a string, an array, an empty object) does not
+ * (`message`, `type`, `code`, or a positive transient flag). Anything else does not
  * say the request was refused, so it must not count as proof that no write happened.
  */
-function isStructuredProviderError(value: unknown): value is { message?: string } {
+function isStructuredProviderError(value: unknown): value is { message?: string; code?: number; is_transient?: boolean } {
   if (!isPlainObject(value)) return false;
   const hasMessage = typeof value.message === 'string' && value.message.trim().length > 0;
   const hasType = typeof value.type === 'string' && value.type.trim().length > 0;
   const hasCode = typeof value.code === 'number' && Number.isFinite(value.code);
-  return hasMessage || hasType || hasCode;
+  return hasMessage || hasType || hasCode || value.is_transient === true;
 }
 
 export async function updateRemoteAdCampaign(params: {
@@ -265,14 +265,16 @@ export async function updateRemoteAdCampaign(params: {
     const parsed: unknown = await res.json().catch(() => ({}));
     const body = (isPlainObject(parsed) ? parsed : {}) as {
       success?: boolean;
-      error?: { message?: string };
+      error?: unknown;
     };
     if (!res.ok || body.success === false) {
       // Only treat as confirmed no-write when Meta explicitly returned a structured error or
       // success=false; a bodyless 502 leaves write state ambiguous and holds approval for reconciliation.
       // `error: null`, a bare string, an array or an empty object is not a structured rejection.
       const structuredError = isStructuredProviderError(body.error) ? body.error : undefined;
-      const explicitRejection = structuredError !== undefined || body.success === false;
+      const transient = structuredError?.is_transient === true ||
+        structuredError?.code === 1 || structuredError?.code === 2;
+      const explicitRejection = !transient && (structuredError !== undefined || body.success === false);
       return {
         ok: false,
         status: 502,
@@ -307,8 +309,7 @@ export async function updateRemoteAdCampaign(params: {
         daily_budget?: string | number;
       };
       const liveStatusRaw = (live.status || live.effective_status || '').toUpperCase();
-      const statusConfirmed =
-        !hasStatusUpdate || liveStatusRaw === 'ACTIVE' || liveStatusRaw === 'PAUSED';
+      const statusConfirmed = !hasStatusUpdate || liveStatusRaw === params.nextStatus;
       const liveBudgetRaw = Number(live.daily_budget);
       const reconciledBudget =
         offset !== undefined && Number.isFinite(liveBudgetRaw) && liveBudgetRaw > 0
@@ -424,29 +425,15 @@ export function getPendingNoWriteApprovalRelease(
 }
 
 /**
- * How long after its reservation an ad-campaign attempt can still be running. One attempt makes at
- * most three provider calls of 10 seconds each plus short local retries, so a reservation older
- * than this belongs to an attempt that has ended, whether or not its cleanup was saved.
- */
-export const FINISHED_AD_OPERATION_MARKER_AGE_MS = 5 * 60_000;
-
-/**
- * Retires in-flight operation markers left on a campaign by review-task attempts that have ended
- * without their cleanup being saved (for example every cleanup save and the no-write evidence save
- * failed). Such a marker would otherwise make every later update of that field look like an
- * overlapping edit forever.
- *
- * Only the campaign's marker lists are touched. The owning review task is left exactly as it is:
- * it stays consumed, keeps its operation token, and still needs matching no-write evidence to be
- * released or retried, so retiring a marker never reopens an approval.
+ * A durable no-write record proves the provider attempt finished even when cleanup failed.
+ * Retire its campaign marker without changing the owning task's reservation.
  */
 export function retireFinishedAdOperationMarkers(
   reviewTasks: ReviewTask[],
   campaign: Pick<
     AdCampaign,
     'id' | 'blogId' | 'activeStatusOps' | 'activeBudgetOps' | 'statusOverlapDetected' | 'budgetOverlapDetected'
-  >,
-  nowMs: number
+  >
 ): string[] {
   const retired: string[] = [];
   for (const task of reviewTasks) {
@@ -460,8 +447,8 @@ export function retireFinishedAdOperationMarkers(
     ) {
       continue;
     }
-    const claimedMs = Date.parse(task.consumedAt);
-    if (!Number.isFinite(claimedMs) || nowMs - claimedMs < FINISHED_AD_OPERATION_MARKER_AGE_MS) continue;
+    const evidence = getPendingNoWriteApprovalRelease(task, 'Reserved for REST ad campaign update.');
+    if (!evidence) continue;
     let removed = false;
     if (Array.isArray(campaign.activeStatusOps) && campaign.activeStatusOps.includes(marker)) {
       campaign.activeStatusOps = campaign.activeStatusOps.filter((tok) => tok !== marker);

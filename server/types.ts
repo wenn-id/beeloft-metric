@@ -524,6 +524,8 @@ export interface EvolutionPostRow {
   accountId?: string;
   /** Provider's own post ID: the identity a planner receipt and a later import share. */
   providerPostId?: string;
+  /** Telegram message IDs are scoped to this destination chat. */
+  telegramChatId?: string;
   /** Publication instant (ISO). `publishedAt` stays the UTC date for rows that only know a date. */
   publishedTime?: string;
   /** Planner post whose delivery created this publication, when it was published from the planner. */
@@ -1025,6 +1027,8 @@ export interface PostDeliveryResult {
   providerPostId?: string;
   /** Destination provider account ID that confirmed this delivery receipt (prevents cross-account receipt reuse). */
   accountId?: string;
+  /** Actual Telegram destination, which may override the credential's default chat. */
+  telegramChatId?: string;
   contentRevision?: string;
   acceptedParts?: string[];
   acceptedAttachmentIds?: string[];
@@ -2234,8 +2238,9 @@ export interface PlatformRepository {
     postId: string,
     claimToken: string,
     finalStatus: 'PUBLISHED' | 'FAILED' | 'SCHEDULED',
-    rescheduleAtIso?: string
-  ): Promise<void>;
+    rescheduleAtIso?: string,
+    expectedWorkspaceVersion?: number
+  ): Promise<void | boolean>;
   listDueAutoLists(
     nowIso: string,
     options?: { onlyUserId?: number; limit?: number }

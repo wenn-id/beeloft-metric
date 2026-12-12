@@ -2286,22 +2286,23 @@ export function registerProductionExtraRoutes(
             hasUnverifiedLegacyCoverReceipt = true;
           }
         }
-        for (const revRec of fresh.workspace.plannerPosts) {
-          if (!revRec.id.startsWith(`${activePost.id}-rev-`)) continue;
+        for (const revRec of [...fresh.workspace.plannerPosts, ...fresh.workspace.deletedPosts]) {
+          if (revRec.blogId !== activePost.blogId || !revRec.id.startsWith(`${activePost.id}-rev-`)) continue;
           const revRecMatchesCheckpointCover =
             Boolean(revRec.receiptCheckpoint) &&
             legacyContentRevision !== null &&
             (await computePlannerContentRevision(revRec)) === currentContentRevision;
           // An unstamped receipt carries no digest of its own, so it is tied to this content by the
           // revision record's snapshot (text, comment, media and overrides, cover fields aside).
-          const revRecHasSameLegacyContent =
-            legacyContentRevision !== null &&
+          const revRecHasSameUnstampedContent =
             (revRec.deliveryResults ?? []).some((r) => r.status === 'PUBLISHED' && !r.contentRevision) &&
-            (await computeLegacyPlannerContentRevision(revRec)) === legacyContentRevision;
+            (legacyContentRevision !== null
+              ? (await computeLegacyPlannerContentRevision(revRec)) === legacyContentRevision
+              : (await computePlannerContentRevision(revRec)) === currentContentRevision);
           for (const r of revRec.deliveryResults ?? []) {
             const matchesReceipt =
               r.contentRevision === currentContentRevision ||
-              (!r.contentRevision && legacyContentRevision === null) ||
+              (!r.contentRevision && legacyContentRevision === null && revRecHasSameUnstampedContent) ||
               (revRecMatchesCheckpointCover && r.contentRevision === legacyContentRevision);
             if (r.status === 'PUBLISHED' && matchesReceipt) {
               knownPublishedForRevision.set(r.network, { ...r, contentRevision: currentContentRevision });
@@ -2309,7 +2310,7 @@ export function registerProductionExtraRoutes(
               r.status === 'PUBLISHED' &&
               legacyContentRevision !== null &&
               (r.contentRevision === legacyContentRevision ||
-                (!r.contentRevision && revRecHasSameLegacyContent))
+                (!r.contentRevision && revRecHasSameUnstampedContent))
             ) {
               // Pre-upgrade receipt on a revision record that is not an immutable checkpoint with
               // matching cover content: it cannot prove which cover was sent, but the destination

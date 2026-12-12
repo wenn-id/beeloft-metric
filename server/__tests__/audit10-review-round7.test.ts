@@ -15,11 +15,12 @@ import {
 import {
   mergeDeliveryResults,
   publishPostToConnectedNetworks,
+  resolveLegacyCoverPublishHold,
   resolveTrustedLegacyCoverNetworks
 } from '../services/socialPublish.js';
 import {
-  FINISHED_AD_OPERATION_MARKER_AGE_MS,
-  recordPendingNoWriteApprovalRelease
+  recordPendingNoWriteApprovalRelease,
+  retireFinishedAdOperationMarkers
 } from '../services/sync/remoteAdCampaigns.js';
 import { indexTaggedPublications } from '../services/tagTrackers.js';
 import { D1PlatformRepository } from '../storage/d1Repository.js';
@@ -170,7 +171,12 @@ describe('PR #241 CodeRabbit review of 08de8b4 (round 7 follow-ups)', { timeout:
       });
 
     // Each of these says nothing about whether Meta applied the write.
-    const ambiguousBodies: unknown[] = [{ error: null }, { error: 'gateway' }, { error: {} }, { error: [] }, null, []];
+    const ambiguousBodies: unknown[] = [
+      { error: null }, { error: 'gateway' }, { error: {} }, { error: [] }, null, [],
+      { error: { code: 1 } }, { error: { code: 2 } },
+      { success: false, error: { code: 100, is_transient: true } },
+      { success: false, error: { is_transient: true } }
+    ];
     let rpcId = 1;
     for (const body of ambiguousBodies) {
       const taskId = await requestAndApproveAdUpdate(app, owner, adId, rpcId++);
@@ -482,17 +488,25 @@ describe('PR #241 CodeRabbit review of 08de8b4 (round 7 follow-ups)', { timeout:
       expectedDestinationAccountIds: expectedB
     });
     expect(trusted.has('threads')).toBe(true);
+    expect(await resolveTrustedLegacyCoverNetworks({
+      plannerPosts: [checkpoint],
+      post,
+      expectedDestinationAccountIds: { threads: 'th_A' }
+    })).not.toContain('threads');
 
     // Scheduled-style dispatch to B with A's legacy receipt still on the active post.
+    const workspaceB = await connect('th_B');
+    workspaceB.plannerPosts.push(checkpoint);
     const toB = await publishPostToConnectedNetworks({
       repo,
-      workspace: await connect('th_B'),
+      workspace: workspaceB,
       post: { ...post, deliveryResults: [legacyOnA] },
       expectedDestinationAccountIds: expectedB,
       trustedLegacyCoverNetworks: trusted
     });
     const receiptB = toB.deliveryResults.find((d) => d.network === 'threads')!;
-    expect(receiptB.accountId).toBe('th_B');
+    expect(receiptB).toMatchObject({ accountId: 'th_B', providerPostId: 'th_b_checkpoint' });
+    expect(threadsCalls).toBe(0);
     // A's receipt must not be recorded as a delivery of the current (cover-aware) content.
     const allReceipts = [receiptB, ...(receiptB.supersededAccountReceipts ?? [])];
     expect(allReceipts.some((r) => r.accountId === 'th_A' && r.contentRevision === currentDigest)).toBe(false);
@@ -639,6 +653,116 @@ describe('PR #241 CodeRabbit review of 08de8b4 (round 7 follow-ups)', { timeout:
     notes: ''
   });
 
+  it('holds unstamped cover receipts only for the applicable destination', async () => {
+    const post = coverPost(1, 'pln-legacy-cover', new Date().toISOString());
+    const legacyReceipt: PostDeliveryResult = {
+      network: 'threads', status: 'PUBLISHED', detail: 'Earlier delivery',
+      attemptedAt: post.scheduledAt, accountId: 'account-a'
+    };
+    post.deliveryResults = [legacyReceipt];
+    const hold = (account: string, plannerPosts: PlannerPost[] = []) => resolveLegacyCoverPublishHold({
+      post, plannerPosts, expectedDestinationAccountIds: { threads: account }
+    });
+    expect(await hold('account-a')).toMatchObject({ networks: ['threads'] });
+    expect(await hold('account-b')).toBeNull();
+    const revision = { ...post, id: `${post.id}-rev-a` };
+    const current = { ...legacyReceipt, contentRevision: await computePlannerContentRevision(post), accountId: 'account-b' };
+    post.deliveryResults = [current];
+    expect(await hold('account-a', [revision])).toMatchObject({ networks: ['threads'] });
+    expect(await hold('account-b', [revision])).toBeNull();
+    expect(await hold('account-b', [{
+      ...revision,
+      deliveryResults: [{ ...legacyReceipt, accountId: undefined }]
+    }])).toBeNull();
+  });
+
+  it('reports an MCP publish hold and rechecks revision receipts added while claiming the post', async () => {
+    const { repo, app } = await newApp();
+    const owner = await registerVerifiedUser(app, 'r7-mcp-cover@voution.test');
+    const dueAt = new Date(Date.now() - 60_000).toISOString();
+    const post = coverPost(owner.blogId, 'pln-mcp-cover', dueAt);
+    const seed = (await repo.getUserById(owner.userId))!;
+    seed.workspace.user.approvedMcpScopes = ['mcp:brands:read', 'mcp:planner:publish'];
+    const connection = seed.workspace.brands[0].connections.threads;
+    connection.connected = true;
+    connection.accountId = 'threads-owner';
+    seed.workspace.plannerPosts.push(post);
+    await repo.saveUser(seed);
+    const queued = await mcpCall(app, owner, 1, 'request_publish_approval', { blogId: owner.blogId, postId: post.id });
+    expect(typeof queued.taskId).toBe('string');
+    const taskId = queued.taskId as string;
+    const approved = await app.inject({
+      method: 'PATCH',
+      url: `/api/v2/tasks/${taskId}`,
+      headers: browserHeaders(owner.cookie),
+      payload: { status: 'APPROVED' }
+    });
+    expect(approved.statusCode).toBe(200);
+    const revision: PlannerPost = {
+      ...post, id: `${post.id}-rev-a`, status: 'PUBLISHED',
+      deliveryResults: [{ network: 'threads', status: 'PUBLISHED', detail: 'Earlier delivery', attemptedAt: dueAt }]
+    };
+    const writeRevision = async (present: boolean) => {
+      const user = (await repo.getUserById(owner.userId))!;
+      user.workspace.plannerPosts = user.workspace.plannerPosts.filter((p) => p.id !== revision.id);
+      if (present) user.workspace.plannerPosts.push(revision);
+      await repo.saveUser(user);
+    };
+    await writeRevision(true);
+    const status = await mcpCall(app, owner, 2, 'get_approval_status', { taskId });
+    expect(status).toMatchObject({
+      revisionCurrent: true, scheduledTimeReached: true, readyToExecute: false,
+      publishHold: { code: 'UNVERIFIED_LEGACY_COVER_RECEIPT', networks: ['threads'] }
+    });
+
+    await writeRevision(false);
+    expect(await mcpCall(app, owner, 3, 'get_approval_status', { taskId })).toMatchObject({ readyToExecute: true });
+    const claim = repo.claimManualPostPublish.bind(repo);
+    vi.spyOn(repo, 'claimManualPostPublish').mockImplementation(async (params) => {
+      const token = await claim(params);
+      await writeRevision(true);
+      return token;
+    });
+    const provider = vi.spyOn(globalThis, 'fetch');
+    const execution = await mcpCall(app, owner, 4, 'execute_approved_action', { taskId });
+    expect(execution).toMatchObject({ code: 'UNVERIFIED_LEGACY_COVER_RECEIPT' });
+    expect(provider).not.toHaveBeenCalled();
+    const after = (await repo.getUserById(owner.userId))!;
+    expect(after.workspace.reviewTasks.find((task) => task.id === taskId)?.consumedAt).toBeUndefined();
+  });
+
+  it('counts each Telegram chat and message once per hashtag and joins its own metrics', async () => {
+    const { repo, app } = await newApp();
+    const owner = await registerVerifiedUser(app, 'r7-telegram-tags@voution.test');
+    const workspace = (await repo.getUserById(owner.userId))!.workspace;
+    const at = '2026-11-20T03:00:00.000Z';
+    const receipt = (chatId: string): PostDeliveryResult => ({
+      network: 'telegram', status: 'PUBLISHED', detail: 'Telegram delivery', attemptedAt: at,
+      providerPostId: '42', accountId: 'default-chat', telegramChatId: chatId
+    });
+    const post = (id: string, text: string, delivery: PostDeliveryResult): PlannerPost => ({
+      ...coverPost(owner.blogId, id, at), text, networks: ['telegram'], media: [], deliveryResults: [delivery]
+    });
+    const row = (chatId: string, impressions: number): EvolutionPostRow => ({
+      id: `telegram-${chatId}`, blogId: owner.blogId, network: 'telegram', title: 'Tracked post',
+      publishedAt: '2026-11-20', format: 'TEXT', impressions, reach: null, engagementRate: null, clicks: null,
+      providerPostId: '42', accountId: 'default-chat', telegramChatId: chatId
+    });
+    const inA = receipt('chat-a');
+    const inB = receipt('chat-b');
+    workspace.plannerPosts = [
+      post('planner-a', '#shared #current', inA),
+      post('planner-b', '#shared #historical', { ...inB, supersededAccountReceipts: [inA, inA] }),
+      post('planner-a-copy', '#shared', inA)
+    ];
+    workspace.topPosts = [row('chat-a', 10)];
+    const tallied = indexTaggedPublications(workspace, workspace.brands[0], [row('chat-b', 20)]);
+    const impressions = (tag: string) => tallied.get(tag)?.map((entry) => entry.impressions).sort();
+    expect(impressions('shared')).toEqual([10, 20]);
+    expect(impressions('current')).toEqual([10]);
+    expect(impressions('historical')).toEqual([10, 20]);
+  });
+
   it('R7 [productionExtras:2305]: Trash restore holds a custom-cover post whose revision record carries an unstamped PUBLISHED receipt', async () => {
     const { repo, app } = await newApp();
     const owner = await registerVerifiedUser(app, 'r7-restore@voution.test');
@@ -658,7 +782,7 @@ describe('PR #241 CodeRabbit review of 08de8b4 (round 7 follow-ups)', { timeout:
       { ...coverPost(owner.blogId, 'pln_r7_trash_same', futureIso), deletedAt: new Date().toISOString() },
       { ...coverPost(owner.blogId, 'pln_r7_trash_other', futureIso), deletedAt: new Date().toISOString() }
     ];
-    seed.workspace.plannerPosts.push(
+    seed.workspace.deletedPosts.push(
       // Same content as the trashed post: the destination may already carry this post.
       {
         ...coverPost(owner.blogId, 'pln_r7_trash_same-rev-abcd1234', futureIso),
@@ -735,8 +859,13 @@ describe('PR #241 CodeRabbit review of 08de8b4 (round 7 follow-ups)', { timeout:
     seed.workspace.brands[0].connections.threads.accountId = 'th_1';
     seed.workspace.plannerPosts.push(
       { ...coverPost(owner.blogId, 'pln_r7_race', dueIso), deliveryResults: [legacyReceipt] },
-      { ...coverPost(owner.blogId, 'pln_r7_still_held', dueIso), deliveryResults: [legacyReceipt] }
+      coverPost(owner.blogId, 'pln_r7_still_held', dueIso)
     );
+    seed.workspace.deletedPosts.push({
+      ...coverPost(owner.blogId, 'pln_r7_still_held-rev-earlier', dueIso),
+      status: 'PUBLISHED',
+      deliveryResults: [{ ...legacyReceipt, contentRevision: undefined }]
+    });
     await repo.saveUser(seed);
     await repo.saveOAuthCredential({
       blogId: owner.blogId,
@@ -790,8 +919,26 @@ describe('PR #241 CodeRabbit review of 08de8b4 (round 7 follow-ups)', { timeout:
       return snapshot;
     });
 
+    // A second edit commits after the hold recheck but before the scheduler hands off the claim.
+    const finalScheduleIso = new Date(Date.now() + 5400_000).toISOString();
+    const finalize = repo.finalizeScheduledPost.bind(repo);
+    let editedAtHandoff = false;
+    vi.spyOn(repo, 'finalizeScheduledPost').mockImplementation(async (...args) => {
+      if (!editedAtHandoff && args[0] === 'pln_r7_race' && args[2] === 'SCHEDULED') {
+        editedAtHandoff = true;
+        const request = await app.inject({
+          method: 'PATCH',
+          url: '/api/v2/planner/posts/pln_r7_race',
+          headers: browserHeaders(owner.cookie),
+          payload: { scheduledAt: finalScheduleIso, status: 'SCHEDULED' }
+        });
+        expect(request.statusCode).toBe(200);
+      }
+      return finalize(...args);
+    });
     const sched = await runScheduledJobs(repo, undefined, { onlyUserId: owner.userId });
     vi.restoreAllMocks();
+    expect(editedAtHandoff).toBe(true);
     expect(edited).toBe(true);
     expect(editStatus).toBe(200);
     expect(threadsCalls).toBe(0);
@@ -809,7 +956,7 @@ describe('PR #241 CodeRabbit review of 08de8b4 (round 7 follow-ups)', { timeout:
     const queued = await repo.listDueScheduledPosts(new Date(Date.now() + 7200_000).toISOString(), {
       onlyUserId: owner.userId
     });
-    expect(queued.map((d) => d.postId)).toContain('pln_r7_race');
+    expect(queued.find((d) => d.postId === 'pln_r7_race')?.scheduledAt).toBe(finalScheduleIso);
     const dueNow = await repo.listDueScheduledPosts(new Date().toISOString(), { onlyUserId: owner.userId });
     expect(dueNow.map((d) => d.postId)).not.toContain('pln_r7_race');
 
@@ -819,108 +966,101 @@ describe('PR #241 CodeRabbit review of 08de8b4 (round 7 follow-ups)', { timeout:
     expect(stillHeld.notes).toContain('predates cover-image tracking');
   });
 
-  it('R7 [productionCore:5933]: a marker left by a finished attempt whose cleanup and evidence saves all failed is retired without reopening its approval', async () => {
+  it('retires the marker with durable completion evidence and keeps an equally old pending marker', async () => {
     const { repo, app } = await newApp();
     const owner = await registerVerifiedUser(app, 'r7-marker@voution.test');
     const adId = await seedImportedCampaign(repo, owner, 'r7_marker');
     const loadTask = async (taskId: string) =>
       (await repo.getUserById(owner.userId))!.workspace.reviewTasks.find((t) => t.id === taskId)!;
-    const loadCampaign = async () =>
-      (await repo.getUserById(owner.userId))!.workspace.adCampaigns.find((c) => c.id === adId)!;
 
     let providerRejects = true;
-    let providerWrites = 0;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-      if (urlOf(input).includes('r7_marker')) {
-        if ((init?.method || 'GET').toUpperCase() === 'POST') {
-          providerWrites += 1;
-          return providerRejects
-            ? Response.json({ success: false, error: { message: 'Rejected by test provider', code: 100 } })
-            : Response.json({ success: true });
-        }
-        // The extra read-back used to reconcile overlapping edits is unavailable.
-        return new Response('{}', { status: 500 });
+      if (urlOf(input).includes('r7_marker') && init?.method === 'POST') {
+        return providerRejects
+          ? Response.json({ success: false, error: { message: 'Rejected by test provider', code: 100 } })
+          : Response.json({ success: true });
       }
       return new Response('{}', { status: 500 });
     });
-    const patchCampaign = () =>
-      app.inject({
-        method: 'PATCH',
-        url: `/api/v2/advertising/campaigns/${adId}`,
-        headers: owner.bearer,
-        payload: { status: 'PAUSED' }
-      });
+    const patchCampaign = () => app.inject({
+      method: 'PATCH',
+      url: `/api/v2/advertising/campaigns/${adId}`,
+      headers: owner.bearer,
+      payload: { status: 'PAUSED' }
+    });
 
-    // Attempt 1: Meta explicitly rejects, then all three cleanup saves and the evidence save fail.
     const firstTask = await requestAndApproveAdUpdate(app, owner, adId, 1);
     const saveNormally = repo.saveUser.bind(repo);
-    let failedSaves = 0;
     const saveSpy = vi.spyOn(repo, 'saveUser').mockImplementation(async (user, options) => {
       const task = user.workspace.reviewTasks.find((item) => item.id === firstTask);
-      if (task?.executionDetail?.startsWith('Upstream rejected (no write):') || task?.noWriteEvidence) {
-        failedSaves += 1;
-        throw new Error('Simulated storage failure');
+      if (task?.executionDetail?.startsWith('Upstream rejected (no write):')) {
+        throw new Error('Simulated cleanup failure');
       }
       await saveNormally(user, options);
     });
     const stranded = await patchCampaign();
     saveSpy.mockRestore();
-    expect(failedSaves).toBe(4);
     expect(stranded.statusCode).toBe(503);
     expect(stranded.json().code).toBe('APPROVAL_RELEASE_PENDING');
-    expect(stranded.json().error).toContain('Request a fresh approval');
-    const strandedTask = await loadTask(firstTask);
-    const oldMarker = strandedTask.pendingOpToken!;
-    expect(oldMarker).toBeTruthy();
-    expect(strandedTask.consumedAt).toBeTruthy();
-    expect(strandedTask.noWriteEvidence).toBeUndefined();
-    expect((await loadCampaign()).activeStatusOps).toEqual([oldMarker]);
+    const finished = await loadTask(firstTask);
+    expect(finished.noWriteEvidence?.opToken).toBe(finished.pendingOpToken);
 
+    // The pending reservation has the exact same timestamp and operation fields as the
+    // completed reservation, but no durable evidence. Neither task is reopened by cleanup.
+    const state = (await repo.getUserById(owner.userId))!;
+    const campaign = state.workspace.adCampaigns.find((c) => c.id === adId)!;
+    const pending = { ...finished, id: 'pending-ad', pendingOpToken: 'live-marker', noWriteEvidence: undefined };
+    campaign.activeStatusOps = [finished.pendingOpToken!, pending.pendingOpToken];
+    campaign.statusOverlapDetected = true;
+    expect(retireFinishedAdOperationMarkers([finished, pending], campaign)).toEqual([finished.pendingOpToken]);
+    expect(campaign.activeStatusOps).toEqual(['live-marker']);
+    expect(campaign.statusOverlapDetected).toBe(true);
+    expect(finished.consumedAt).toBeTruthy();
+    expect(pending.consumedAt).toBe(finished.consumedAt);
+
+    // Leave the original cleanup failure in storage. A fresh approval can now proceed
+    // without taking the overlapping-edit path when the old evidence is available.
+    const saved = (await repo.getUserById(owner.userId))!;
+    saved.workspace.reviewTasks.find((task) => task.id === firstTask)!.stale = true;
+    await repo.saveUser(saved);
+    const freshTask = await requestAndApproveAdUpdate(app, owner, adId, 2);
     providerRejects = false;
+    expect((await patchCampaign()).statusCode).toBe(200);
+    expect((await loadTask(freshTask)).consumedAt).toBeTruthy();
+    expect((await loadTask(firstTask)).consumedAt).toBe(finished.consumedAt);
+    expect((await repo.getUserById(owner.userId))!.workspace.adCampaigns.find((c) => c.id === adId)?.activeStatusOps)
+      .toEqual([]);
+  });
 
-    // While the old reservation is recent it may still be in flight: its marker is kept, so a
-    // fresh approval is still reconciled as an overlapping edit (and fails closed here).
-    const recentTask = await requestAndApproveAdUpdate(app, owner, adId, 2);
-    const overlapped = await patchCampaign();
-    expect(overlapped.statusCode).toBe(502);
-    expect(overlapped.json().code).toBe('PROVIDER_RECONCILIATION_FAILED');
-    expect((await loadCampaign()).activeStatusOps).toEqual([oldMarker]);
-    expect((await loadTask(recentTask)).consumedAt).toBeTruthy();
-
-    // Once the old attempt can no longer be running, a fresh approval proceeds on its own.
-    const fresh = await requestAndApproveAdUpdate(app, owner, adId, 3);
-    vi.useFakeTimers({ toFake: ['Date'] });
-    onTestFinished(() => {
-      vi.useRealTimers();
-    });
-    vi.setSystemTime(Date.now() + FINISHED_AD_OPERATION_MARKER_AGE_MS + 1000);
-    const writesBefore = providerWrites;
-    const resumed = await patchCampaign();
-    expect(resumed.statusCode).toBe(200);
-    expect(providerWrites).toBe(writesBefore + 1);
-    const cmp = await loadCampaign();
-    expect(cmp.status).toBe('PAUSED');
-    expect(cmp.activeStatusOps ?? []).toEqual([]);
-    expect(cmp.statusOverlapDetected ?? false).toBe(false);
-    expect((await loadTask(fresh)).consumedAt).toBeTruthy();
-
-    // Retiring the marker did not reopen the first approval: it stays consumed, cannot be
-    // released without evidence, and cannot dispatch another write.
-    const stillHeld = await loadTask(firstTask);
-    expect(stillHeld.consumedAt).toBe(strandedTask.consumedAt);
-    expect(stillHeld.pendingOpToken).toBe(oldMarker);
-    const release = await app.inject({
+  it('holds an ad approval when read-back shows the opposite status', async () => {
+    const { repo, app } = await newApp();
+    const owner = await registerVerifiedUser(app, 'r7-readback@voution.test');
+    const adId = await seedImportedCampaign(repo, owner, 'r7_readback');
+    let liveStatus = 'ACTIVE';
+    const provider = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) =>
+      init?.method === 'POST' ? Response.json({}) : Response.json({ status: liveStatus })
+    );
+    const pause = () => app.inject({
       method: 'PATCH',
-      url: `/api/v2/tasks/${firstTask}`,
-      headers: browserHeaders(owner.cookie),
-      payload: { status: 'APPROVED', releaseUnfinishedReservation: true }
+      url: `/api/v2/advertising/campaigns/${adId}`,
+      headers: owner.bearer,
+      payload: { status: 'PAUSED' }
     });
-    expect(release.statusCode).toBe(409);
-    expect(release.json().code).toBe('TASK_ALREADY_EXECUTED');
-    const replay = await patchCampaign();
-    expect(replay.statusCode).toBe(403);
-    expect(replay.json().code).toBe('APPROVAL_REQUIRED');
-    expect(providerWrites).toBe(writesBefore + 1);
+    const heldTaskId = await requestAndApproveAdUpdate(app, owner, adId, 1);
+    const uncertain = await pause();
+    expect(uncertain.statusCode).toBe(502);
+    expect(uncertain.json().code).toBe('PROVIDER_AMBIGUOUS_RESPONSE');
+    const after = (await repo.getUserById(owner.userId))!;
+    expect(after.workspace.reviewTasks.find((task) => task.id === heldTaskId)?.consumedAt).toBeTruthy();
+    expect(after.workspace.adCampaigns.find((campaign) => campaign.id === adId)?.status).toBe('ACTIVE');
+    expect((await pause()).statusCode).toBe(403);
+    expect(provider.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+
+    await requestAndApproveAdUpdate(app, owner, adId, 2);
+    liveStatus = 'PAUSED';
+    const confirmed = await pause();
+    expect(confirmed.statusCode).toBe(200);
+    expect(confirmed.json().data.status).toBe('PAUSED');
   });
 
   it('R7 [vps-reencrypt-credentials:39]: --verify-only opens the database read-only and leaves it byte-for-byte unchanged', async () => {
