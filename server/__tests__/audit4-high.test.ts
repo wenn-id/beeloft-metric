@@ -841,6 +841,43 @@ describe('Audit 4 High Priority Findings (#67-#75 / Audit #1-#9)', () => {
     await app.close();
   });
 
+  it('rolls back the losing registration when the initial email check was stale (#221)', async () => {
+    const { db, sqlite } = createSqliteD1Adapter();
+    const repo = new D1PlatformRepository(db);
+    const app = await buildApp(repo);
+    const email = 'registration-race@example.com';
+    await registerUser(app, email, 'First Customer');
+    const counts = () => ['users', 'user_revisions', 'brands_index'].map((table) =>
+      sqlite.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()
+    );
+    const before = counts();
+    vi.spyOn(repo, 'getUserByEmail').mockResolvedValueOnce(null);
+    const response = await app.inject({
+      method: 'POST', url: '/api/v2/auth/register',
+      payload: { email, name: 'Other Customer', password: 'Password123!' }
+    });
+    expect(response.statusCode).toBe(409);
+    expect(counts()).toEqual(before);
+    expect(response.headers['set-cookie']).toBeUndefined();
+    await app.close();
+  });
+
+  it('starts a new term when a customer changes plans (#207)', async () => {
+    const { db } = createSqliteD1Adapter();
+    const repo = new D1PlatformRepository(db);
+    const app = await buildApp(repo);
+    const { userId } = await registerUser(app, 'switch-plan@example.com', 'Plan Change');
+    await activatePaidPlan(repo, userId, 'STARTER', 18, null, 'initial');
+    const before = Date.now();
+    await activatePaidPlan(repo, userId, 'ADVANCED', 49, null, 'upgrade');
+    const upgraded = (await repo.getUserById(userId))!;
+    const expiry = Date.parse(upgraded.workspace.user.validUntil);
+    expect(upgraded.plan).toBe('ADVANCED');
+    expect(expiry).toBeGreaterThanOrEqual(before + 31 * 86400000);
+    expect(expiry).toBeLessThanOrEqual(Date.now() + 31 * 86400000);
+    await app.close();
+  });
+
   it('Audit4 #7 (#73): credits two distinct same-account paid orders cumulatively (62 days) while keeping retries idempotent', async () => {
     const { db } = createSqliteD1Adapter();
     const repo = new D1PlatformRepository(db);
@@ -988,11 +1025,20 @@ describe('Audit 4 High Priority Findings (#67-#75 / Audit #1-#9)', () => {
       );
     });
 
+    for (const payload of [{ dailyBudget: 75 }, { dailyBudget: 10000001, confirmDailyBudget: 10000001 }]) {
+      const invalid = await app.inject({
+        method: 'PATCH',
+        url: `/api/v2/advertising/campaigns/meta-${owner.blogId}-555111`,
+        headers: { cookie: owner.cookie },
+        payload
+      });
+      expect(invalid.statusCode).toBe(400);
+    }
     const ambRes = await app.inject({
       method: 'PATCH',
       url: `/api/v2/advertising/campaigns/meta-${owner.blogId}-555111`,
       headers: { cookie: owner.cookie },
-      payload: { status: 'PAUSED', dailyBudget: 75 }
+      payload: { status: 'PAUSED', dailyBudget: 75, confirmDailyBudget: 75 }
     });
     expect(ambRes.statusCode).toBe(200);
     expect(ambRes.json().data.status).toBe('PAUSED');

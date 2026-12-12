@@ -1,3 +1,5 @@
+import { MemoryPlatformRepository } from '../storage/memoryRepository.js';
+import { loadMediaBytesForUpload, uploadMediaBytes } from '../services/socialPublish.js';
 import dns from 'node:dns/promises';
 import https from 'node:https';
 import { Readable } from 'node:stream';
@@ -119,4 +121,36 @@ it('uses catalogue keys and prototype-free connection maps', () => {
   expect(Object.getPrototypeOf(buildConnectionMap({}))).toBeNull();
   expect(isNetworkKey('__proto__')).toBe(false);
   expect(isNetworkKey('instagram')).toBe(true);
+});
+
+it('restricts trusted VPS downloads to bounded object and thumbnail reads (#229)', async () => {
+  const repo = new MemoryPlatformRepository();
+  const env = { MEDIA_SERVER_URL: 'https://media.voution.com', MEDIA_SERVER_SECRET: 'k'.repeat(32) };
+  const base = env.MEDIA_SERVER_URL + '/m/med_12345';
+  const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('asset'));
+  for (const path of ['.pdf', '/thumb.jpg']) {
+    expect(await loadMediaBytesForUpload(base + path + '?v=2', repo, env, 5))
+      .toMatchObject({ bytes: new TextEncoder().encode('asset') });
+    expect(request).toHaveBeenLastCalledWith(base + path, expect.objectContaining({ redirect: 'error' }));
+  }
+  expect(await loadMediaBytesForUpload(base + '/../admin', repo, env)).toHaveProperty('error');
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(await loadMediaBytesForUpload(base, repo, env, 4)).toHaveProperty('error');
+});
+
+it('scales upload deadlines and keeps cancellation active after headers (#224)', async () => {
+  const controller = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(controller.signal);
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (_, init) => new Response(new ReadableStream({
+    start(stream) {
+      init!.signal!.addEventListener('abort', () => stream.error(new Error('deadline')));
+    }
+  })));
+  const response = await uploadMediaBytes('https://provider.example/upload', {
+    method: 'PUT', body: new Uint8Array(25 * 1024 * 1024)
+  });
+  expect(timeout).toHaveBeenCalledWith(110_000);
+  const body = response.json();
+  controller.abort();
+  await expect(body).rejects.toThrow('deadline');
 });

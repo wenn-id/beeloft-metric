@@ -633,7 +633,7 @@ export function listOAuthProviderStatuses(
       envHint: 'TIKTOK_CLIENT_KEY + TIKTOK_CLIENT_SECRET',
       callbackUrl: cb('tiktok'),
       directAuthLabel: 'TikTok Open API Access Token',
-      directAuthPlaceholder: 'act.... (user.info.stats + video.list)',
+      directAuthPlaceholder: 'act.... (user.info.stats + video.list + video.publish + video.upload)',
       directAuthHelp: 'Pulls real followers, total likes, and recent TikTok video views & engagement.'
     },
     {
@@ -823,6 +823,23 @@ export function returnedNumber(value: unknown): number | undefined {
     return Number.isFinite(n) && n >= 0 ? n : undefined;
   }
   return undefined;
+}
+
+// JWT claims are a scheduling hint only, never an authentication decision.
+export function blueskyExpiry(token: string): string {
+  const now = Date.now();
+  try {
+    const segment = token.split('.')[1];
+    if (segment) {
+      const base64 = segment.replace(/-/g, '+').replace(/_/g, '/');
+      const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
+      const expSec = JSON.parse(atob(padded))?.exp;
+      if (typeof expSec === 'number' && Number.isFinite(expSec) && expSec > 0) {
+        return new Date(Math.min(expSec * 1000, now + 7200000)).toISOString();
+      }
+    }
+  } catch { /* Opaque session token */ }
+  return new Date(now + 3600000).toISOString();
 }
 
 type RefreshRequest = { repo: PlatformRepository; env?: EdgeEnv; cred: OAuthCredentialRow };
@@ -1034,7 +1051,7 @@ async function refreshCredential({ repo, cred, env }: RefreshRequest, direct: bo
         ...cred,
         accessToken: nextAccess,
         refreshToken: nextRefresh,
-        expiresAt: new Date(Date.now() + expiresInSec * 1000).toISOString(),
+        expiresAt: cred.network === 'bluesky' ? blueskyExpiry(nextAccess) : new Date(Date.now() + expiresInSec * 1000).toISOString(),
         updatedAt: new Date().toISOString()
       };
       await repo.saveOAuthCredential(updated, cred);

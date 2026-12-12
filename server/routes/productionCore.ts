@@ -1,3 +1,4 @@
+import { validDailyBudget } from '../security/brandAccess.js';
 import { summarizeEffectiveAiConfig } from '../services/aiAssistant.js';
 import {
   POST_INVENTORY_NETWORKS,
@@ -777,7 +778,14 @@ export function registerProductionCoreRoutes(
       updatedAt: nowIso
     };
 
-    await repo.saveUser(newUser);
+    try {
+      await repo.saveUser(newUser);
+    } catch (error) {
+      // Another registration can commit after our initial availability check.
+      if (!(await repo.getUserByEmail(email))) throw error;
+      reply.code(409);
+      return { error: 'An account with this email address already exists. Please sign in.' };
+    }
 
     const verifyUrl = `${origin}/activate-user?token=${encodeURIComponent(verificationToken)}`;
     const safeName = escapeHtml(name);
@@ -2240,7 +2248,7 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { blogId } = req.params as { blogId: string };
-    const access = await resolveBrandAccess(repo, user, blogId, { requireWrite: true });
+    const access = await resolveBrandAccess(repo, user, blogId, { requireAdmin: true });
     if (!access.ok) {
       reply.code(access.status);
       return { error: access.error };
@@ -2290,7 +2298,7 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { blogId } = req.params as { blogId: string };
-    const access = await resolveBrandAccess(repo, user, blogId, { requireWrite: true });
+    const access = await resolveBrandAccess(repo, user, blogId, { requireAdmin: true });
     if (!access.ok) {
       reply.code(access.status);
       return { error: access.error };
@@ -2322,7 +2330,7 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { blogId } = req.params as { blogId: string };
-    const access = await resolveBrandAccess(repo, user, blogId, { requireWrite: true });
+    const access = await resolveBrandAccess(repo, user, blogId, { requireAdmin: true });
     if (!access.ok) {
       reply.code(access.status);
       return { error: access.error };
@@ -2358,7 +2366,7 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { blogId } = req.params as { blogId: string };
-    const access = await resolveBrandAccess(repo, user, blogId, { requireWrite: true });
+    const access = await resolveBrandAccess(repo, user, blogId, { requireAdmin: true });
     if (!access.ok) {
       reply.code(access.status);
       return { error: access.error };
@@ -2402,7 +2410,7 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { blogId } = req.params as { blogId: string };
-    const access = await resolveBrandAccess(repo, user, blogId, { requireWrite: true });
+    const access = await resolveBrandAccess(repo, user, blogId, { requireAdmin: true });
     if (!access.ok) {
       reply.code(access.status);
       return { error: access.error };
@@ -2436,7 +2444,7 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { blogId } = req.params as { blogId: string };
-    const access = await resolveBrandAccess(repo, user, blogId, { requireWrite: true });
+    const access = await resolveBrandAccess(repo, user, blogId, { requireAdmin: true });
     if (!access.ok) {
       reply.code(access.status);
       return { error: access.error };
@@ -2581,7 +2589,7 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { blogId } = req.params as { blogId: string };
-    const access = await resolveBrandAccess(repo, user, blogId, { requireWrite: true });
+    const access = await resolveBrandAccess(repo, user, blogId, { requireAdmin: true });
     if (!access.ok) {
       reply.code(access.status);
       return { error: access.error };
@@ -2596,13 +2604,18 @@ export function registerProductionCoreRoutes(
     const trackingKey = brand.trackingKey || randomToken('bm_trk', 12);
     brand.trackingKey = trackingKey;
 
+    const limited = await enforceRateLimit({
+      repo, reply, bucketKey: 'rl:web-verify:' + user.userId, maxHits: 10, windowSeconds: 60,
+      message: 'Too many website checks. Try again in a minute.'
+    });
+    if (limited) return limited;
     const result = await verifyLiveWebsiteTracker({ rawUrl, trackingKey });
     if (result.error && !result.domain) {
       reply.code(400);
       return { error: result.error, data: result };
     }
 
-    if (result.reachable && result.domain) {
+    if (result.reachable && result.domain && result.trackerDetected && result.keyMatched) {
       const nowIso = new Date().toISOString();
       await runAtomicUserMutation(
         repo,
@@ -2636,7 +2649,7 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const body = (req.body ?? {}) as { blogId?: number | string };
-    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireAdmin: true });
     if (!access.ok) {
       reply.code(access.status);
       return { error: access.error };
@@ -2770,7 +2783,7 @@ export function registerProductionCoreRoutes(
       connect?: boolean;
     };
     const access = await resolveBrandAccess(repo, user, body.blogId ?? q.blogId, {
-      requireWrite: true
+      requireAdmin: true
     });
     if (!access.ok) {
       reply.code(access.status);
@@ -2790,11 +2803,17 @@ export function registerProductionCoreRoutes(
     if (shouldConnect) {
       if (network === 'web') {
         const rawDomain = (body.handle || brand.websiteDomain || '').trim();
-        const cleanDomain = rawDomain.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').trim();
-        if (!cleanDomain || !cleanDomain.includes('.')) {
+        const limited = await enforceRateLimit({
+          repo, reply, bucketKey: 'rl:web-verify:' + user.userId, maxHits: 10, windowSeconds: 60,
+          message: 'Too many website checks. Try again in a minute.'
+        });
+        if (limited) return limited;
+        const check = await verifyLiveWebsiteTracker({ rawUrl: rawDomain, trackingKey: brand.trackingKey || '' });
+        if (!check.reachable || !check.domain || !check.keyMatched) {
           reply.code(400);
-          return { error: 'Enter a valid website domain (for example: yoursite.com).' };
+          return { error: 'Install the matching tracker on the website before connecting.' };
         }
+        const cleanDomain = check.domain;
         target.connected = true;
         target.verified = true;
         target.authMode = 'tracker';
@@ -4007,7 +4026,7 @@ export function registerProductionCoreRoutes(
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as { status?: 'UNREAD' | 'PENDING' | 'RESOLVED' };
-    if (!body.status) {
+    if (!body.status || !['UNREAD', 'PENDING', 'RESOLVED'].includes(body.status)) {
       reply.code(400);
       return { error: 'Thread status is required.' };
     }
@@ -4950,7 +4969,9 @@ export function registerProductionCoreRoutes(
         { initialUser: publishedNow ? undefined : found.owner }
       );
       if (updated?.value?.status === 200) {
-        if (updated.value.rescheduleAtIso) {
+        if (publishedNow && updated.value.post.status === 'SCHEDULED' && !updated.value.rescheduleAtIso) {
+          finalRescheduleAtIso = publishDeliveryResults?.map(r => r.retryAt || '').filter(Boolean).sort()[0] || null;
+        } else if (updated.value.rescheduleAtIso) {
           finalRescheduleAtIso = updated.value.rescheduleAtIso;
         } else {
           // Finalize scheduled_posts using the retained post's actual state so archiving an
@@ -5296,6 +5317,23 @@ export function registerProductionCoreRoutes(
   // ==========================================
   // SmartLinks (Global Cross-Device Public Resolution)
   // ==========================================
+  // Keep historical workspace totals as a baseline. New measurements live outside
+  // workspace revisions and follow server-issued button generations across edits.
+  async function measuredLink(userId: number, link: SmartLink, increment?: string): Promise<SmartLink> {
+    const counts = await repo.smartLinkCounts(userId, link.id, increment);
+    const views = link.views + (counts.get('views') ?? 0);
+    counts.delete('views');
+    const buttons = link.buttons.map(button => {
+      const metric = button.counterId || 'legacy:' + button.id;
+      const clicks = button.clicks + (counts.get(metric) ?? 0);
+      counts.delete(metric);
+      return { ...button, clicks };
+    });
+    let retiredClicks = link.retiredClicks ?? 0;
+    for (const total of counts.values()) retiredClicks += total;
+    return { ...link, buttons, views, retiredClicks };
+  }
+
   app.get('/api/v2/smart-links/links/lite', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
@@ -5305,7 +5343,9 @@ export function registerProductionCoreRoutes(
       reply.code(access.status);
       return { error: access.error };
     }
-    return { data: access.owner.workspace.smartLinks.filter((s) => s.blogId === access.brand.blogId) };
+    return { data: await Promise.all(access.owner.workspace.smartLinks
+      .filter((s) => s.blogId === access.brand.blogId)
+      .map(link => measuredLink(access.owner.userId, link))) };
   });
 
   app.get('/api/v2/smart-links/links/:id', async (req, reply) => {
@@ -5320,7 +5360,7 @@ export function registerProductionCoreRoutes(
       reply.code(found.status);
       return { error: found.status === 404 ? 'SmartLink not found.' : found.error };
     }
-    return { data: found.item };
+    return { data: await measuredLink(found.owner.userId, found.item) };
   });
 
   app.post('/api/v2/smart-links/links', async (req, reply) => {
@@ -5466,7 +5506,10 @@ export function registerProductionCoreRoutes(
           for (const [buttonId, clicks] of storedClicks) {
             if (!keptIds.has(buttonId)) retired += clicks;
           }
-          link.buttons = nextButtons.map((b) => ({ ...b, clicks: storedClicks.get(b.id) ?? 0 }));
+          const generations = new Map(link.buttons.map(b => [b.id, b.counterId || 'legacy:' + b.id]));
+          link.buttons = nextButtons.map(b => ({
+            ...b, clicks: storedClicks.get(b.id) ?? 0, counterId: generations.get(b.id) ?? randomToken('counter', 16)
+          }));
           if (retired > 0) link.retiredClicks = retired;
         }
         return { save: true, value: { ...link, buttons: link.buttons.map((b) => ({ ...b })) } };
@@ -5477,7 +5520,7 @@ export function registerProductionCoreRoutes(
       reply.code(404);
       return { error: 'SmartLink not found.' };
     }
-    return { data: updated.value };
+    return { data: await measuredLink(found.owner.userId, updated.value) };
   });
 
   app.get('/api/v2/public/smart-links/:slug', async (req, reply) => {
@@ -5489,25 +5532,27 @@ export function registerProductionCoreRoutes(
       return { error: 'Public SmartLink profile not found.' };
     }
 
-    const updated = await runAtomicUserMutation(repo, ownerRef.userId, (owner) => {
-      const link = owner.workspace.smartLinks.find((s) => s.id === ownerRef.linkId);
-      if (!link) return { save: false, value: null };
-      link.views += 1;
-      return { save: true, value: { ...link, buttons: [...link.buttons] } };
+    const bot = isAutomatedClient({ userAgent: req.headers?.['user-agent'] });
+    const limited = await enforceRateLimit({
+      repo, reply, bucketKey: 'rl:smart:' + getClientIp(req) + ':' + ownerRef.linkId,
+      maxHits: 60, windowSeconds: 60, message: 'Too many SmartLink requests.'
     });
-    if (!updated?.value) {
+    if (limited) return limited;
+    const owner = await repo.getUserById(ownerRef.userId, { chunks: 'none' });
+    const link = owner?.workspace.smartLinks.find(s => s.id === ownerRef.linkId && s.slug === slug.trim().toLowerCase());
+    if (!link) {
       reply.code(404);
-      return { error: 'Public SmartLink profile not found.' };
+      return { error: 'SmartLink not found.' };
     }
-
+    const measured = await measuredLink(ownerRef.userId, link, bot ? undefined : 'views');
     // One stable visitor + session identity for this view and its later click, with the landing
     // UTM tags and navigation referrer the page reports (#132).
     const tracking = resolvePublicPageTracking({
       bmCookie: getCookieValue(req, '_bm'),
       input: (req.query ?? {}) as Record<string, unknown>,
-      pagePath: `/bio/${updated.value.slug}`
+      pagePath: `/bio/${measured.slug}`
     });
-    if (ownerRef.blogId) {
+    if (!bot && ownerRef.blogId) {
       await recordBrandWebEvent({
         repo,
         blogId: ownerRef.blogId,
@@ -5515,7 +5560,7 @@ export function registerProductionCoreRoutes(
         sessionId: tracking.sessionId,
         eventType: 'pageview',
         eventName: 'smartlink_view',
-        path: `/bio/${updated.value.slug}`,
+        path: `/bio/${measured.slug}`,
         utmSource: tracking.utmSource,
         utmMedium: tracking.utmMedium,
         referrer: tracking.referrer,
@@ -5523,7 +5568,7 @@ export function registerProductionCoreRoutes(
       });
     }
     return {
-      data: updated.value,
+      data: measured,
       tracking: { visitorId: tracking.visitorId, sessionId: tracking.sessionId }
     };
   });
@@ -5537,37 +5582,28 @@ export function registerProductionCoreRoutes(
       return { error: 'SmartLink not found.' };
     }
 
-    const updated = await runAtomicUserMutation(repo, ownerRef.userId, (owner) => {
-      const link = owner.workspace.smartLinks.find((s) => s.id === ownerRef.linkId);
-      if (!link) return { save: false, value: { found: false as const } };
-      const btn = link.buttons.find((b) => b.id === body.buttonId);
-      if (!btn) {
-        return { save: false, value: { found: true as const, clicks: 0, url: '', label: '', slug: link.slug } };
-      }
-      btn.clicks += 1;
-      return {
-        save: true,
-        value: {
-          found: true as const,
-          clicks: btn.clicks,
-          url: btn.url,
-          label: btn.label,
-          slug: link.slug
-        }
-      };
+    const bot = isAutomatedClient({ userAgent: req.headers?.['user-agent'] });
+    const limited = await enforceRateLimit({
+      repo, reply, bucketKey: 'rl:smart:' + getClientIp(req) + ':' + ownerRef.linkId,
+      maxHits: 60, windowSeconds: 60, message: 'Too many SmartLink requests.'
     });
-
-    if (!updated || !updated.value.found) {
+    if (limited) return limited;
+    const owner = await repo.getUserById(ownerRef.userId, { chunks: 'none' });
+    const link = owner?.workspace.smartLinks.find(s => s.id === ownerRef.linkId && s.slug === slug.trim().toLowerCase());
+    if (!link) {
       reply.code(404);
       return { error: 'SmartLink not found.' };
     }
-
-    if (updated.value.label && ownerRef.blogId) {
+    const button = link.buttons.find(b => b.id === body.buttonId && b.active);
+    if (!button) return { ok: true, clicks: 0, url: '' };
+    const measured = await measuredLink(ownerRef.userId, link, bot ? undefined : button.counterId || 'legacy:' + button.id);
+    const clicked = measured.buttons.find(b => b.id === button.id)!;
+    if (!bot && clicked.label && ownerRef.blogId) {
       // Same identity and landing attribution as the view that preceded this click.
       const tracking = resolvePublicPageTracking({
         bmCookie: getCookieValue(req, '_bm'),
         input: body,
-        pagePath: `/bio/${updated.value.slug}`
+        pagePath: `/bio/${measured.slug}`
       });
       await recordBrandWebEvent({
         repo,
@@ -5575,15 +5611,15 @@ export function registerProductionCoreRoutes(
         visitorId: tracking.visitorId,
         sessionId: tracking.sessionId,
         eventType: 'smartlink_click',
-        eventName: `click:${updated.value.label.slice(0, 40)}`,
-        path: `/bio/${updated.value.slug}`,
+        eventName: `click:${clicked.label.slice(0, 40)}`,
+        path: `/bio/${measured.slug}`,
         utmSource: tracking.utmSource,
         utmMedium: tracking.utmMedium,
         referrer: tracking.referrer,
         countryCode: req.countryCode || req.headers?.['cf-ipcountry'] || null
       });
     }
-    return { ok: true, clicks: updated.value.clicks, url: updated.value.url };
+    return { ok: true, clicks: clicked.clicks, url: clicked.url };
   });
 
   // ==========================================
@@ -5861,7 +5897,7 @@ export function registerProductionCoreRoutes(
         const hit = owner.workspace.adCampaigns.find((c) => c.id === id);
         return hit ? { item: hit, blogId: hit.blogId } : null;
       },
-      { requireWrite: true }
+      { requireAdmin: true }
     );
     if (!found.ok) {
       reply.code(found.status);
@@ -6007,12 +6043,16 @@ export function registerProductionCoreRoutes(
       reply.code(400);
       return { error: 'Campaign name and platform are required.' };
     }
-    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireAdmin: true });
     if (!access.ok) {
       reply.code(access.status);
       return { error: access.error };
     }
     const currency = (body.currency || access.brand.currency || 'USD').trim().toUpperCase();
+    if (body.dailyBudget !== undefined && !validDailyBudget(body.dailyBudget)) {
+      reply.code(400);
+      return { error: 'Invalid daily budget.' };
+    }
     const campaign: AdCampaign = {
       id: randomToken('cmp', 4),
       blogId: access.brand.blogId,
@@ -6055,13 +6095,24 @@ export function registerProductionCoreRoutes(
         const hit = owner.workspace.adCampaigns.find((c) => c.id === id);
         return hit ? { item: hit, blogId: hit.blogId } : null;
       },
-      { requireWrite: true }
+      { requireAdmin: true }
     );
     if (!found.ok) {
       reply.code(found.status);
       return { error: found.status === 404 ? 'Campaign not found.' : found.error };
     }
     const cmp = found.item;
+    if (body.dailyBudget !== undefined) {
+      if (!validDailyBudget(body.dailyBudget)) {
+        reply.code(400);
+        return { error: 'Daily budget must be positive and at most 10,000,000 campaign currency units.' };
+      }
+      if (isImportedAdCampaign(cmp) && auth.authMethod !== 'api_token' &&
+          (req.body as { confirmDailyBudget?: number }).confirmDailyBudget !== body.dailyBudget) {
+        reply.code(400);
+        return { error: 'Confirm the live budget by sending confirmDailyBudget equal to dailyBudget.' };
+      }
+    }
     const preRequestStatus = cmp.status;
     const preRequestBudget = cmp.dailyBudget;
     const nextStatus =

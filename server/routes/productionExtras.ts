@@ -37,6 +37,7 @@ import {
 import {
   extractOpenAiMessageText,
   generateSocialPostDraft,
+  matchesAiBase,
   resolveEffectiveAiEnv,
   resolveGeminiModel,
   resolveOpenAiChatCompletionsUrl,
@@ -680,6 +681,7 @@ export function registerProductionExtraRoutes(
       return { error: access.error };
     }
     const initialized = await initMultipartMediaUpload({
+      repo,
       env: req.env,
       userId: access.owner.userId,
       blogId: access.brand.blogId,
@@ -786,7 +788,7 @@ export function registerProductionExtraRoutes(
       reply.code(access.ok ? 403 : access.status);
       return { error: access.ok ? 'Multipart upload does not belong to this workspace.' : access.error };
     }
-    const aborted = await abortMultipartMediaUpload({ env: req.env, claims });
+    const aborted = await abortMultipartMediaUpload({ repo, env: req.env, claims });
     if ('error' in aborted) {
       reply.code(aborted.status);
       return { error: aborted.error };
@@ -993,7 +995,7 @@ export function registerProductionExtraRoutes(
       mode?: string;
       method?: string;
     };
-    const access = await resolveBrandAccess(repo, user, q.blogId, { requireWrite: true });
+    const access = await resolveBrandAccess(repo, user, q.blogId, { requireAdmin: true });
     if (!access.ok) {
       reply.code(access.status);
       return { error: access.error };
@@ -3711,6 +3713,10 @@ export function registerProductionExtraRoutes(
     }
 
     const viewerEmail = user.email.trim().toLowerCase();
+    if (found.item.actionKind === 'ad_campaign_update' && !['ADMIN', 'OWNER'].includes(found.role)) {
+      reply.code(403);
+      return { error: 'Only a brand administrator can review ad campaign updates.' };
+    }
     const isWriter = canMutateBrandRole(found.role);
     const isAssignedReviewer =
       found.role === 'CLIENT_REVIEWER' &&
@@ -4253,11 +4259,20 @@ export function registerProductionExtraRoutes(
       });
       if (found.ok) return { data: found.item };
     }
-    // Check global public Studio index
+    const limited = await enforceRateLimit({
+      repo, reply, bucketKey: 'rl:studio:' + getClientIp(req), maxHits: 60, windowSeconds: 60,
+      message: 'Too many report requests.'
+    });
+    if (limited) return limited;
+    if (!/^share_[a-f0-9]{48}$/.test(id)) {
+      reply.code(404);
+      return { error: 'Studio report not found or not publicly shared.' };
+    }
+    reply.header('Cache-Control', 'no-store');
     const pubRef = await repo.getPublicStudioReportOwner(id);
     if (pubRef) {
       const owner = await repo.getUserById(pubRef.userId);
-      const report = owner?.workspace.studioReports.find((r) => r.id === id && r.publicEnabled);
+      const report = owner?.workspace.studioReports.find((r) => r.shareToken === id && r.publicEnabled);
       if (report) return { data: report };
     }
     reply.code(404);
@@ -4273,7 +4288,7 @@ export function registerProductionExtraRoutes(
       return { error: 'Reporting Studio is currently disabled by workspace administrator.', code: 'FEATURE_DISABLED' };
     }
     const body = (req.body ?? {}) as { blogId?: number; title?: string };
-    if (!body.title?.trim()) {
+    if (typeof body.title !== 'string' || !body.title.trim() || body.title.length > 200) {
       reply.code(400);
       return { error: 'Studio report title is required.' };
     }
@@ -4283,11 +4298,11 @@ export function registerProductionExtraRoutes(
       return { error: access.error };
     }
     const report: StudioReport = {
-      id: randomToken('stu', 5),
+      id: randomToken('stu', 16),
       blogId: access.brand.blogId,
       title: body.title.trim(),
       updatedAt: new Date().toISOString(),
-      publicEnabled: true,
+      publicEnabled: false,
       blocks: [{ id: `blk-${Date.now()}`, type: 'KPI_GRID', title: 'Core Metrics Overview' }]
     };
     access.owner.workspace.studioReports.unshift(report);
@@ -4319,9 +4334,27 @@ export function registerProductionExtraRoutes(
       return { error: found.status === 404 ? 'Studio report not found.' : found.error };
     }
     const report = found.item;
-    if (Array.isArray(body.blocks)) report.blocks = body.blocks;
+    if (body.title !== undefined && (typeof body.title !== 'string' || body.title.length > 200)) {
+      reply.code(400);
+      return { error: 'Invalid report title.' };
+    }
+    if (body.blocks !== undefined) {
+      if (!Array.isArray(body.blocks) || body.blocks.length > 50 ||
+          body.blocks.some(block => !block || typeof block.id !== 'string' || !block.id || block.id.length > 100 ||
+            !['KPI_GRID', 'LINE_CHART', 'TOP_POSTS', 'TEXT_BLOCK'].includes(block.type) ||
+            typeof block.title !== 'string' || block.title.length > 200 ||
+            (block.content !== undefined && (typeof block.content !== 'string' || block.content.length > 4000))) ||
+          new Set(body.blocks.map(block => block.id)).size !== body.blocks.length) {
+        reply.code(400);
+        return { error: 'Use up to 50 valid report blocks with distinct IDs.' };
+      }
+      report.blocks = body.blocks.map(({ id, type, title, content }) => ({ id, type, title, content }));
+    }
     if (typeof body.title === 'string' && body.title.trim()) report.title = body.title.trim();
-    if (typeof body.publicEnabled === 'boolean') report.publicEnabled = body.publicEnabled;
+    if (body.publicEnabled === false) {
+      report.publicEnabled = false;
+      delete report.shareToken;
+    }
     report.updatedAt = new Date().toISOString();
     await repo.saveUser(found.owner);
     return { data: report };
@@ -4351,8 +4384,9 @@ export function registerProductionExtraRoutes(
     }
     const report = found.item;
     report.publicEnabled = true;
+    report.shareToken = randomToken('share', 24);
     await repo.saveUser(found.owner);
-    return { data: { publicUrl: `${getRequestOrigin(req)}/reporting/studio/public/${report.id}` } };
+    return { data: { publicUrl: `${getRequestOrigin(req)}/reporting/studio/public/${report.shareToken}` } };
   });
 
   app.get('/api/v2/reporting/campaigns-dashboard', async (req, reply) => {
@@ -4968,12 +5002,17 @@ export function registerProductionExtraRoutes(
   app.post('/api/v2/billing/checkout', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
+    const limited = await enforceRateLimit({
+      repo, reply, bucketKey: 'rl:checkout:' + user.userId, maxHits: 10, windowSeconds: 60,
+      message: 'Too many checkout attempts. Try again in a minute.'
+    });
+    if (limited) return limited;
     const body = (req.body ?? {}) as {
       plan?: UserProfile['plan'];
       provider?: 'midtrans' | 'stripe';
       couponCode?: string;
     };
-    if (!body.plan || !PLAN_QUOTAS[body.plan]) {
+    if (!body.plan || body.plan === 'FREE' || !Object.hasOwn(PLAN_QUOTAS, body.plan)) {
       reply.code(400);
       return { error: 'Valid target subscription plan is required.' };
     }
@@ -5801,6 +5840,11 @@ export function registerProductionExtraRoutes(
     const prev = meta.aiProviderConfig;
     const incomingKey = (body.apiKey || '').trim();
     const preservedAdminKey = prev?.provider === provider ? (prev.apiKey || '').trim() : '';
+    if (provider === 'openai_compatible' && !incomingKey &&
+        !matchesAiBase(cleanBaseUrl, preservedAdminKey ? prev?.baseUrl : req.env?.OPENAI_BASE_URL)) {
+      reply.code(400);
+      return { error: 'Enter a new API key when changing the provider URL.' };
+    }
     const nextAdminKey = incomingKey || preservedAdminKey;
     const hasEnvKey =
       provider === 'gemini'
@@ -5870,6 +5914,11 @@ export function registerProductionExtraRoutes(
       }
 
       const rawBase = (body.baseUrl || '').trim() || summary.baseUrl || 'https://api.openai.com/v1';
+      if (!body.apiKey?.trim() && !matchesAiBase(rawBase,
+        prevKey ? meta.aiProviderConfig?.baseUrl : req.env?.OPENAI_BASE_URL)) {
+        reply.code(400);
+        return { error: 'Enter a new API key for this provider URL.' };
+      }
       const safeBase = sanitizePublicHttpsUrl(rawBase);
       if (!safeBase) {
         reply.code(400);
@@ -5880,6 +5929,7 @@ export function registerProductionExtraRoutes(
         modelsUrl,
         {
           method: 'GET',
+          redirect: 'manual',
           headers: {
             Authorization: `Bearer ${apiKey}`,
             Accept: 'application/json'
@@ -5887,6 +5937,11 @@ export function registerProductionExtraRoutes(
         },
         12000
       );
+      if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+        await res.body?.cancel?.().catch(() => {});
+        reply.code(502);
+        return { error: 'Gateway /models redirected unexpectedly. Use the direct public HTTPS Base URL.' };
+      }
       if (!res.ok) {
         reply.code(502);
         return { error: `Gateway /models returned HTTP ${res.status}. Verify API key and Base URL.` };
@@ -5973,6 +6028,11 @@ export function registerProductionExtraRoutes(
       }
 
       const rawBase = (body.baseUrl || '').trim() || summary.baseUrl || 'https://api.openai.com/v1';
+      if (!body.apiKey?.trim() && !matchesAiBase(rawBase,
+        prevKey ? meta.aiProviderConfig?.baseUrl : req.env?.OPENAI_BASE_URL)) {
+        reply.code(400);
+        return { error: 'Enter a new API key for this provider URL.' };
+      }
       const safeBase = sanitizePublicHttpsUrl(rawBase);
       if (!safeBase) {
         reply.code(400);
@@ -5997,6 +6057,7 @@ export function registerProductionExtraRoutes(
         resolveOpenAiChatCompletionsUrl(safeBase),
         {
           method: 'POST',
+          redirect: 'manual',
           headers: {
             Authorization: `Bearer ${apiKey}`,
             'Content-Type': 'application/json'
@@ -6005,6 +6066,11 @@ export function registerProductionExtraRoutes(
         },
         20000
       );
+      if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+        await res.body?.cancel?.().catch(() => {});
+        reply.code(502);
+        return { error: 'Provider endpoint redirected unexpectedly. Use the direct public HTTPS Base URL.' };
+      }
       const latencyMs = Date.now() - started;
       const json = (await res.json().catch(() => ({}))) as {
         error?: { message?: string };

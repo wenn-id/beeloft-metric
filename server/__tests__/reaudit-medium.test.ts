@@ -97,6 +97,15 @@ describe('Re-audit Medium Findings (#41-#47 / Audit #10-#16)', () => {
     const viewerCookie = extractCookie(viewerAccept.headers['set-cookie']);
 
     // 1. Shared EDITOR creates -> reads -> updates -> shares a Studio deck (previously returned 404 on edit!)
+    for (const [method, url] of [
+      ['PATCH', '/api/v2/brands/' + owner.blogId],
+      ['PUT', '/api/v2/brands/' + owner.blogId + '/alerts/config'],
+      ['POST', '/api/v2/settings/brands/connections/twitter/toggle']
+    ] as const) {
+      const denied = await app.inject({ method, url, headers: { cookie: editorCookie },
+        payload: { blogId: owner.blogId, connect: false, name: 'Denied' } });
+      expect(denied.statusCode, url).toBe(403);
+    }
     const createDeck = await app.inject({
       method: 'POST',
       url: '/api/v2/reporting/studio/reports',
@@ -134,6 +143,21 @@ describe('Re-audit Medium Findings (#41-#47 / Audit #10-#16)', () => {
       headers: { cookie: editorCookie }
     });
     expect(shareDeck.statusCode).toBe(200);
+    expect(createDeck.json().data.publicEnabled).toBe(false);
+    const share = shareDeck.json().data.publicUrl.split('/').pop();
+    expect(share).toMatch(/^share_[a-f0-9]{48}$/);
+    const readPublic = (token: string) => app.inject({
+      method: 'GET', url: '/api/v2/reporting/studio/reports/' + token
+    });
+    expect((await readPublic(deckId)).statusCode).toBe(404);
+    expect((await readPublic(share)).statusCode).toBe(200);
+    const change = (payload: Record<string, unknown>) => app.inject({
+      method: 'PUT', url: '/api/v2/reporting/studio/versions/' + deckId + '/blocks',
+      headers: { cookie: editorCookie }, payload
+    });
+    expect((await change({ blocks: [{ type: 'unknown' }] })).statusCode).toBe(400);
+    expect((await change({ publicEnabled: false })).statusCode).toBe(200);
+    expect((await readPublic(share)).statusCode).toBe(404);
 
     // CLIENT_REVIEWER cannot edit the deck (403)
     const viewerEditDeck = await app.inject({

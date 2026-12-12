@@ -1,3 +1,4 @@
+import { validDailyBudget } from '../security/brandAccess.js';
 import { enforceRateLimit, type AuthContext } from '../security/authGuard.js';
 import {
   findWorkspaceOwnerForItem,
@@ -2039,6 +2040,9 @@ export async function handleMcpJsonRpc(params: {
     if (toolName === 'request_ad_campaign_approval') {
       const campaignId = typeof args.campaignId === 'string' ? args.campaignId.trim() : '';
       const nextStatus = args.nextStatus === 'ACTIVE' || args.nextStatus === 'PAUSED' ? args.nextStatus : undefined;
+      if (args.nextDailyBudget !== undefined && !validDailyBudget(args.nextDailyBudget)) {
+        return rpcResult(req.id, toolErr('INVALID_INPUT', 'Invalid daily budget.'), negotiatedProto);
+      }
       const nextDailyBudget =
         typeof args.nextDailyBudget === 'number' && Number.isFinite(args.nextDailyBudget) && args.nextDailyBudget > 0
           ? args.nextDailyBudget
@@ -2053,7 +2057,7 @@ export async function handleMcpJsonRpc(params: {
           const hit = owner.workspace.adCampaigns.find((c) => c.id === campaignId);
           return hit ? { item: hit, blogId: hit.blogId } : null;
         },
-        { requireWrite: true }
+        { requireAdmin: true }
       );
       if (!found.ok) {
         await recordAudit({ repo, userId: user.userId, tool: toolName, scope: 'mcp:ads:write', blogId: null, status: 'denied', authMethod: auth.authMethod, detail: found.error });
@@ -2321,7 +2325,8 @@ export async function handleMcpJsonRpc(params: {
         if (!claimToken) {
           return rpcResult(req.id, toolErr('PUBLISH_IN_PROGRESS', 'This post is already being published by another process.'), negotiatedProto);
         }
-        let finalStatus: 'PUBLISHED' | 'FAILED' = 'FAILED';
+        let finalStatus: 'PUBLISHED' | 'FAILED' | 'SCHEDULED' = 'FAILED';
+        let finalRescheduleAtIso: string | undefined;
         try {
           const freshOwner = await repo.getUserById(found.owner.userId);
           const freshTask = freshOwner?.workspace.reviewTasks.find((t) => t.id === task.id);
@@ -2393,7 +2398,20 @@ export async function handleMcpJsonRpc(params: {
           });
           const anyPublished =
             draftPost.status === 'PUBLISHED' || pubRes.deliveryResults.some((d) => d.status === 'PUBLISHED');
-          finalStatus = draftPost.status === 'PUBLISHED' ? 'PUBLISHED' : 'FAILED';
+          const anyPendingOrUncertain =
+            draftPost.status === 'SCHEDULED' ||
+            pubRes.deliveryResults.some(
+              (d) => d.status === 'PROCESSING' || d.status === 'RETRY' || d.status === 'UNCONFIRMED'
+            );
+          if (draftPost.status === 'PUBLISHED') {
+            finalStatus = 'PUBLISHED';
+          } else if (draftPost.status === 'SCHEDULED') {
+            finalStatus = 'SCHEDULED';
+            finalRescheduleAtIso =
+              pubRes.deliveryResults.map((r) => r.retryAt || '').filter(Boolean).sort()[0] || undefined;
+          } else {
+            finalStatus = 'FAILED';
+          }
           const execDetail = draftPost.notes || `Dispatched with status ${draftPost.status}`;
 
           await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
@@ -2414,7 +2432,7 @@ export async function handleMcpJsonRpc(params: {
             }
             const targetTask = fresh.workspace.reviewTasks.find((t) => t.id === task.id);
             if (targetTask) {
-              if (anyPublished && !targetTask.consumedAt) {
+              if ((anyPublished || anyPendingOrUncertain) && !targetTask.consumedAt) {
                 targetTask.consumedAt = nowIso;
               }
               targetTask.executionDetail = execDetail;
@@ -2424,7 +2442,7 @@ export async function handleMcpJsonRpc(params: {
                 tool: toolName,
                 scope: requiredScope,
                 blogId: task.blogId,
-                status: anyPublished ? 'ok' : 'error',
+                status: anyPublished || draftPost.status === 'SCHEDULED' ? 'ok' : 'error',
                 authMethod: auth.authMethod,
                 detail: `Executed publish task ${task.id} -> ${draftPost.status}`
               });
@@ -2438,7 +2456,7 @@ export async function handleMcpJsonRpc(params: {
               tool: toolName,
               scope: requiredScope,
               blogId: task.blogId,
-              status: anyPublished ? 'ok' : 'error',
+              status: anyPublished || draftPost.status === 'SCHEDULED' ? 'ok' : 'error',
               authMethod: auth.authMethod,
               detail: `Executed publish task ${task.id} -> ${draftPost.status}`
             });
@@ -2451,7 +2469,7 @@ export async function handleMcpJsonRpc(params: {
               taskId: task.id,
               postId: existingPost.id,
               postStatus: draftPost.status,
-              consumedAt: anyPublished ? nowIso : null,
+              consumedAt: anyPublished || anyPendingOrUncertain ? nowIso : null,
               detail: execDetail,
               deliveryResults: pubRes.deliveryResults
             }),
@@ -2470,7 +2488,9 @@ export async function handleMcpJsonRpc(params: {
           }
           throw err;
         } finally {
-          await repo.finalizeScheduledPost(existingPost.id, claimToken, finalStatus).catch(() => undefined);
+          await repo
+            .finalizeScheduledPost(existingPost.id, claimToken, finalStatus, finalRescheduleAtIso)
+            .catch(() => undefined);
         }
       }
 
@@ -2649,9 +2669,15 @@ export async function handleMcpJsonRpc(params: {
       }
 
       // ---- Branch C: ad_campaign_update ----
+      if (!['OWNER', 'ADMIN'].includes(found.role)) {
+        return rpcResult(req.id, toolErr('ACCESS_DENIED', 'Brand administrator required.'), negotiatedProto);
+      }
       const campaignId = task.actionPayload?.campaignId || '';
       const nextStatus = task.actionPayload?.nextStatus;
       const nextDailyBudget = task.actionPayload?.nextDailyBudget;
+      if (nextDailyBudget !== undefined && !validDailyBudget(nextDailyBudget)) {
+        return rpcResult(req.id, toolErr('INVALID_INPUT', 'Invalid daily budget.'), negotiatedProto);
+      }
       const expectedHash = await computeActionPayloadHash('ad_campaign_update', {
         campaignId,
         ...(nextStatus !== undefined ? { nextStatus } : {}),
