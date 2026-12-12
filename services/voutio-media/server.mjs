@@ -1603,12 +1603,24 @@ export function createVoutioMediaServer(options) {
   };
 }
 
+export function installUnhandledRejectionHandler(proc = process, logger = console) {
+  const onUnhandledRejection = (reason) => {
+    const detail = reason instanceof Error ? reason.message : String(reason ?? 'unknown reason');
+    logger.error('[voutio-media] unhandledRejection:', detail);
+  };
+  proc.on('unhandledRejection', onUnhandledRejection);
+  return () => {
+    proc.off('unhandledRejection', onUnhandledRejection);
+  };
+}
+
 const isMain =
   typeof process !== 'undefined' &&
   process.argv[1] &&
   path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isMain) {
+  installUnhandledRejectionHandler();
   const host = process.env.MEDIA_BIND_HOST || '127.0.0.1';
   const port = Number(process.env.MEDIA_BIND_PORT || 8790);
   const instance = createVoutioMediaServer({

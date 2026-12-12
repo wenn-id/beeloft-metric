@@ -200,16 +200,29 @@ export function extractReadablePdfText(bytes: Uint8Array): { text: string; note?
   let depth = 0;
   for (let i = 0; i < latin1.length; i += 1) {
     const char = latin1[i];
+    if (depth === 0) {
+      if (char === '%') {
+        // PDF comments run from '%' outside string literals until the next CR or LF.
+        while (i + 1 < latin1.length && latin1[i + 1] !== '\n' && latin1[i + 1] !== '\r') {
+          i += 1;
+        }
+        continue;
+      }
+      if (char === '(') {
+        start = i + 1;
+        depth = 1;
+      }
+      continue;
+    }
     if (char === '\\') {
       i += 1;
       continue;
     }
     if (char === '(') {
-      if (depth === 0) start = i + 1;
       depth += 1;
       continue;
     }
-    if (char !== ')' || depth === 0) continue;
+    if (char !== ')') continue;
     depth -= 1;
     if (depth !== 0) continue;
     let operator = i + 1;

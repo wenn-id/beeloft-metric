@@ -34,7 +34,9 @@ async function requestNode(url: URL, options: Options): Promise<Response> {
       method: options.json === undefined ? 'GET' : 'POST',
       headers: {
         Host: url.host,
-        ...(options.json === undefined ? {} : { 'Content-Type': 'application/json' })
+        ...(options.json === undefined
+          ? { 'Accept-Encoding': 'identity' }
+          : { 'Content-Type': 'application/json' })
       },
       signal: options.signal
     }, (incoming) => {
@@ -54,6 +56,17 @@ async function requestNode(url: URL, options: Options): Promise<Response> {
         resolve(new Response(null, { status, headers }));
         return;
       }
+      const rawEncoding = incoming.headers['content-encoding'];
+      const encodingHeader = Array.isArray(rawEncoding) ? rawEncoding.join(',') : (rawEncoding ?? '');
+      const codings = encodingHeader
+        .split(',')
+        .map((part) => part.trim().toLowerCase())
+        .filter(Boolean);
+      if (codings.some((coding) => coding !== 'identity')) {
+        incoming.destroy();
+        reject(new Error('Unsupported Content-Encoding on media response.'));
+        return;
+      }
       resolve(new Response(Readable.toWeb(incoming) as ReadableStream<Uint8Array>, { status, headers }));
     });
     request.on('upgrade', (_response, socket) => {
@@ -71,14 +84,23 @@ export async function requestPublicHttps(raw: string, options: Options): Promise
   if (typeof process !== 'undefined' && process.versions?.node) {
     return requestNode(new URL(url), options);
   }
-  // The Worker uses the platform fetch transport. Only media may follow checked redirects.
-  return fetch(url, {
+  // The Worker uses platform fetch with manual redirects (compatible without fetch_redirect_error).
+  // JSON relay calls reject redirect responses explicitly; media downloads revalidate redirect targets.
+  const response = await fetch(url, {
     signal: options.signal,
-    redirect: options.json === undefined ? 'manual' : 'error',
+    redirect: 'manual',
     ...(options.json === undefined ? {} : {
       method: 'POST', body: options.json, headers: { 'Content-Type': 'application/json' }
     })
   });
+  if (
+    options.json !== undefined &&
+    (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400))
+  ) {
+    await response.body?.cancel();
+    throw new Error('Redirects are not allowed.');
+  }
+  return response;
 }
 
 export async function readBoundedBody(response: Response, maxBytes: number): Promise<Uint8Array> {

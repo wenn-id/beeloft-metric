@@ -2,17 +2,18 @@ import dns from 'node:dns/promises';
 import https from 'node:https';
 import { Readable } from 'node:stream';
 import { afterEach, expect, it, vi } from 'vitest';
-import { downloadPublicMedia, readBoundedBody } from '../security/publicHttps.js';
+import { downloadPublicMedia, readBoundedBody, requestPublicHttps } from '../security/publicHttps.js';
 import { sendTransactionalEmail } from '../services/mailer.js';
 import { extractReadablePdfText } from '../services/knowledgeReplyAgent.js';
 import { buildConnectionMap, isNetworkKey } from '../workspaceTemplate.js';
 
 afterEach(() => vi.restoreAllMocks());
 
-function mockHttps(status: number, location?: string) {
+function mockHttps(status: number, location?: string, extraHeaders?: Record<string, string>) {
   return vi.spyOn(https, 'request').mockImplementation((options, callback) => {
     const response = Object.assign(Readable.from([Buffer.from('image')], { objectMode: false }), {
-      statusCode: status, headers: { location, 'content-type': 'image/jpeg' }
+      statusCode: status,
+      headers: { location, 'content-type': 'image/jpeg', ...extraHeaders }
     });
     return { on: vi.fn(), end: () => callback(response) };
   });
@@ -63,9 +64,54 @@ it('blocks private mail destinations, refuses redirects and hides failure detail
   expect(request).toHaveBeenCalledTimes(1);
 });
 
-it('extracts escaped and nested PDF text and handles unfinished literals within the scan limit', () => {
+it('rejects non-identity Content-Encoding on Node media downloads while accepting identity', async () => {
+  vi.spyOn(dns, 'lookup').mockResolvedValue([{ family: 4, address: '93.184.216.34' }]);
+  const reqGzip = mockHttps(200, undefined, { 'content-encoding': 'gzip' });
+  const gzipRes = await downloadPublicMedia('https://cdn.example.org/image.jpg', 1024);
+  expect(gzipRes).toHaveProperty('error');
+  expect(reqGzip.mock.calls[0][0]).toMatchObject({ headers: { 'Accept-Encoding': 'identity' } });
+  reqGzip.mockRestore();
+
+  mockHttps(200, undefined, { 'content-encoding': 'identity' });
+  const idRes = await downloadPublicMedia('https://cdn.example.org/image.jpg', 1024);
+  expect(idRes).toMatchObject({ contentType: 'image/jpeg', bytes: new TextEncoder().encode('image') });
+});
+
+it('uses manual redirect mode on Worker fetch and explicitly rejects redirect responses for JSON relays', async () => {
+  const cancel = vi.fn().mockResolvedValue(undefined);
+  const redirectBody = new ReadableStream({ cancel });
+  const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(new Response('ok', { status: 200 }))
+    .mockResolvedValueOnce(
+      new Response(redirectBody, { status: 307, headers: { location: 'https://other.example.org/' } })
+    );
+  vi.stubGlobal('process', undefined);
+  try {
+    const okRes = await requestPublicHttps('https://relay.example.org/send', {
+      signal: AbortSignal.timeout(5_000),
+      json: '{"ok":true}'
+    });
+    expect(okRes.status).toBe(200);
+    expect(fetchSpy.mock.calls[0][1]).toMatchObject({ redirect: 'manual', method: 'POST' });
+
+    await expect(
+      requestPublicHttps('https://relay.example.org/send', {
+        signal: AbortSignal.timeout(5_000),
+        json: '{"ok":true}'
+      })
+    ).rejects.toThrow('Redirects are not allowed.');
+    expect(fetchSpy.mock.calls[1][1]).toMatchObject({ redirect: 'manual', method: 'POST' });
+    expect(cancel).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('extracts escaped and nested PDF text, skips PDF comments before literals, and handles unfinished literals within the scan limit', () => {
   const parse = (value: string) => extractReadablePdfText(new TextEncoder().encode('%PDF-1.4\n' + value));
   expect(parse('(one \\(two\\)) Tj (three (four)) \'').text).toBe('one (two) three (four)');
+  expect(parse('% (\nBT (Shipping takes two days) Tj ET').text).toBe('Shipping takes two days');
+  expect(parse('% (\r\nBT (50% off (today)) Tj ET').text).toBe('50% off (today)');
   expect(parse('(' + '\\('.repeat(260000)).text).toBe('');
 });
 
