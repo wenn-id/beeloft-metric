@@ -1,8 +1,9 @@
-import { randomToken, sha256Hex } from './crypto.js';
+import { hashStoredToken, isStoredTokenHash, randomToken, sha256Hex, timingSafeEqualStr } from './crypto.js';
 import { OAUTH_ACCESS_PREFIX, verifyOAuthAccessToken } from '../services/mcpOAuth.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { evaluateUserTrialStatus } from '../workspaceTemplate.js';
 import {
+  TransientServiceError,
   WorkspaceConflictError,
   type EdgeEnv,
   type PlatformRepository,
@@ -92,12 +93,113 @@ export function assertTrustedBrowserOrigin(req: RouteRequest, reply: RouteReply)
         reply.code(403);
         return false;
       }
+      return true;
     } catch {
       reply.code(403);
       return false;
     }
   }
-  return true;
+  // Fail closed when BOTH Origin and Referer are absent on cookie-authenticated browser mutations (SEC-14).
+  reply.code(403);
+  return false;
+}
+
+const UNSAFE_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+export function isUnsafeHttpMethod(method?: string): boolean {
+  return Boolean(method && UNSAFE_HTTP_METHODS.has(method.toUpperCase()));
+}
+
+/**
+ * Global CSRF defence for cookie-authenticated unsafe requests (SEC-14):
+ * - Applies whenever a session cookie is present (and no Bearer/X-Mc-Auth token is authenticating instead).
+ * - Exempts public unauthenticated endpoints (webhooks, OAuth token/revoke/DCR, public beacons) that
+ *   never rely on session cookies.
+ */
+export function enforceGlobalCookieCsrf(
+  req: RouteRequest,
+  reply: RouteReply,
+  pathname: string
+): { error: string; code: string } | null {
+  if (!isUnsafeHttpMethod(req.method)) return null;
+  const hasSessionCookie = Boolean(getCookieValue(req, SESSION_COOKIE_NAME));
+  if (!hasSessionCookie) return null;
+  // Exempt endpoints that authenticate via provider signature, client credentials, or public keys
+  if (
+    pathname.startsWith('/api/v2/webhooks/') ||
+    pathname.startsWith('/oauth/') ||
+    pathname === '/s/collect' ||
+    pathname === '/s/session' ||
+    pathname === '/s' ||
+    pathname === '/p'
+  ) {
+    return null;
+  }
+  if (!assertTrustedBrowserOrigin(req, reply)) {
+    return {
+      code: 'CSRF_ORIGIN_REQUIRED',
+      error: 'Untrusted or missing Origin/Referer header for cookie-authenticated request.'
+    };
+  }
+  return null;
+}
+
+/**
+ * Normalize a Content-Type header down to its lowercase base media type (stripping parameters).
+ */
+export function normalizeMediaType(contentTypeHeader?: string): string {
+  return (contentTypeHeader || '').split(';')[0].trim().toLowerCase();
+}
+
+const JSON_STRUCTURED_SUFFIX_MEDIA_TYPE_SOURCE =
+  "application\\/[a-z0-9.!#$%&'*+\\-^_`{|}~]+\\+json";
+
+/**
+ * Shared RFC 6838 JSON media-type matchers derived from one definition and used by the
+ * mutation guard, Fastify, and Cloudflare Edge. Accepts `application/json` and
+ * `application/<subtype>+json` (including underscores such as `_v1+json`).
+ */
+export const JSON_STRUCTURED_SUFFIX_MEDIA_TYPE_RE = new RegExp(
+  `^${JSON_STRUCTURED_SUFFIX_MEDIA_TYPE_SOURCE}$`,
+  'i'
+);
+export const JSON_STRUCTURED_SUFFIX_HEADER_RE = new RegExp(
+  `^${JSON_STRUCTURED_SUFFIX_MEDIA_TYPE_SOURCE}(?:\\s*;.*)?$`,
+  'i'
+);
+
+export function isJsonMediaType(contentTypeHeader?: string): boolean {
+  const base = normalizeMediaType(contentTypeHeader);
+  return base === 'application/json' || JSON_STRUCTURED_SUFFIX_MEDIA_TYPE_RE.test(base);
+}
+
+/**
+ * Enforce JSON-only Content-Type for API mutations outside OAuth form routes, webhooks, beacons,
+ * and binary/multipart upload routes (SEC-14), eliminating CORS-preflightless form/text CSRF vectors.
+ */
+export function isAllowedMutationContentType(pathname: string, contentTypeHeader?: string): boolean {
+  const ct = normalizeMediaType(contentTypeHeader);
+  if (!ct) return true; // Empty-body POST/DELETE/PATCH without Content-Type
+  if (isJsonMediaType(ct)) return true;
+  if (
+    pathname === '/oauth/token' ||
+    pathname === '/oauth/revoke' ||
+    pathname.startsWith('/api/v2/webhooks/') ||
+    pathname === '/s/collect' ||
+    pathname === '/s/session' ||
+    pathname === '/s' ||
+    pathname === '/p'
+  ) {
+    return true;
+  }
+  if (
+    pathname.startsWith('/api/v2/media/multipart/') ||
+    pathname === '/api/v2/media/upload' ||
+    pathname === '/api/v2/knowledge/upload-pdf'
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function parseConfiguredOrigin(rawUrl?: string | null): string | null {
@@ -173,12 +275,125 @@ export function isHttpsRequest(req: RouteRequest): boolean {
   return origin.startsWith('https://');
 }
 
+function normalizeIpLiteral(raw: string | undefined | null): string {
+  if (!raw) return '';
+  let ip = raw.trim().toLowerCase();
+  if (!ip) return '';
+  // Strip port on bracketed IPv6 [addr]:port or IPv4 addr:port
+  if (ip.startsWith('[')) {
+    const end = ip.indexOf(']');
+    if (end > 1) ip = ip.slice(1, end);
+  } else if (/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(ip)) {
+    ip = ip.slice(0, ip.lastIndexOf(':'));
+  }
+  if (ip.startsWith('::ffff:')) {
+    const v4 = ip.slice(7);
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(v4)) ip = v4;
+  }
+  return ip;
+}
+
+function expandIpv6ToHextets(ip: string): string[] | null {
+  if (!ip.includes(':')) return null;
+  const clean = ip.split('%')[0];
+  const parts = clean.split('::');
+  if (parts.length > 2) return null;
+  const left = parts[0] ? parts[0].split(':') : [];
+  const right = parts.length === 2 && parts[1] ? parts[1].split(':') : [];
+  // Reject IPv4-embedded suffix not already stripped above
+  if ([...left, ...right].some((h) => !/^[0-9a-f]{1,4}$/i.test(h))) return null;
+  if (parts.length === 1) {
+    if (left.length !== 8) return null;
+    return left.map((h) => h.padStart(4, '0'));
+  }
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [
+    ...left.map((h) => h.padStart(4, '0')),
+    ...Array.from({ length: missing }, () => '0000'),
+    ...right.map((h) => h.padStart(4, '0'))
+  ];
+}
+
+/**
+ * Bucket IPv6 addresses by /64 so a single residential /64 allocation cannot rotate host bits
+ * to evade IP rate limits (SEC-12). IPv4 addresses are returned canonicalized as-is.
+ */
+export function bucketRateLimitIp(rawIp: string): string {
+  const ip = normalizeIpLiteral(rawIp);
+  if (!ip) return 'unknown';
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)) return ip;
+  const hextets = expandIpv6ToHextets(ip);
+  if (hextets) {
+    return `${hextets.slice(0, 4).join(':')}::/64`;
+  }
+  return ip;
+}
+
+function canonicalizeIpLiteral(raw: string | undefined | null): string {
+  const ip = normalizeIpLiteral(raw);
+  if (!ip) return '';
+  const hextets = expandIpv6ToHextets(ip);
+  if (hextets) {
+    return hextets.join(':');
+  }
+  return ip;
+}
+
+export function isTrustedProxyAddress(rawIp: string | undefined, env?: EdgeEnv): boolean {
+  const ip = canonicalizeIpLiteral(rawIp);
+  if (!ip) return false;
+  if (ip === '127.0.0.1' || ip === '0000:0000:0000:0000:0000:0000:0000:0001') return true;
+  const extra = (env?.TRUSTED_PROXY_IPS || '')
+    .split(',')
+    .map((s) => canonicalizeIpLiteral(s))
+    .filter(Boolean);
+  return extra.includes(ip);
+}
+
+/**
+ * Resolve exact trusted client IP address (without IPv6 /64 bucketing) for Turnstile `remoteip`
+ * and session logs (SEC-12). Honors forwarded headers ONLY when `req.isTrustedProxy === true`.
+ */
+export function getClientAddress(req: RouteRequest): string {
+  const peerIp = normalizeIpLiteral(req.ip);
+  const trustedProxy = req.isTrustedProxy === true;
+
+  if (trustedProxy) {
+    const trustCfHeader =
+      Boolean(req.env?.DB) ||
+      String((req.env as Record<string, string | undefined> | undefined)?.TRUST_CF_CONNECTING_IP || '').toLowerCase() === 'true';
+    if (trustCfHeader) {
+      const cfIp = normalizeIpLiteral(req.headers?.['cf-connecting-ip']);
+      if (cfIp) return cfIp;
+    }
+
+    const rawXff = req.headers?.['x-forwarded-for'];
+    if (rawXff) {
+      const hops = rawXff
+        .split(',')
+        .map((h) => normalizeIpLiteral(h))
+        .filter(Boolean);
+      for (let i = hops.length - 1; i >= 0; i -= 1) {
+        if (!isTrustedProxyAddress(hops[i], req.env)) {
+          return hops[i];
+        }
+      }
+      if (hops.length > 0) {
+        return hops[0];
+      }
+    }
+  }
+
+  return peerIp || 'unknown';
+}
+
+/**
+ * Resolve rate-limit client IP key safely (SEC-12):
+ * derives the IPv6 /64 bucket key from the trusted client address returned by `getClientAddress`.
+ */
 export function getClientIp(req: RouteRequest): string {
-  const cfIp = req.headers?.['cf-connecting-ip']?.trim();
-  if (cfIp) return cfIp;
-  const xff = req.headers?.['x-forwarded-for']?.split(',')[0]?.trim();
-  if (xff) return xff;
-  return req.ip || 'unknown';
+  return bucketRateLimitIp(getClientAddress(req));
 }
 
 export async function enforceRateLimit(params: {
@@ -188,9 +403,9 @@ export async function enforceRateLimit(params: {
   maxHits: number;
   windowSeconds: number;
   message?: string;
-  /** Called on a rejected request with its position past the limit (1 = first rejected hit). */
-  onRejected?: (overBy: number) => Promise<void>;
-}): Promise<{ error: string } | null> {
+  /** Called on a rejected request with its position past the limit and Retry-After seconds. */
+  onRejected?: (overBy: number, retryAfterSeconds: number) => Promise<void>;
+}): Promise<{ error: string; retryAfterSeconds?: number } | null> {
   const res = await params.repo.checkRateLimit(
     params.bucketKey,
     params.maxHits,
@@ -202,9 +417,10 @@ export async function enforceRateLimit(params: {
     const retrySec = Math.max(1, Math.ceil((res.resetAtMs - Date.now()) / 1000));
     params.reply.header('Retry-After', String(retrySec));
     params.reply.code(429);
-    if (params.onRejected) await params.onRejected(res.count - params.maxHits);
+    if (params.onRejected) await params.onRejected(res.count - params.maxHits, retrySec);
     return {
-      error: params.message || `Too many requests. Please retry after ${retrySec} seconds.`
+      error: params.message || `Too many requests. Please retry after ${retrySec} seconds.`,
+      retryAfterSeconds: retrySec
     };
   }
   return null;
@@ -588,7 +804,7 @@ export async function issueUserSession(params: {
     tokenHash,
     userId: params.userId,
     expiresAt,
-    ip: params.req.ip || params.req.headers?.['cf-connecting-ip'] || null,
+    ip: getClientAddress(params.req) || null,
     userAgent: params.req.headers?.['user-agent'] || null,
     createdAt: now.toISOString()
   });
@@ -655,10 +871,20 @@ export interface AuthContext {
   oauthGrantId?: string;
 }
 
+export interface AuthResolveOptions extends UserHydrationOptions {
+  /**
+   * Must be explicitly true ONLY on `/mcp` so OAuth 2.1 `bmo_at_*` access tokens (which carry
+   * narrow MCP scopes and brand restrictions) are never accepted as full-account REST keys (SEC-03).
+   */
+  allowMcpOAuthToken?: boolean;
+}
+
+const API_TOKEN_LAST_USED_TOUCH_INTERVAL_MS = 15 * 60 * 1000;
+
 export async function resolveAuthContext(
   req: RouteRequest,
   repo: PlatformRepository,
-  options?: UserHydrationOptions
+  options?: AuthResolveOptions
 ): Promise<AuthContext | null> {
   // 1. Check session cookie
   const rawCookie = getCookieValue(req, SESSION_COOKIE_NAME);
@@ -673,13 +899,19 @@ export async function resolveAuthContext(
     }
   }
 
-  // 2. Check OAuth 2.1 MCP access token (bmo_at_*) - strictly authMethod: 'api_token' (zero self-approval)
-  const mcAuth = req.headers?.['x-mc-auth'];
+  // 2. Check OAuth 2.1 MCP access token (bmo_at_*) - ONLY allowed on /mcp (SEC-03) and strictly authMethod: 'api_token'
+  const mcAuth = req.headers?.['x-mc-auth']?.trim();
   const authHeader = req.headers?.authorization;
   const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
-  if (bearer && bearer.startsWith(OAUTH_ACCESS_PREFIX)) {
+  if (
+    (bearer && bearer.startsWith(OAUTH_ACCESS_PREFIX)) ||
+    (mcAuth && mcAuth.startsWith(OAUTH_ACCESS_PREFIX))
+  ) {
+    if (!options?.allowMcpOAuthToken || !bearer || !bearer.startsWith(OAUTH_ACCESS_PREFIX)) {
+      return null;
+    }
     const oauthHit = await verifyOAuthAccessToken(repo, bearer, options);
-    if (oauthHit) {
+    if (oauthHit && oauthHit.user.emailVerified) {
       return {
         user: await enforceUserEntitlements(repo, oauthHit.user),
         authMethod: 'api_token',
@@ -696,8 +928,98 @@ export async function resolveAuthContext(
   const apiToken = mcAuth || bearer;
   if (apiToken) {
     const user = await repo.getUserByApiToken(apiToken, options);
-    if (user && user.status === 'ACTIVE') {
-      return { user: await enforceUserEntitlements(repo, user), authMethod: 'api_token' };
+    if (user && user.status === 'ACTIVE' && user.emailVerified) {
+      const isTokenExpiredAt = (u: UserAccountRow, atMs: number): boolean => {
+        const exp = u.workspace.user.apiTokenExpiresAt;
+        return Boolean(exp && Number.isFinite(Date.parse(exp)) && atMs >= Date.parse(exp));
+      };
+      if (isTokenExpiredAt(user, Date.now())) {
+        return null;
+      }
+      let resolvedUser = user;
+      const prevUsed = user.workspace.user.apiTokenLastUsedAt;
+      const prevMs = prevUsed ? Date.parse(prevUsed) : NaN;
+      const nowMs = Date.now();
+      if (!Number.isFinite(prevMs) || nowMs - prevMs >= API_TOKEN_LAST_USED_TOUCH_INTERVAL_MS) {
+        const nowIso = new Date(nowMs).toISOString();
+        const hashedApiToken = await hashStoredToken(apiToken);
+        const matchesPersistedToken = (stored: string | null | undefined): boolean => {
+          const cleanStored = (stored || '').trim();
+          if (!cleanStored) return false;
+          if (isStoredTokenHash(cleanStored)) {
+            return timingSafeEqualStr(cleanStored, hashedApiToken);
+          }
+          return timingSafeEqualStr(cleanStored, apiToken);
+        };
+        let touched: { user: UserAccountRow; value: 'INVALID' | 'SKIP' | 'UPDATED' } | null;
+        try {
+          touched = await runAtomicUserMutation(
+            repo,
+            user.userId,
+            (fresh) => {
+              if (
+                fresh.status !== 'ACTIVE' ||
+                !fresh.emailVerified ||
+                !matchesPersistedToken(fresh.apiToken) ||
+                isTokenExpiredAt(fresh, Date.now())
+              ) {
+                return { save: false, value: 'INVALID' as const };
+              }
+              const freshPrev = fresh.workspace.user.apiTokenLastUsedAt;
+              const freshPrevMs = freshPrev ? Date.parse(freshPrev) : NaN;
+              if (
+                Number.isFinite(freshPrevMs) &&
+                (nowMs <= freshPrevMs || nowMs - freshPrevMs < API_TOKEN_LAST_USED_TOUCH_INTERVAL_MS)
+              ) {
+                return { save: false, value: 'SKIP' as const };
+              }
+              fresh.workspace.user.apiTokenLastUsedAt = nowIso;
+              return { save: true, value: 'UPDATED' as const };
+            },
+            { hydration: { chunks: 'none' } }
+          );
+        } catch {
+          throw new TransientServiceError('Unable to validate API token state. Please retry.');
+        }
+        if (!touched || touched.value === 'INVALID') {
+          return null;
+        }
+        // Reload on BOTH UPDATED and SKIP so concurrent requests that lost the last-use touch race
+        // receive the bumped account version instead of failing subsequent writes with 409.
+        // Never fall back to the pre-update snapshot if reload fails after the version moved.
+        if (touched?.value === 'UPDATED' || touched?.value === 'SKIP') {
+          let reloaded: UserAccountRow | null | undefined;
+          let reloadFailed = false;
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            try {
+              reloaded = await repo.getUserById(user.userId, options);
+              reloadFailed = false;
+              break;
+            } catch {
+              reloadFailed = true;
+            }
+          }
+          if (reloadFailed) {
+            throw new TransientServiceError(
+              'Unable to reload current account state after token validation. Please retry.'
+            );
+          }
+          if (
+            !reloaded ||
+            reloaded.status !== 'ACTIVE' ||
+            !reloaded.emailVerified ||
+            !matchesPersistedToken(reloaded.apiToken) ||
+            isTokenExpiredAt(reloaded, Date.now())
+          ) {
+            return null;
+          }
+          resolvedUser = reloaded;
+        }
+      }
+      if (isTokenExpiredAt(resolvedUser, Date.now())) {
+        return null;
+      }
+      return { user: await enforceUserEntitlements(repo, resolvedUser), authMethod: 'api_token' };
     }
   }
 
@@ -707,7 +1029,7 @@ export async function resolveAuthContext(
 export async function resolveAuthenticatedUser(
   req: RouteRequest,
   repo: PlatformRepository,
-  options?: UserHydrationOptions
+  options?: AuthResolveOptions
 ): Promise<UserAccountRow | null> {
   const ctx = await resolveAuthContext(req, repo, options);
   return ctx ? ctx.user : null;
@@ -717,7 +1039,7 @@ export async function requireAuthContext(
   req: RouteRequest,
   reply: RouteReply,
   repo: PlatformRepository,
-  options?: UserHydrationOptions
+  options?: AuthResolveOptions
 ): Promise<AuthContext | null> {
   const ctx = await resolveAuthContext(req, repo, options);
   if (!ctx) {
@@ -731,8 +1053,51 @@ export async function requireUser(
   req: RouteRequest,
   reply: RouteReply,
   repo: PlatformRepository,
-  options?: UserHydrationOptions
+  options?: AuthResolveOptions
 ): Promise<UserAccountRow | null> {
   const ctx = await requireAuthContext(req, reply, repo, options);
   return ctx ? ctx.user : null;
+}
+
+/**
+ * Backoffice admin guard (SEC-03): strictly browser-session only (no static API tokens or MCP OAuth
+ * tokens), requires ADMIN role, and enforces trusted browser Origin on unsafe HTTP methods.
+ */
+export async function requireAdminSession(
+  req: RouteRequest,
+  reply: RouteReply,
+  repo: PlatformRepository,
+  options?: UserHydrationOptions
+): Promise<
+  | { ok: true; user: UserAccountRow }
+  | { ok: false; response: { error: string; code?: string } }
+> {
+  const auth = await requireAuthContext(req, reply, repo, options);
+  if (!auth) {
+    return { ok: false, response: { error: 'Authentication required.' } };
+  }
+  if (auth.authMethod !== 'session') {
+    reply.code(403);
+    return {
+      ok: false,
+      response: {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Backoffice administration requires a signed-in human browser session (API and OAuth tokens are rejected).'
+      }
+    };
+  }
+  if (auth.user.role !== 'ADMIN') {
+    reply.code(403);
+    return { ok: false, response: { error: 'Administrator privileges required.' } };
+  }
+  if (isUnsafeHttpMethod(req.method) && !assertTrustedBrowserOrigin(req, reply)) {
+    return {
+      ok: false,
+      response: {
+        code: 'CSRF_ORIGIN_REQUIRED',
+        error: 'Untrusted or missing request origin for Backoffice mutation.'
+      }
+    };
+  }
+  return { ok: true, user: auth.user };
 }

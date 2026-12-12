@@ -35,8 +35,10 @@ import {
 import { checkMonthlyPostQuota } from './plannerQuota.js';
 import { TOKEN_SCHEDULE_HOLD_ERROR, TOKEN_SCHEDULE_HOLD_NOTE } from './publishApproval.js';
 import {
+  canonicalizeOverrides,
   computePlannerPostRevision,
   postToRevisionInput,
+  resolvePostDestinationAccountIds,
   sanitizeNetworkOverrides
 } from './plannerRevision.js';
 import { recordPublishedDeliveries, selectPostsPublishedInWindow } from './postInventory.js';
@@ -54,9 +56,17 @@ import { describeTemplate } from './reportSections.js';
 import {
   dispatchOutboundSocialReply,
   mergeDeliveryResults,
+  PreDispatchReplyError,
   PublishClaimLostError,
-  publishPostToConnectedNetworks
+  publishPostToConnectedNetworks,
+  resolveLegacyCoverPublishHold
 } from './socialPublish.js';
+import {
+  getPendingNoWriteApprovalRelease,
+  noWriteRecoveryMessage,
+  recordPendingNoWriteApprovalRelease,
+  trackAdOperation
+} from './sync/remoteAdCampaigns.js';
 import {
   getProviderManageUrl,
   isImportedAdCampaign,
@@ -526,6 +536,24 @@ function toolErr(code: string, message: string, extra?: Record<string, unknown>)
   };
 }
 
+/**
+ * True when a consumed task may be executed again through MCP: its reservation was made by the MCP
+ * path for this action kind and the task carries confirmed no-write evidence for that exact attempt
+ * (claim time, reservation detail and operation token). Missing or mismatched evidence stays blocked.
+ */
+function hasRecoverableMcpNoWriteReservation(
+  task: ReviewTask,
+  kind: ReviewTask['actionKind'] | undefined
+): boolean {
+  const expectedDetail =
+    kind === 'ad_campaign_update'
+      ? 'Reserved for MCP ad campaign update.'
+      : kind === 'inbox_reply'
+        ? 'Reserved for MCP inbox reply dispatch.'
+        : null;
+  return Boolean(expectedDetail && getPendingNoWriteApprovalRelease(task, expectedDetail));
+}
+
 function actionScopeFor(kind: ReviewTask['actionKind']): McpScopeId | null {
   if (kind === 'publish_post') return 'mcp:planner:publish';
   if (kind === 'inbox_reply') return 'mcp:inbox:write';
@@ -559,6 +587,28 @@ async function recordAudit(params: {
     },
     { hydration: { chunks: 'none' } }
   ).catch(() => undefined);
+}
+
+function maskWebhookUrlForMcp(raw: string | null | undefined): string | null {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return `${parsed.protocol}//${parsed.host}/***`;
+  } catch {
+    return '***';
+  }
+}
+
+function maskAlertConfigForMcp<T extends { webhookUrl?: string | null }>(
+  cfg: T
+): Omit<T, 'webhookUrl'> & { webhookUrl: string | null; webhookConfigured: boolean } {
+  const configured = Boolean(typeof cfg.webhookUrl === 'string' && cfg.webhookUrl.trim());
+  return {
+    ...cfg,
+    webhookUrl: maskWebhookUrlForMcp(cfg.webhookUrl),
+    webhookConfigured: configured
+  };
 }
 
 function clampInt(raw: unknown, fallback: number, min: number, max: number): number {
@@ -770,7 +820,7 @@ export async function handleMcpJsonRpc(params: {
 
   const accountScopes = user.workspace.user.approvedMcpScopes ?? [];
   const approvedScopes = auth.grantedMcpScopes
-    ? accountScopes.filter((s) => auth.grantedMcpScopes!.includes(s))
+    ? auth.grantedMcpScopes.filter((s) => hasMcpScope(accountScopes, s as McpScopeId))
     : accountScopes;
   const allowedBrandIds =
     auth.allowedBrandIds && auth.allowedBrandIds.length > 0 ? auth.allowedBrandIds : null;
@@ -1123,7 +1173,13 @@ export async function handleMcpJsonRpc(params: {
           messageCount: t.messages.length,
           lastMessage: t.messages[t.messages.length - 1] ?? null
         }));
-      const notifications = access.owner.workspace.notifications.slice(0, limit);
+      const notifications = access.owner.workspace.notifications
+        .filter(
+          (n) =>
+            n.blogId === access.brand.blogId ||
+            (n.blogId === undefined && !allowedBrandIds && !access.isShared)
+        )
+        .slice(0, limit);
       await recordAudit({
         repo,
         userId: user.userId,
@@ -1139,7 +1195,7 @@ export async function handleMcpJsonRpc(params: {
         toolOk({
           ok: true,
           blogId: access.brand.blogId,
-          alertConfig: resolveBrandAlertConfig(access.brand),
+          alertConfig: maskAlertConfigForMcp(resolveBrandAlertConfig(access.brand)),
           notifications,
           threads
         }),
@@ -1232,17 +1288,50 @@ export async function handleMcpJsonRpc(params: {
         if (!found.ok) {
           return rpcResult(req.id, toolErr('TASK_NOT_FOUND', found.status === 404 ? 'ReviewTask not found.' : found.error), negotiatedProto);
         }
+        if (allowedBrandIds && !allowedBrandIds.includes(found.blogId)) {
+          await recordAudit({
+            repo,
+            userId: user.userId,
+            tool: toolName,
+            scope: 'mcp:brands:read',
+            blogId: found.blogId,
+            status: 'denied',
+            authMethod: auth.authMethod,
+            detail: `Task brand ${found.blogId} outside OAuth 2.1 grant scope`
+          });
+          return rpcResult(
+            req.id,
+            toolErr('BRAND_SCOPE_DENIED', 'Task belongs to a brand outside this OAuth 2.1 grant.'),
+            negotiatedProto
+          );
+        }
         const task = found.item;
         let revisionCurrent: boolean | null = null;
+        let scheduledTimeReached: boolean | null = null;
+        let publishHold: Awaited<ReturnType<typeof resolveLegacyCoverPublishHold>> = null;
         if (task.actionKind === 'publish_post' || (!task.standalone && task.postId)) {
           const linked = found.owner.workspace.plannerPosts.find(
             (p) => p.id === task.postId && p.blogId === task.blogId
           );
+          const linkedBrand = found.owner.workspace.brands.find((b) => b.blogId === task.blogId);
           if (linked && task.contentRevision) {
-            const liveRev = await computePlannerPostRevision(postToRevisionInput(linked));
-            revisionCurrent = liveRev === task.contentRevision && !task.stale;
+            const liveRev = await computePlannerPostRevision(postToRevisionInput(linked, linkedBrand));
+            const overridesMatch =
+              JSON.stringify(canonicalizeOverrides(linked.networkOverrides) ?? null) ===
+              JSON.stringify(canonicalizeOverrides(task.networkOverrides) ?? null);
+            revisionCurrent = liveRev === task.contentRevision && overridesMatch && !task.stale;
+            const schedMs = Date.parse(linked.scheduledAt);
+            scheduledTimeReached = !Number.isFinite(schedMs) || schedMs <= Date.now() + 60_000;
+            if (revisionCurrent && scheduledTimeReached && task.status === 'APPROVED' && !task.consumedAt) {
+              publishHold = await resolveLegacyCoverPublishHold({
+                plannerPosts: [...found.owner.workspace.plannerPosts, ...found.owner.workspace.deletedPosts],
+                post: linked,
+                expectedDestinationAccountIds: resolvePostDestinationAccountIds(linkedBrand, linked.networks)
+              });
+            }
           } else {
             revisionCurrent = false;
+            scheduledTimeReached = false;
           }
         } else if (task.actionKind === 'inbox_reply' && task.actionPayloadHash && task.actionPayload) {
           const check = await computeActionPayloadHash('inbox_reply', {
@@ -1258,12 +1347,18 @@ export async function handleMcpJsonRpc(params: {
           });
           revisionCurrent = check === task.actionPayloadHash && !task.stale;
         }
+        // Same single-use rule as execute_approved_action (Gate 6): a consumed task is ready again
+        // only when this exact MCP attempt left matching confirmed no-write evidence.
+        const statusKind: ReviewTask['actionKind'] | undefined =
+          task.actionKind || (!task.standalone && task.postId ? 'publish_post' : undefined);
         const readyToExecute =
           task.status === 'APPROVED' &&
           task.approvedVia === 'human_session' &&
           !task.stale &&
-          !task.consumedAt &&
-          revisionCurrent !== false;
+          (!task.consumedAt || hasRecoverableMcpNoWriteReservation(task, statusKind)) &&
+          revisionCurrent !== false &&
+          scheduledTimeReached !== false &&
+          !publishHold;
         await recordAudit({
           repo,
           userId: user.userId,
@@ -1274,7 +1369,18 @@ export async function handleMcpJsonRpc(params: {
           authMethod: auth.authMethod,
           detail: `Inspected ${task.id} (${task.status}${task.consumedAt ? ', consumed' : ''})`
         });
-        return rpcResult(req.id, toolOk({ ok: true, task, revisionCurrent, readyToExecute }), negotiatedProto);
+        return rpcResult(
+          req.id,
+          toolOk({
+            ok: true,
+            task,
+            revisionCurrent,
+            ...(scheduledTimeReached !== null ? { scheduledTimeReached } : {}),
+            ...(publishHold ? { publishHold } : {}),
+            readyToExecute
+          }),
+          negotiatedProto
+        );
       }
 
       const access = await resolveBrandAccess(repo, user, parseBlogIdArg(args.blogId));
@@ -1588,7 +1694,7 @@ export async function handleMcpJsonRpc(params: {
           repo,
           access.owner.userId,
           (fresh) => {
-            mergeSyncedBrandState(fresh.workspace, scratch, access.brand.blogId, touchedNetworks);
+            mergeSyncedBrandState(fresh.workspace, scratch, access.brand.blogId, touchedNetworks, access.owner.workspace.adCampaigns);
             const freshBrand = fresh.workspace.brands.find((b) => b.blogId === access.brand.blogId && !b.deleted);
             let emitted: GeneratedAlert[] = [];
             if (freshBrand) {
@@ -1669,7 +1775,15 @@ export async function handleMcpJsonRpc(params: {
       if (access.owner.userId !== user.userId) {
         await recordAudit({ repo, userId: user.userId, tool: toolName, scope: 'mcp:alerts:write', blogId: access.brand.blogId, status: 'ok', authMethod: auth.authMethod, detail: 'Updated proactive alert config' });
       }
-      return rpcResult(req.id, toolOk({ ok: true, blogId: access.brand.blogId, config: updated?.value ?? null }), negotiatedProto);
+      return rpcResult(
+        req.id,
+        toolOk({
+          ok: true,
+          blogId: access.brand.blogId,
+          config: updated?.value ? maskAlertConfigForMcp(updated.value) : null
+        }),
+        negotiatedProto
+      );
     }
 
     // ==========================================
@@ -1727,6 +1841,7 @@ export async function handleMcpJsonRpc(params: {
             if (validNets.includes('instagram') && media.filter((m) => m.type === 'IMAGE').length > 10) {
               return { save: false, value: { ok: false as const, code: 'INVALID_MEDIA', error: 'Instagram supports at most 10 images per carousel post.' } };
             }
+            const cleanInlineOverrides = sanitizeNetworkOverrides(args.networkOverrides);
             targetPost = {
               id: randomToken('post', 4),
               blogId: access.brand.blogId,
@@ -1737,13 +1852,16 @@ export async function handleMcpJsonRpc(params: {
               media,
               firstComment: typeof args.firstComment === 'string' ? args.firstComment : '',
               notes: note || 'AI Agent draft queued for live publish approval.',
+              ...(cleanInlineOverrides ? { networkOverrides: cleanInlineOverrides } : {}),
               createdVia: auth.authMethod,
               lastEditedVia: auth.authMethod
             };
             fresh.workspace.plannerPosts.unshift(targetPost);
           }
 
-          const contentRevision = await computePlannerPostRevision(postToRevisionInput(targetPost));
+          const targetBrand = fresh.workspace.brands.find((b) => b.blogId === access.brand.blogId);
+          const snapshotOverrides = sanitizeNetworkOverrides(targetPost.networkOverrides);
+          const contentRevision = await computePlannerPostRevision(postToRevisionInput(targetPost, targetBrand));
           const task: ReviewTask = {
             id: randomToken('tsk', 4),
             blogId: access.brand.blogId,
@@ -1754,6 +1872,7 @@ export async function handleMcpJsonRpc(params: {
             networks: [...targetPost.networks],
             firstComment: targetPost.firstComment || '',
             media: targetPost.media.map((m) => ({ ...m })),
+            ...(snapshotOverrides ? { networkOverrides: snapshotOverrides } : {}),
             scheduledAt: targetPost.scheduledAt,
             requesterEmail: user.email,
             assigneeEmail,
@@ -1769,6 +1888,7 @@ export async function handleMcpJsonRpc(params: {
           fresh.workspace.reviewTasks.unshift(task);
           fresh.workspace.notifications.unshift({
             id: randomToken('ntf', 4),
+            blogId: access.brand.blogId,
             title: `AI Agent Approval Needed: Publish Live Post (${access.brand.name})`,
             body: `Task ${task.id} requests approval to publish to ${targetPost.networks.join(', ')}: "${targetPost.text.slice(0, 120)}". Open My Tasks to review and approve.`,
             category: 'unread',
@@ -1876,6 +1996,7 @@ export async function handleMcpJsonRpc(params: {
           fresh.workspace.reviewTasks.unshift(task);
           fresh.workspace.notifications.unshift({
             id: randomToken('ntf', 4),
+            blogId: found.blogId,
             title: `AI Agent Approval Needed: Inbox Reply (${brand?.name || found.blogId})`,
             body: `Task ${task.id} requests approval to reply to ${found.item.contactName}: "${replyText.slice(0, 120)}".`,
             category: 'unread',
@@ -1993,6 +2114,7 @@ export async function handleMcpJsonRpc(params: {
           fresh.workspace.reviewTasks.unshift(task);
           fresh.workspace.notifications.unshift({
             id: randomToken('ntf', 4),
+            blogId: found.blogId,
             title: `AI Agent Approval Needed: Ad Campaign Update (${brand?.name || found.blogId})`,
             body: `Task ${task.id}: ${changeParts.join(', ')} on "${cmp.name}".`,
             category: 'unread',
@@ -2089,10 +2211,14 @@ export async function handleMcpJsonRpc(params: {
         );
       }
 
-      // Gate 6: Single-use consumption check
+      // Gate 6: Single-use consumption check (permit ONLY an exact persisted confirmed no-write
+      // recovery claim to proceed to the atomic reservation check in Branch B/C).
       if (task.consumedAt) {
-        await recordAudit({ repo, userId: user.userId, tool: toolName, scope: requiredScope, blogId: task.blogId, status: 'denied', authMethod: auth.authMethod, detail: `Replay blocked for ${task.id}` });
-        return rpcResult(req.id, toolErr('APPROVAL_ALREADY_CONSUMED', `Task ${task.id} was already executed at ${task.consumedAt}. Submit a new approval request if another action is needed.`), negotiatedProto);
+        const recoverableNoWrite = hasRecoverableMcpNoWriteReservation(task, inferredKind);
+        if (!recoverableNoWrite) {
+          await recordAudit({ repo, userId: user.userId, tool: toolName, scope: requiredScope, blogId: task.blogId, status: 'denied', authMethod: auth.authMethod, detail: `Replay blocked for ${task.id}` });
+          return rpcResult(req.id, toolErr('APPROVAL_ALREADY_CONSUMED', `Task ${task.id} was already executed at ${task.consumedAt}. Submit a new approval request if another action is needed.`), negotiatedProto);
+        }
       }
 
       // Gate 3: Status must be APPROVED
@@ -2117,20 +2243,49 @@ export async function handleMcpJsonRpc(params: {
         if (!existingPost || existingPost.receiptCheckpoint) {
           return rpcResult(req.id, toolErr('POST_NOT_FOUND', `Linked post "${task.postId}" no longer exists on brand ${task.blogId}.`), negotiatedProto);
         }
-        const liveRevision = await computePlannerPostRevision(postToRevisionInput(existingPost));
-        // Gate 5: Exact SHA-256 revision match
-        if (task.stale || !task.contentRevision || task.contentRevision !== liveRevision) {
+        const existingBrand = found.owner.workspace.brands.find((b) => b.blogId === existingPost.blogId);
+        const liveRevision = await computePlannerPostRevision(postToRevisionInput(existingPost, existingBrand));
+        const postOverridesCanonical = canonicalizeOverrides(existingPost.networkOverrides);
+        const taskOverridesCanonical = canonicalizeOverrides(task.networkOverrides);
+        const overridesSnapshotMismatch =
+          JSON.stringify(postOverridesCanonical ?? null) !== JSON.stringify(taskOverridesCanonical ?? null);
+        // Gate 5: Exact SHA-256 revision match + complete reviewer override snapshot (SEC-05, SEC-06)
+        if (task.stale || !task.contentRevision || task.contentRevision !== liveRevision || overridesSnapshotMismatch) {
           await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
             const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
             if (t && !t.stale) {
               t.stale = true;
-              t.staleReason = 'Post content, media, networks, or schedule changed after human approval.';
+              t.staleReason = overridesSnapshotMismatch
+                ? 'Post has per-network overrides not shown in the approved task snapshot.'
+                : 'Post content, media, networks, connected account, or schedule changed after human approval.';
               return { save: true, value: true };
             }
             return { save: false, value: false };
           }).catch(() => undefined);
           await recordAudit({ repo, userId: user.userId, tool: toolName, scope: requiredScope, blogId: task.blogId, status: 'denied', authMethod: auth.authMethod, detail: `Stale revision rejected for ${task.id}` });
           return rpcResult(req.id, toolErr('APPROVAL_STALE_REVISION', 'The post was edited after human approval (SHA-256 revision mismatch). Submit a fresh request_publish_approval.'), negotiatedProto);
+        }
+        // Enforce approved scheduledAt (SEC-06): refuse premature live execution more than 60s before schedule
+        const scheduledMs = Date.parse(existingPost.scheduledAt);
+        if (Number.isFinite(scheduledMs) && scheduledMs > Date.now() + 60_000) {
+          await recordAudit({
+            repo,
+            userId: user.userId,
+            tool: toolName,
+            scope: requiredScope,
+            blogId: task.blogId,
+            status: 'denied',
+            authMethod: auth.authMethod,
+            detail: `Premature execution blocked before scheduledAt (${existingPost.scheduledAt}) for ${task.id}`
+          });
+          return rpcResult(
+            req.id,
+            toolErr(
+              'SCHEDULED_TIME_NOT_REACHED',
+              `Cannot execute publish_post before its approved scheduledAt (${existingPost.scheduledAt}). Wait until the scheduled time or request a fresh approval with an updated schedule.`
+            ),
+            negotiatedProto
+          );
         }
         const preQuota = checkMonthlyPostQuota({
           owner: found.owner,
@@ -2141,6 +2296,20 @@ export async function handleMcpJsonRpc(params: {
         });
         if (!preQuota.allowed) {
           return rpcResult(req.id, toolErr('QUOTA_EXCEEDED', preQuota.error), negotiatedProto);
+        }
+        // Same hold as the REST manual publish route: never re-send a custom-cover destination
+        // whose earlier delivery predates cover-image tracking and cannot be verified.
+        const legacyCoverHold = await resolveLegacyCoverPublishHold({
+          plannerPosts: [...found.owner.workspace.plannerPosts, ...found.owner.workspace.deletedPosts],
+          post: existingPost,
+          expectedDestinationAccountIds: resolvePostDestinationAccountIds(
+            found.owner.workspace.brands.find((b) => b.blogId === existingPost.blogId),
+            existingPost.networks
+          )
+        });
+        if (legacyCoverHold) {
+          await recordAudit({ repo, userId: user.userId, tool: toolName, scope: requiredScope, blogId: task.blogId, status: 'denied', authMethod: auth.authMethod, detail: `Publish held (${legacyCoverHold.code}) for ${task.id}` });
+          return rpcResult(req.id, toolErr(legacyCoverHold.code, legacyCoverHold.reason, { networks: legacyCoverHold.networks }), negotiatedProto);
         }
         const claimToken = await repo.claimManualPostPublish({
           postId: existingPost.id,
@@ -2163,7 +2332,10 @@ export async function handleMcpJsonRpc(params: {
           if (freshTask.consumedAt) {
             return rpcResult(req.id, toolErr('APPROVAL_ALREADY_CONSUMED', `Task ${task.id} was already executed.`), negotiatedProto);
           }
-          const freshRev = await computePlannerPostRevision(postToRevisionInput(freshPost));
+          const freshBrand = freshOwner.workspace.brands.find((b) => b.blogId === freshPost.blogId);
+          const freshRev = await computePlannerPostRevision(postToRevisionInput(freshPost, freshBrand));
+          const dispatchedPostOnlyRev = await computePlannerPostRevision(postToRevisionInput(freshPost));
+          const expectedDestinationAccountIds = resolvePostDestinationAccountIds(freshBrand, freshPost.networks);
           if (freshTask.stale || freshTask.status !== 'APPROVED' || freshTask.approvedVia !== 'human_session' || freshTask.contentRevision !== freshRev) {
             return rpcResult(req.id, toolErr('APPROVAL_STALE_REVISION', 'Approval became stale or was modified before dispatch.'), negotiatedProto);
           }
@@ -2174,20 +2346,47 @@ export async function handleMcpJsonRpc(params: {
             media: freshPost.media.map((m) => ({ ...m })),
             deliveryResults: freshPost.deliveryResults ? freshPost.deliveryResults.map((d) => ({ ...d })) : undefined
           };
+          const freshHold = await resolveLegacyCoverPublishHold({
+            plannerPosts: [...freshOwner.workspace.plannerPosts, ...freshOwner.workspace.deletedPosts],
+            post: draftPost,
+            expectedDestinationAccountIds
+          });
+          if (freshHold) {
+            return rpcResult(req.id, toolErr(freshHold.code, freshHold.reason, { networks: freshHold.networks }), negotiatedProto);
+          }
           const pubRes = await publishPostToConnectedNetworks({
             repo,
             env,
             workspace: freshOwner.workspace,
             post: draftPost,
             claimToken,
+            expectedDestinationAccountIds,
+            requirePinnedDestinationAccounts: true,
             onDestinationResult: async (receipts) => {
               await runAtomicUserMutation(repo, found.owner.userId, async (fresh) => {
                 const post = [...fresh.workspace.plannerPosts, ...fresh.workspace.deletedPosts]
                   .find((item) => item.id === draftPost.id && item.blogId === draftPost.blogId);
-                if (!post || await computePlannerPostRevision(postToRevisionInput(post)) !== freshRev) {
-                  return { save: false, value: false };
+                // Preserve delivery receipts when post content/schedule is unchanged (even if
+                // another channel reconnected mid-flight). If the post was edited concurrently,
+                // store receipts on a revision checkpoint so PublishClaimLostError cannot lose them.
+                if (post && (await computePlannerPostRevision(postToRevisionInput(post))) === dispatchedPostOnlyRev) {
+                  post.deliveryResults = mergeDeliveryResults(post.deliveryResults, receipts);
+                  return { save: true, value: true };
                 }
-                post.deliveryResults = mergeDeliveryResults(post.deliveryResults, receipts);
+                const checkpointId = `${draftPost.id}-rev-${freshRev.slice(0, 8)}`;
+                const existingCheckpoint = fresh.workspace.plannerPosts.find((item) => item.id === checkpointId);
+                if (existingCheckpoint) {
+                  existingCheckpoint.deliveryResults = mergeDeliveryResults(existingCheckpoint.deliveryResults, receipts);
+                } else {
+                  fresh.workspace.plannerPosts.push({
+                    ...draftPost,
+                    id: checkpointId,
+                    status: 'FAILED',
+                    receiptCheckpoint: true,
+                    notes: `In-flight MCP delivery checkpoint (${freshRev.slice(0, 8)}).`,
+                    deliveryResults: mergeDeliveryResults(draftPost.deliveryResults, receipts)
+                  });
+                }
                 return { save: true, value: true };
               });
             }
@@ -2288,12 +2487,17 @@ export async function handleMcpJsonRpc(params: {
         const claimed = await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
           const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
           const thread = fresh.workspace.inboxThreads.find((x) => x.id === threadId && x.blogId === task.blogId);
-          if (!t || t.consumedAt) return { save: false, value: { ok: false as const, code: 'APPROVAL_ALREADY_CONSUMED' } };
+          if (!t) return { save: false, value: { ok: false as const, code: 'APPROVAL_ALREADY_CONSUMED' } };
+          if (t.consumedAt && !getPendingNoWriteApprovalRelease(t, 'Reserved for MCP inbox reply dispatch.')) {
+            return { save: false, value: { ok: false as const, code: 'APPROVAL_ALREADY_CONSUMED' } };
+          }
           if (t.status !== 'APPROVED' || t.approvedVia !== 'human_session' || t.stale || t.actionPayloadHash !== expectedHash) {
             return { save: false, value: { ok: false as const, code: 'APPROVAL_STALE_REVISION' } };
           }
           if (!thread) return { save: false, value: { ok: false as const, code: 'THREAD_NOT_FOUND' } };
+          delete t.noWriteEvidence;
           t.consumedAt = nowIso;
+          t.executionDetail = 'Reserved for MCP inbox reply dispatch.';
           return { save: true, value: { ok: true as const, threadSnapshot: structuredClone(thread) } };
         });
         if (!claimed?.value.ok) {
@@ -2301,17 +2505,59 @@ export async function handleMcpJsonRpc(params: {
         }
         const threadSnap = claimed.value.threadSnapshot;
         const isDm = threadSnap.channelType === 'DM';
-        const delivery = await dispatchOutboundSocialReply({
-          repo,
-          env,
-          blogId: task.blogId,
-          network: threadSnap.network,
-          channelType: threadSnap.channelType,
-          mode: isDm ? 'dm' : 'comment_reply',
-          recipientId: threadSnap.externalSenderId || (isDm ? threadSnap.externalTargetId : null) || null,
-          commentId: isDm ? null : (threadSnap.externalCommentId || threadSnap.externalTargetId || null),
-          text: replyText
-        });
+        let delivery: Awaited<ReturnType<typeof dispatchOutboundSocialReply>>;
+        try {
+          delivery = await dispatchOutboundSocialReply({
+            repo,
+            env,
+            blogId: task.blogId,
+            network: threadSnap.network,
+            channelType: threadSnap.channelType,
+            mode: isDm ? 'dm' : 'comment_reply',
+            recipientId: threadSnap.externalSenderId || (isDm ? threadSnap.externalTargetId : null) || null,
+            commentId: isDm ? null : (threadSnap.externalCommentId || threadSnap.externalTargetId || null),
+            text: replyText
+          });
+        } catch (err) {
+          if (err instanceof PreDispatchReplyError) {
+            let releaseSaved = false;
+            for (let attempt = 0; attempt < 3; attempt += 1) {
+              try {
+                await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
+                  const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
+                  if (t) {
+                    delete t.consumedAt;
+                    t.executionDetail = `Released after pre-dispatch credential error: ${err.message}`;
+                  }
+                  return { save: true, value: true };
+                });
+                releaseSaved = true;
+                break;
+              } catch {
+                if (attempt < 2) {
+                  await new Promise((r) => setTimeout(r, 30 * (attempt + 1)));
+                }
+              }
+            }
+            if (!releaseSaved) {
+              const evidenceSaved = await recordPendingNoWriteApprovalRelease(repo, found.owner.userId, task.id, {
+                claimIso: nowIso,
+                reservationDetail: 'Reserved for MCP inbox reply dispatch.'
+              });
+              return rpcResult(
+                req.id,
+                toolErr(
+                  'APPROVAL_RELEASE_PENDING',
+                  noWriteRecoveryMessage(evidenceSaved),
+                  { confirmedNoWrite: true, taskId: task.id }
+                ),
+                negotiatedProto
+              );
+            }
+            throw err.causeErr;
+          }
+          throw err;
+        }
         const msg = {
           id: randomToken('msg', 4),
           sender: 'operator' as const,
@@ -2323,27 +2569,68 @@ export async function handleMcpJsonRpc(params: {
           externalMessageId: delivery.providerMessageId
         };
         const execDetail = `Inbox reply ${delivery.status}: ${delivery.detail || 'dispatched'}`;
-        await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
-          const thread = fresh.workspace.inboxThreads.find((x) => x.id === threadId && x.blogId === task.blogId);
-          if (thread) {
-            thread.messages.push(msg);
-            if (delivery.status === 'SENT') thread.status = 'PENDING';
-            thread.updatedAt = nowIso;
-          }
-          const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
-          if (t) t.executionDetail = execDetail;
-          if (fresh.userId === user.userId) {
-            appendMcpAuditEntry(fresh.workspace, {
-              tool: toolName,
-              scope: requiredScope,
-              blogId: task.blogId,
-              status: delivery.status === 'SENT' ? 'ok' : 'error',
-              authMethod: auth.authMethod,
-              detail: `Executed inbox reply task ${task.id} (${delivery.status})`
+        const releasedPreDispatch = delivery.status === 'FAILED' && delivery.noDispatch === true;
+        const saveAttempts = releasedPreDispatch ? 3 : 1;
+        let finalSaved = false;
+        let lastSaveErr: unknown;
+        for (let attempt = 0; attempt < saveAttempts; attempt += 1) {
+          try {
+            await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
+              const thread = fresh.workspace.inboxThreads.find((x) => x.id === threadId && x.blogId === task.blogId);
+              if (thread && !releasedPreDispatch) {
+                thread.messages.push(msg);
+                if (delivery.status === 'SENT') thread.status = 'PENDING';
+                thread.updatedAt = nowIso;
+              }
+              const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
+              if (t) {
+                if (releasedPreDispatch) {
+                  delete t.consumedAt;
+                  t.executionDetail = `Released (not dispatched): ${delivery.detail}`;
+                } else {
+                  if (!t.consumedAt) t.consumedAt = nowIso;
+                  t.executionDetail = execDetail;
+                }
+              }
+              if (fresh.userId === user.userId) {
+                appendMcpAuditEntry(fresh.workspace, {
+                  tool: toolName,
+                  scope: requiredScope,
+                  blogId: task.blogId,
+                  status: delivery.status === 'SENT' ? 'ok' : 'error',
+                  authMethod: auth.authMethod,
+                  detail: `Executed inbox reply task ${task.id} (${delivery.status})`
+                });
+              }
+              return { save: true, value: true };
             });
+            finalSaved = true;
+            break;
+          } catch (saveErr) {
+            lastSaveErr = saveErr;
+            if (attempt < saveAttempts - 1) {
+              await new Promise((r) => setTimeout(r, 30 * (attempt + 1)));
+            }
           }
-          return { save: true, value: true };
-        });
+        }
+        if (!finalSaved) {
+          if (releasedPreDispatch) {
+            const evidenceSaved = await recordPendingNoWriteApprovalRelease(repo, found.owner.userId, task.id, {
+              claimIso: nowIso,
+              reservationDetail: 'Reserved for MCP inbox reply dispatch.'
+            });
+            return rpcResult(
+              req.id,
+              toolErr(
+                'APPROVAL_RELEASE_PENDING',
+                noWriteRecoveryMessage(evidenceSaved),
+                { confirmedNoWrite: true, taskId: task.id }
+              ),
+              negotiatedProto
+            );
+          }
+          throw lastSaveErr;
+        }
         if (found.owner.userId !== user.userId) {
           await recordAudit({ repo, userId: user.userId, tool: toolName, scope: requiredScope, blogId: task.blogId, status: delivery.status === 'SENT' ? 'ok' : 'error', authMethod: auth.authMethod, detail: `Executed inbox reply task ${task.id} (${delivery.status})` });
         }
@@ -2354,7 +2641,7 @@ export async function handleMcpJsonRpc(params: {
             actionKind: 'inbox_reply',
             taskId: task.id,
             threadId,
-            consumedAt: nowIso,
+            consumedAt: releasedPreDispatch ? null : nowIso,
             delivery
           }),
           negotiatedProto
@@ -2381,15 +2668,27 @@ export async function handleMcpJsonRpc(params: {
         return rpcResult(req.id, toolErr('APPROVAL_STALE_REVISION', 'Ad campaign payload hash does not match the approved snapshot.'), negotiatedProto);
       }
 
+      const adToken = randomToken('adop', 12);
+      const adFields = { status: nextStatus !== undefined, budget: nextDailyBudget !== undefined };
       const claimedAd = await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
         const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
         const cmp = fresh.workspace.adCampaigns.find((x) => x.id === campaignId && x.blogId === task.blogId);
-        if (!t || t.consumedAt) return { save: false, value: { ok: false as const, code: 'APPROVAL_ALREADY_CONSUMED' } };
+        if (!t) return { save: false, value: { ok: false as const, code: 'APPROVAL_ALREADY_CONSUMED' } };
+        if (t.consumedAt && !getPendingNoWriteApprovalRelease(t, 'Reserved for MCP ad campaign update.')) {
+          return { save: false, value: { ok: false as const, code: 'APPROVAL_ALREADY_CONSUMED' } };
+        }
         if (t.status !== 'APPROVED' || t.approvedVia !== 'human_session' || t.stale || t.actionPayloadHash !== expectedHash) {
           return { save: false, value: { ok: false as const, code: 'APPROVAL_STALE_REVISION' } };
         }
         if (!cmp) return { save: false, value: { ok: false as const, code: 'CAMPAIGN_NOT_FOUND' } };
+        delete t.noWriteEvidence;
         t.consumedAt = nowIso;
+        t.executionDetail = 'Reserved for MCP ad campaign update.';
+        if (isImportedAdCampaign(cmp)) {
+          if (t.pendingOpToken) trackAdOperation(cmp, t.pendingOpToken, adFields, false);
+          t.pendingOpToken = adToken;
+          trackAdOperation(cmp, adToken, adFields, true);
+        }
         return { save: true, value: { ok: true as const, campaign: structuredClone(cmp) as AdCampaign } };
       });
       if (!claimedAd?.value.ok) {
@@ -2407,14 +2706,50 @@ export async function handleMcpJsonRpc(params: {
           nextDailyBudget
         });
         if (!remote.ok) {
-          await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
-            const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
-            if (t) {
-              delete t.consumedAt;
-              t.executionDetail = `Upstream rejected: ${remote.error}`;
+          let cleanupSaved = false;
+          const cleanupAttempts = remote.confirmedNoWrite ? 3 : 1;
+          for (let attempt = 0; attempt < cleanupAttempts; attempt += 1) {
+            try {
+              await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
+                const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
+                const target = fresh.workspace.adCampaigns.find((c) => c.id === campaignId && c.blogId === task.blogId);
+                if (target) trackAdOperation(target, adToken, adFields, !remote.confirmedNoWrite);
+                if (t && t.pendingOpToken === adToken) {
+                  delete t.pendingOpToken;
+                  if (remote.confirmedNoWrite) {
+                    delete t.consumedAt;
+                    t.executionDetail = `Upstream rejected (no write): ${remote.error}`;
+                  } else {
+                    if (!t.consumedAt) t.consumedAt = nowIso;
+                    t.executionDetail = `Unconfirmed upstream Meta Ads outcome (${remote.code}); reconcile live campaign state before retrying.`;
+                  }
+                }
+                return { save: true, value: true };
+              });
+              cleanupSaved = true;
+              break;
+            } catch {
+              if (attempt < cleanupAttempts - 1) {
+                await new Promise((r) => setTimeout(r, 30 * (attempt + 1)));
+              }
             }
-            return { save: true, value: true };
-          }).catch(() => undefined);
+          }
+          if (!cleanupSaved && remote.confirmedNoWrite) {
+            const evidenceSaved = await recordPendingNoWriteApprovalRelease(repo, found.owner.userId, task.id, {
+              claimIso: nowIso,
+              opToken: adToken,
+              reservationDetail: 'Reserved for MCP ad campaign update.'
+            });
+            return rpcResult(
+              req.id,
+              toolErr(
+                'APPROVAL_RELEASE_PENDING',
+                noWriteRecoveryMessage(evidenceSaved),
+                { confirmedNoWrite: true, taskId: task.id, providerManageUrl: remote.providerManageUrl }
+              ),
+              negotiatedProto
+            );
+          }
           await recordAudit({ repo, userId: user.userId, tool: toolName, scope: requiredScope, blogId: task.blogId, status: 'error', authMethod: auth.authMethod, detail: remote.error });
           return rpcResult(req.id, toolErr(remote.code || 'REMOTE_AD_ERROR', remote.error, { providerManageUrl: remote.providerManageUrl }), negotiatedProto);
         }
@@ -2424,13 +2759,18 @@ export async function handleMcpJsonRpc(params: {
           if (target) {
             if (remote.confirmedStatus !== undefined) target.status = remote.confirmedStatus;
             if (remote.confirmedDailyBudget !== undefined) target.dailyBudget = remote.confirmedDailyBudget;
+            trackAdOperation(target, adToken, adFields, false);
             if (remote.confirmedCurrency) target.currency = remote.confirmedCurrency;
             if (remote.confirmedCurrencyOffset) target.currencyOffset = remote.confirmedCurrencyOffset;
             target.source = 'imported';
             target.providerManageUrl = target.providerManageUrl || getProviderManageUrl(target.platform);
           }
           const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
-          if (t) t.executionDetail = execDetail;
+          if (t) {
+            if (!t.consumedAt) t.consumedAt = nowIso;
+            delete t.pendingOpToken;
+            t.executionDetail = execDetail;
+          }
           if (fresh.userId === user.userId) {
             appendMcpAuditEntry(fresh.workspace, {
               tool: toolName,
@@ -2456,7 +2796,10 @@ export async function handleMcpJsonRpc(params: {
           if (nextDailyBudget !== undefined) target.dailyBudget = nextDailyBudget;
         }
         const t = fresh.workspace.reviewTasks.find((x) => x.id === task.id);
-        if (t) t.executionDetail = 'Updated local ad campaign after human approval.';
+        if (t) {
+          if (!t.consumedAt) t.consumedAt = nowIso;
+          t.executionDetail = 'Updated local ad campaign after human approval.';
+        }
         if (fresh.userId === user.userId) {
           appendMcpAuditEntry(fresh.workspace, {
             tool: toolName,

@@ -223,7 +223,7 @@ import BrandHeaderPublic from '@/components/common/BrandHeaderPublic.vue';
 import SocialAuthButtons from '@/components/common/SocialAuthButtons.vue';
 import TurnstileWidget from '@/components/common/TurnstileWidget.vue';
 import BmButton from '@/components/common/designSystem/atoms/BmButton.vue';
-import { apiRequest } from '@/services/api';
+import { ApiError, apiRequest } from '@/services/api';
 import { trackAttributionEvent } from '@/services/attribution';
 import { useAppStore } from '@/stores/appStore';
 
@@ -306,7 +306,20 @@ async function submitLogin(): Promise<void> {
             : '/evolution/brandSummary';
       await router.push(target);
     } catch (err) {
-      errorMsg.value = err instanceof Error ? err.message : 'Unable to verify two-factor code.';
+      if (
+        err instanceof ApiError &&
+        (err.data?.code === 'OAUTH_2FA_RESTART_REQUIRED' || err.data?.restartRequired === true)
+      ) {
+        oauthTwoFactorToken.value = '';
+        oauthTwoFactorProvider.value = '';
+        totpCode.value = '';
+        needsTwoFactor.value = false;
+        errorMsg.value =
+          err.message ||
+          'Too many two-factor verification attempts. Please wait for the cooldown to end and restart social sign-in.';
+      } else {
+        errorMsg.value = err instanceof Error ? err.message : 'Unable to verify two-factor code.';
+      }
     } finally {
       submitting.value = false;
     }

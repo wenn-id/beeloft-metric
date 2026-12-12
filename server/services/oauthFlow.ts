@@ -1,4 +1,5 @@
 import { fetchWithTimeout } from '../security/authGuard.js';
+import { resolveBrandAccess } from '../security/brandAccess.js';
 import { randomToken, sha256Base64Url } from '../security/crypto.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { syncSingleChannel } from './socialSync.js';
@@ -12,6 +13,26 @@ const DISCORD_WEBHOOK_HOSTS = new Set([
   'canary.discord.com',
   'ptb.discord.com'
 ]);
+
+const channelConnectLocks = new Map<string, Promise<void>>();
+
+async function withChannelConnectLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = channelConnectLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  channelConnectLocks.set(key, current);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (channelConnectLocks.get(key) === current) {
+      channelConnectLocks.delete(key);
+    }
+  }
+}
 
 export function parseDiscordWebhookUrl(
   raw: string
@@ -60,8 +81,43 @@ import type {
   EdgeEnv,
   NetworkKey,
   OAuthCredentialRow,
-  PlatformRepository
+  PlatformRepository,
+  UserAccountRow
 } from '../types.js';
+
+function escapeHtmlAttr(raw: string): string {
+  return raw
+    .replaceAll('&', '&amp;')
+    .replaceAll('"', '&quot;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;');
+}
+
+/**
+ * External same-origin popup bridge script served at GET /api/v2/oauth/bridge.js (SEC-18) so the
+ * OAuth callback bridge works cleanly under strict `script-src 'self'` CSP with no inline scripts.
+ */
+export const OAUTH_POPUP_BRIDGE_SCRIPT = `(function () {
+  var el = document.getElementById('voution-oauth-bridge');
+  if (!el) return;
+  var rawPayload = el.getAttribute('data-payload') || '{}';
+  var origin = el.getAttribute('data-origin') || window.location.origin;
+  var fallback = el.getAttribute('data-fallback') || '/brands/connections';
+  var msg = null;
+  try { msg = JSON.parse(rawPayload); } catch (_) { msg = null; }
+  try {
+    if (msg && window.opener && !window.opener.closed) {
+      window.opener.postMessage(msg, origin);
+      window.close();
+      setTimeout(function () { window.close(); }, 180);
+      return;
+    }
+  } catch (_) {}
+  if (fallback.indexOf(origin + '/') === 0 || fallback.charAt(0) === '/') {
+    window.location.replace(fallback);
+  }
+})();
+`;
 
 export function buildOAuthPopupBridgeHtml(params: {
   origin: string;
@@ -77,9 +133,8 @@ export function buildOAuthPopupBridgeHtml(params: {
     network: params.network,
     accountHandle: params.accountHandle || null,
     error: params.error || null
-  }).replace(/</g, '\\u003c');
-  const targetOrigin = JSON.stringify(params.origin.replace(/\/+$/, '')).replace(/</g, '\\u003c');
-  const fallback = JSON.stringify(params.fallbackRedirectUrl).replace(/</g, '\\u003c');
+  });
+  const targetOrigin = params.origin.replace(/\/+$/, '');
   const statusText = params.ok
     ? `Connected ${params.network}${params.accountHandle ? ` (${params.accountHandle})` : ''}. Closing window...`
     : `Authorization did not complete. Returning to Voution...`;
@@ -97,22 +152,8 @@ export function buildOAuthPopupBridgeHtml(params: {
   </style>
 </head>
 <body>
-  <div class="box"><p>${statusText.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p></div>
-  <script>
-    (function () {
-      var msg = ${payload};
-      var origin = ${targetOrigin};
-      try {
-        if (window.opener && !window.opener.closed) {
-          window.opener.postMessage(msg, origin);
-          window.close();
-          setTimeout(function () { window.close(); }, 180);
-          return;
-        }
-      } catch (_) {}
-      window.location.replace(${fallback});
-    })();
-  </script>
+  <div id="voution-oauth-bridge" class="box" data-payload="${escapeHtmlAttr(payload)}" data-origin="${escapeHtmlAttr(targetOrigin)}" data-fallback="${escapeHtmlAttr(params.fallbackRedirectUrl)}"><p>${escapeHtmlAttr(statusText)}</p></div>
+  <script src="/api/v2/oauth/bridge.js" defer></script>
 </body>
 </html>`;
 }
@@ -170,7 +211,7 @@ export async function buildOAuthAuthorizeUrl(params: {
   origin: string;
   mode?: 'popup' | 'redirect';
   authMethod?: 'instagram' | 'facebook';
-}): Promise<{ authorizeUrl: string } | { error: string }> {
+}): Promise<{ authorizeUrl: string; state: string } | { error: string }> {
   const { env, network, origin, userId, blogId, repo } = params;
   const globalMeta = await repo.getGlobalMeta();
   const callbackUri = `${origin.replace(/\/+$/, '')}/api/v2/oauth/${network}/callback`;
@@ -397,7 +438,7 @@ export async function buildOAuthAuthorizeUrl(params: {
     createdAt: new Date().toISOString()
   });
 
-  return { authorizeUrl };
+  return { authorizeUrl, state };
 }
 
 export async function exchangeOAuthCallback(params: {
@@ -406,6 +447,7 @@ export async function exchangeOAuthCallback(params: {
   network: NetworkKey;
   code: string;
   state: string;
+  authenticatedUser: UserAccountRow;
 }): Promise<{ redirectUrl: string; popup: boolean; accountHandle: string; blogId: number } | { error: string; popup: boolean }> {
   const isPopup = params.state.startsWith('oasp');
   const isIgUnified = params.state.startsWith('oaspigun_') || params.state.startsWith('oasigun_');
@@ -413,6 +455,23 @@ export async function exchangeOAuthCallback(params: {
   const stateRow = await params.repo.consumeOAuthState(params.state);
   if (!stateRow || stateRow.network !== params.network) {
     return { error: 'Invalid or expired OAuth state.', popup: isPopup };
+  }
+  // SEC-19: Verify the signed-in browser user owns or has write access to the state's brand before
+  // exchanging the provider code or storing any channel credentials.
+  if (!params.authenticatedUser) {
+    return {
+      error: 'Active browser sign-in session required to finish connecting this channel.',
+      popup: isPopup
+    };
+  }
+  const access = await resolveBrandAccess(params.repo, params.authenticatedUser, stateRow.blogId, {
+    requireWrite: true
+  });
+  if (!access.ok || access.owner.userId !== stateRow.userId) {
+    return {
+      error: 'OAuth callback session does not match the brand workspace that initiated authorization.',
+      popup: isPopup
+    };
   }
 
   const globalMeta = await params.repo.getGlobalMeta();
@@ -990,6 +1049,7 @@ export async function exchangeOAuthCallback(params: {
   const expiresAt =
     expiresInSec !== null && expiresInSec > 0 ? new Date(Date.now() + expiresInSec * 1000).toISOString() : null;
 
+  const connectAttemptId = randomToken('conn', 12);
   const savedCred: OAuthCredentialRow = {
     blogId: stateRow.blogId,
     userId: stateRow.userId,
@@ -1001,37 +1061,69 @@ export async function exchangeOAuthCallback(params: {
     accountHandle,
     updatedAt: nowIso
   };
-  await params.repo.saveOAuthCredential(savedCred);
+  // Serialize per-channel callback commits and persist brand connection identity + encrypted OAuth
+  // credential inside ONE atomic saveUser transaction so a superseded callback can never overwrite
+  // a newer connection's credential and a credential-write failure never leaves a half-switched
+  // brand connection (no lastSync-based rollback window).
+  await withChannelConnectLock(`${stateRow.blogId}:${params.network}`, async () => {
+    const activation = await runAtomicUserMutation(
+      params.repo,
+      stateRow.userId,
+      async (user) => {
+        const brand = user.workspace.brands.find((b) => b.blogId === stateRow.blogId);
+        if (!brand || !brand.connections[params.network]) {
+          return { save: false, value: false };
+        }
+        // Close the outgoing account's metric history BEFORE the connection identity is replaced:
+        // beginMetricAccount reads the previous account from the connection, so running it after
+        // the swap would stamp the old account's unattributed rows and baselines as the new one.
+        beginMetricAccount(user.workspace, brand, params.network, accountId, accountHandle, nowIso);
+        brand.connections[params.network].connected = true;
+        brand.connections[params.network].verified = true;
+        brand.connections[params.network].authMode = 'oauth';
+        brand.connections[params.network].accountId = accountId;
+        brand.connections[params.network].accountHandle = accountHandle;
+        brand.connections[params.network].lastSync = nowIso;
+        brand.connections[params.network].connectAttemptId = connectAttemptId;
+        if (params.network === 'googleAds') {
+          brand.googleAdsLoginCustomerId = googleAdsLoginCustomerId;
+        }
+        return { save: true, value: true };
+      },
+      { saveOptions: { upsertOAuthCredential: savedCred } }
+    );
+    if (!activation?.value) return;
 
-  await runAtomicUserMutation(params.repo, stateRow.userId, async (user) => {
-    const brand = user.workspace.brands.find((b) => b.blogId === stateRow.blogId);
-    if (!brand || !brand.connections[params.network]) {
-      return { save: false, value: null };
-    }
-    beginMetricAccount(user.workspace, brand, params.network, accountId, accountHandle, nowIso);
-    brand.connections[params.network].connected = true;
-    brand.connections[params.network].verified = true;
-    brand.connections[params.network].authMode = 'oauth';
-    brand.connections[params.network].accountId = accountId;
-    brand.connections[params.network].accountHandle = accountHandle;
-    brand.connections[params.network].lastSync = nowIso;
-    if (params.network === 'googleAds') {
-      brand.googleAdsLoginCustomerId = googleAdsLoginCustomerId;
-    }
-    // Only seed a connect-day follower row for channels that actually import followers; paid/local
-    // channels without followers must never seed a synthetic zero row before real daily rows arrive.
-    if (importsMetric(params.network, 'followers', accountId)) {
-      recordInitialMetricSnapshot(user.workspace, brand, params.network, initialFollowers);
-    }
-    await syncSingleChannel({
-      repo: params.repo,
-      env,
-      workspace: user.workspace,
-      brand,
-      network: params.network,
-      cred: savedCred
+    await runAtomicUserMutation(params.repo, stateRow.userId, async (user) => {
+      const brand = user.workspace.brands.find((b) => b.blogId === stateRow.blogId);
+      const conn = brand?.connections?.[params.network];
+      if (!brand || !conn || !conn.connected) {
+        return { save: false, value: null };
+      }
+      // Verify BOTH the dedicated connectAttemptId and accountId still match before recording
+      // metric account history or syncing so an overlapping newer connect is never overwritten.
+      if (
+        conn.connectAttemptId !== connectAttemptId ||
+        (conn.accountId || '').trim() !== (savedCred.accountId || '').trim()
+      ) {
+        return { save: false, value: null };
+      }
+      // Metric account history was already switched atomically with the connection identity above.
+      // Only seed a connect-day follower row for channels that actually import followers; paid/local
+      // channels without followers must never seed a synthetic zero row before real daily rows arrive.
+      if (importsMetric(params.network, 'followers', accountId)) {
+        recordInitialMetricSnapshot(user.workspace, brand, params.network, initialFollowers);
+      }
+      await syncSingleChannel({
+        repo: params.repo,
+        env,
+        workspace: user.workspace,
+        brand,
+        network: params.network,
+        cred: savedCred
+      });
+      return { save: true, value: true };
     });
-    return { save: true, value: true };
   });
 
   return {

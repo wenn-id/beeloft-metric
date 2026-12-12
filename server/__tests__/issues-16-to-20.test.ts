@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it, expect } from 'vitest';
-import { buildApp } from '../app.js';
+import { buildBrowserTestApp as buildApp } from './testBrowserApp.js';
 import { D1PlatformRepository } from '../storage/d1Repository.js';
 import type { D1DatabaseLike, D1PreparedStatementLike } from '../types.js';
 import workerEntry from '../../worker/index.js';
@@ -116,14 +116,18 @@ describe('Issues #16-#20 Hardening & Analytics Accuracy', () => {
 
     try {
       const owner = await registerUser(app, 'rl-owner@example.com');
+      const ownerRow = (await repo.getUserById(owner.userId))!;
+      ownerRow.emailVerified = true;
+      ownerRow.workspace.user.emailVerified = true;
+      await repo.saveUser(ownerRow);
 
-      // 1. Outbound test-mail: 5 allowed, 6th -> 429
+      // 1. Outbound test-mail: 5 allowed, 6th -> 429 (own verified address per SEC-15)
       for (let i = 0; i < 5; i += 1) {
         const res = await app.inject({
           method: 'POST',
           url: '/api/v2/agency-CK/org/test-mail',
           headers: { cookie: owner.cookie },
-          payload: { recipient: `target-${i}@example.com` }
+          payload: {}
         });
         expect(res.statusCode).toBe(200);
       }
@@ -131,7 +135,7 @@ describe('Issues #16-#20 Hardening & Analytics Accuracy', () => {
         method: 'POST',
         url: '/api/v2/agency-CK/org/test-mail',
         headers: { cookie: owner.cookie },
-        payload: { recipient: 'target-6@example.com' }
+        payload: {}
       });
       expect(sixthTestMail.statusCode).toBe(429);
       expect(Number(sixthTestMail.headers['retry-after'])).toBeGreaterThan(0);
@@ -233,8 +237,8 @@ describe('Issues #16-#20 Hardening & Analytics Accuracy', () => {
       }
 
       // 5. Public /s/collect per-IP burst (120/min -> 121st gets 429)
-      const ownerRow = await repo.getUserById(owner.userId);
-      const trackingKey = ownerRow!.workspace.brands[0].trackingKey!;
+      const ownerRowForCollect = await repo.getUserById(owner.userId);
+      const trackingKey = ownerRowForCollect!.workspace.brands[0].trackingKey!;
       for (let i = 0; i < 120; i += 1) {
         const res = await app.inject({
           method: 'POST',

@@ -7,8 +7,13 @@ import { getCanonicalHostRedirect, rewriteSpaHtmlForRoute } from './cloudflare/s
 import { resolveBrandOrigin } from './config/brand.js';
 import {
   DEFAULT_CONTENT_SECURITY_POLICY,
+  enforceGlobalCookieCsrf,
   getTurnstileConfig,
+  isAllowedMutationContentType,
   isTrustedOrigin,
+  isTrustedProxyAddress,
+  isUnsafeHttpMethod,
+  JSON_STRUCTURED_SUFFIX_HEADER_RE,
   resolveTrustedHostOrigin
 } from './security/authGuard.js';
 import { isBinaryHttpPayload } from './services/media.js';
@@ -16,6 +21,7 @@ import { isRedirectHttpPayload, registerProductionExtraRoutes } from './routes/p
 import { registerProductionCoreRoutes } from './routes/productionCore.js';
 import { NodeFilePlatformRepository } from './storage/nodeFileRepository.js';
 import {
+  TransientServiceError,
   WorkspaceConflictError,
   type CookieOptions,
   type EdgeEnv,
@@ -29,6 +35,8 @@ export function envFromNodeProcess(overrides?: EdgeEnv): EdgeEnv {
   const p = (process.env ?? {}) as Record<string, string | undefined>;
   return {
     PUBLIC_APP_URL: p.PUBLIC_APP_URL,
+    TRUSTED_PROXY_IPS: p.TRUSTED_PROXY_IPS,
+    TRUST_CF_CONNECTING_IP: p.TRUST_CF_CONNECTING_IP,
     MEDIA_SERVER_URL: p.MEDIA_SERVER_URL,
     MEDIA_SERVER_SECRET: p.MEDIA_SERVER_SECRET,
     ALLOW_EPHEMERAL_MEMORY_FALLBACK: p.ALLOW_EPHEMERAL_MEMORY_FALLBACK,
@@ -192,6 +200,9 @@ export async function buildApp(
     if (err instanceof WorkspaceConflictError) {
       return reply.code(409).send({ error: err.message });
     }
+    if (err instanceof TransientServiceError) {
+      return reply.code(503).send({ code: err.code, error: err.message });
+    }
     const status = (err as { statusCode?: number }).statusCode || 500;
     return reply.code(status).send({
       error: status >= 500 ? 'Internal server error.' : (err as Error).message
@@ -250,9 +261,11 @@ export async function buildApp(
     }
   );
 
-  // Preserve raw JSON body string for Stripe / Meta HMAC webhook verification
-  app.addContentTypeParser('application/json', { parseAs: 'string' }, (req, body, done) => {
-    const raw = typeof body === 'string' ? body : body.toString('utf-8');
+  // Preserve raw JSON body string for Stripe / Meta HMAC webhook verification and align
+  // application/*+json parsing with isAllowedMutationContentType and Cloudflare Edge Worker.
+  // Register exact 'application/json' to override Fastify's built-in parser AND regex for '+json'.
+  const parseJsonBody: Parameters<typeof app.addContentTypeParser<string>>[2] = (req, body, done) => {
+    const raw = typeof body === 'string' ? body : String(body);
     (req as unknown as { rawBody?: string }).rawBody = raw;
     if (!raw) {
       done(null, {});
@@ -265,7 +278,9 @@ export async function buildApp(
       badJsonErr.statusCode = 400;
       done(badJsonErr, undefined);
     }
-  });
+  };
+  app.addContentTypeParser('application/json', { parseAs: 'string' }, parseJsonBody);
+  app.addContentTypeParser(JSON_STRUCTURED_SUFFIX_HEADER_RE, { parseAs: 'string' }, parseJsonBody);
 
   const bindMethod = (
     method: 'get' | 'post' | 'put' | 'patch' | 'delete',
@@ -310,27 +325,41 @@ export async function buildApp(
         }
       };
 
-      const realIp =
-        headersObj['cf-connecting-ip']?.trim() ||
-        headersObj['x-forwarded-for']?.split(',')[0]?.trim() ||
-        fReq.ip;
+      const pathOnly = (fReq.url || path).split('?')[0];
+      const upperMethod = method.toUpperCase();
+      if (
+        isUnsafeHttpMethod(upperMethod) &&
+        !isAllowedMutationContentType(pathOnly, headersObj['content-type'])
+      ) {
+        return fReply.code(415).send({
+          code: 'UNSUPPORTED_MEDIA_TYPE',
+          error: 'Unsupported Content-Type for this endpoint. Use application/json.'
+        });
+      }
 
-      const res = await handler(
-        {
-          body: fReq.body,
-          rawBody: (fReq as unknown as { rawBody?: string }).rawBody,
-          rawBytes: (fReq as unknown as { rawBytes?: Uint8Array }).rawBytes,
-          query: fReq.query,
-          params: fReq.params,
-          headers: headersObj,
-          cookies: fReq.cookies,
-          ip: realIp,
-          countryCode: headersObj['cf-ipcountry'],
-          origin: trustedOrigin,
-          env: mergedEnv
-        },
-        replyAdapter
-      );
+      const routeReq = {
+        method: upperMethod,
+        url: pathOnly,
+        body: fReq.body,
+        rawBody: (fReq as unknown as { rawBody?: string }).rawBody,
+        rawBytes: (fReq as unknown as { rawBytes?: Uint8Array }).rawBytes,
+        query: fReq.query,
+        params: fReq.params,
+        headers: headersObj,
+        cookies: fReq.cookies,
+        ip: fReq.ip,
+        isTrustedProxy: isTrustedProxyAddress(fReq.ip, mergedEnv),
+        countryCode: headersObj['cf-ipcountry'],
+        origin: trustedOrigin,
+        env: mergedEnv
+      };
+
+      const csrfDenied = enforceGlobalCookieCsrf(routeReq, replyAdapter, pathOnly);
+      if (csrfDenied) {
+        return fReply.code(403).send(csrfDenied);
+      }
+
+      const res = await handler(routeReq, replyAdapter);
 
       if (isRedirectHttpPayload(res)) {
         return fReply.redirect(res.__redirectUrl, 302);

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { buildApp, envFromNodeProcess } from './app.js';
 import { runScheduledJobs } from './jobs/scheduler.js';
+import { resolveSqliteEncryptionStartup } from './security/crypto.js';
 import { D1PlatformRepository } from './storage/d1Repository.js';
 import { NodeFilePlatformRepository } from './storage/nodeFileRepository.js';
 import { createFileSqliteD1Adapter, type FileSqliteD1Handle } from './storage/sqliteD1Adapter.js';
@@ -20,15 +21,22 @@ async function start() {
   let repo: PlatformRepository;
 
   if (SQLITE_DB_PATH) {
+    const encStartup = resolveSqliteEncryptionStartup(
+      env.APP_ENCRYPTION_KEY,
+      process.env.REQUIRE_ENCRYPTION_KEY
+    );
+    if (encStartup.warning) {
+      console.warn(encStartup.warning);
+    }
     const previousKeys = (env.APP_ENCRYPTION_KEY_PREVIOUS || '')
       .split(',')
       .map((k) => k.trim())
       .filter(Boolean);
     sqliteHandle = createFileSqliteD1Adapter(SQLITE_DB_PATH);
     repo = new D1PlatformRepository(sqliteHandle.db, {
-      encryptionKey: env.APP_ENCRYPTION_KEY,
+      encryptionKey: encStartup.encryptionKey,
       previousEncryptionKeys: previousKeys,
-      requireEncryptionKey: process.env.REQUIRE_ENCRYPTION_KEY !== 'false' && Boolean(env.APP_ENCRYPTION_KEY)
+      requireEncryptionKey: encStartup.requireEncryptionKey
     });
   } else {
     repo = new NodeFilePlatformRepository();

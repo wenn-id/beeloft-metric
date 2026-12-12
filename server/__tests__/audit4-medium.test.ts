@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { buildApp } from '../app.js';
+import { buildBrowserTestApp as buildApp } from './testBrowserApp.js';
 import { processPendingFlowDeliveries, publishPostToConnectedNetworks } from '../services/socialPublish.js';
 import { syncSingleChannel, updateRemoteAdCampaign } from '../services/socialSync.js';
 import { D1PlatformRepository } from '../storage/d1Repository.js';

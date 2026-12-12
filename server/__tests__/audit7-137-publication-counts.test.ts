@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { buildApp } from '../app.js';
+import { buildBrowserTestApp as buildApp } from './testBrowserApp.js';
 import { countPublicationsInRange, recordPublishedDeliveries } from '../services/postInventory.js';
 import { MemoryPlatformRepository } from '../storage/memoryRepository.js';
 import type { PlannerPost, PostDeliveryResult } from '../types.js';

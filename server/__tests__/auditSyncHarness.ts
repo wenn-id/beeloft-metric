@@ -1,5 +1,5 @@
 import { expect, vi } from 'vitest';
-import { buildApp } from '../app.js';
+import { buildBrowserTestApp as buildApp } from './testBrowserApp.js';
 import { syncSingleChannel } from '../services/socialSync.js';
 import { D1PlatformRepository } from '../storage/d1Repository.js';
 import type { NetworkKey } from '../types.js';

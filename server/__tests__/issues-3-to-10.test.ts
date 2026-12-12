@@ -2,7 +2,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { buildApp } from '../app.js';
+import {
+  buildBrowserTestApp as buildApp,
+  installVerificationTokenCapture,
+  lastVerificationToken
+} from './testBrowserApp.js';
+installVerificationTokenCapture();
 import { runScheduledJobs } from '../jobs/scheduler.js';
 import { generateCurrentTotpCode, hmacSha256Hex } from '../security/crypto.js';
 import { publishPostToConnectedNetworks } from '../services/oauthAndSocial.js';
@@ -125,7 +130,7 @@ async function provisionVerifiedAdmin(
   const ver = await app.inject({
     method: 'POST',
     url: '/api/v2/auth/verify-email',
-    payload: { token: stored!.verificationToken }
+    payload: { token: lastVerificationToken(creds.email) }
   });
   expect(ver.statusCode).toBe(200);
 

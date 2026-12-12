@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { buildApp } from '../app.js';
+import {
+  buildBrowserTestApp as buildApp,
+  installVerificationTokenCapture,
+  verifyAndIssueTestApiToken
+} from './testBrowserApp.js';
+installVerificationTokenCapture();
 import { runScheduledJobs } from '../jobs/scheduler.js';
 import { D1PlatformRepository } from '../storage/d1Repository.js';
 import { lastInviteToken } from './inviteTokenHelper.js';
@@ -15,15 +20,15 @@ async function registerUser(app: App, email: string, name: string) {
   });
   expect(res.statusCode).toBe(200);
   const cookie = extractCookie(res.headers['set-cookie']);
-  const tokRes = await app.inject({
-    method: 'GET',
-    url: '/api/v2/settings/users/tokens/current',
-    headers: { cookie }
+  const token = await verifyAndIssueTestApiToken({
+    app,
+    cookie,
+    email,
+    password: 'Password123!'
   });
-  expect(tokRes.statusCode).toBe(200);
   return {
     cookie,
-    bearer: { authorization: `Bearer ${tokRes.json().data.token as string}` },
+    bearer: { authorization: `Bearer ${token}` },
     userId: Number(res.json().user.userId),
     blogId: Number(res.json().primaryBlogId)
   };
@@ -41,6 +46,21 @@ async function connectTwitter(repo: D1PlatformRepository, userId: number, blogId
     accountHandle: '@audit9',
     updatedAt: new Date().toISOString()
   });
+  const ownerRow = await repo.getUserById(userId);
+  if (ownerRow) {
+    const brand = ownerRow.workspace.brands.find((b) => b.blogId === blogId);
+    if (brand) {
+      brand.connections.twitter = {
+        ...brand.connections.twitter,
+        connected: true,
+        verified: true,
+        accountId: 'tw-audit9',
+        accountHandle: '@audit9',
+        lastSync: new Date().toISOString()
+      };
+      await repo.saveUser(ownerRow);
+    }
+  }
   return vi.spyOn(globalThis, 'fetch').mockImplementation(
     async () =>
       new Response(JSON.stringify({ data: { id: 'tweet_audit9' } }), {

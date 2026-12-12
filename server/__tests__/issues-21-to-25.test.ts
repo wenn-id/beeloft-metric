@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { buildApp } from '../app.js';
+import { buildBrowserTestApp as buildApp } from './testBrowserApp.js';
 import { runScheduledJobs } from '../jobs/scheduler.js';
 import { isEncryptedValue } from '../security/crypto.js';
 import { D1PlatformRepository } from '../storage/d1Repository.js';

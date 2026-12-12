@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildApp } from '../app.js';
+import { buildBrowserTestApp as buildApp } from './testBrowserApp.js';
 import { D1PlatformRepository } from '../storage/d1Repository.js';
 import { MemoryPlatformRepository } from '../storage/memoryRepository.js';
 import type { PlatformRepository, WebEventRow } from '../types.js';

@@ -1,6 +1,11 @@
 import crypto from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
-import { buildApp } from '../app.js';
+import {
+  buildBrowserTestApp as buildApp,
+  installVerificationTokenCapture,
+  verifyAndIssueTestApiToken
+} from './testBrowserApp.js';
+installVerificationTokenCapture();
 import { MemoryPlatformRepository } from '../storage/memoryRepository.js';
 
 function extractCookie(raw: string | string[] | undefined): string {
@@ -50,12 +55,12 @@ describe('Phase 4: Remote MCP OAuth 2.1 + PKCE (S256) + Dynamic Client Registrat
     });
     const brand2Id = (b2.json().data?.blogId ?? b2.json().blogId) as number;
 
-    const tokRes = await app.inject({
-      method: 'GET',
-      url: '/api/v2/settings/users/api-token',
-      headers: { cookie }
+    const staticApiToken = await verifyAndIssueTestApiToken({
+      app,
+      cookie,
+      email: 'oauth-p4@voution.app',
+      password: 'StrongPassword99!'
     });
-    const staticApiToken = (tokRes.json().apiToken ?? tokRes.json().data?.apiToken ?? '') as string;
 
     return { app, repo, cookie, brand1Id, brand2Id, staticApiToken };
   }
@@ -422,8 +427,16 @@ describe('Phase 4: Remote MCP OAuth 2.1 + PKCE (S256) + Dynamic Client Registrat
       url: `/api/v2/mcp/oauth/grants/${grantId}`,
       headers: { authorization: `Bearer ${access1}` }
     });
-    expect(oauthTryDeleteGrant.statusCode).toBe(403);
-    expect(oauthTryDeleteGrant.json().code).toBe('HUMAN_SESSION_REQUIRED');
+    // SEC-03: OAuth 2.1 bmo_at_* tokens are restricted to /mcp and rejected (401) on REST routes
+    expect(oauthTryDeleteGrant.statusCode).toBe(401);
+
+    const staticTryDeleteGrant = await app.inject({
+      method: 'DELETE',
+      url: `/api/v2/mcp/oauth/grants/${grantId}`,
+      headers: { authorization: `Bearer ${staticApiToken}` }
+    });
+    expect(staticTryDeleteGrant.statusCode).toBe(403);
+    expect(staticTryDeleteGrant.json().code).toBe('HUMAN_SESSION_REQUIRED');
 
     // 11. Replaying consumed authorization_code returns invalid_grant AND auto-revokes the issued grant!
     const replay = await app.inject({

@@ -60,6 +60,20 @@ function resolveOAuthSigningSecret(env?: EdgeEnv): string | null {
   return ephemeralOAuthSecret;
 }
 
+function resolveOAuthVerificationSecrets(env?: EdgeEnv): string[] {
+  const secrets: string[] = [];
+  const primary = resolveOAuthSigningSecret(env);
+  if (primary) secrets.push(primary);
+  const previousRaw = env?.APP_ENCRYPTION_KEY_PREVIOUS || '';
+  for (const part of previousRaw.split(',')) {
+    const trimmed = part.trim();
+    if (trimmed.length >= 16 && !secrets.includes(trimmed)) {
+      secrets.push(trimmed);
+    }
+  }
+  return secrets;
+}
+
 function toBase64Url(input: string): string {
   const utf8 = new TextEncoder().encode(input);
   let bin = '';
@@ -333,24 +347,14 @@ export async function registerDynamicOAuthClient(
   return { ok: true, response };
 }
 
-export async function verifyRegisteredOAuthClient(
-  env: EdgeEnv | undefined,
-  clientId: string | undefined
-): Promise<RegisteredMcpOAuthClient | null> {
-  if (!clientId || typeof clientId !== 'string') return null;
-  if (!clientId.startsWith(CLIENT_ID_PREFIX) || clientId.length > 2048) return null;
-  const secret = resolveOAuthSigningSecret(env);
-  if (!secret) return null;
-
+function parseVerifiedClientClaimsFromClientId(
+  clientId: string
+): RegisteredMcpOAuthClient | null {
+  if (!clientId || !clientId.startsWith(CLIENT_ID_PREFIX) || clientId.length > 2048) return null;
   const rest = clientId.slice(CLIENT_ID_PREFIX.length);
   const dot = rest.indexOf('.');
   if (dot <= 0 || dot >= rest.length - 1) return null;
-  const payloadB64 = rest.slice(0, dot);
-  const providedSig = rest.slice(dot + 1);
-  const expectedSig = (await hmacSha256Hex(secret, `${CLIENT_HMAC_DOMAIN}${payloadB64}`)).slice(0, 32);
-  if (!timingSafeEqualStr(providedSig, expectedSig)) return null;
-
-  const decoded = fromBase64Url(payloadB64);
+  const decoded = fromBase64Url(rest.slice(0, dot));
   if (!decoded) return null;
   try {
     const parsed = JSON.parse(decoded) as CompactClientClaims;
@@ -376,6 +380,33 @@ export async function verifyRegisteredOAuthClient(
   } catch {
     return null;
   }
+}
+
+export async function verifyRegisteredOAuthClient(
+  env: EdgeEnv | undefined,
+  clientId: string | undefined
+): Promise<RegisteredMcpOAuthClient | null> {
+  if (!clientId || typeof clientId !== 'string') return null;
+  if (!clientId.startsWith(CLIENT_ID_PREFIX) || clientId.length > 2048) return null;
+  const secrets = resolveOAuthVerificationSecrets(env);
+  if (secrets.length === 0) return null;
+
+  const rest = clientId.slice(CLIENT_ID_PREFIX.length);
+  const dot = rest.indexOf('.');
+  if (dot <= 0 || dot >= rest.length - 1) return null;
+  const payloadB64 = rest.slice(0, dot);
+  const providedSig = rest.slice(dot + 1);
+  let matchedSecret = false;
+  for (const secret of secrets) {
+    const expectedSig = (await hmacSha256Hex(secret, `${CLIENT_HMAC_DOMAIN}${payloadB64}`)).slice(0, 32);
+    if (timingSafeEqualStr(providedSig, expectedSig)) {
+      matchedSecret = true;
+      break;
+    }
+  }
+  if (!matchedSecret) return null;
+
+  return parseVerifiedClientClaimsFromClientId(clientId);
 }
 
 export function parseRequestedOAuthScopes(rawScope: unknown): {
@@ -792,6 +823,8 @@ export async function exchangeAuthorizationCodeForTokens(params: {
       clientId: claims.cid,
       clientName: claims.cname,
       redirectUri: claims.ruri,
+      tokenEndpointAuthMethod: client.tokenEndpointAuthMethod,
+      ...(client.clientSecretHashPrefix ? { clientSecretHashPrefix: client.clientSecretHashPrefix } : {}),
       scopes: [...claims.sc],
       allowedBrandIds: claims.br ? [...claims.br] : null,
       resource: claims.res,
@@ -876,17 +909,54 @@ export async function rotateRefreshToken(params: {
   const nextAccessHash = await sha256Hex(nextAccess);
   const nextRefreshHash = await sha256Hex(nextRefresh);
 
-  // Verify confidential client secret before mutating if client_id provided
-  if (params.clientId) {
-    const client = await verifyRegisteredOAuthClient(params.env, params.clientId);
-    if (!client || !(await verifyConfidentialSecretIfRequired(client, params.clientSecret))) {
-      return {
-        ok: false,
-        status: 401,
-        error: 'invalid_client',
-        errorDescription: 'Client authentication failed.'
+  // Always resolve the client from the grant record itself so a confidential client cannot bypass
+  // authentication by omitting client_id on refresh_token requests (SEC-10).
+  const initialUser = await params.repo.getUserById(parsed.userId, { chunks: 'none' });
+  const initialGrant = initialUser?.workspace.mcpOAuthGrants?.find((g) => g.id === parsed.grantId);
+  if (!initialUser || initialUser.status !== 'ACTIVE' || !initialGrant) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'invalid_grant',
+      errorDescription: 'Invalid refresh_token.'
+    };
+  }
+  if (params.clientId && initialGrant.clientId !== params.clientId) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'invalid_grant',
+      errorDescription: 'client_id mismatch.'
+    };
+  }
+  // Verify client registration against primary or previous signing keys. If encryption keys were
+  // rotated and APP_ENCRYPTION_KEY_PREVIOUS was already retired, fall back to the server-trusted
+  // grant metadata persisted at authorization time so valid refreshes keep working while still
+  // enforcing confidential client_secret verification (SEC-10).
+  let resolvedClient = await verifyRegisteredOAuthClient(params.env, initialGrant.clientId);
+  if (!resolvedClient) {
+    const parsedFromTrustedGrant = parseVerifiedClientClaimsFromClientId(initialGrant.clientId);
+    if (initialGrant.tokenEndpointAuthMethod) {
+      resolvedClient = {
+        clientId: initialGrant.clientId,
+        clientName: initialGrant.clientName,
+        redirectUris: [initialGrant.redirectUri],
+        tokenEndpointAuthMethod: initialGrant.tokenEndpointAuthMethod,
+        clientSecretHashPrefix:
+          initialGrant.clientSecretHashPrefix ?? parsedFromTrustedGrant?.clientSecretHashPrefix,
+        issuedAt: parsedFromTrustedGrant?.issuedAt ?? 0
       };
+    } else if (parsedFromTrustedGrant) {
+      resolvedClient = parsedFromTrustedGrant;
     }
+  }
+  if (!resolvedClient || !(await verifyConfidentialSecretIfRequired(resolvedClient, params.clientSecret))) {
+    return {
+      ok: false,
+      status: 401,
+      error: 'invalid_client',
+      errorDescription: 'Client authentication failed.'
+    };
   }
 
   const updated = await runAtomicUserMutation(params.repo, parsed.userId, (fresh) => {
@@ -903,11 +973,18 @@ export async function rotateRefreshToken(params: {
     if (grant.revokedAt) {
       return { save: false, value: { ok: false as const, error: 'invalid_grant', desc: 'OAuth grant has been revoked.' } };
     }
-    // OAuth 2.1 reuse detection: presenting a previously rotated refresh token revokes the entire grant family
-    if (
-      grant.previousRefreshTokenHash &&
-      timingSafeEqualStr(providedHash, grant.previousRefreshTokenHash)
-    ) {
+    // OAuth 2.1 reuse detection across ALL retired generations: presenting ANY previously rotated
+    // refresh token revokes the entire grant family (SEC-10).
+    const retiredHashes = new Set<string>(grant.retiredRefreshTokenHashes ?? []);
+    if (grant.previousRefreshTokenHash) retiredHashes.add(grant.previousRefreshTokenHash);
+    let reusedRetired = false;
+    for (const h of retiredHashes) {
+      if (timingSafeEqualStr(providedHash, h)) {
+        reusedRetired = true;
+        break;
+      }
+    }
+    if (reusedRetired) {
       grant.revokedAt = nowIso;
       grant.revokeReason = 'Revoked automatically after rotated refresh token reuse was detected.';
       return {
@@ -926,6 +1003,16 @@ export async function rotateRefreshToken(params: {
       return { save: false, value: { ok: false as const, error: 'invalid_grant', desc: 'Refresh token expired.' } };
     }
 
+    const nextRetired = Array.isArray(grant.retiredRefreshTokenHashes)
+      ? [...grant.retiredRefreshTokenHashes]
+      : [];
+    if (grant.previousRefreshTokenHash && !nextRetired.includes(grant.previousRefreshTokenHash)) {
+      nextRetired.push(grant.previousRefreshTokenHash);
+    }
+    if (!nextRetired.includes(grant.refreshTokenHash)) {
+      nextRetired.push(grant.refreshTokenHash);
+    }
+    grant.retiredRefreshTokenHashes = nextRetired;
     grant.previousRefreshTokenHash = grant.refreshTokenHash;
     grant.refreshTokenHash = nextRefreshHash;
     grant.accessTokenHash = nextAccessHash;

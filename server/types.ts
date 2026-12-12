@@ -56,6 +56,8 @@ export interface BrandConnection {
   accountId: string | null;
   accountHandle: string | null;
   lastSync: string | null;
+  /** Dedicated identifier for the OAuth connect attempt that activated this connection. */
+  connectAttemptId?: string;
   /** Website only: when the last Connections test beacon was accepted. Not traffic; never counted. */
   lastTestAt?: string | null;
 }
@@ -309,11 +311,18 @@ export interface UserProfile {
   plan: 'FREE' | 'STARTER' | 'ADVANCED' | 'ENTERPRISE_CUSTOM';
   status: 'ACTIVE' | 'SUSPENDED';
   emailVerified?: boolean;
+  /** True once this account has ever verified an email address (distinguishes email-change reverification from never-verified pre-squatted accounts). */
+  emailEverVerified?: boolean;
   role?: 'ADMIN' | 'USER';
   validUntil: string;
   brandLimit: number;
   creditedOrderIds?: string[];
   apiToken: string;
+  /** Masked display prefix for static API token (e.g. `bm_live_1001_a1b2...`); raw token is never stored in workspace_json. */
+  apiTokenPrefix?: string | null;
+  apiTokenCreatedAt?: string | null;
+  apiTokenLastUsedAt?: string | null;
+  apiTokenExpiresAt?: string | null;
   totpEnabled: boolean;
   approvedMcpScopes: string[];
   socialIdentities?: LinkedSocialIdentity[];
@@ -515,6 +524,8 @@ export interface EvolutionPostRow {
   accountId?: string;
   /** Provider's own post ID: the identity a planner receipt and a later import share. */
   providerPostId?: string;
+  /** Telegram message IDs are scoped to this destination chat. */
+  telegramChatId?: string;
   /** Publication instant (ISO). `publishedAt` stays the UTC date for rows that only know a date. */
   publishedTime?: string;
   /** Planner post whose delivery created this publication, when it was published from the planner. */
@@ -1014,6 +1025,10 @@ export interface PostDeliveryResult {
   detail: string;
   attemptedAt: string;
   providerPostId?: string;
+  /** Destination provider account ID that confirmed this delivery receipt (prevents cross-account receipt reuse). */
+  accountId?: string;
+  /** Actual Telegram destination, which may override the credential's default chat. */
+  telegramChatId?: string;
   contentRevision?: string;
   acceptedParts?: string[];
   acceptedAttachmentIds?: string[];
@@ -1022,6 +1037,12 @@ export interface PostDeliveryResult {
   threadRootAttemptedAt?: string;
   storySlideIds?: string[];
   storyRootAttemptedAt?: string;
+  /**
+   * Confirmed PUBLISHED receipts for this destination from a DIFFERENT provider account than the
+   * current result (kept as history after a reconnect). An unchanged retry to that earlier account
+   * still skips its confirmed delivery; they are never reused as progress for another account.
+   */
+  supersededAccountReceipts?: PostDeliveryResult[];
 }
 
 export interface PlannerMediaItem {
@@ -1223,6 +1244,7 @@ export interface ReviewTask {
   networks?: NetworkKey[];
   firstComment?: string;
   media?: PlannerMediaItem[];
+  networkOverrides?: Partial<Record<NetworkKey, NetworkPostOverride>>;
   scheduledAt: string;
   requesterEmail: string;
   assigneeEmail: string;
@@ -1260,6 +1282,10 @@ export interface ReviewTask {
   approvedVia?: 'human_session';
   /** Single-use execution timestamp set when the approved write action is dispatched. */
   consumedAt?: string;
+  /** Active ad-campaign operation token recorded alongside consumedAt for clean retry/reconciliation. */
+  pendingOpToken?: string;
+  /** Evidence that the specific reserved attempt completed without an upstream write. */
+  noWriteEvidence?: { claimIso: string; reservationDetail: string; opToken?: string };
   /** Human-readable result summary recorded upon execution. */
   executionDetail?: string;
 }
@@ -1269,12 +1295,15 @@ export interface McpOAuthGrant {
   clientId: string;
   clientName: string;
   redirectUri: string;
+  tokenEndpointAuthMethod?: 'none' | 'client_secret_basic' | 'client_secret_post';
+  clientSecretHashPrefix?: string;
   scopes: string[];
   allowedBrandIds?: number[] | null;
   resource?: string | null;
   accessTokenHash: string;
   refreshTokenHash: string;
   previousRefreshTokenHash?: string | null;
+  retiredRefreshTokenHashes?: string[];
   accessExpiresAt: string;
   refreshExpiresAt: string;
   createdAt: string;
@@ -1404,6 +1433,13 @@ export interface AdCampaign {
   statusOverlapDetected?: boolean;
   activeBudgetOps?: string[];
   budgetOverlapDetected?: boolean;
+  /**
+   * Changes every time an update to this field is registered or recorded (a new random value
+   * each time). A reconciliation compares it across its provider read and its save, so it never
+   * applies a value it read before another update completed.
+   */
+  statusOpGeneration?: string;
+  budgetOpGeneration?: string;
 }
 
 export interface AdGroup {
@@ -1554,6 +1590,7 @@ export interface AttributionEvent {
 
 export interface AppNotification {
   id: string;
+  blogId?: number;
   title: string;
   body: string;
   category: 'update' | 'unread';
@@ -1689,6 +1726,8 @@ export interface EdgeEnv {
   AI?: WorkersAiLike;
   ALLOW_EPHEMERAL_MEMORY_FALLBACK?: string;
   PUBLIC_APP_URL?: string;
+  TRUSTED_PROXY_IPS?: string;
+  TRUST_CF_CONNECTING_IP?: string;
   ADMIN_BOOTSTRAP_TOKEN?: string;
   APP_ENCRYPTION_KEY?: string;
   APP_ENCRYPTION_KEY_PREVIOUS?: string;
@@ -1757,6 +1796,36 @@ export class WorkspaceConflictError extends Error {
     super(message);
     this.name = 'WorkspaceConflictError';
     this.userId = userId;
+  }
+}
+
+export interface SaveUserOptions {
+  /** Commit succeeds ONLY if this session hash is still active and unexpired for this user. */
+  requireActiveSessionHash?: string;
+  /** Atomically consumes this password_resets token (used=0, unexpired) together with the user update. */
+  consumePasswordResetTokenHash?: string;
+  /** Atomically upserts this OAuth credential row in the same transaction as the user workspace commit. */
+  upsertOAuthCredential?: OAuthCredentialRow;
+}
+
+export class SavePreconditionError extends Error {
+  readonly code: 'SESSION_REVOKED' | 'RESET_TOKEN_CONSUMED';
+
+  constructor(code: 'SESSION_REVOKED' | 'RESET_TOKEN_CONSUMED', message?: string) {
+    super(message || code);
+    this.name = 'SavePreconditionError';
+    this.code = code;
+  }
+}
+
+export class TransientServiceError extends Error {
+  readonly statusCode = 503;
+  readonly code: string;
+
+  constructor(message = 'Service temporarily unavailable. Please retry.', code = 'TRANSIENT_STORAGE_ERROR') {
+    super(message);
+    this.name = 'TransientServiceError';
+    this.code = code;
   }
 }
 
@@ -2017,6 +2086,7 @@ export interface MaintenanceStepSummary {
   scrubbedWebEvents: number;
   scrubbedWorkspaces: number;
   invalidatedTokens: number;
+  invalidationStatements?: number;
   pendingInvalidationsRemaining: number;
 }
 
@@ -2054,7 +2124,7 @@ export interface PlatformRepository {
   getUserByVerificationToken(token: string): Promise<UserAccountRow | null>;
   allocateIds(): Promise<{ userId: number; blogId: number }>;
   allocateBlogId(): Promise<number>;
-  saveUser(user: UserAccountRow): Promise<void>;
+  saveUser(user: UserAccountRow, options?: SaveUserOptions): Promise<void>;
 
   createSession(session: SessionRow): Promise<void>;
   getSession(tokenHash: string): Promise<SessionRow | null>;
@@ -2175,8 +2245,20 @@ export interface PlatformRepository {
     postId: string,
     claimToken: string,
     finalStatus: 'PUBLISHED' | 'FAILED' | 'SCHEDULED',
-    rescheduleAtIso?: string
-  ): Promise<void>;
+    rescheduleAtIso?: string,
+    expectedWorkspaceVersion?: number
+  ): Promise<void | boolean>;
+  /**
+   * Gives a claim back when no workspace-versioned release could be made. The row's outcome is
+   * taken from the post as committed at the moment of the release, in the same atomic step: a
+   * post that is still SCHEDULED is released for the next tick (stored time kept), a PUBLISHED
+   * post closes the row as PUBLISHED, and anything else (a held DRAFT, a removed post) retires it.
+   * Returns the status written, or null when the claim was no longer held.
+   */
+  releaseScheduledPostClaimFromCommittedPost(
+    postId: string,
+    claimToken: string
+  ): Promise<'PUBLISHED' | 'FAILED' | 'SCHEDULED' | null>;
   listDueAutoLists(
     nowIso: string,
     options?: { onlyUserId?: number; limit?: number }
@@ -2307,6 +2389,8 @@ export interface PlatformRepository {
 }
 
 export interface RouteRequest {
+  method?: string;
+  url?: string;
   body?: unknown;
   rawBody?: string;
   rawBytes?: Uint8Array;
@@ -2315,6 +2399,10 @@ export interface RouteRequest {
   headers?: Record<string, string | undefined>;
   cookies?: Record<string, string | undefined>;
   ip?: string;
+  /** True only when the immediate transport hop is a trusted reverse proxy or Cloudflare Edge. */
+  isTrustedProxy?: boolean;
+  /** True for in-process Fastify inject() test calls without a network socket. */
+  isInjected?: boolean;
   countryCode?: string;
   origin?: string;
   env?: EdgeEnv;

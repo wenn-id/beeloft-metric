@@ -1,4 +1,4 @@
-import { mergePostInventoryRows, providerPostIdOf } from './postInventory.js';
+import { mergePostInventoryRows, providerDeliveryKey, providerPostIdOf } from './postInventory.js';
 import { brandDayOfTimestamp } from './reportingDay.js';
 import type {
   BeeloftDatabase,
@@ -68,52 +68,83 @@ export function indexTaggedPublications(
   for (const row of mergePostInventoryRows(workspace.topPosts ?? [], extraPosts)) {
     if (row.blogId !== blogId) continue;
     if (row.plannerPostId) rowByPlanner.set(`${row.network}|${row.plannerPostId}`, row);
-    const pid = providerPostIdOf(row);
-    if (pid) rowByProviderId.set(`${row.network}|${pid}`, row);
+    const key = providerDeliveryKey(row.network, providerPostIdOf(row), row.accountId, row.telegramChatId);
+    if (key) rowByProviderId.set(`${row.network}|${key}`, row);
     if (!row.plannerPostId && row.id.startsWith('tp-')) legacyRows.push(row);
   }
-  const findRow = (plannerPostId: string, network: NetworkKey, providerPostId?: string): EvolutionPostRow | undefined =>
-    (providerPostId ? rowByProviderId.get(`${network}|${providerPostId}`) : undefined) ??
-    rowByPlanner.get(`${network}|${plannerPostId}`) ??
-    legacyRows.find((r) => r.network === network && r.id.startsWith(`tp-${plannerPostId}-`) && r.id.endsWith(`-${network}`));
-
   const index = new Map<string, TaggedPublication[]>();
-  const seen = new Set<string>();
+  const seenByTag = new Map<string, Set<string>>();
+  const history: Array<{ tokens: Set<string>; entry: TaggedPublication; key: string }> = [];
+  const add = (tokens: Set<string>, entry: TaggedPublication, key: string) => {
+    for (const token of tokens) {
+      const seen = seenByTag.get(token);
+      if (seen?.has(key)) continue;
+      if (seen) seen.add(key);
+      else seenByTag.set(token, new Set([key]));
+      const list = index.get(token);
+      if (list) list.push(entry);
+      else index.set(token, [entry]);
+    }
+  };
   for (const post of [...(workspace.plannerPosts ?? []), ...(workspace.deletedPosts ?? [])]) {
     if (post.blogId !== blogId) continue;
     const tokens = extractHashtagTokens(`${post.text ?? ''}\n${post.firstComment ?? ''}`);
     if (tokens.size === 0) continue;
-    const receipts = Array.isArray(post.deliveryResults) ? post.deliveryResults : [];
-    const publications: Array<{ network: NetworkKey; at: string; providerPostId?: string }> = [];
-    if (receipts.length > 0) {
-      for (const r of receipts) {
-        if (r.status === 'PUBLISHED') publications.push({ network: r.network, at: r.attemptedAt, providerPostId: r.providerPostId });
-      }
-    } else if (post.status === 'PUBLISHED') {
-      // Published before receipts were recorded: one publication per targeted channel.
-      for (const network of post.networks) publications.push({ network, at: post.scheduledAt });
-    }
-    for (const pub of publications) {
-      const key = `${post.id}|${pub.network}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const day = brandDayOfTimestamp(pub.at, brand.timezone);
-      if (!day) continue;
-      const row = findRow(post.id, pub.network, pub.providerPostId);
+    const track = (
+      network: NetworkKey, at: string, isHistory: boolean,
+      providerPostId?: string, accountId?: string, chatId?: string
+    ) => {
+      const day = brandDayOfTimestamp(at, brand.timezone);
+      if (!day) return;
+      const providerKey = providerDeliveryKey(network, providerPostId, accountId, chatId);
+      const destination = chatId?.trim() || accountId?.trim();
+      if (isHistory && !providerKey && !destination) return;
+      const key = providerKey
+        ? `${network}|${providerKey}`
+        : `${post.id}|${network}${isHistory ? `|acct:${destination}` : ''}`;
+      const providerRow = providerKey ? rowByProviderId.get(`${network}|${providerKey}`) : undefined;
+      const plannerRow = rowByPlanner.get(`${network}|${post.id}`) ??
+        legacyRows.find((r) => r.network === network && r.id.startsWith(`tp-${post.id}-`) && r.id.endsWith(`-${network}`));
+      const plannerRowChat = plannerRow?.telegramChatId?.trim() || plannerRow?.accountId?.trim();
+      const plannerRowProviderId = plannerRow ? providerPostIdOf(plannerRow) : undefined;
+      const telegramMatch = (!destination || plannerRowChat === destination) &&
+        (!providerPostId || !plannerRowProviderId || plannerRowProviderId === providerPostId);
+      // The planner-ID fallback row may have been written for a different provider account (the
+      // brand was reconnected) or a different provider post. Attaching it would count that
+      // delivery's impressions and clicks a second time, so on every network a known account or
+      // provider post ID that differs leaves this publication counted but unmeasured.
+      const plannerRowAccount = plannerRow?.accountId?.trim();
+      const receiptAccount = accountId?.trim();
+      const accountMatch =
+        (!receiptAccount || !plannerRowAccount || plannerRowAccount === receiptAccount) &&
+        (!providerPostId || !plannerRowProviderId || plannerRowProviderId === providerPostId);
+      const row = providerRow ??
+        (!isHistory && (network === 'telegram' ? telegramMatch : accountMatch) ? plannerRow : undefined);
       const entry: TaggedPublication = {
         plannerPostId: post.id,
-        network: pub.network,
+        network,
         day,
         impressions: typeof row?.impressions === 'number' ? row.impressions : null,
         clicks: typeof row?.clicks === 'number' ? row.clicks : null
       };
-      for (const token of tokens) {
-        const list = index.get(token);
-        if (list) list.push(entry);
-        else index.set(token, [entry]);
+      if (isHistory) history.push({ tokens, entry, key });
+      else add(tokens, entry, key);
+    };
+
+    const receipts = Array.isArray(post.deliveryResults) ? post.deliveryResults : [];
+    for (const r of receipts) {
+      const chatId = r.telegramChatId || (r.network === 'telegram' ? post.networkOverrides?.telegram?.chatId : undefined);
+      if (r.status === 'PUBLISHED') track(r.network, r.attemptedAt, false, r.providerPostId, r.accountId, chatId);
+      for (const h of r.supersededAccountReceipts ?? []) {
+        if (h.status === 'PUBLISHED') track(h.network, h.attemptedAt, true, h.providerPostId, h.accountId, h.telegramChatId);
       }
     }
+    if (receipts.length === 0 && post.status === 'PUBLISHED') {
+      for (const network of post.networks) track(network, post.scheduledAt, false);
+    }
   }
+  // Prefer the current record for each tag, while keeping tags unique to a historical copy.
+  for (const item of history) add(item.tokens, item.entry, item.key);
   return index;
 }
 

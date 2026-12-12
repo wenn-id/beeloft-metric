@@ -261,14 +261,25 @@ async function saveAgency(): Promise<void> {
   savedMsg.value = 'Organization settings saved.';
 }
 
+let mailTestSeq = 0;
+
 async function sendTestMail(): Promise<void> {
   if (!agency.value) return;
+  const seq = ++mailTestSeq;
   await saveAgency();
-  const res = await apiRequest<{ data: { status: string } }>(
+  if (seq !== mailTestSeq || !agency.value) return;
+  const res = await apiRequest<{ data: { status: string; settingsChangedDuringTest?: boolean } }>(
     `/api/v2/agency-CK/${agency.value.id}/test-mail`,
     { method: 'POST', body: JSON.stringify({}) }
   );
-  agency.value.lastTestStatus = res.data.status;
+  if (seq !== mailTestSeq || !agency.value) return;
+  if (res.data.settingsChangedDuringTest) {
+    agency.value.lastTestStatus = '';
+    savedMsg.value =
+      'Relay settings changed while the previous test was in flight. Run Send Test Email again to verify the current relay.';
+  } else {
+    agency.value.lastTestStatus = res.data.status;
+  }
 }
 
 watch(() => route.path, (p) => {

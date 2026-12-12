@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { buildApp } from '../app.js';
+import { buildBrowserTestApp as buildApp } from './testBrowserApp.js';
 import { MemoryPlatformRepository } from '../storage/memoryRepository.js';
 // @ts-expect-error Zero-dependency standalone ESM daemon under services/voutio-media/
 import { createVoutioMediaServer } from '../../services/voutio-media/server.mjs';

@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { buildApp } from '../app.js';
+import { buildBrowserTestApp as buildApp } from './testBrowserApp.js';
 import { resolveEdgeRepository } from '../cloudflare/edgeRouter.js';
 import { runScheduledJobs } from '../jobs/scheduler.js';
 import { isEncryptedValue } from '../security/crypto.js';
@@ -311,6 +311,11 @@ describe('Re-audit Medium Findings (#41-#47 / Audit #10-#16)', () => {
       }
     });
     expect(saveRelayRes.statusCode).toBe(200);
+
+    const ownerRow = (await repo.getUserById(owner.userId))!;
+    ownerRow.emailVerified = true;
+    ownerRow.workspace.user.emailVerified = true;
+    await repo.saveUser(ownerRow);
 
     calledUrls.length = 0;
     const testRelayRes = await app.inject({

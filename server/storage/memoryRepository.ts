@@ -18,7 +18,14 @@ import {
 } from '../services/webEventProducers.js';
 import { COLLECT_DROP_RETENTION_DAYS, collectDropKey, collectDropPrefix, foldCollectDrops } from '../services/collectDrops.js';
 import type { CollectDropDay } from '../types.js';
-import { randomToken, sha256Hex } from '../security/crypto.js';
+import {
+  hashStoredToken,
+  isNonAuthenticableApiToken,
+  isStoredTokenHash,
+  randomToken,
+  sha256Hex,
+  UNISSUED_API_TOKEN_PREFIX
+} from '../security/crypto.js';
 import { zonedLocalToUtcIso } from '../services/timezone.js';
 import {
   extractExposedAuthTokensFromUrl,
@@ -26,6 +33,7 @@ import {
   sanitizeTelemetryReferrer
 } from '../services/trackerScript.js';
 import {
+  SavePreconditionError,
   WorkspaceConflictError,
   type AutoListScheduleIndexRow,
   type BrandIndexRow,
@@ -36,6 +44,7 @@ import {
   type FlowDeliveryReceiptRow,
   type InvitationRow,
   type InvoiceItem,
+  type SaveUserOptions,
   type MaintenanceStepSummary,
   type MediaAssetRow,
   type NetworkKey,
@@ -144,6 +153,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
   driver: 'local-file' | 'memory' = 'memory';
   protected data: PlatformSnapshot;
   protected onMutate?: (snapshot: PlatformSnapshot) => Promise<void>;
+  private persistLock: Promise<void> = Promise.resolve();
   private readonly rateLimits = new Map<string, { count: number; resetAtMs: number }>();
   private userIdSeq = 100000;
   private blogIdSeq = 900000;
@@ -153,10 +163,28 @@ export class MemoryPlatformRepository implements PlatformRepository {
     this.onMutate = onMutate;
   }
 
-  protected async flush(): Promise<void> {
+  private async withPersistLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.persistLock;
+    let release!: () => void;
+    this.persistLock = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  protected async flushUnlocked(): Promise<void> {
     if (this.onMutate) {
       await this.onMutate(this.data);
     }
+  }
+
+  protected async flush(): Promise<void> {
+    await this.withPersistLock(() => this.flushUnlocked());
   }
 
   async ensureReady(): Promise<void> {}
@@ -182,6 +210,9 @@ export class MemoryPlatformRepository implements PlatformRepository {
   private cloneUser(hit: UserAccountRow): UserAccountRow {
     const copy = JSON.parse(JSON.stringify(hit)) as UserAccountRow;
     copy.version = typeof copy.version === 'number' && Number.isFinite(copy.version) ? copy.version : 0;
+    if (copy.emailVerified) {
+      copy.workspace.user.emailEverVerified = true;
+    }
     return copy;
   }
 
@@ -201,14 +232,24 @@ export class MemoryPlatformRepository implements PlatformRepository {
   async getUserByApiToken(apiToken: string): Promise<UserAccountRow | null> {
     await this.ensureReady();
     const target = apiToken.trim();
-    const hit = this.data.users.find((u) => u.apiToken === target);
+    if (!target || isStoredTokenHash(target) || isNonAuthenticableApiToken(target)) {
+      return null;
+    }
+    const hashed = await hashStoredToken(target);
+    const hit = this.data.users.find((u) => u.apiToken === hashed || u.apiToken === target);
     return hit ? this.cloneUser(hit) : null;
   }
 
   async getUserByVerificationToken(token: string): Promise<UserAccountRow | null> {
     await this.ensureReady();
     const target = token.trim();
-    const hit = this.data.users.find((u) => u.verificationToken === target);
+    if (!target || isStoredTokenHash(target)) {
+      return null;
+    }
+    const hashed = await hashStoredToken(target);
+    const hit = this.data.users.find(
+      (u) => u.verificationToken === hashed || u.verificationToken === target
+    );
     return hit ? this.cloneUser(hit) : null;
   }
 
@@ -228,152 +269,293 @@ export class MemoryPlatformRepository implements PlatformRepository {
     return this.blogIdSeq;
   }
 
-  async saveUser(user: UserAccountRow): Promise<void> {
+  async saveUser(user: UserAccountRow, options?: SaveUserOptions): Promise<void> {
     await this.ensureReady();
-    const pos = this.data.users.findIndex((u) => u.userId === user.userId);
     const expectedVersion =
       typeof user.version === 'number' && Number.isFinite(user.version) ? user.version : 0;
-    if (pos >= 0) {
-      const currentVersion =
-        typeof this.data.users[pos].version === 'number' && Number.isFinite(this.data.users[pos].version)
-          ? this.data.users[pos].version!
-          : 0;
-      if (expectedVersion !== currentVersion) {
-        throw new WorkspaceConflictError(user.userId);
-      }
-    } else if (expectedVersion !== 0) {
-      throw new WorkspaceConflictError(user.userId);
-    }
-
-    const nextVersion = expectedVersion + 1;
     const now = new Date().toISOString();
     const copy: UserAccountRow = JSON.parse(JSON.stringify(user));
     copy.email = copy.email.trim().toLowerCase();
     copy.updatedAt = now;
-    copy.version = nextVersion;
-    copy.workspace.user.email = copy.email;
-    copy.workspace.user.name = copy.name;
-    copy.workspace.user.plan = copy.plan;
-    copy.workspace.user.status = copy.status;
-    copy.workspace.user.apiToken = copy.apiToken;
-    copy.workspace.user.totpEnabled = copy.totpEnabled;
-    copy.workspace.user.emailVerified = copy.emailVerified;
-    copy.workspace.user.role = copy.role;
+    copy.apiToken = !copy.apiToken || !copy.apiToken.trim()
+      ? `${UNISSUED_API_TOKEN_PREFIX}${copy.userId}:${randomToken('', 12)}`
+      : isNonAuthenticableApiToken(copy.apiToken) || isStoredTokenHash(copy.apiToken)
+        ? copy.apiToken.trim()
+        : await hashStoredToken(copy.apiToken);
+    copy.verificationToken = copy.verificationToken?.trim()
+      ? isStoredTokenHash(copy.verificationToken)
+        ? copy.verificationToken.trim()
+        : await hashStoredToken(copy.verificationToken)
+      : null;
 
-    for (const brand of copy.workspace.brands) {
-      if (!brand.trackingKey) {
-        brand.trackingKey = randomToken('bm_trk', 12);
+    // Validate preconditions, CAS version, mutation, and durable flush inside persistLock so no
+    // concurrent save or flush can serialize provisional uncommitted password-reset or user state.
+    await this.withPersistLock(async () => {
+      const checkNow = new Date().toISOString();
+      const reqSessionHash = options?.requireActiveSessionHash?.trim() || '';
+      if (reqSessionHash) {
+        const activeSess = this.data.sessions.find(
+          (s) => s.tokenHash === reqSessionHash && s.userId === copy.userId && s.expiresAt > checkNow
+        );
+        if (!activeSess) {
+          throw new SavePreconditionError('SESSION_REVOKED', 'Session is no longer active.');
+        }
       }
-      const existingIdx = this.data.brandsIndex.findIndex((b) => b.blogId === brand.blogId);
-      const idxRow: BrandIndexRow = {
-        blogId: brand.blogId,
-        userId: copy.userId,
-        trackingKey: brand.trackingKey,
-        domain: brand.websiteDomain || null,
-        updatedAt: now
-      };
-      if (existingIdx >= 0) this.data.brandsIndex[existingIdx] = idxRow;
-      else this.data.brandsIndex.push(idxRow);
-    }
+      const consumeResetHash = options?.consumePasswordResetTokenHash?.trim() || '';
+      const resetHit = consumeResetHash
+        ? this.data.passwordResets.find(
+            (r) => r.tokenHash === consumeResetHash && r.userId === copy.userId && !r.used && r.expiresAt > checkNow
+          )
+        : undefined;
+      if (consumeResetHash && !resetHit) {
+        throw new SavePreconditionError('RESET_TOKEN_CONSUMED', 'Password reset token was already used or expired.');
+      }
 
-    this.data.publicSmartlinks = this.data.publicSmartlinks.filter((s) => s.userId !== copy.userId);
-    for (const link of copy.workspace.smartLinks) {
-      const normalizedSlug = link.slug.trim().toLowerCase();
-      const takenByOther = this.data.publicSmartlinks.some(
-        (s) => s.slug === normalizedSlug && s.userId !== copy.userId
+      const pos = this.data.users.findIndex((u) => u.userId === copy.userId);
+      if (pos >= 0) {
+        const currentVersion =
+          typeof this.data.users[pos].version === 'number' && Number.isFinite(this.data.users[pos].version)
+            ? this.data.users[pos].version!
+            : 0;
+        if (expectedVersion !== currentVersion) {
+          throw new WorkspaceConflictError(user.userId);
+        }
+      } else if (expectedVersion !== 0) {
+        throw new WorkspaceConflictError(user.userId);
+      }
+
+      // Snapshot ONLY this user's prior state so a failed durable snapshot write (e.g. disk error on
+      // NodeFilePlatformRepository) rolls back cleanly before releasing persistLock.
+      const prevUserRow = pos >= 0 ? this.data.users[pos] : null;
+      const prevCallerVersion = user.version;
+      const prevCallerUpdatedAt = user.updatedAt;
+      const prevUserBrandsIndex = this.data.brandsIndex.filter((b) => b.userId === copy.userId);
+      const prevUserSmartlinks = this.data.publicSmartlinks.filter((s) => s.userId === copy.userId);
+      const prevUserStudioReports = this.data.publicStudioReports.filter((r) => r.userId === copy.userId);
+      const prevUserAutolists = (this.data.autolistSchedules ?? []).filter((a) => a.userId === copy.userId);
+      const prevUserScheduled = (this.data.scheduledPosts ?? []).filter(
+        (sp) => sp.userId === copy.userId && sp.status !== 'PUBLISHING'
       );
-      if (takenByOther) continue;
-      this.data.publicSmartlinks.push({
-        slug: normalizedSlug,
-        userId: copy.userId,
-        blogId: link.blogId,
-        linkId: link.id,
-        updatedAt: now
-      });
-    }
+      const prevUserExpiries = (this.data.userPlanExpiries ?? []).filter((e) => e.userId === copy.userId);
+      const upsertCred =
+        options?.upsertOAuthCredential && options.upsertOAuthCredential.userId === copy.userId
+          ? { ...options.upsertOAuthCredential }
+          : null;
+      const prevOAuthCred = upsertCred
+        ? this.data.oauthCredentials.find(
+            (c) => c.blogId === upsertCred.blogId && c.network === upsertCred.network
+          ) ?? null
+        : null;
 
-    this.data.publicStudioReports = this.data.publicStudioReports.filter((r) => r.userId !== copy.userId);
-    for (const rep of copy.workspace.studioReports) {
-      if (rep.publicEnabled) {
-        const takenByOther = this.data.publicStudioReports.some(
-          (r) => r.reportId === rep.id && r.userId !== copy.userId
+      if (resetHit) {
+        resetHit.used = true;
+      }
+
+      const nextVersion = expectedVersion + 1;
+      copy.version = nextVersion;
+      copy.workspace.user.email = copy.email;
+      copy.workspace.user.name = copy.name;
+      copy.workspace.user.plan = copy.plan;
+      copy.workspace.user.status = copy.status;
+      copy.workspace.user.apiToken = '';
+      copy.workspace.user.totpEnabled = copy.totpEnabled;
+      copy.workspace.user.emailVerified = copy.emailVerified;
+      if (copy.emailVerified) {
+        copy.workspace.user.emailEverVerified = true;
+      }
+      copy.workspace.user.role = copy.role;
+
+      for (const brand of copy.workspace.brands) {
+        if (!brand.trackingKey) {
+          brand.trackingKey = randomToken('bm_trk', 12);
+        }
+        const existingIdx = this.data.brandsIndex.findIndex((b) => b.blogId === brand.blogId);
+        const idxRow: BrandIndexRow = {
+          blogId: brand.blogId,
+          userId: copy.userId,
+          trackingKey: brand.trackingKey,
+          domain: brand.websiteDomain || null,
+          updatedAt: now
+        };
+        if (existingIdx >= 0) this.data.brandsIndex[existingIdx] = idxRow;
+        else this.data.brandsIndex.push(idxRow);
+      }
+
+      this.data.publicSmartlinks = this.data.publicSmartlinks.filter((s) => s.userId !== copy.userId);
+      for (const link of copy.workspace.smartLinks) {
+        const normalizedSlug = link.slug.trim().toLowerCase();
+        const takenByOther = this.data.publicSmartlinks.some(
+          (s) => s.slug === normalizedSlug && s.userId !== copy.userId
         );
         if (takenByOther) continue;
-        this.data.publicStudioReports.push({
-          reportId: rep.id,
+        this.data.publicSmartlinks.push({
+          slug: normalizedSlug,
           userId: copy.userId,
-          blogId: rep.blogId,
+          blogId: link.blogId,
+          linkId: link.id,
           updatedAt: now
         });
       }
-    }
 
-    const activeBrands = new Set(
-      copy.workspace.brands.filter((b) => !b.deleted).map((b) => b.blogId)
-    );
-    const brandTz = new Map<number, string>();
-    for (const b of copy.workspace.brands) brandTz.set(b.blogId, b.timezone || 'UTC');
+      this.data.publicStudioReports = this.data.publicStudioReports.filter((r) => r.userId !== copy.userId);
+      for (const rep of copy.workspace.studioReports) {
+        if (rep.publicEnabled) {
+          const takenByOther = this.data.publicStudioReports.some(
+            (r) => r.reportId === rep.id && r.userId !== copy.userId
+          );
+          if (takenByOther) continue;
+          this.data.publicStudioReports.push({
+            reportId: rep.id,
+            userId: copy.userId,
+            blogId: rep.blogId,
+            updatedAt: now
+          });
+        }
+      }
 
-    // Sync autolistSchedules index ONLY for active brands
-    if (!this.data.autolistSchedules) this.data.autolistSchedules = [];
-    this.data.autolistSchedules = this.data.autolistSchedules.filter(
-      (a) => a.userId !== copy.userId
-    );
-    for (const al of copy.workspace.autolists) {
-      const entryCount = al.entries?.length ?? 0;
-      if (!al.active || entryCount === 0 || !al.nextRunAt || !activeBrands.has(al.blogId)) continue;
-      this.data.autolistSchedules.push({
-        autolistId: al.id,
-        userId: copy.userId,
-        blogId: al.blogId,
-        nextRunAt: al.nextRunAt
-      });
-    }
+      const activeBrands = new Set(
+        copy.workspace.brands.filter((b) => !b.deleted).map((b) => b.blogId)
+      );
+      const brandTz = new Map<number, string>();
+      for (const b of copy.workspace.brands) brandTz.set(b.blogId, b.timezone || 'UTC');
 
-    if (pos >= 0) this.data.users[pos] = copy;
-    else this.data.users.push(copy);
+      // Sync autolistSchedules index ONLY for active brands
+      if (!this.data.autolistSchedules) this.data.autolistSchedules = [];
+      this.data.autolistSchedules = this.data.autolistSchedules.filter(
+        (a) => a.userId !== copy.userId
+      );
+      for (const al of copy.workspace.autolists) {
+        const entryCount = al.entries?.length ?? 0;
+        if (!al.active || entryCount === 0 || !al.nextRunAt || !activeBrands.has(al.blogId)) continue;
+        this.data.autolistSchedules.push({
+          autolistId: al.id,
+          userId: copy.userId,
+          blogId: al.blogId,
+          nextRunAt: al.nextRunAt
+        });
+      }
 
-    // Sync scheduledPosts index ONLY for active brands (preserve active PUBLISHING claims)
-    if (!this.data.scheduledPosts) this.data.scheduledPosts = [];
-    const publishingIds = new Set(
-      this.data.scheduledPosts
-        .filter((sp) => sp.userId === copy.userId && sp.status === 'PUBLISHING')
-        .map((sp) => sp.postId)
-    );
-    this.data.scheduledPosts = this.data.scheduledPosts.filter(
-      (sp) => !(sp.userId === copy.userId && sp.status !== 'PUBLISHING')
-    );
-    for (const post of copy.workspace.plannerPosts) {
-      if (post.status !== 'SCHEDULED' || publishingIds.has(post.id) || !activeBrands.has(post.blogId)) continue;
-      const normalizedIso =
-        zonedLocalToUtcIso(post.scheduledAt, brandTz.get(post.blogId) || 'UTC') ||
-        post.scheduledAt;
-      this.data.scheduledPosts.push({
-        postId: post.id,
-        userId: copy.userId,
-        blogId: post.blogId,
-        scheduledAt: normalizedIso,
-        status: 'SCHEDULED',
-        claimedAt: null,
-        claimToken: null,
-        updatedAt: now
-      });
-    }
+      if (pos >= 0) this.data.users[pos] = copy;
+      else this.data.users.push(copy);
 
-    // Sync userPlanExpiries index
-    if (!this.data.userPlanExpiries) this.data.userPlanExpiries = [];
-    this.data.userPlanExpiries = this.data.userPlanExpiries.filter((e) => e.userId !== copy.userId);
-    if (copy.role !== 'ADMIN' && copy.plan !== 'FREE' && copy.status === 'ACTIVE') {
-      const expiresAt =
-        copy.workspace.user.trialActive && copy.workspace.user.trialEndsAt
-          ? copy.workspace.user.trialEndsAt
-          : copy.workspace.user.validUntil || '2099-12-31T23:59:59.000Z';
-      this.data.userPlanExpiries.push({ userId: copy.userId, expiresAt });
-    }
+      if (upsertCred) {
+        this.data.oauthCredentials = this.data.oauthCredentials.filter(
+          (c) => !(c.blogId === upsertCred.blogId && c.network === upsertCred.network)
+        );
+        this.data.oauthCredentials.push(upsertCred);
+      }
 
-    user.version = nextVersion;
-    user.updatedAt = now;
-    await this.flush();
+      // Sync scheduledPosts index ONLY for active brands (preserve active PUBLISHING claims)
+      if (!this.data.scheduledPosts) this.data.scheduledPosts = [];
+      const publishingIds = new Set(
+        this.data.scheduledPosts
+          .filter((sp) => sp.userId === copy.userId && sp.status === 'PUBLISHING')
+          .map((sp) => sp.postId)
+      );
+      this.data.scheduledPosts = this.data.scheduledPosts.filter(
+        (sp) => !(sp.userId === copy.userId && sp.status !== 'PUBLISHING')
+      );
+      for (const post of copy.workspace.plannerPosts) {
+        if (post.status !== 'SCHEDULED' || publishingIds.has(post.id) || !activeBrands.has(post.blogId)) continue;
+        const normalizedIso =
+          zonedLocalToUtcIso(post.scheduledAt, brandTz.get(post.blogId) || 'UTC') ||
+          post.scheduledAt;
+        this.data.scheduledPosts.push({
+          postId: post.id,
+          userId: copy.userId,
+          blogId: post.blogId,
+          scheduledAt: normalizedIso,
+          status: 'SCHEDULED',
+          claimedAt: null,
+          claimToken: null,
+          updatedAt: now
+        });
+      }
+
+      // Sync userPlanExpiries index
+      if (!this.data.userPlanExpiries) this.data.userPlanExpiries = [];
+      this.data.userPlanExpiries = this.data.userPlanExpiries.filter((e) => e.userId !== copy.userId);
+      if (copy.role !== 'ADMIN' && copy.plan !== 'FREE' && copy.status === 'ACTIVE') {
+        const expiresAt =
+          copy.workspace.user.trialActive && copy.workspace.user.trialEndsAt
+            ? copy.workspace.user.trialEndsAt
+            : copy.workspace.user.validUntil || '2099-12-31T23:59:59.000Z';
+        this.data.userPlanExpiries.push({ userId: copy.userId, expiresAt });
+      }
+
+      user.version = nextVersion;
+      user.updatedAt = now;
+      try {
+        await this.flushUnlocked();
+      } catch (flushErr) {
+        // Durable snapshot write failed: revert ONLY this user's mutation, OAuth upsert, and reset
+        // consumption BEFORE releasing persistLock so no other save ever captures provisional state.
+        if (resetHit) {
+          resetHit.used = false;
+          // A prune that overlapped this save may have dropped the provisionally-used row; put it
+          // back so the reset link stays retryable after the failed write.
+          if (!this.data.passwordResets.includes(resetHit)) {
+            this.data.passwordResets = this.data.passwordResets.filter(
+              (r) => r.tokenHash !== resetHit.tokenHash
+            );
+            this.data.passwordResets.push(resetHit);
+          }
+        }
+        if (upsertCred) {
+          // Restore the previous credential ONLY when the provisional upsert is still the stored
+          // row. Credential writes and deletes serialize on persistLock, so a different row (or
+          // none) here is a state this save must not overwrite.
+          const curCredIdx = this.data.oauthCredentials.indexOf(upsertCred);
+          if (curCredIdx >= 0) {
+            this.data.oauthCredentials.splice(curCredIdx, 1);
+            if (prevOAuthCred) {
+              this.data.oauthCredentials.push(prevOAuthCred);
+            }
+          }
+        }
+        const curIdx = this.data.users.findIndex((u) => u.userId === copy.userId);
+        if (curIdx >= 0 && this.data.users[curIdx] === copy) {
+          if (prevUserRow) {
+            this.data.users[curIdx] = prevUserRow;
+          } else {
+            this.data.users.splice(curIdx, 1);
+          }
+          this.data.brandsIndex = [
+            ...this.data.brandsIndex.filter((b) => b.userId !== copy.userId),
+            ...prevUserBrandsIndex
+          ];
+          this.data.publicSmartlinks = [
+            ...this.data.publicSmartlinks.filter((s) => s.userId !== copy.userId),
+            ...prevUserSmartlinks
+          ];
+          this.data.publicStudioReports = [
+            ...this.data.publicStudioReports.filter((r) => r.userId !== copy.userId),
+            ...prevUserStudioReports
+          ];
+          if (this.data.autolistSchedules) {
+            this.data.autolistSchedules = [
+              ...this.data.autolistSchedules.filter((a) => a.userId !== copy.userId),
+              ...prevUserAutolists
+            ];
+          }
+          if (this.data.scheduledPosts) {
+            this.data.scheduledPosts = [
+              ...this.data.scheduledPosts.filter((sp) => !(sp.userId === copy.userId && sp.status !== 'PUBLISHING')),
+              ...prevUserScheduled
+            ];
+          }
+          if (this.data.userPlanExpiries) {
+            this.data.userPlanExpiries = [
+              ...this.data.userPlanExpiries.filter((e) => e.userId !== copy.userId),
+              ...prevUserExpiries
+            ];
+          }
+          user.version = prevCallerVersion;
+          user.updatedAt = prevCallerUpdatedAt;
+        }
+        throw flushErr;
+      }
+    });
   }
 
   async createSession(session: SessionRow): Promise<void> {
@@ -430,9 +612,13 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async createInvitation(inv: InvitationRow, memberId?: string): Promise<void> {
     await this.ensureReady();
-    this.data.invitations = this.data.invitations.filter((i) => i.token !== inv.token);
+    const storedToken = await hashStoredToken(inv.token);
+    this.data.invitations = this.data.invitations.filter(
+      (i) => i.token !== storedToken && i.token !== inv.token
+    );
     this.data.invitations.push({
       ...inv,
+      token: storedToken,
       email: inv.email.toLowerCase(),
       memberId: memberId ?? inv.memberId ?? null
     });
@@ -441,7 +627,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async getInvitation(token: string): Promise<InvitationRow | null> {
     await this.ensureReady();
-    const hit = this.data.invitations.find((i) => i.token === token);
+    const hashed = await hashStoredToken(token);
+    const hit = this.data.invitations.find((i) => i.token === hashed || i.token === token);
     return hit ? { ...hit, assignedBrands: [...hit.assignedBrands] } : null;
   }
 
@@ -450,7 +637,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
     maxAgeMs = DEFAULT_INVITATION_MAX_AGE_MS
   ): Promise<'claimed' | 'not_found' | 'already_accepted' | 'revoked' | 'expired' | 'in_progress'> {
     await this.ensureReady();
-    const hit = this.data.invitations.find((i) => i.token === token);
+    const hashed = await hashStoredToken(token);
+    const hit = this.data.invitations.find((i) => i.token === hashed || i.token === token);
     if (!hit) return 'not_found';
     if (hit.status === 'ACCEPTED') return 'already_accepted';
     if (hit.status === 'REVOKED') return 'revoked';
@@ -464,7 +652,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async releaseInvitationClaim(token: string): Promise<void> {
     await this.ensureReady();
-    const hit = this.data.invitations.find((i) => i.token === token);
+    const hashed = await hashStoredToken(token);
+    const hit = this.data.invitations.find((i) => i.token === hashed || i.token === token);
     if (hit && hit.status === 'ACCEPTING') {
       hit.status = 'PENDING';
       await this.flush();
@@ -473,7 +662,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async markInvitationAccepted(token: string): Promise<void> {
     await this.ensureReady();
-    const hit = this.data.invitations.find((i) => i.token === token);
+    const hashed = await hashStoredToken(token);
+    const hit = this.data.invitations.find((i) => i.token === hashed || i.token === token);
     if (hit && (hit.status === 'PENDING' || hit.status === 'ACCEPTING')) {
       hit.status = 'ACCEPTED';
       await this.flush();
@@ -482,7 +672,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async revokeInvitation(token: string): Promise<void> {
     await this.ensureReady();
-    const hit = this.data.invitations.find((i) => i.token === token);
+    const hashed = await hashStoredToken(token);
+    const hit = this.data.invitations.find((i) => i.token === hashed || i.token === token);
     if (hit && (hit.status === 'PENDING' || hit.status === 'ACCEPTING')) {
       hit.status = 'REVOKED';
       await this.flush();
@@ -850,24 +1041,36 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async saveOAuthCredential(row: OAuthCredentialRow): Promise<void> {
     await this.ensureReady();
-    this.data.oauthCredentials = this.data.oauthCredentials.filter(
-      (c) => !(c.blogId === row.blogId && c.network === row.network)
-    );
-    this.data.oauthCredentials.push({ ...row });
-    await this.flush();
+    // Mutate and flush inside persistLock so this write is ordered after any in-flight saveUser
+    // (whose failed-flush rollback would otherwise undo it) and is rolled back if its own flush fails.
+    await this.withPersistLock(async () => {
+      const prev = this.data.oauthCredentials;
+      this.data.oauthCredentials = prev.filter(
+        (c) => !(c.blogId === row.blogId && c.network === row.network)
+      );
+      this.data.oauthCredentials.push({ ...row });
+      try {
+        await this.flushUnlocked();
+      } catch (flushErr) {
+        this.data.oauthCredentials = prev;
+        throw flushErr;
+      }
+    });
   }
 
   async getOAuthCredential(blogId: number, network: NetworkKey): Promise<OAuthCredentialRow | null> {
     await this.ensureReady();
-    const hit = this.data.oauthCredentials.find((c) => c.blogId === blogId && c.network === network);
-    return hit ? { ...hit } : null;
+    return this.withPersistLock(async () => {
+      const hit = this.data.oauthCredentials.find((c) => c.blogId === blogId && c.network === network);
+      return hit ? { ...hit } : null;
+    });
   }
 
   async listOAuthCredentialsByBlog(blogId: number): Promise<OAuthCredentialRow[]> {
     await this.ensureReady();
-    return this.data.oauthCredentials
+    return this.withPersistLock(async () => this.data.oauthCredentials
       .filter((c) => c.blogId === blogId)
-      .map((c) => ({ ...c }));
+      .map((c) => ({ ...c })));
   }
 
   async listStaleOAuthCredentials(
@@ -876,28 +1079,44 @@ export class MemoryPlatformRepository implements PlatformRepository {
   ): Promise<Array<{ userId: number; blogId: number; network: NetworkKey; updatedAt: string }>> {
     await this.ensureReady();
     const limit = Math.max(1, Math.min(20, Math.floor(options?.limit ?? 1)));
-    return this.data.oauthCredentials
+    return this.withPersistLock(async () => this.data.oauthCredentials
       .filter((c) => c.updatedAt <= cutoffIso && (options?.onlyUserId === undefined || c.userId === options.onlyUserId))
       .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))
       .slice(0, limit)
-      .map((c) => ({ userId: c.userId, blogId: c.blogId, network: c.network, updatedAt: c.updatedAt }));
+      .map((c) => ({ userId: c.userId, blogId: c.blogId, network: c.network, updatedAt: c.updatedAt })));
   }
 
   async touchOAuthCredentialSync(blogId: number, network: NetworkKey, syncedAtIso: string): Promise<void> {
     await this.ensureReady();
-    const hit = this.data.oauthCredentials.find((c) => c.blogId === blogId && c.network === network);
-    if (hit) {
+    await this.withPersistLock(async () => {
+      const hit = this.data.oauthCredentials.find((c) => c.blogId === blogId && c.network === network);
+      if (!hit) return;
+      const previous = hit.updatedAt;
       hit.updatedAt = syncedAtIso;
-      await this.flush();
-    }
+      try {
+        await this.flushUnlocked();
+      } catch (error) {
+        hit.updatedAt = previous;
+        throw error;
+      }
+    });
   }
 
   async deleteOAuthCredential(blogId: number, network: NetworkKey): Promise<void> {
     await this.ensureReady();
-    this.data.oauthCredentials = this.data.oauthCredentials.filter(
-      (c) => !(c.blogId === blogId && c.network === network)
-    );
-    await this.flush();
+    // Mutate and flush inside persistLock: a disconnect that overlaps a saveUser credential upsert
+    // must run after that save settles, so its failed-flush rollback can never restore the
+    // credential this call removed.
+    await this.withPersistLock(async () => {
+      const prev = this.data.oauthCredentials;
+      this.data.oauthCredentials = prev.filter((c) => !(c.blogId === blogId && c.network === network));
+      try {
+        await this.flushUnlocked();
+      } catch (flushErr) {
+        this.data.oauthCredentials = prev;
+        throw flushErr;
+      }
+    });
   }
 
   async findOAuthCredentialByAccountId(
@@ -907,10 +1126,10 @@ export class MemoryPlatformRepository implements PlatformRepository {
     await this.ensureReady();
     const cleanId = accountId.trim();
     if (!cleanId) return null;
-    const hit = this.data.oauthCredentials.find(
-      (c) => c.network === network && c.accountId === cleanId
-    );
-    return hit ? { ...hit } : null;
+    return this.withPersistLock(async () => {
+      const hit = this.data.oauthCredentials.find((c) => c.network === network && c.accountId === cleanId);
+      return hit ? { ...hit } : null;
+    });
   }
 
   async listDueScheduledPosts(
@@ -939,34 +1158,53 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async claimScheduledPost(postId: string, staleSeconds = 120): Promise<string | null> {
     await this.ensureReady();
-    if (!this.data.scheduledPosts) this.data.scheduledPosts = [];
-    const row = this.data.scheduledPosts.find((p) => p.postId === postId);
-    if (!row) return null;
-    const nowMs = Date.now();
-    const nowIso = new Date(nowMs).toISOString();
-    const staleIso = new Date(nowMs - staleSeconds * 1000).toISOString();
-    const claimable =
-      row.status === 'SCHEDULED' ||
-      (row.status === 'PUBLISHING' && Boolean(row.claimedAt) && row.claimedAt! <= staleIso);
-    if (!claimable) return null;
-    const claimToken = randomToken('pub', 10);
-    row.status = 'PUBLISHING';
-    row.claimedAt = nowIso;
-    row.claimToken = claimToken;
-    row.updatedAt = nowIso;
-    await this.flush();
-    return claimToken;
+    // Claims are taken, renewed and finalized under the same persist lock. A finalize whose flush
+    // fails restores its own snapshot of the row; a claim changed outside the lock while that
+    // flush was pending would be overwritten by the restore.
+    return this.withPersistLock(async () => {
+      if (!this.data.scheduledPosts) this.data.scheduledPosts = [];
+      const row = this.data.scheduledPosts.find((p) => p.postId === postId);
+      if (!row) return null;
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const staleIso = new Date(nowMs - staleSeconds * 1000).toISOString();
+      const claimable =
+        row.status === 'SCHEDULED' ||
+        (row.status === 'PUBLISHING' && Boolean(row.claimedAt) && row.claimedAt! <= staleIso);
+      if (!claimable) return null;
+      const prior = { ...row };
+      const claimToken = randomToken('pub', 10);
+      row.status = 'PUBLISHING';
+      row.claimedAt = nowIso;
+      row.claimToken = claimToken;
+      row.updatedAt = nowIso;
+      try {
+        await this.flushUnlocked();
+      } catch (error) {
+        Object.assign(row, prior);
+        throw error;
+      }
+      return claimToken;
+    });
   }
 
   async renewPublishClaim(postId: string, claimToken: string): Promise<boolean> {
     await this.ensureReady();
-    const row = this.data.scheduledPosts?.find((post) =>
-      post.postId === postId && post.claimToken === claimToken && post.status === 'PUBLISHING'
-    );
-    if (!row) return false;
-    row.claimedAt = row.updatedAt = new Date().toISOString();
-    await this.flush();
-    return true;
+    return this.withPersistLock(async () => {
+      const row = this.data.scheduledPosts?.find((post) =>
+        post.postId === postId && post.claimToken === claimToken && post.status === 'PUBLISHING'
+      );
+      if (!row) return false;
+      const prior = { ...row };
+      row.claimedAt = row.updatedAt = new Date().toISOString();
+      try {
+        await this.flushUnlocked();
+      } catch (error) {
+        Object.assign(row, prior);
+        throw error;
+      }
+      return true;
+    });
   }
 
   async claimManualPostPublish(params: {
@@ -977,56 +1215,112 @@ export class MemoryPlatformRepository implements PlatformRepository {
     staleSeconds?: number;
   }): Promise<string | null> {
     await this.ensureReady();
-    if (!this.data.scheduledPosts) this.data.scheduledPosts = [];
-    const staleSeconds = params.staleSeconds ?? 120;
-    const nowMs = Date.now();
-    const nowIso = new Date(nowMs).toISOString();
-    const staleIso = new Date(nowMs - staleSeconds * 1000).toISOString();
+    return this.withPersistLock(async () => {
+      if (!this.data.scheduledPosts) this.data.scheduledPosts = [];
+      const scheduledPosts = this.data.scheduledPosts;
+      const staleSeconds = params.staleSeconds ?? 120;
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const staleIso = new Date(nowMs - staleSeconds * 1000).toISOString();
 
-    let row = this.data.scheduledPosts.find((p) => p.postId === params.postId);
-    if (!row) {
-      row = {
+      const existing = scheduledPosts.find((p) => p.postId === params.postId);
+      if (existing?.status === 'PUBLISHED') return null;
+      if (existing?.status === 'PUBLISHING' && existing.claimedAt && existing.claimedAt > staleIso) return null;
+      const row = existing ?? {
         postId: params.postId,
         userId: params.userId,
         blogId: params.blogId,
         scheduledAt: params.scheduledAt,
-        status: 'FAILED',
+        status: 'FAILED' as const,
         claimedAt: null,
         claimToken: null,
         updatedAt: nowIso
       };
-      this.data.scheduledPosts.push(row);
-    }
-    if (row.status === 'PUBLISHED') return null;
-    if (row.status === 'PUBLISHING' && row.claimedAt && row.claimedAt > staleIso) return null;
-    const claimToken = randomToken('pub', 10);
-    row.status = 'PUBLISHING';
-    row.claimedAt = nowIso;
-    row.claimToken = claimToken;
-    row.updatedAt = nowIso;
-    await this.flush();
-    return claimToken;
+      const prior = existing ? { ...existing } : null;
+      if (!existing) scheduledPosts.push(row);
+      const claimToken = randomToken('pub', 10);
+      row.status = 'PUBLISHING';
+      row.claimedAt = nowIso;
+      row.claimToken = claimToken;
+      row.updatedAt = nowIso;
+      try {
+        await this.flushUnlocked();
+      } catch (error) {
+        if (prior) Object.assign(row, prior);
+        else {
+          const at = scheduledPosts.indexOf(row);
+          if (at >= 0) scheduledPosts.splice(at, 1);
+        }
+        throw error;
+      }
+      return claimToken;
+    });
   }
 
   async finalizeScheduledPost(
     postId: string,
     claimToken: string,
     finalStatus: 'PUBLISHED' | 'FAILED' | 'SCHEDULED',
-    rescheduleAtIso?: string
-  ): Promise<void> {
+    rescheduleAtIso?: string,
+    expectedWorkspaceVersion?: number
+  ): Promise<boolean> {
     await this.ensureReady();
-    const row = (this.data.scheduledPosts ?? []).find(
-      (p) => p.postId === postId && p.claimToken === claimToken
-    );
-    if (!row) return;
-    row.status = finalStatus;
-    if (finalStatus === 'SCHEDULED' && rescheduleAtIso) {
-      row.scheduledAt = rescheduleAtIso;
+    return this.withPersistLock(async () => {
+      const row = (this.data.scheduledPosts ?? []).find(
+        (p) => p.postId === postId && p.claimToken === claimToken
+      );
+      if (!row) return false;
+      if (expectedWorkspaceVersion !== undefined) {
+        const version = this.data.users.find((u) => u.userId === row.userId)?.version ?? 0;
+        if (version !== expectedWorkspaceVersion) return false;
+      }
+      const prior = { ...row };
+      row.status = finalStatus;
+      if (finalStatus === 'SCHEDULED' && rescheduleAtIso) {
+        row.scheduledAt = rescheduleAtIso;
+        row.claimedAt = null;
+      }
+      row.claimToken = null;
+      row.updatedAt = new Date().toISOString();
+      try {
+        await this.flushUnlocked();
+      } catch (error) {
+        Object.assign(row, prior);
+        throw error;
+      }
+      return true;
+    });
+  }
+
+  async releaseScheduledPostClaimFromCommittedPost(
+    postId: string,
+    claimToken: string
+  ): Promise<'PUBLISHED' | 'FAILED' | 'SCHEDULED' | null> {
+    await this.ensureReady();
+    return this.withPersistLock(async () => {
+      const row = (this.data.scheduledPosts ?? []).find(
+        (p) => p.postId === postId && p.claimToken === claimToken
+      );
+      if (!row) return null;
+      // Read under the same lock that workspace saves commit under.
+      const committed = this.data.users
+        .find((u) => u.userId === row.userId)
+        ?.workspace.plannerPosts?.find((p) => p.id === postId);
+      const finalStatus =
+        committed?.status === 'SCHEDULED' ? 'SCHEDULED' : committed?.status === 'PUBLISHED' ? 'PUBLISHED' : 'FAILED';
+      const prior = { ...row };
+      row.status = finalStatus;
       row.claimedAt = null;
-    }
-    row.claimToken = null;
-    row.updatedAt = new Date().toISOString();
-    await this.flush();
+      row.claimToken = null;
+      row.updatedAt = new Date().toISOString();
+      try {
+        await this.flushUnlocked();
+      } catch (error) {
+        Object.assign(row, prior);
+        throw error;
+      }
+      return finalStatus;
+    });
   }
 
   async listDueAutoLists(
@@ -1384,7 +1678,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
     rows: BrandMembershipRow[]
   ): Promise<boolean> {
     await this.ensureReady();
-    const inv = this.data.invitations.find((i) => i.token === token);
+    const hashed = await hashStoredToken(token);
+    const inv = this.data.invitations.find((i) => i.token === hashed || i.token === token);
     if (!inv || inv.status !== 'ACCEPTING') return false;
     if (!this.data.brandMemberships) this.data.brandMemberships = [];
     for (const row of rows) {
@@ -1749,69 +2044,138 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async scrubHistoricalTelemetry() {
     await this.ensureReady();
+    // Pass 1 (read-only): resolve every async token hash BEFORE mutating any URL in the live
+    // snapshot so no concurrent local-file flush can persist redacted URLs while tokens stay valid.
+    const resolvedHashes = new Map<string, string>();
+    const collectPendingTokens = (): Array<{ kind: 'verification' | 'reset' | 'invite'; token: string }> => {
+      const pending: Array<{ kind: 'verification' | 'reset' | 'invite'; token: string }> = [];
+      for (const ev of this.data.webEvents) {
+        pending.push(...extractExposedAuthTokensFromUrl(ev.path));
+        pending.push(...extractExposedAuthTokensFromUrl(ev.referrer));
+      }
+      for (const u of this.data.users) {
+        for (const ev of u.workspace.attributionEvents) {
+          pending.push(...extractExposedAuthTokensFromUrl(ev.path));
+          pending.push(...extractExposedAuthTokensFromUrl(ev.referral));
+        }
+      }
+      return pending;
+    };
+
+    const resolveMissingHashes = async (
+      items: Array<{ kind: 'verification' | 'reset' | 'invite'; token: string }>
+    ): Promise<void> => {
+      for (const item of items) {
+        const key = `${item.kind}:${item.token}`;
+        if (resolvedHashes.has(key)) continue;
+        const hash = item.kind === 'reset' ? await sha256Hex(item.token) : await hashStoredToken(item.token);
+        resolvedHashes.set(key, hash);
+      }
+    };
+
+    await resolveMissingHashes(collectPendingTokens());
+
     let scrubbedWebEvents = 0;
     let scrubbedWorkspaces = 0;
-    const exposedTokens: Array<{ kind: 'verification' | 'reset' | 'invite'; token: string }> = [];
-
-    for (const ev of this.data.webEvents) {
-      exposedTokens.push(...extractExposedAuthTokensFromUrl(ev.path));
-      exposedTokens.push(...extractExposedAuthTokensFromUrl(ev.referrer));
-      const cleanPath = sanitizeTelemetryPath(ev.path);
-      const cleanRef = sanitizeTelemetryReferrer(ev.referrer);
-      if (cleanPath !== ev.path || cleanRef !== ev.referrer) {
-        ev.path = cleanPath;
-        ev.referrer = cleanRef;
-        scrubbedWebEvents += 1;
-      }
-    }
-
-    for (const u of this.data.users) {
-      let changed = false;
-      for (const ev of u.workspace.attributionEvents) {
-        exposedTokens.push(...extractExposedAuthTokensFromUrl(ev.path));
-        exposedTokens.push(...extractExposedAuthTokensFromUrl(ev.referral));
-        const cleanPath = sanitizeTelemetryPath(ev.path);
-        const cleanRef = sanitizeTelemetryReferrer(ev.referral);
-        if (cleanPath !== ev.path || cleanRef !== ev.referral) {
-          ev.path = cleanPath;
-          ev.referral = cleanRef;
-          changed = true;
-        }
-      }
-      if (changed) scrubbedWorkspaces += 1;
-    }
-
     let invalidatedTokens = 0;
-    const seen = new Set<string>();
-    for (const item of exposedTokens) {
-      const k = `${item.kind}:${item.token}`;
-      if (seen.has(k)) continue;
-      seen.add(k);
-      if (item.kind === 'verification') {
-        const hit = this.data.users.find((u) => u.verificationToken === item.token);
-        if (hit) {
-          hit.verificationToken = null;
-          invalidatedTokens += 1;
+
+    // Pass 2 (atomic under persistLock): redact URLs and invalidate every matched token synchronously
+    // with zero awaits between redaction and invalidation before flushing.
+    for (let pass = 0; pass < 3; pass += 1) {
+      const missingBeforeCommit = await this.withPersistLock(async () => {
+        const currentTokens = collectPendingTokens();
+        const unhashed = currentTokens.filter((item) => !resolvedHashes.has(`${item.kind}:${item.token}`));
+        if (unhashed.length > 0 && pass < 2) {
+          return unhashed;
         }
-      } else if (item.kind === 'reset') {
-        const tokenHash = await sha256Hex(item.token);
-        const hit = this.data.passwordResets.find((r) => r.tokenHash === tokenHash && !r.used);
-        if (hit) {
-          hit.used = true;
-          invalidatedTokens += 1;
+        const exposedTokens: Array<{ kind: 'verification' | 'reset' | 'invite'; token: string }> = [];
+        let passScrubbedWeb = 0;
+        let passScrubbedWs = 0;
+
+        for (const ev of this.data.webEvents) {
+          const evTokens = [
+            ...extractExposedAuthTokensFromUrl(ev.path),
+            ...extractExposedAuthTokensFromUrl(ev.referrer)
+          ];
+          if (evTokens.some((t) => !resolvedHashes.has(`${t.kind}:${t.token}`))) continue;
+          exposedTokens.push(...evTokens);
+          const cleanPath = sanitizeTelemetryPath(ev.path);
+          const cleanRef = sanitizeTelemetryReferrer(ev.referrer);
+          if (cleanPath !== ev.path || cleanRef !== ev.referrer) {
+            ev.path = cleanPath;
+            ev.referrer = cleanRef;
+            passScrubbedWeb += 1;
+          }
         }
-      } else if (item.kind === 'invite') {
-        const hit = this.data.invitations.find((i) => i.token === item.token && i.status === 'PENDING');
-        if (hit) {
-          hit.status = 'REVOKED';
-          invalidatedTokens += 1;
+
+        for (const u of this.data.users) {
+          let changed = false;
+          for (const ev of u.workspace.attributionEvents) {
+            const evTokens = [
+              ...extractExposedAuthTokensFromUrl(ev.path),
+              ...extractExposedAuthTokensFromUrl(ev.referral)
+            ];
+            if (evTokens.some((t) => !resolvedHashes.has(`${t.kind}:${t.token}`))) continue;
+            exposedTokens.push(...evTokens);
+            const cleanPath = sanitizeTelemetryPath(ev.path);
+            const cleanRef = sanitizeTelemetryReferrer(ev.referral);
+            if (cleanPath !== ev.path || cleanRef !== ev.referral) {
+              ev.path = cleanPath;
+              ev.referral = cleanRef;
+              changed = true;
+            }
+          }
+          if (changed) passScrubbedWs += 1;
         }
-      }
+
+        let passInvalidated = 0;
+        const seen = new Set<string>();
+        const nowIso = new Date().toISOString();
+        for (const item of exposedTokens) {
+          const k = `${item.kind}:${item.token}`;
+          if (seen.has(k)) continue;
+          seen.add(k);
+          const hashed = resolvedHashes.get(k);
+          if (!hashed) continue;
+          if (item.kind === 'verification') {
+            const hit = this.data.users.find(
+              (u) => u.verificationToken === hashed || u.verificationToken === item.token
+            );
+            if (hit) {
+              hit.verificationToken = null;
+              hit.version = (typeof hit.version === 'number' && Number.isFinite(hit.version) ? hit.version : 0) + 1;
+              hit.updatedAt = nowIso;
+              passInvalidated += 1;
+            }
+          } else if (item.kind === 'reset') {
+            const hit = this.data.passwordResets.find((r) => r.tokenHash === hashed && !r.used);
+            if (hit) {
+              hit.used = true;
+              passInvalidated += 1;
+            }
+          } else if (item.kind === 'invite') {
+            const hit = this.data.invitations.find(
+              (i) => (i.token === hashed || i.token === item.token) && i.status === 'PENDING'
+            );
+            if (hit) {
+              hit.status = 'REVOKED';
+              passInvalidated += 1;
+            }
+          }
+        }
+
+        scrubbedWebEvents += passScrubbedWeb;
+        scrubbedWorkspaces += passScrubbedWs;
+        invalidatedTokens += passInvalidated;
+        if (passScrubbedWeb + passScrubbedWs + passInvalidated > 0) {
+          await this.flushUnlocked();
+        }
+        return null;
+      });
+      if (!missingBeforeCommit) break;
+      await resolveMissingHashes(missingBeforeCommit);
     }
 
-    if (scrubbedWebEvents + scrubbedWorkspaces + invalidatedTokens > 0) {
-      await this.flush();
-    }
     return { scrubbedWebEvents, scrubbedWorkspaces, invalidatedTokens };
   }
 

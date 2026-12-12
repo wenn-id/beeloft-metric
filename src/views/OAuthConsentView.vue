@@ -40,22 +40,29 @@
           <div class="bm-client-box">
             <div class="bm-client-box__head">
               <strong>{{ preview.clientName }}</strong>
-              <BmBadge tone="accent">Remote MCP</BmBadge>
+              <BmBadge tone="warning">Unverified Dynamic Client</BmBadge>
             </div>
             <p class="bm-client-meta">
               Signed in as <strong>{{ store.user?.email }}</strong>
             </p>
             <p class="bm-client-meta">
+              {{ hasRedirectHost ? 'Redirect host:' : 'Callback destination:' }}
+              <strong><code>{{ redirectDestination }}</code></strong>
+            </p>
+            <p v-if="hasRedirectHost" class="bm-client-meta">
               Redirect URI: <code>{{ preview.redirectUri }}</code>
             </p>
             <p v-if="preview.resource" class="bm-client-meta">
               Resource: <code>{{ preview.resource }}</code>
             </p>
+            <p class="bm-client-meta">
+              Client names are self-reported during registration. Verify the {{ hasRedirectHost ? 'redirect host' : 'callback destination' }} above before approving.
+            </p>
           </div>
 
           <div class="bm-safety-note">
             <strong>6-Gate Human Approval stays active:</strong>
-            This connection always runs with <code>api_token</code> privileges. It can never self-approve Tasks, rotate your API key, or publish live posts without your manual browser approval in <strong>My Tasks</strong>.
+            This connection always runs with <code>api_token</code> privileges on <code>/mcp</code> only and can only use scopes already enabled in your account settings. Approving here never enables disabled scopes on your account.
           </div>
 
           <div class="bm-section-block">
@@ -73,10 +80,12 @@
                 :key="sc.id"
                 :for="`consent-sc-${sc.id}`"
                 class="bm-consent-row"
+                :class="{ 'bm-consent-row--disabled': !isAccountScopeEnabled(sc.id) }"
               >
                 <input
                   :id="`consent-sc-${sc.id}`"
                   type="checkbox"
+                  :disabled="!isAccountScopeEnabled(sc.id)"
                   :checked="selectedScopes.includes(sc.id)"
                   @change="toggleScope(sc.id, ($event.target as HTMLInputElement).checked)"
                 />
@@ -84,11 +93,16 @@
                   <span class="bm-consent-row__title">
                     <strong>{{ sc.label }}</strong>
                     <code>{{ sc.id }}</code>
+                    <BmBadge v-if="!isAccountScopeEnabled(sc.id)" tone="neutral">Disabled in account</BmBadge>
                   </span>
                   <small>{{ sc.description }}</small>
                 </span>
               </label>
             </div>
+            <p class="bm-client-meta">
+              Need a scope that is disabled above? Enable it explicitly first in
+              <router-link to="/user-settings/api">Settings -&gt; API, MCP &amp; 2FA</router-link>.
+            </p>
           </div>
 
           <div v-if="preview.accessibleBrands.length > 0" class="bm-section-block">
@@ -208,7 +222,27 @@ const groupedCatalog = computed(() => {
   ].filter((g) => g.items.length > 0);
 });
 
+const redirectHost = computed(() => {
+  const serverHost = (preview.value?.redirectHost || '').trim();
+  if (serverHost) return serverHost;
+  const raw = (preview.value?.redirectUri || '').trim();
+  if (!raw) return '';
+  try {
+    return new URL(raw).host;
+  } catch {
+    return '';
+  }
+});
+
+const hasRedirectHost = computed(() => Boolean(redirectHost.value));
+const redirectDestination = computed(() => redirectHost.value || preview.value?.redirectUri || '');
+
+function isAccountScopeEnabled(scopeId: string): boolean {
+  return (preview.value?.accountApprovedScopes ?? []).includes(scopeId);
+}
+
 function toggleScope(id: string, checked: boolean): void {
+  if (!isAccountScopeEnabled(id)) return;
   if (checked && !selectedScopes.value.includes(id)) {
     selectedScopes.value = [...selectedScopes.value, id];
   } else if (!checked) {
@@ -258,7 +292,8 @@ async function loadPreview(): Promise<void> {
       `/api/v2/mcp/oauth/authorize-preview?${qs.toString()}`
     );
     preview.value = res.data;
-    selectedScopes.value = [...res.data.requestedScopes];
+    const enabledAccountScopes = new Set(res.data.accountApprovedScopes ?? []);
+    selectedScopes.value = res.data.requestedScopes.filter((s) => enabledAccountScopes.has(s));
     selectedBrandIds.value = res.data.accessibleBrands.map((b) => b.blogId);
   } catch (err) {
     errorMsg.value =

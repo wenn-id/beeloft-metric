@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { buildApp } from '../app.js';
+import { buildBrowserTestApp as buildApp } from './testBrowserApp.js';
 import { runScheduledJobs } from '../jobs/scheduler.js';
 import { hmacSha256Hex } from '../security/crypto.js';
 import { D1PlatformRepository } from '../storage/d1Repository.js';
@@ -272,12 +272,16 @@ describe('Audit 3 Medium Findings (#58-#66 / Audit #11-#19)', () => {
       return new Response(JSON.stringify({ id: 'relay-ok' }), { status: 200 });
     });
 
-    // 1. Test mail uses org relay
+    // 1. Test mail uses org relay (requires verified email and sends to own verified address per SEC-15)
+    const ownerForVerify = (await repo.getUserById(owner.userId))!;
+    ownerForVerify.emailVerified = true;
+    ownerForVerify.workspace.user.emailVerified = true;
+    await repo.saveUser(ownerForVerify);
     const testMail = await app.inject({
       method: 'POST',
       url: '/api/v2/agency-CK/default/test-mail',
       headers: { cookie: owner.cookie },
-      payload: { recipient: 'check@agency-mail.example' }
+      payload: {}
     });
     expect(testMail.statusCode).toBe(200);
     expect(testMail.json().data.delivered).toBe(true);
@@ -329,7 +333,7 @@ describe('Audit 3 Medium Findings (#58-#66 / Audit #11-#19)', () => {
       true
     );
     expect(relayPayloads.map((p) => p.body.to)).toEqual([
-      'check@agency-mail.example',
+      'relay-owner@beeloft.id',
       'editor@agency-mail.example',
       'approver@agency-mail.example'
     ]);

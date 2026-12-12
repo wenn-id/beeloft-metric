@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { buildApp } from '../app.js';
+import { buildBrowserTestApp as buildApp } from './testBrowserApp.js';
 import { handleEdgeScheduled } from '../cloudflare/edgeRouter.js';
 import { runScheduledJobs } from '../jobs/scheduler.js';
 import { hmacSha256Hex } from '../security/crypto.js';
@@ -252,7 +252,7 @@ describe('Audit Remediation Issues #11 through #15 (Real SQLite D1 + API + Worke
       const reg = await app.inject({
         method: 'POST',
         url: '/api/v2/auth/register',
-        headers: { 'cf-connecting-ip': `198.51.100.${i}` },
+        headers: { 'x-forwarded-for': `198.51.100.${i}` },
         payload: {
           name: `Tenant ${i}`,
           email: `tenant12_${i}@beeloft.test`,

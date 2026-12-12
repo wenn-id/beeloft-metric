@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { buildApp } from '../app.js';
+import { buildBrowserTestApp as buildApp } from './testBrowserApp.js';
 import { runScheduledJobs } from '../jobs/scheduler.js';
 import { hmacSha256Hex, sha256Hex } from '../security/crypto.js';
 import { fulfillPaidOrder } from '../services/billing.js';
@@ -504,13 +504,22 @@ describe('Re-audit High Blockers (#32-#40 / Audit #1-#9)', () => {
     const collabRow = (await repo.getUserByEmail('fresh-editor@beeloft.id'))!;
     expect(collabRow.emailVerified).toBe(false);
     expect(collabRow.verificationToken).toBeTruthy();
-    expect(
-      sentEmails.some(
-        (m) =>
-          m.to === 'fresh-editor@beeloft.id' &&
-          m.text.includes(`/activate-user?token=${encodeURIComponent(collabRow.verificationToken!)}`)
-      )
-    ).toBe(true);
+    const verifyEmailMsg = sentEmails.find(
+      (m) => m.to === 'fresh-editor@beeloft.id' && m.text.includes('/activate-user?token=')
+    );
+    expect(verifyEmailMsg).toBeTruthy();
+    const tokenMatch = verifyEmailMsg!.text.match(/\/activate-user\?token=([^\s]+)/);
+    expect(tokenMatch?.[1]).toBeTruthy();
+    const emailedVerifyToken = decodeURIComponent(tokenMatch![1]);
+    // Emailed token must be a redeemable raw token (never the stored sha256 hash)
+    expect(emailedVerifyToken).not.toMatch(/^sha256:/);
+    const redeemRetryVerify = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/verify-email',
+      payload: { token: emailedVerifyToken }
+    });
+    expect(redeemRetryVerify.statusCode).toBe(200);
+    expect((await repo.getUserByEmail('fresh-editor@beeloft.id'))!.emailVerified).toBe(true);
 
     // 3. Collaborator changes email, then owner removes collaborator -> membership MUST be revoked!
     const changeEmailRes = await app.inject({

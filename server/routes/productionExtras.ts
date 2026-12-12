@@ -9,18 +9,27 @@ import {
   escapeHtml,
   fetchWithTimeout,
   getClientIp,
+  getCookieValue,
   getRequestOrigin,
+  isHttpsRequest,
+  requireAdminSession,
   requireAuthContext,
   requireUser,
+  resolveAuthContext,
   resolveAuthenticatedUser,
   sanitizeExternalUrl,
-  sanitizePublicHttpsUrl
+  sanitizePublicHttpsUrl,
+  SESSION_COOKIE_NAME
 } from '../security/authGuard.js';
 import { MCP_SCOPE_CATALOG, validateMcpScopesInput } from '../services/mcpScopes.js';
 import {
   buildTotpUri,
+  formatMaskedApiTokenPrefix,
   generateTotpSecret,
+  hashStoredToken,
+  isNonAuthenticableApiToken,
   randomToken,
+  sha256Hex,
   timingSafeEqualStr,
   verifyPassword,
   verifyTotpCode
@@ -75,14 +84,22 @@ import {
 import {
   buildOAuthAuthorizeUrl,
   buildOAuthPopupBridgeHtml,
-  exchangeOAuthCallback
+  exchangeOAuthCallback,
+  OAUTH_POPUP_BRIDGE_SCRIPT
 } from '../services/oauthFlow.js';
 import {
   dispatchOutboundSocialReply,
   processPendingFlowDeliveries,
+  receiptMatchesPostDestination,
+  expandAccountHistoryReceipts,
+  mergeDeliveryResults,
   validatePostDestinationCapabilities,
   verifyWebhookSignature
 } from '../services/socialPublish.js';
+import {
+  getPendingNoWriteApprovalRelease,
+  RELEASABLE_RESERVATION_DETAILS
+} from '../services/sync/remoteAdCampaigns.js';
 import { parsePlannerBulkCsv } from '../services/csvBulkImport.js';
 import {
   listOAuthProviderStatuses,
@@ -97,39 +114,45 @@ import {
 } from '../security/brandAccess.js';
 import { checkMonthlyPostQuota } from '../services/plannerQuota.js';
 import {
+  canonicalizeOverrides,
+  computeLegacyPlannerContentRevision,
   computePlannerContentRevision,
   computePlannerPostRevision,
-  postToRevisionInput
+  hasOutboundCoverFields,
+  postToRevisionInput,
+  resolvePostDestinationAccountIds,
+  sanitizeNetworkOverrides
 } from '../services/plannerRevision.js';
 import { TOKEN_SCHEDULE_HOLD_ERROR, TOKEN_SCHEDULE_HOLD_NOTE } from '../services/publishApproval.js';
 import { resolveZonedLocalDateTime, zonedLocalToUtcIso, type DstGapPolicy } from '../services/timezone.js';
 import { computeRealtimeAnalytics } from '../services/trackerScript.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { applyAdminEntitlements, createBrandRecord, PLAN_QUOTAS, UNLIMITED_BRAND_LIMIT } from '../workspaceTemplate.js';
-import type {
-  AdGroup,
-  AdKeyword,
-  AutomationFlow,
-  Brand,
-  CampaignDashboardItem,
-  CompetitorProfile,
-  InboxChannelSubtype,
-  InboxHandoffStatus,
-  KnowledgeBaseEntry,
-  LibraryPostTemplate,
-  NetworkKey,
-  PlannerIdea,
-  PlannerIdeaStage,
-  PlannerPost,
-  PlatformRepository,
-  PostDeliveryResult,
-  ReviewTask,
-  RouteRegistry,
-  StudioBlock,
-  StudioReport,
-  TeamMember,
-  UserAccountRow,
-  UserProfile
+import {
+  SavePreconditionError,
+  type AdGroup,
+  type AdKeyword,
+  type AutomationFlow,
+  type Brand,
+  type CampaignDashboardItem,
+  type CompetitorProfile,
+  type InboxChannelSubtype,
+  type InboxHandoffStatus,
+  type KnowledgeBaseEntry,
+  type LibraryPostTemplate,
+  type NetworkKey,
+  type PlannerIdea,
+  type PlannerIdeaStage,
+  type PlannerPost,
+  type PlatformRepository,
+  type PostDeliveryResult,
+  type ReviewTask,
+  type RouteRegistry,
+  type StudioBlock,
+  type StudioReport,
+  type TeamMember,
+  type UserAccountRow,
+  type UserProfile
 } from '../types.js';
 
 function decodeBase64ToBytes(raw: string): Uint8Array | null {
@@ -932,6 +955,15 @@ export function registerProductionExtraRoutes(
   // ==========================================
   // 4. OAuth2 Social Integrations, Webhooks & Scheduler Cron Trigger
   // ==========================================
+  const OAUTH_CONNECT_STATE_COOKIE = '_bm_oauth_connect_state';
+
+  // SEC-18: External same-origin bridge script so popup callbacks work under strict `script-src 'self'` CSP.
+  app.get('/api/v2/oauth/bridge.js', async (_req, reply) => {
+    reply.header('Content-Type', 'application/javascript; charset=utf-8');
+    reply.header('Cache-Control', 'public, max-age=3600');
+    return OAUTH_POPUP_BRIDGE_SCRIPT;
+  });
+
   app.get('/api/v2/oauth/providers', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
@@ -940,8 +972,16 @@ export function registerProductionExtraRoutes(
   });
 
   app.get('/api/v2/oauth/:network/authorize', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    if (auth.authMethod !== 'session') {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Connecting social channels requires a signed-in human browser session.'
+      };
+    }
+    const user = auth.user;
     const { network } = req.params as { network: NetworkKey };
     const q = (req.query ?? {}) as {
       blogId?: string;
@@ -983,6 +1023,18 @@ export function registerProductionExtraRoutes(
       reply.code(400);
       return { error: res.error };
     }
+    // SEC-19: Bind each channel-connect attempt to its own attempt-specific HttpOnly cookie so
+    // overlapping starts or callbacks across tabs never overwrite or clear another attempt's state.
+    const stateHash = await sha256Hex(res.state);
+    const attemptCookieName = `${OAUTH_CONNECT_STATE_COOKIE}_${stateHash.slice(0, 12)}`;
+    reply.setCookie(attemptCookieName, stateHash, {
+      path: '/api/v2/oauth',
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: isHttpsRequest(req),
+      maxAge: 900
+    });
+    reply.header('Cache-Control', 'no-store');
     if (q.redirect === '1') {
       return { __redirectUrl: res.authorizeUrl } satisfies RedirectHttpPayload;
     }
@@ -1002,9 +1054,17 @@ export function registerProductionExtraRoutes(
     const stateStr = q.state || '';
     const isPopup = stateStr.startsWith('oasp');
     const authCode = q.code || q.auth_code;
+    const clearAttemptCookie = (hash: string) => {
+      reply.clearCookie(`${OAUTH_CONNECT_STATE_COOKIE}_${hash.slice(0, 12)}`, {
+        path: '/api/v2/oauth',
+        httpOnly: true,
+        sameSite: 'lax',
+        secure: isHttpsRequest(req)
+      });
+    };
+    reply.header('Cache-Control', 'no-store');
 
-    if (q.error || !authCode || !q.state) {
-      const reason = q.error_description || q.error || 'cancelled';
+    const renderCallbackError = (reason: string) => {
       const fallbackUrl = `${origin}/brands/connections?oauth=error&network=${encodeURIComponent(network)}&reason=${encodeURIComponent(reason)}`;
       if (isPopup) {
         reply.header('Content-Type', 'text/html; charset=utf-8');
@@ -1017,14 +1077,41 @@ export function registerProductionExtraRoutes(
         });
       }
       return { __redirectUrl: fallbackUrl } satisfies RedirectHttpPayload;
+    };
+
+    if (q.error || !authCode || !q.state) {
+      if (q.state) {
+        const errStateHash = await sha256Hex(q.state);
+        const errAttemptCookie = getCookieValue(req, `${OAUTH_CONNECT_STATE_COOKIE}_${errStateHash.slice(0, 12)}`) || '';
+        if (errAttemptCookie && timingSafeEqualStr(errAttemptCookie, errStateHash)) {
+          clearAttemptCookie(errStateHash);
+        }
+      }
+      const reason = q.error_description || q.error || 'cancelled';
+      return renderCallbackError(reason);
     }
+
+    // SEC-19: Require an active human browser session AND a matching per-attempt HttpOnly state
+    // cookie before consuming OAuth state or connecting any social account.
+    const auth = await resolveAuthContext(req, repo);
+    if (!auth || auth.authMethod !== 'session') {
+      return renderCallbackError('Active browser sign-in session required to finish connecting this channel.');
+    }
+    const expectedStateHash = await sha256Hex(q.state);
+    const attemptCookieVal =
+      getCookieValue(req, `${OAUTH_CONNECT_STATE_COOKIE}_${expectedStateHash.slice(0, 12)}`) || '';
+    if (!attemptCookieVal || !timingSafeEqualStr(attemptCookieVal, expectedStateHash)) {
+      return renderCallbackError('Invalid or missing OAuth state cookie. Please restart the connection from Voution.');
+    }
+    clearAttemptCookie(expectedStateHash);
 
     const res = await exchangeOAuthCallback({
       repo,
       env: req.env,
       network,
       code: authCode,
-      state: q.state
+      state: q.state,
+      authenticatedUser: auth.user
     });
 
     if ('error' in res) {
@@ -2178,19 +2265,88 @@ export function registerProductionExtraRoutes(
 
         const brand = fresh.workspace.brands.find((b) => b.blogId === activePost.blogId && !b.deleted);
         const currentContentRevision = await computePlannerContentRevision(activePost);
+        const legacyContentRevision = hasOutboundCoverFields(activePost.media)
+          ? await computeLegacyPlannerContentRevision(activePost)
+          : null;
         // Consult both embedded deliveryResults AND any immutable revision receipts recorded
         // while this post was in trash (e.g., if trashed mid-flight during manual/cron publish).
+        // When custom cover fields exist, do NOT trust a legacy embedded receipt as proof that the
+        // current cover was sent (a pre-upgrade cover edit could have changed cover A -> B while
+        // keeping A's legacy receipt). Only upgrade a legacy receipt from an immutable dispatch
+        // receiptCheckpoint whose own media snapshot matches the cover-aware currentContentRevision.
         const knownPublishedForRevision = new Map<NetworkKey, PostDeliveryResult>();
-        for (const r of activePost.deliveryResults ?? []) {
-          if (r.status === 'PUBLISHED' && (!r.contentRevision || r.contentRevision === currentContentRevision)) {
-            knownPublishedForRevision.set(r.network, { ...r, contentRevision: currentContentRevision });
+        let hasUnverifiedLegacyCoverReceipt = false;
+        // A receipt only speaks for the destination the post would be sent to now. One recorded
+        // for a different, known provider account (the brand was reconnected since) stays on its
+        // record as history: it neither marks the restored post published nor holds it. Same rule
+        // as the publisher, so restore and dispatch agree on what is already delivered.
+        const destinationAccountIds = resolvePostDestinationAccountIds(brand, activePost.networks);
+        const forCurrentDestination = (r: PostDeliveryResult): boolean =>
+          receiptMatchesPostDestination(activePost, r, destinationAccountIds?.[r.network]);
+        // Deliveries to an earlier account kept as history on a later account's result are read
+        // as receipts of their own, each against its own content revision and account. Without
+        // this, a record whose current result is for account B hides account A's confirmed
+        // delivery and the restored post would be sent to A again.
+        for (const { receipt: r, isHistory } of expandAccountHistoryReceipts(activePost.deliveryResults)) {
+          if (!activePost.networks.includes(r.network)) continue;
+          const exactCoverAwareMatch =
+            r.contentRevision === currentContentRevision ||
+            (!r.contentRevision && legacyContentRevision === null);
+          if (r.status === 'PUBLISHED' && exactCoverAwareMatch) {
+            if (forCurrentDestination(r)) {
+              knownPublishedForRevision.set(r.network, { ...r, contentRevision: currentContentRevision });
+            }
+          } else if (
+            r.status === 'PUBLISHED' &&
+            legacyContentRevision !== null &&
+            (!r.contentRevision || r.contentRevision === legacyContentRevision) &&
+            // History only speaks for the account it was recorded for.
+            (!isHistory || forCurrentDestination(r))
+          ) {
+            hasUnverifiedLegacyCoverReceipt = true;
           }
         }
-        for (const revRec of fresh.workspace.plannerPosts) {
-          if (!revRec.id.startsWith(`${activePost.id}-rev-`)) continue;
-          for (const r of revRec.deliveryResults ?? []) {
-            if (r.status === 'PUBLISHED' && (!r.contentRevision || r.contentRevision === currentContentRevision)) {
+        for (const revRec of [...fresh.workspace.plannerPosts, ...fresh.workspace.deletedPosts]) {
+          if (revRec.blogId !== activePost.blogId || !revRec.id.startsWith(`${activePost.id}-rev-`)) continue;
+          const revRecReceipts = expandAccountHistoryReceipts(revRec.deliveryResults);
+          const revRecMatchesCheckpointCover =
+            Boolean(revRec.receiptCheckpoint) &&
+            legacyContentRevision !== null &&
+            (await computePlannerContentRevision(revRec)) === currentContentRevision;
+          // An unstamped receipt carries no digest of its own, so it is tied to this content by the
+          // revision record's snapshot (text, comment, media and overrides, cover fields aside).
+          const revRecHasSameUnstampedContent =
+            revRecReceipts.some(({ receipt: r }) => r.status === 'PUBLISHED' && !r.contentRevision) &&
+            (legacyContentRevision !== null
+              ? (await computeLegacyPlannerContentRevision(revRec)) === legacyContentRevision
+              : (await computePlannerContentRevision(revRec)) === currentContentRevision);
+          for (const { receipt: r, isHistory } of revRecReceipts) {
+            if (!activePost.networks.includes(r.network) || !forCurrentDestination(r)) continue;
+            const ambiguousCover = legacyContentRevision === null && hasOutboundCoverFields(revRec.media) &&
+              r.contentRevision === currentContentRevision;
+            if (ambiguousCover && r.status === 'PUBLISHED') {
+              hasUnverifiedLegacyCoverReceipt = true;
+              continue;
+            }
+            const matchesReceipt =
+              r.contentRevision === currentContentRevision ||
+              (!r.contentRevision && legacyContentRevision === null && revRecHasSameUnstampedContent) ||
+              // Checkpoint cover evidence covers the delivery the checkpoint recorded, not an
+              // earlier account's history carried along on it (same as the publisher).
+              (!isHistory && revRecMatchesCheckpointCover && r.contentRevision === legacyContentRevision);
+            if (r.status === 'PUBLISHED' && matchesReceipt) {
               knownPublishedForRevision.set(r.network, { ...r, contentRevision: currentContentRevision });
+            } else if (
+              r.status === 'PUBLISHED' &&
+              legacyContentRevision !== null &&
+              (r.contentRevision === legacyContentRevision ||
+                (!r.contentRevision && revRecHasSameUnstampedContent))
+            ) {
+              // Pre-upgrade receipt on a revision record that is not an immutable checkpoint with
+              // matching cover content: it cannot prove which cover was sent, but the destination
+              // may already be published. Hold for review instead of re-queueing. An unstamped
+              // receipt is treated the same way as on the embedded receipts above.
+              hasUnverifiedLegacyCoverReceipt = true;
             }
           }
         }
@@ -2199,24 +2355,30 @@ export function registerProductionExtraRoutes(
           activePost.networks.every((net) => knownPublishedForRevision.has(net));
         const someDestinationsAlreadyPublished = knownPublishedForRevision.size > 0;
 
-        if (allDestinationsAlreadyPublished || activePost.status === 'PUBLISHED') {
+        if (allDestinationsAlreadyPublished || (activePost.status === 'PUBLISHED' && !hasUnverifiedLegacyCoverReceipt)) {
           activePost.status = 'PUBLISHED';
           if (knownPublishedForRevision.size > 0) {
-            const merged = new Map<NetworkKey, PostDeliveryResult>();
-            for (const r of activePost.deliveryResults ?? []) merged.set(r.network, r);
-            for (const [net, r] of knownPublishedForRevision.entries()) merged.set(net, r);
-            activePost.deliveryResults = Array.from(merged.values());
+            // Merging (instead of replacing) keeps a result recorded for another account as
+            // history on the receipt that now speaks for the destination.
+            activePost.deliveryResults = mergeDeliveryResults(
+              activePost.deliveryResults,
+              Array.from(knownPublishedForRevision.values())
+            );
           }
           activePost.notes =
             activePost.notes || 'Restored as PUBLISHED because accepted delivery receipts already exist for this revision.';
         } else if (someDestinationsAlreadyPublished) {
           activePost.status = 'DRAFT';
-          const merged = new Map<NetworkKey, PostDeliveryResult>();
-          for (const r of activePost.deliveryResults ?? []) merged.set(r.network, r);
-          for (const [net, r] of knownPublishedForRevision.entries()) merged.set(net, r);
-          activePost.deliveryResults = Array.from(merged.values());
+          activePost.deliveryResults = mergeDeliveryResults(
+            activePost.deliveryResults,
+            Array.from(knownPublishedForRevision.values())
+          );
           activePost.notes =
             'Restored as DRAFT because some destinations already have accepted delivery receipts.';
+        } else if (hasUnverifiedLegacyCoverReceipt) {
+          activePost.status = 'DRAFT';
+          activePost.notes =
+            'Restored as DRAFT for review because prior delivery receipt predates cover-image tracking.';
         } else if (!brand) {
           activePost.status = 'DRAFT';
           activePost.heldByBrandDelete = true;
@@ -2228,7 +2390,7 @@ export function registerProductionExtraRoutes(
           const relatedTasks = fresh.workspace.reviewTasks.filter(
             (t) => !t.standalone && t.postId === activePost.id && t.blogId === activePost.blogId
           );
-          const currentRevision = await computePlannerPostRevision(postToRevisionInput(activePost));
+          const currentRevision = await computePlannerPostRevision(postToRevisionInput(activePost, brand));
           const latestTask = relatedTasks[0]; // reviewTasks are prepended (newest first)
           const hasInvalidatedOrRejectedReview =
             relatedTasks.length > 0 &&
@@ -2324,9 +2486,12 @@ export function registerProductionExtraRoutes(
     return { data: merged };
   });
 
+  const VALID_FLOW_NETWORKS = new Set<AutomationFlow['network']>(['instagram', 'tiktok', 'facebook']);
+
   app.post('/api/v2/flows', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    const user = auth.user;
     const meta = await repo.getGlobalMeta();
     if (!isFeatureEnabledForAccount(user, meta, 'ENABLE_FLOWS')) {
       reply.code(403);
@@ -2335,10 +2500,29 @@ export function registerProductionExtraRoutes(
     const body = (req.body ?? {}) as Partial<AutomationFlow>;
     const triggerType = normalizeFlowTriggerType(body.triggerType);
     const isSpamOnly = triggerType === 'spam_guard';
-    const dmText = body.dmText?.trim() || (isSpamOnly ? 'Spam guard (auto-hide only)' : '');
-    if (!body.name?.trim() || !dmText) {
+    const cleanName = typeof body.name === 'string' ? body.name.trim() : '';
+    const dmText = typeof body.dmText === 'string' && body.dmText.trim()
+      ? body.dmText.trim()
+      : isSpamOnly
+        ? 'Spam guard (auto-hide only)'
+        : '';
+    if (!cleanName || !dmText) {
       reply.code(400);
       return { error: 'Flow name and DM message are required.' };
+    }
+    if (cleanName.length > 120 || dmText.length > 2000) {
+      reply.code(400);
+      return { error: 'Flow name (max 120 chars) or DM message (max 2000 chars) exceeds length limits.' };
+    }
+    const rawNetwork = body.network ?? 'instagram';
+    if (typeof rawNetwork !== 'string' || !VALID_FLOW_NETWORKS.has(rawNetwork as AutomationFlow['network'])) {
+      reply.code(400);
+      return { error: 'Flow network must be instagram, tiktok, or facebook.' };
+    }
+    const rawTrigger = body.commentTrigger ?? 'withKeywords';
+    if (rawTrigger !== 'all' && rawTrigger !== 'withKeywords') {
+      reply.code(400);
+      return { error: 'commentTrigger must be "all" or "withKeywords".' };
     }
     const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
     if (!access.ok) {
@@ -2349,7 +2533,7 @@ export function registerProductionExtraRoutes(
     const blogId = access.brand.blogId;
     const firstLink = access.owner.workspace.smartLinks.find((s) => s.blogId === blogId);
     const defaultUrl = firstLink ? `${origin}/bio/${firstLink.slug}` : origin;
-    const rawButtonUrl = body.buttonUrl?.trim() || defaultUrl;
+    const rawButtonUrl = typeof body.buttonUrl === 'string' && body.buttonUrl.trim() ? body.buttonUrl.trim() : defaultUrl;
     const safeButtonUrl = sanitizeExternalUrl(rawButtonUrl);
     if (!safeButtonUrl) {
       reply.code(400);
@@ -2357,47 +2541,77 @@ export function registerProductionExtraRoutes(
     }
 
     const cleanKeywords = Array.isArray(body.keywords)
-      ? body.keywords.map((k) => String(k || '').trim()).filter(Boolean).slice(0, 40)
+      ? body.keywords.map((k) => String(k || '').trim().slice(0, 80)).filter(Boolean).slice(0, 40)
       : [];
     const cleanSpamKeywords = Array.isArray(body.spamKeywords)
-      ? body.spamKeywords.map((k) => String(k || '').trim()).filter(Boolean).slice(0, 50)
+      ? body.spamKeywords.map((k) => String(k || '').trim().slice(0, 80)).filter(Boolean).slice(0, 50)
       : [];
     const cleanPublicReplies = Array.isArray(body.publicReplies)
-      ? body.publicReplies.map((r) => String(r || '').trim()).filter(Boolean).slice(0, 10)
+      ? body.publicReplies.map((r) => String(r || '').trim().slice(0, 500)).filter(Boolean).slice(0, 10)
       : [];
+
+    // SEC-04: API tokens / AI agents cannot create ACTIVE automation flows that send live public
+    // replies or DMs on inbound webhooks. Token-created flows are always created PAUSED.
+    const heldAsPaused = auth.authMethod === 'api_token';
+    const initialStatus: AutomationFlow['status'] = heldAsPaused
+      ? 'PAUSED'
+      : body.status === 'PAUSED'
+        ? 'PAUSED'
+        : 'ACTIVE';
 
     const flow: AutomationFlow = {
       id: randomToken('flw', 4),
       blogId,
-      name: body.name.trim(),
-      network: body.network || 'instagram',
+      name: cleanName,
+      network: rawNetwork as AutomationFlow['network'],
       triggerType,
-      commentTrigger: body.commentTrigger || 'withKeywords',
+      commentTrigger: rawTrigger,
       keywords: cleanKeywords.length ? cleanKeywords : ['INFO'],
       publicReplies: cleanPublicReplies.length ? cleanPublicReplies : ['Check your DM.'],
       dmText,
-      followUpText: body.followUpText?.trim() || '',
-      buttonText: body.buttonText?.trim() || 'Open link',
+      followUpText: typeof body.followUpText === 'string' ? body.followUpText.trim().slice(0, 1000) : '',
+      buttonText: (typeof body.buttonText === 'string' ? body.buttonText.trim().slice(0, 80) : '') || 'Open link',
       buttonUrl: safeButtonUrl,
       requireFollow: Boolean(body.requireFollow),
-      followPromptText: body.followPromptText?.trim() || '',
+      followPromptText: typeof body.followPromptText === 'string' ? body.followPromptText.trim().slice(0, 1000) : '',
       delayPreset: normalizeFlowDelayPreset(body.delayPreset),
       autoHideSpam: Boolean(body.autoHideSpam) || isSpamOnly,
       spamKeywords: cleanSpamKeywords.length ? cleanSpamKeywords : isSpamOnly ? cleanKeywords : [],
       autoLikeComment: Boolean(body.autoLikeComment),
       sendPublicReply: Boolean(body.sendPublicReply),
-      status: 'ACTIVE',
+      status: initialStatus,
       executionsCount: 0,
       executions: []
     };
-    access.owner.workspace.flows.unshift(flow);
-    await repo.saveUser(access.owner);
-    return { data: flow };
+    const created = await runAtomicUserMutation(
+      repo,
+      access.owner.userId,
+      (fresh) => {
+        fresh.workspace.flows.unshift(flow);
+        return { save: true, value: flow };
+      },
+      { initialUser: access.owner }
+    );
+    if (!created?.value) {
+      reply.code(404);
+      return { error: 'Workspace owner account not found.' };
+    }
+    return {
+      data: created.value,
+      ...(heldAsPaused
+        ? {
+            approvalRequired: true,
+            approvalDetail:
+              'Automation flows created via API token are saved as PAUSED. Activate them from a signed-in human browser session.'
+          }
+        : {})
+    };
   });
 
   app.patch('/api/v2/flows/:id', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    const user = auth.user;
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as Partial<AutomationFlow>;
     const found = await findWorkspaceOwnerForItem(
@@ -2413,6 +2627,32 @@ export function registerProductionExtraRoutes(
       reply.code(found.status);
       return { error: found.status === 404 ? 'Flow not found.' : found.error };
     }
+    // SEC-04: API tokens cannot edit an ACTIVE automation flow or activate a flow without a browser session.
+    if (auth.authMethod === 'api_token' && (found.item.status === 'ACTIVE' || body.status === 'ACTIVE')) {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Editing an active automation flow or activating it requires a signed-in human browser session.'
+      };
+    }
+    if (body.network !== undefined) {
+      if (typeof body.network !== 'string' || !VALID_FLOW_NETWORKS.has(body.network as AutomationFlow['network'])) {
+        reply.code(400);
+        return { error: 'Flow network must be instagram, tiktok, or facebook.' };
+      }
+    }
+    if (body.commentTrigger !== undefined && body.commentTrigger !== 'all' && body.commentTrigger !== 'withKeywords') {
+      reply.code(400);
+      return { error: 'commentTrigger must be "all" or "withKeywords".' };
+    }
+    if (typeof body.name === 'string' && body.name.trim().length > 120) {
+      reply.code(400);
+      return { error: 'Flow name must be 120 characters or fewer.' };
+    }
+    if (typeof body.dmText === 'string' && body.dmText.trim().length > 2000) {
+      reply.code(400);
+      return { error: 'DM message must be 2000 characters or fewer.' };
+    }
     if (body.buttonUrl !== undefined) {
       const safeUrl = sanitizeExternalUrl(String(body.buttonUrl || '').trim());
       if (!safeUrl) {
@@ -2426,39 +2666,53 @@ export function registerProductionExtraRoutes(
       found.owner.userId,
       (fresh) => {
         const fl = fresh.workspace.flows.find((f) => f.id === id);
-        if (!fl) return { save: false, value: null };
-        if (typeof body.name === 'string' && body.name.trim()) fl.name = body.name.trim();
+        if (!fl) return { save: false, value: { status: 404 as const, flow: null as AutomationFlow | null } };
+        if (auth.authMethod === 'api_token' && fl.status === 'ACTIVE') {
+          return { save: false, value: { status: 403 as const, flow: null as AutomationFlow | null } };
+        }
+        if (typeof body.name === 'string' && body.name.trim()) fl.name = body.name.trim().slice(0, 120);
+        if (body.network && VALID_FLOW_NETWORKS.has(body.network as AutomationFlow['network'])) {
+          fl.network = body.network as AutomationFlow['network'];
+        }
         if (body.triggerType !== undefined) fl.triggerType = normalizeFlowTriggerType(body.triggerType);
         if (body.commentTrigger === 'all' || body.commentTrigger === 'withKeywords') {
           fl.commentTrigger = body.commentTrigger;
         }
         if (Array.isArray(body.keywords)) {
-          fl.keywords = body.keywords.map((k) => String(k || '').trim()).filter(Boolean).slice(0, 40);
+          fl.keywords = body.keywords.map((k) => String(k || '').trim().slice(0, 80)).filter(Boolean).slice(0, 40);
         }
         if (Array.isArray(body.publicReplies)) {
-          fl.publicReplies = body.publicReplies.map((r) => String(r || '').trim()).filter(Boolean).slice(0, 10);
+          fl.publicReplies = body.publicReplies.map((r) => String(r || '').trim().slice(0, 500)).filter(Boolean).slice(0, 10);
         }
-        if (typeof body.dmText === 'string' && body.dmText.trim()) fl.dmText = body.dmText.trim();
-        if (typeof body.buttonText === 'string') fl.buttonText = body.buttonText.trim() || 'Open link';
+        if (typeof body.dmText === 'string' && body.dmText.trim()) fl.dmText = body.dmText.trim().slice(0, 2000);
+        if (typeof body.followUpText === 'string') fl.followUpText = body.followUpText.trim().slice(0, 1000);
+        if (typeof body.buttonText === 'string') fl.buttonText = body.buttonText.trim().slice(0, 80) || 'Open link';
         if (typeof body.buttonUrl === 'string') fl.buttonUrl = body.buttonUrl;
         if (typeof body.requireFollow === 'boolean') fl.requireFollow = body.requireFollow;
-        if (typeof body.followPromptText === 'string') fl.followPromptText = body.followPromptText.trim();
+        if (typeof body.followPromptText === 'string') fl.followPromptText = body.followPromptText.trim().slice(0, 1000);
         if (body.delayPreset !== undefined) fl.delayPreset = normalizeFlowDelayPreset(body.delayPreset);
         if (typeof body.autoHideSpam === 'boolean') fl.autoHideSpam = body.autoHideSpam;
         if (Array.isArray(body.spamKeywords)) {
-          fl.spamKeywords = body.spamKeywords.map((k) => String(k || '').trim()).filter(Boolean).slice(0, 50);
+          fl.spamKeywords = body.spamKeywords.map((k) => String(k || '').trim().slice(0, 80)).filter(Boolean).slice(0, 50);
         }
         if (typeof body.autoLikeComment === 'boolean') fl.autoLikeComment = body.autoLikeComment;
         if (typeof body.sendPublicReply === 'boolean') fl.sendPublicReply = body.sendPublicReply;
-        return { save: true, value: fl };
+        return { save: true, value: { status: 200 as const, flow: fl } };
       },
       { initialUser: found.owner }
     );
-    if (!updated?.value) {
+    if (updated?.value.status === 403) {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Editing an active automation flow requires a signed-in human browser session.'
+      };
+    }
+    if (!updated?.value.flow) {
       reply.code(404);
       return { error: 'Flow not found.' };
     }
-    return { data: updated.value };
+    return { data: updated.value.flow };
   });
 
   app.delete('/api/v2/flows/:id', async (req, reply) => {
@@ -2503,8 +2757,9 @@ export function registerProductionExtraRoutes(
   });
 
   app.patch('/api/v2/flows/:id/status', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    const user = auth.user;
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as { status?: 'ACTIVE' | 'PAUSED' };
     const found = await findWorkspaceOwnerForItem(
@@ -2521,6 +2776,13 @@ export function registerProductionExtraRoutes(
       return { error: found.status === 404 ? 'Flow not found.' : found.error };
     }
     const nextStatus = body.status ?? (found.item.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE');
+    if (nextStatus === 'ACTIVE' && auth.authMethod === 'api_token') {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Activating an automation flow requires a signed-in human browser session.'
+      };
+    }
     if (nextStatus === 'ACTIVE') {
       const meta = await repo.getGlobalMeta();
       if (!isFeatureEnabledForAccount(user, meta, 'ENABLE_FLOWS')) {
@@ -2921,8 +3183,16 @@ export function registerProductionExtraRoutes(
   });
 
   app.post('/api/v2/inbox/threads/:id/hide-comment', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    if (auth.authMethod !== 'session') {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Hiding external comments requires a signed-in human browser session.'
+      };
+    }
+    const user = auth.user;
     const { id } = req.params as { id: string };
     const found = await findWorkspaceOwnerForItem(
       repo,
@@ -2967,8 +3237,16 @@ export function registerProductionExtraRoutes(
   });
 
   app.post('/api/v2/inbox/threads/:id/like-comment', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    if (auth.authMethod !== 'session') {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Liking external comments requires a signed-in human browser session.'
+      };
+    }
+    const user = auth.user;
     const { id } = req.params as { id: string };
     const found = await findWorkspaceOwnerForItem(
       repo,
@@ -3296,14 +3574,19 @@ export function registerProductionExtraRoutes(
             ? body.media.map((m) => ({ ...m }))
             : [];
         const snapshotScheduledAt = linkedPost?.scheduledAt || body.scheduledAt || defaultScheduled;
+        const snapshotOverrides = sanitizeNetworkOverrides(
+          linkedPost ? linkedPost.networkOverrides : body.networkOverrides
+        );
+        const taskBrand = fresh.workspace.brands.find((b) => b.blogId === access.brand.blogId);
         const contentRevision = linkedPost
-          ? await computePlannerPostRevision(postToRevisionInput(linkedPost))
+          ? await computePlannerPostRevision(postToRevisionInput(linkedPost, taskBrand))
           : await computePlannerPostRevision({
               text: snapshotText,
               firstComment: snapshotFirstComment,
               scheduledAt: snapshotScheduledAt,
               networks: snapshotNetworks,
-              media: snapshotMedia
+              media: snapshotMedia,
+              ...(snapshotOverrides ? { networkOverrides: snapshotOverrides } : {})
             });
 
         const task: ReviewTask = {
@@ -3316,6 +3599,7 @@ export function registerProductionExtraRoutes(
           networks: snapshotNetworks,
           firstComment: snapshotFirstComment,
           media: snapshotMedia,
+          ...(snapshotOverrides ? { networkOverrides: snapshotOverrides } : {}),
           scheduledAt: snapshotScheduledAt,
           requesterEmail: user.email,
           assigneeEmail,
@@ -3370,17 +3654,21 @@ export function registerProductionExtraRoutes(
     if (!auth) return { error: 'Authentication required.' };
     const user = auth.user;
     const { id } = req.params as { id: string };
-    const body = (req.body ?? {}) as { status?: 'PENDING' | 'APPROVED' | 'REJECTED'; reviewerNote?: string };
+    const body = (req.body ?? {}) as {
+      status?: 'PENDING' | 'APPROVED' | 'REJECTED';
+      reviewerNote?: string;
+      releaseUnfinishedReservation?: boolean;
+    };
     if (!body.status || !['PENDING', 'APPROVED', 'REJECTED'].includes(body.status)) {
       reply.code(400);
       return { error: 'Valid task status is required.' };
     }
-    if (body.status === 'APPROVED' && auth.authMethod === 'api_token') {
+    if ((body.status === 'APPROVED' || body.releaseUnfinishedReservation) && auth.authMethod === 'api_token') {
       reply.code(403);
       return {
         code: 'HUMAN_SESSION_REQUIRED',
         error:
-          'Approvals require a signed-in human browser session. API tokens and AI agents cannot self-approve review tasks.'
+          'Approvals and reservation reconciliation require a signed-in human browser session. API tokens and AI agents cannot self-approve or release review tasks.'
       };
     }
     const found = await findWorkspaceOwnerForItem(
@@ -3434,7 +3722,79 @@ export function registerProductionExtraRoutes(
         const task = fresh.workspace.reviewTasks.find((t) => t.id === id);
         if (!task) return { save: false, value: null };
 
+        // A reconciliation request is never an approval: when there is no reservation to release
+        // (task not consumed), refuse without touching the task so it cannot fall through to the
+        // ordinary approve path below.
+        if (body.releaseUnfinishedReservation === true && !task.consumedAt) {
+          return {
+            save: false,
+            value: {
+              status: 409 as const,
+              code: 'NO_RESERVATION_TO_RELEASE',
+              error:
+                'This review task has no unfinished reservation to release. Send a normal approval request to approve it.'
+            }
+          };
+        }
+
         if (task.consumedAt) {
+          // Explicit operator reconciliation path: a signed-in human browser session may release
+          // an unfinished reservation ONLY when this exact attempt finished with a confirmed
+          // no-write outcome whose release save failed (recorded on the task with the
+          // attempt's claim time and operation token). The pre-dispatch marker alone is written
+          // BEFORE the provider call, so it is also present while a call is in flight or after an
+          // interrupted/ambiguous attempt; those stay held and need a fresh approval.
+          const hasNoWriteEvidence = Boolean(getPendingNoWriteApprovalRelease(task));
+          if (
+            hasNoWriteEvidence &&
+            body.releaseUnfinishedReservation === true &&
+            auth.authMethod === 'session' &&
+            body.status === 'APPROVED' &&
+            task.status === 'APPROVED' &&
+            task.approvedVia === 'human_session' &&
+            !task.stale &&
+            Boolean(task.executionDetail && RELEASABLE_RESERVATION_DETAILS.has(task.executionDetail))
+          ) {
+            if (
+              task.pendingOpToken &&
+              task.actionKind === 'ad_campaign_update' &&
+              task.actionPayload?.campaignId
+            ) {
+              const targetCmp = fresh.workspace.adCampaigns.find(
+                (c) => c.id === task.actionPayload!.campaignId && c.blogId === task.blogId
+              );
+              if (targetCmp) {
+                // Only touch a field the released attempt was registered on, and clear its overlap
+                // flag only when no other operation is left on that field (same rule as completion).
+                if (
+                  Array.isArray(targetCmp.activeStatusOps) &&
+                  targetCmp.activeStatusOps.includes(task.pendingOpToken)
+                ) {
+                  targetCmp.activeStatusOps = targetCmp.activeStatusOps.filter((tok) => tok !== task.pendingOpToken);
+                  if (targetCmp.activeStatusOps.length === 0) targetCmp.statusOverlapDetected = false;
+                }
+                if (
+                  Array.isArray(targetCmp.activeBudgetOps) &&
+                  targetCmp.activeBudgetOps.includes(task.pendingOpToken)
+                ) {
+                  targetCmp.activeBudgetOps = targetCmp.activeBudgetOps.filter((tok) => tok !== task.pendingOpToken);
+                  if (targetCmp.activeBudgetOps.length === 0) targetCmp.budgetOverlapDetected = false;
+                }
+              }
+            }
+            delete task.consumedAt;
+            delete task.pendingOpToken;
+            delete task.noWriteEvidence;
+            task.executionDetail =
+              'Reservation released by human operator after confirming no upstream write occurred.';
+            if (typeof body.reviewerNote === 'string' && body.reviewerNote.trim()) {
+              task.reviewerNote = body.reviewerNote.trim();
+            }
+            return {
+              save: true,
+              value: { status: 200 as const, task, reservationReleased: true as const }
+            };
+          }
           return {
             save: false,
             value: {
@@ -3477,36 +3837,30 @@ export function registerProductionExtraRoutes(
             };
           }
           if (post) {
-            const currentRevision = await computePlannerPostRevision(postToRevisionInput(post));
-            // For legacy tasks without contentRevision, require EXACT full destination set and snapshot
-            // equivalence (fail closed if an extra destination was added or any field cannot be proved).
-            const uniquePostNetworks = Array.from(new Set(post.networks)).sort();
-            const expectedLegacyNetworks =
-              Array.isArray(task.networks) && task.networks.length > 0
-                ? Array.from(new Set(task.networks)).sort()
-                : task.network
-                  ? [task.network]
-                  : [];
-            const destinationsExactMatch =
-              expectedLegacyNetworks.length > 0 &&
-              uniquePostNetworks.length === expectedLegacyNetworks.length &&
-              uniquePostNetworks.every((net, idx) => net === expectedLegacyNetworks[idx]);
-            const legacyMismatch =
-              !task.contentRevision &&
-              (task.postText.trim() !== post.text.trim() ||
-                (Boolean(task.scheduledAt) && task.scheduledAt !== post.scheduledAt) ||
-                !destinationsExactMatch ||
-                (post.media?.length ?? 0) > 0 ||
-                Boolean(post.firstComment?.trim()));
+            const postBrand = fresh.workspace.brands.find((b) => b.blogId === post.blogId);
+            const currentRevision = await computePlannerPostRevision(postToRevisionInput(post, postBrand));
+            const postOverridesCanonical = canonicalizeOverrides(post.networkOverrides);
+            const taskOverridesCanonical = canonicalizeOverrides(task.networkOverrides);
+            // SEC-05: Refuse approval when the post carries per-network overrides missing from or
+            // differing from the ReviewTask snapshot rendered to the human reviewer.
+            const overridesMissingFromSnapshot =
+              JSON.stringify(postOverridesCanonical ?? null) !== JSON.stringify(taskOverridesCanonical ?? null);
+            // Fail closed on legacy tasks lacking contentRevision: without a destination-pinned
+            // revision digest, the task cannot prove which connected destination account was active
+            // when review was requested, so we must never mint a pinned approval from it.
+            const missingRevisionEvidence = !task.contentRevision;
             if (
               task.stale ||
-              legacyMismatch ||
+              missingRevisionEvidence ||
+              overridesMissingFromSnapshot ||
               (task.contentRevision && task.contentRevision !== currentRevision)
             ) {
               task.stale = true;
-              task.staleReason = legacyMismatch
-                ? 'Legacy review snapshot no longer matches the current draft; submit a fresh review request.'
-                : 'Post content, media, destinations, or schedule changed after review was requested.';
+              task.staleReason = overridesMissingFromSnapshot
+                ? 'Review snapshot is missing per-network overrides present on the post; submit a fresh review request.'
+                : missingRevisionEvidence
+                  ? 'Legacy review task lacks a destination-pinned revision digest; submit a fresh review request.'
+                  : 'Post content, media, destinations, connected account, or schedule changed after review was requested.';
               return {
                 save: true,
                 value: {
@@ -3615,6 +3969,9 @@ export function registerProductionExtraRoutes(
     if (updated.value.status !== 200) {
       reply.code(updated.value.status);
       return { error: updated.value.error, code: updated.value.code };
+    }
+    if ('reservationReleased' in updated.value && updated.value.reservationReleased) {
+      return { data: updated.value.task, reservationReleased: true };
     }
     return { data: updated.value.task };
   });
@@ -4167,13 +4524,22 @@ export function registerProductionExtraRoutes(
       reply.code(403);
       return {
         code: 'HUMAN_SESSION_REQUIRED',
-        error: 'Viewing your static API token requires a signed-in human browser session.'
+        error: 'Viewing API token settings requires a signed-in human browser session.'
       };
     }
     const user = auth.user;
+    const hasToken = !isNonAuthenticableApiToken(user.apiToken);
+    // SEC-16: Never return the plaintext API token on settings load; only return metadata/prefix.
+    // The raw token is revealed strictly once on creation/rotation via POST .../tokens/regenerate.
     return {
       data: {
-        token: user.apiToken,
+        token: null,
+        hasToken,
+        tokenPrefix: hasToken ? user.workspace.user.apiTokenPrefix ?? 'bm_live_••••••••' : null,
+        createdAt: user.workspace.user.apiTokenCreatedAt ?? null,
+        lastUsedAt: user.workspace.user.apiTokenLastUsedAt ?? null,
+        expiresAt: user.workspace.user.apiTokenExpiresAt ?? null,
+        emailVerified: user.emailVerified,
         totpEnabled: user.totpEnabled,
         approvedMcpScopes: user.workspace.user.approvedMcpScopes,
         scopeCatalog: MCP_SCOPE_CATALOG
@@ -4195,6 +4561,14 @@ export function registerProductionExtraRoutes(
       return { error: 'Untrusted request origin.' };
     }
     const user = auth.user;
+    // SEC-11: Do not issue API tokens until the account's email address is verified.
+    if (!user.emailVerified) {
+      reply.code(403);
+      return {
+        code: 'EMAIL_VERIFICATION_REQUIRED',
+        error: 'Verify your email address before generating or rotating an API token.'
+      };
+    }
     const limited = await enforceRateLimit({
       repo,
       reply,
@@ -4205,26 +4579,135 @@ export function registerProductionExtraRoutes(
     });
     if (limited) return limited;
 
-    const body = (req.body ?? {}) as { confirmWord?: string };
+    const body = (req.body ?? {}) as {
+      confirmWord?: string;
+      currentPassword?: string;
+      totpCode?: string;
+      expiresInDays?: number;
+    };
     if (body.confirmWord !== 'REGENERATE') {
       reply.code(400);
       return { error: 'Type REGENERATE in uppercase to confirm token rotation.' };
     }
-    const nextToken = `bm_live_${user.userId}_${randomToken('', 12)}`;
-    const updated = await runAtomicUserMutation(
-      repo,
-      user.userId,
-      (fresh) => {
-        fresh.apiToken = nextToken;
-        return { save: true, value: fresh.apiToken };
-      },
-      { initialUser: user }
-    );
+
+    // SEC-16: Step-up authentication (TOTP code if 2FA enabled, or current password) required to rotate.
+    if (user.totpEnabled && user.totpSecret) {
+      const totpRl = await enforceRateLimit({
+        repo,
+        reply,
+        bucketKey: `rl:totp:u:${user.userId}`,
+        maxHits: 5,
+        windowSeconds: 900,
+        message: 'Too many two-factor verification attempts. Please wait 15 minutes.'
+      });
+      if (totpRl) return totpRl;
+      const totpOk =
+        typeof body.totpCode === 'string' &&
+        body.totpCode.trim().length > 0 &&
+        (await verifyTotpCode(user.totpSecret, body.totpCode.trim()));
+      if (!totpOk) {
+        reply.code(401);
+        return {
+          code: 'STEP_UP_AUTH_REQUIRED',
+          error: 'Enter your current 6-digit authenticator code to generate or rotate your API token.'
+        };
+      }
+    } else {
+      const pwdOk =
+        typeof body.currentPassword === 'string' &&
+        body.currentPassword.length > 0 &&
+        (await verifyPassword(body.currentPassword, user.passwordHash, user.passwordSalt));
+      if (!pwdOk) {
+        reply.code(401);
+        return {
+          code: 'STEP_UP_AUTH_REQUIRED',
+          error: 'Enter your current account password to generate or rotate your API token.'
+        };
+      }
+    }
+
+    const expiryDays =
+      typeof body.expiresInDays === 'number' && Number.isFinite(body.expiresInDays)
+        ? Math.max(1, Math.min(365, Math.round(body.expiresInDays)))
+        : 90;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresAtIso = new Date(nowMs + expiryDays * 86_400_000).toISOString();
+    const nextToken = `bm_live_${user.userId}_${randomToken('', 20)}`;
+    const nextTokenHash = await hashStoredToken(nextToken);
+    const tokenPrefix = formatMaskedApiTokenPrefix(nextToken);
+
+    // Capture the verified session & credential snapshot so a CAS retry after concurrent
+    // password recovery or 2FA change cannot commit a fresh API token using stale step-up proof.
+    const rawSessionCookie = getCookieValue(req, SESSION_COOKIE_NAME) || '';
+    const verifiedSessionHash = rawSessionCookie ? await sha256Hex(rawSessionCookie) : '';
+    const verifiedUsedTotp = Boolean(user.totpEnabled && user.totpSecret);
+    const verifiedTotpSecret = user.totpSecret;
+    const verifiedPasswordHash = user.passwordHash;
+    const verifiedPasswordSalt = user.passwordSalt;
+
+    let updated: { user: UserAccountRow; value: 'PREREQ_CHANGED' | 'ROTATED' } | null = null;
+    try {
+      updated = await runAtomicUserMutation(
+        repo,
+        user.userId,
+        async (fresh) => {
+          if (fresh.status !== 'ACTIVE' || !fresh.emailVerified) {
+            return { save: false, value: 'PREREQ_CHANGED' as const };
+          }
+          const credentialStillMatches = verifiedUsedTotp
+            ? Boolean(fresh.totpEnabled && fresh.totpSecret && fresh.totpSecret === verifiedTotpSecret)
+            : !fresh.totpEnabled &&
+              fresh.passwordHash === verifiedPasswordHash &&
+              fresh.passwordSalt === verifiedPasswordSalt;
+          if (!credentialStillMatches) {
+            return { save: false, value: 'PREREQ_CHANGED' as const };
+          }
+          fresh.apiToken = nextTokenHash;
+          fresh.workspace.user.apiToken = '';
+          fresh.workspace.user.apiTokenPrefix = tokenPrefix;
+          fresh.workspace.user.apiTokenCreatedAt = nowIso;
+          fresh.workspace.user.apiTokenLastUsedAt = null;
+          fresh.workspace.user.apiTokenExpiresAt = expiresAtIso;
+          return { save: true, value: 'ROTATED' as const };
+        },
+        {
+          initialUser: user,
+          saveOptions: verifiedSessionHash
+            ? { requireActiveSessionHash: verifiedSessionHash }
+            : undefined
+        }
+      );
+    } catch (err) {
+      if (err instanceof SavePreconditionError && err.code === 'SESSION_REVOKED') {
+        reply.code(401);
+        return {
+          code: 'STEP_UP_PREREQUISITES_CHANGED',
+          error: 'Your session or account credentials changed during token rotation. Sign in and verify again.'
+        };
+      }
+      throw err;
+    }
     if (!updated) {
       reply.code(404);
       return { error: 'User account not found.' };
     }
-    return { data: { token: updated.value } };
+    if (updated.value === 'PREREQ_CHANGED') {
+      reply.code(401);
+      return {
+        code: 'STEP_UP_PREREQUISITES_CHANGED',
+        error: 'Your session or account credentials changed during token rotation. Sign in and verify again.'
+      };
+    }
+    reply.header('Cache-Control', 'no-store');
+    return {
+      data: {
+        token: nextToken,
+        tokenPrefix,
+        createdAt: nowIso,
+        expiresAt: expiresAtIso
+      }
+    };
   });
 
   app.put('/api/v2/settings/users/mcp-scopes', async (req, reply) => {
@@ -4270,8 +4753,30 @@ export function registerProductionExtraRoutes(
   });
 
   app.post('/api/v2/settings/users/totp/setup', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    // SEC-13: TOTP management is strictly browser-session only with Origin verification.
+    if (auth.authMethod !== 'session') {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Managing two-factor authentication requires a signed-in human browser session.'
+      };
+    }
+    if (!assertTrustedBrowserOrigin(req, reply)) {
+      return { error: 'Untrusted request origin.' };
+    }
+    const user = auth.user;
+    const setupRl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:totp:setup:u:${user.userId}`,
+      maxHits: 10,
+      windowSeconds: 900,
+      message: 'Too many two-factor setup requests. Please wait 15 minutes.'
+    });
+    if (setupRl) return setupRl;
+
     const updated = await runAtomicUserMutation(
       repo,
       user.userId,
@@ -4313,54 +4818,110 @@ export function registerProductionExtraRoutes(
   });
 
   app.post('/api/v2/settings/users/totp/tokens', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    // SEC-13: TOTP enable/disable is strictly browser-session only with Origin verification and rate limiting.
+    if (auth.authMethod !== 'session') {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Managing two-factor authentication requires a signed-in human browser session.'
+      };
+    }
+    if (!assertTrustedBrowserOrigin(req, reply)) {
+      return { error: 'Untrusted request origin.' };
+    }
+    const user = auth.user;
+    const totpRl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:totp:u:${user.userId}`,
+      maxHits: 5,
+      windowSeconds: 900,
+      message: 'Too many two-factor authentication attempts. Please wait 15 minutes.'
+    });
+    if (totpRl) return totpRl;
+
     const body = (req.body ?? {}) as { code?: string; currentPassword?: string; disable?: boolean };
 
     if (user.totpEnabled || body.disable) {
       if (!user.totpEnabled) {
         return { data: { totpEnabled: false } };
       }
+      // SEC-13: Require a valid 6-digit TOTP code to disable 2FA (password alone cannot strip 2FA).
       const codeOk =
-        Boolean(body.code?.trim()) &&
+        typeof body.code === 'string' &&
+        body.code.trim().length > 0 &&
         Boolean(user.totpSecret) &&
-        (await verifyTotpCode(user.totpSecret!, body.code!.trim()));
-      const pwdOk =
-        Boolean(body.currentPassword) &&
-        (await verifyPassword(body.currentPassword!, user.passwordHash, user.passwordSalt));
-      if (!codeOk && !pwdOk) {
+        (await verifyTotpCode(user.totpSecret!, body.code.trim()));
+      if (!codeOk) {
         reply.code(401);
         return {
-          error:
-            'Enter your current 6-digit authenticator code or account password to disable two-factor authentication.'
+          error: 'Enter a valid 6-digit authenticator code to disable two-factor authentication.'
         };
       }
-      user.totpEnabled = false;
-      user.totpSecret = null;
-      await repo.saveUser(user);
+      const verifiedSecret = user.totpSecret;
+      const disabled = await runAtomicUserMutation(
+        repo,
+        user.userId,
+        (fresh) => {
+          if (fresh.totpSecret !== verifiedSecret) {
+            return { save: false, value: false };
+          }
+          fresh.totpEnabled = false;
+          fresh.totpSecret = null;
+          fresh.workspace.user.totpEnabled = false;
+          return { save: true, value: true };
+        },
+        { initialUser: user }
+      );
+      if (disabled?.value === false) {
+        reply.code(409);
+        return { error: 'Two-factor settings changed. Enter a code from the current authenticator and try again.' };
+      }
       return { data: { totpEnabled: false } };
     }
 
+    // SEC-13: Fix setup flow so a missing secret fails cleanly without returning an unsaved secret in a 400 body.
     if (!user.totpSecret) {
-      user.totpSecret = generateTotpSecret();
-    }
-    if (!body.code) {
       reply.code(400);
       return {
-        error: 'Enter the 6-digit verification code from your authenticator app to enable 2FA.',
-        secret: user.totpSecret,
-        otpauthUri: buildTotpUri(user.email, user.totpSecret)
+        code: 'TOTP_SETUP_REQUIRED',
+        error: 'Initialize 2FA setup via POST /api/v2/settings/users/totp/setup before verifying a code.'
+      };
+    }
+    const cleanCode = typeof body.code === 'string' ? body.code.trim() : '';
+    if (!cleanCode) {
+      reply.code(400);
+      return {
+        error: 'Enter the 6-digit verification code from your authenticator app to enable 2FA.'
       };
     }
 
-    const ok = await verifyTotpCode(user.totpSecret, body.code);
+    const ok = await verifyTotpCode(user.totpSecret, cleanCode);
     if (!ok) {
       reply.code(400);
       return { error: 'Invalid 6-digit TOTP verification code. Check your device clock and try again.' };
     }
 
-    user.totpEnabled = true;
-    await repo.saveUser(user);
+    const verifiedEnableSecret = user.totpSecret;
+    const enabled = await runAtomicUserMutation(
+      repo,
+      user.userId,
+      (fresh) => {
+        if (!fresh.totpSecret || fresh.totpSecret !== verifiedEnableSecret) {
+          return { save: false, value: false };
+        }
+        fresh.totpEnabled = true;
+        fresh.workspace.user.totpEnabled = true;
+        return { save: true, value: true };
+      },
+      { initialUser: user }
+    );
+    if (!enabled || !enabled.value) {
+      reply.code(409);
+      return { error: 'Two-factor setup changed while verifying the code. Start setup again.' };
+    }
     return { data: { totpEnabled: true } };
   });
 
@@ -4716,6 +5277,19 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const body = (req.body ?? {}) as Partial<BeeloftDatabaseAgencyPatch>;
+    // SEC-15: Explicit allow-list of agency settings fields (no raw ...body spread).
+    const patch: Partial<BeeloftDatabaseAgencyPatch> = {};
+    if (typeof body.organizationName === 'string') {
+      const cleanOrg = body.organizationName.trim().slice(0, 100);
+      if (cleanOrg) patch.organizationName = cleanOrg;
+    }
+    if (typeof body.customDomain === 'string') {
+      patch.customDomain = body.customDomain.trim().slice(0, 120);
+    }
+    if (typeof body.defaultLocale === 'string') {
+      const cleanLoc = body.defaultLocale.trim().slice(0, 20);
+      if (cleanLoc) patch.defaultLocale = cleanLoc;
+    }
     if (typeof body.smtpHost === 'string') {
       const trimmedHost = body.smtpHost.trim();
       if (trimmedHost) {
@@ -4727,19 +5301,75 @@ export function registerProductionExtraRoutes(
               'Custom mail relay URL must be a public https:// endpoint (raw TCP SMTP hosts and private/localhost addresses are not supported on Edge Workers). Leave blank to use the built-in Resend transport.'
           };
         }
-        body.smtpHost = safeRelay;
+        patch.smtpHost = safeRelay;
       } else {
-        body.smtpHost = '';
+        patch.smtpHost = '';
       }
     }
-    user.workspace.agencySettings = { ...user.workspace.agencySettings, ...body };
-    await repo.saveUser(user);
-    return { data: user.workspace.agencySettings };
+    if (typeof body.smtpPort === 'number' && Number.isFinite(body.smtpPort)) {
+      patch.smtpPort = Math.max(1, Math.min(65535, Math.round(body.smtpPort)));
+    }
+    if (typeof body.smtpUser === 'string') {
+      patch.smtpUser = body.smtpUser.trim().slice(0, 160);
+    }
+    if (typeof body.senderEmail === 'string') {
+      const trimmedSender = body.senderEmail.trim().slice(0, 160);
+      if (!trimmedSender) {
+        patch.senderEmail = '';
+      } else if (/^[^\s@<>",;\r\n]+@[^\s@<>",;\r\n]+\.[^\s@<>",;\r\n]{2,}$/.test(trimmedSender)) {
+        patch.senderEmail = trimmedSender;
+      } else {
+        reply.code(400);
+        return { error: 'Sender email must be a plain valid email address (Reply-To on platform transport).' };
+      }
+    }
+
+    const updated = await runAtomicUserMutation(
+      repo,
+      user.userId,
+      (fresh) => {
+        const prevHost = (fresh.workspace.agencySettings.smtpHost || '').trim();
+        const prevSender = (fresh.workspace.agencySettings.senderEmail || '').trim();
+        const nextSettings = { ...fresh.workspace.agencySettings, ...patch };
+        const nextHost = (nextSettings.smtpHost || '').trim();
+        const nextSender = (nextSettings.senderEmail || '').trim();
+        if (nextHost !== prevHost || nextSender !== prevSender) {
+          nextSettings.lastTestStatus = '';
+        }
+        fresh.workspace.agencySettings = nextSettings;
+        return { save: true, value: fresh.workspace.agencySettings };
+      },
+      { initialUser: user }
+    );
+    return { data: updated?.value ?? user.workspace.agencySettings };
   });
 
   app.post('/api/v2/agency-CK/:id/test-mail', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
+    // SEC-15: Require verified email and only permit test emails to the account's own verified address.
+    if (!user.emailVerified) {
+      reply.code(403);
+      return {
+        code: 'EMAIL_VERIFICATION_REQUIRED',
+        error: 'Verify your email address before sending test emails.'
+      };
+    }
+
+    const body = (req.body ?? {}) as { recipient?: string; to?: string };
+    const requestedRecipient =
+      typeof body.recipient === 'string' && body.recipient.trim()
+        ? body.recipient.trim()
+        : typeof body.to === 'string' && body.to.trim()
+          ? body.to.trim()
+          : '';
+    if (requestedRecipient && requestedRecipient.toLowerCase() !== user.email.trim().toLowerCase()) {
+      reply.code(400);
+      return {
+        code: 'INVALID_TEST_RECIPIENT',
+        error: 'Test emails can only be sent to your own verified account email address.'
+      };
+    }
 
     const rl = await enforceRateLimit({
       repo,
@@ -4751,9 +5381,10 @@ export function registerProductionExtraRoutes(
     });
     if (rl) return rl;
 
-    const body = (req.body ?? {}) as { recipient?: string };
-    const to = body.recipient?.trim() || user.email;
+    const to = user.email;
     const orgName = user.workspace.agencySettings.organizationName;
+    const testedSmtpHost = (user.workspace.agencySettings.smtpHost || '').trim();
+    const testedSenderEmail = (user.workspace.agencySettings.senderEmail || '').trim();
     const mailTransport = getOwnerMailTransport(user);
 
     const result = await sendTransactionalEmail(req.env, {
@@ -4764,14 +5395,29 @@ export function registerProductionExtraRoutes(
       html: `<p>This is a live test email sent from <strong>Voution</strong> for ${escapeHtml(orgName)}.</p>`
     });
 
-    user.workspace.agencySettings.lastTestStatus = `${result.delivered ? 'Delivered' : 'Not delivered'} (${result.provider}): ${result.detail}`;
-    await repo.saveUser(user);
+    const statusLine = `${result.delivered ? 'Delivered' : 'Not delivered'} (${result.provider}): ${result.detail}`;
+    const persisted = await runAtomicUserMutation(
+      repo,
+      user.userId,
+      (fresh) => {
+        const liveHost = (fresh.workspace.agencySettings.smtpHost || '').trim();
+        const liveSender = (fresh.workspace.agencySettings.senderEmail || '').trim();
+        if (liveHost !== testedSmtpHost || liveSender !== testedSenderEmail) {
+          // Do not record a test result from relay A onto newly saved relay B.
+          return { save: false, value: { saved: false as const } };
+        }
+        fresh.workspace.agencySettings.lastTestStatus = statusLine;
+        return { save: true, value: { saved: true as const } };
+      }
+    );
+    const settingsChangedDuringTest = persisted?.value?.saved === false;
     return {
       data: {
-        status: user.workspace.agencySettings.lastTestStatus,
+        status: statusLine,
         delivered: result.delivered,
         provider: result.provider,
-        detail: result.detail
+        detail: result.detail,
+        settingsChangedDuringTest
       }
     };
   });
@@ -4798,15 +5444,11 @@ export function registerProductionExtraRoutes(
   });
 
   // ==========================================
-  // 10. Admin Backoffice (ROLE_ADMIN RBAC Enforced)
+  // 10. Admin Backoffice (ROLE_ADMIN + Human Session Only - SEC-03)
   // ==========================================
   app.get('/api/v2/backoffice/overview', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
-    if (user.role !== 'ADMIN') {
-      reply.code(403);
-      return { error: 'Administrator privileges required to access Backoffice.' };
-    }
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
 
     const [meta, usersList, invoicePage, deletedBrands] = await Promise.all([
       repo.getGlobalMeta(),
@@ -4868,12 +5510,8 @@ export function registerProductionExtraRoutes(
   });
 
   app.get('/api/v2/backoffice/invoices', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
-    if (user.role !== 'ADMIN') {
-      reply.code(403);
-      return { error: 'Administrator privileges required to access invoices.' };
-    }
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
     const q = (req.query ?? {}) as { limit?: string; offset?: string };
     const limit = Math.max(1, Math.min(200, Number(q.limit) || 50));
     const offset = Math.max(0, Number(q.offset) || 0);
@@ -4890,12 +5528,8 @@ export function registerProductionExtraRoutes(
   });
 
   app.get('/api/v2/backoffice/oauth-apps', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
-    if (user.role !== 'ADMIN') {
-      reply.code(403);
-      return { error: 'Administrator privileges required.' };
-    }
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
     const meta = await repo.getGlobalMeta();
     const origin = getRequestOrigin(req).replace(/\/+$/, '');
     const specs: Array<{
@@ -5013,12 +5647,8 @@ export function registerProductionExtraRoutes(
   });
 
   app.put('/api/v2/backoffice/oauth-apps', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
-    if (user.role !== 'ADMIN') {
-      reply.code(403);
-      return { error: 'Administrator privileges required.' };
-    }
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
     const body = (req.body ?? {}) as {
       provider?: 'meta' | 'facebook_login' | 'instagram' | 'threads' | 'google' | 'github' | 'tiktok' | 'twitter' | 'linkedin' | 'pinterest' | 'twitch';
       clientId?: string;
@@ -5084,23 +5714,15 @@ export function registerProductionExtraRoutes(
   });
 
   app.get('/api/v2/backoffice/ai-provider', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
-    if (user.role !== 'ADMIN') {
-      reply.code(403);
-      return { error: 'Administrator privileges required.' };
-    }
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
     const meta = await repo.getGlobalMeta();
     return { data: summarizeEffectiveAiConfig(req.env, meta) };
   });
 
   app.put('/api/v2/backoffice/ai-provider', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
-    if (user.role !== 'ADMIN') {
-      reply.code(403);
-      return { error: 'Administrator privileges required.' };
-    }
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
     const body = (req.body ?? {}) as {
       provider?: 'openai_compatible' | 'gemini';
       baseUrl?: string;
@@ -5180,12 +5802,8 @@ export function registerProductionExtraRoutes(
   });
 
   app.post('/api/v2/backoffice/ai-provider/models', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
-    if (user.role !== 'ADMIN') {
-      reply.code(403);
-      return { error: 'Administrator privileges required.' };
-    }
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
     const body = (req.body ?? {}) as {
       provider?: 'openai_compatible' | 'gemini';
       baseUrl?: string;
@@ -5266,12 +5884,8 @@ export function registerProductionExtraRoutes(
   });
 
   app.post('/api/v2/backoffice/ai-provider/test', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
-    if (user.role !== 'ADMIN') {
-      reply.code(403);
-      return { error: 'Administrator privileges required.' };
-    }
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
     const body = (req.body ?? {}) as {
       provider?: 'openai_compatible' | 'gemini';
       baseUrl?: string;
@@ -5409,12 +6023,8 @@ export function registerProductionExtraRoutes(
   });
 
   app.post('/api/v2/backoffice/coupons', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
-    if (user.role !== 'ADMIN') {
-      reply.code(403);
-      return { error: 'Administrator privileges required.' };
-    }
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
 
     const body = (req.body ?? {}) as { code?: string; discountPct?: number; planTarget?: string };
     if (!body.code?.trim()) {
@@ -5446,12 +6056,8 @@ export function registerProductionExtraRoutes(
   });
 
   app.patch('/api/v2/backoffice/coupons/:id', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
-    if (user.role !== 'ADMIN') {
-      reply.code(403);
-      return { error: 'Administrator privileges required.' };
-    }
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
     const { id } = req.params as { id: string };
     const meta = await repo.getGlobalMeta();
     const coupon = meta.coupons.find((c) => c.id === id);
@@ -5465,12 +6071,9 @@ export function registerProductionExtraRoutes(
   });
 
   app.patch('/api/v2/backoffice/users/:userId', async (req, reply) => {
-    const admin = await requireUser(req, reply, repo);
-    if (!admin) return { error: 'Authentication required.' };
-    if (admin.role !== 'ADMIN') {
-      reply.code(403);
-      return { error: 'Administrator privileges required.' };
-    }
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
+    const admin = guard.user;
     const { userId } = req.params as { userId: string };
     const target = await repo.getUserById(Number(userId));
     if (!target) {
@@ -5548,12 +6151,8 @@ export function registerProductionExtraRoutes(
   });
 
   app.patch('/api/v2/backoffice/feature-flags/:key', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
-    if (user.role !== 'ADMIN') {
-      reply.code(403);
-      return { error: 'Administrator privileges required.' };
-    }
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
     const { key } = req.params as { key: string };
     const meta = await repo.getGlobalMeta();
     meta.featureFlags[key] = !meta.featureFlags[key];
@@ -5562,12 +6161,8 @@ export function registerProductionExtraRoutes(
   });
 
   app.post('/api/v2/backoffice/restore-brand/:blogId', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
-    if (user.role !== 'ADMIN') {
-      reply.code(403);
-      return { error: 'Administrator privileges required.' };
-    }
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
     const { blogId } = req.params as { blogId: string };
     const targetBlogId = Number(blogId);
     if (!Number.isFinite(targetBlogId) || targetBlogId <= 0) {

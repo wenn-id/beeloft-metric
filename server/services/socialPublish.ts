@@ -10,7 +10,11 @@ import {
   uploadVpsVideoToYoutube
 } from './media.js';
 import { parseDiscordWebhookUrl } from './oauthFlow.js';
-import { computePlannerContentRevision } from './plannerRevision.js';
+import {
+  computeLegacyPlannerContentRevision,
+  computePlannerContentRevision,
+  hasOutboundCoverFields
+} from './plannerRevision.js';
 import {
   ensureFreshOAuthCredential,
   metaGraphUrl,
@@ -249,6 +253,55 @@ async function pollInstagramVideoContainer(params: {
   return { ok: true };
 }
 
+function receiptAccountKey(r: Pick<PostDeliveryResult, 'accountId'> | undefined): string {
+  return (r?.accountId || '').trim();
+}
+
+/**
+ * Confirmed PUBLISHED receipts recorded for provider accounts other than `currentAccountId`,
+ * flattened (never nested) and de-duplicated per account. Receipts without a recorded account are
+ * not history: they cannot be told apart from the current destination.
+ */
+export function collectSupersededAccountReceipts(
+  currentAccountId: string,
+  ...sources: Array<PostDeliveryResult | undefined>
+): PostDeliveryResult[] {
+  const current = currentAccountId.trim();
+  const byAccount = new Map<string, PostDeliveryResult>();
+  for (const src of sources) {
+    if (!src) continue;
+    for (const cand of [src, ...(src.supersededAccountReceipts ?? [])]) {
+      const acc = receiptAccountKey(cand);
+      if (cand.status !== 'PUBLISHED' || !acc || acc === current || byAccount.has(acc)) continue;
+      const { supersededAccountReceipts: _nested, ...flat } = cand;
+      byAccount.set(acc, flat);
+    }
+  }
+  return Array.from(byAccount.values());
+}
+
+/**
+ * A record's delivery receipts with the earlier-account deliveries kept as history on them listed
+ * as receipts of their own (flat, carrying the network of the result they sit on). History with
+ * no recorded account is left out: it cannot be told apart from the current destination. Used
+ * wherever receipts on a revision record are read, so a delivery to account A that was moved
+ * under account B's result is still seen after the record is archived.
+ */
+export function expandAccountHistoryReceipts(
+  results: PostDeliveryResult[] | undefined
+): Array<{ receipt: PostDeliveryResult; isHistory: boolean }> {
+  const out: Array<{ receipt: PostDeliveryResult; isHistory: boolean }> = [];
+  for (const r of results ?? []) {
+    out.push({ receipt: r, isHistory: false });
+    for (const h of r.supersededAccountReceipts ?? []) {
+      if (!receiptAccountKey(h)) continue;
+      const { supersededAccountReceipts: _nested, ...flat } = h;
+      out.push({ receipt: { ...flat, network: r.network }, isHistory: true });
+    }
+  }
+  return out;
+}
+
 export function mergeDeliveryResults(
   existing: PostDeliveryResult[] | undefined,
   incoming: PostDeliveryResult[]
@@ -259,13 +312,248 @@ export function mergeDeliveryResults(
   }
   for (const next of incoming) {
     const prior = merged.get(next.network);
+    const priorAcc = receiptAccountKey(prior);
+    const nextAcc = receiptAccountKey(next);
+    const differentAccounts = Boolean(priorAcc && nextAcc && priorAcc !== nextAcc);
     // Never overwrite a previously confirmed PUBLISHED receipt with a failure or missing entry
-    if (prior?.status === 'PUBLISHED' && next.status !== 'PUBLISHED') {
+    // for the SAME destination account (an unknown account on either side counts as the same).
+    if (prior?.status === 'PUBLISHED' && next.status !== 'PUBLISHED' && !differentAccounts) {
       continue;
     }
-    merged.set(next.network, { ...next });
+    // A result for a different provider account becomes the current result; the earlier account's
+    // confirmed delivery is kept as history on it so a retry to that account still skips.
+    const history = collectSupersededAccountReceipts(nextAcc, next, prior);
+    const { supersededAccountReceipts: _prevHistory, ...nextFlat } = next;
+    merged.set(next.network, {
+      ...nextFlat,
+      ...(history.length > 0 ? { supersededAccountReceipts: history } : {})
+    });
   }
   return Array.from(merged.values());
+}
+
+/**
+ * Networks whose pre-upgrade (cover-less digest) receipt on a custom-cover post is backed by an
+ * immutable dispatch checkpoint with the same cover-aware content and the expected destination
+ * account. Same evidence rule as the manual publish route.
+ */
+type LegacyCoverEvidenceInput = {
+  plannerPosts: PlannerPost[];
+  post: PlannerPost;
+  expectedDestinationAccountIds?: Partial<Record<NetworkKey, string>>;
+};
+
+function receiptMatchesDestination(receipt: PostDeliveryResult, expectedAccount?: string): boolean {
+  const expected = expectedAccount?.trim();
+  const recorded = receiptAccountKey(receipt);
+  return !expected || !recorded || recorded === expected;
+}
+
+/**
+ * Whether a delivery receipt is for the destination this post would be sent to now. This is the
+ * single rule shared by the publisher (skip an already-delivered destination), the legacy-cover
+ * publish hold and Trash restore, so they can never disagree about what counts as "already there".
+ *
+ * A Telegram post that overrides the destination chat is sent to that chat whatever the
+ * credential's default chat is, and the receipt's `accountId` records the default chat, not the
+ * chat that received the message. The override is part of the content revision, so a receipt for
+ * the same revision is for the same chat: it matches even after the default chat was changed.
+ * Every other destination is matched by provider account (an unrecorded account on either side
+ * counts as the same account).
+ */
+export function receiptMatchesPostDestination(
+  post: Pick<PlannerPost, 'networkOverrides'>,
+  receipt: PostDeliveryResult,
+  expectedAccount?: string
+): boolean {
+  if (receipt.network === 'telegram' && post.networkOverrides?.telegram?.chatId?.trim()) return true;
+  return receiptMatchesDestination(receipt, expectedAccount);
+}
+
+export async function resolveTrustedLegacyCoverNetworks(params: LegacyCoverEvidenceInput): Promise<Set<NetworkKey>> {
+  const receipts = await resolveVerifiedLegacyCoverReceipts(params);
+  return new Set(receipts.map((r) => r.network));
+}
+
+async function resolveVerifiedLegacyCoverReceipts(params: LegacyCoverEvidenceInput): Promise<PostDeliveryResult[]> {
+  const verified: PostDeliveryResult[] = [];
+  if (!hasOutboundCoverFields(params.post.media)) return verified;
+  const currentDigest = await computePlannerContentRevision(params.post);
+  const legacyDigest = await computeLegacyPlannerContentRevision(params.post);
+  for (const cp of params.plannerPosts) {
+    if (cp.blogId !== params.post.blogId || cp.receiptCheckpoint !== true || !cp.id.startsWith(`${params.post.id}-rev-`)) continue;
+    if ((await computePlannerContentRevision(cp)) !== currentDigest) continue;
+    for (const r of cp.deliveryResults ?? []) {
+      if (r.status !== 'PUBLISHED') continue;
+      const expectedAcc = (params.expectedDestinationAccountIds?.[r.network] || '').trim();
+      const recordedAcc = receiptAccountKey(r);
+      if (expectedAcc ? recordedAcc !== expectedAcc : Boolean(recordedAcc)) continue;
+      if (r.contentRevision === legacyDigest || r.contentRevision === currentDigest) {
+        verified.push({ ...r, contentRevision: currentDigest });
+      }
+    }
+  }
+  return verified;
+}
+
+/**
+ * Confirmed deliveries of this post's exact current content that are recorded only on one of its
+ * `${post.id}-rev-*` records (in the planner or in Trash): the record's own receipts and the
+ * earlier-account deliveries kept as history on them. A caption edit moves a partially published
+ * post's receipts to such a record and clears the post; putting the caption back leaves the post
+ * with the same content and no receipts, so these are the only evidence of the delivery.
+ *
+ * Same evidence rule as Trash restore: a receipt counts when it is stamped with the current
+ * (cover-aware) revision, or when it is unstamped, the post has no custom-cover fields and the
+ * record's own snapshot has the current content. Pre-upgrade receipts on a custom-cover post are
+ * never returned here; they stay with the unverified-receipt hold. Receipts are returned flat
+ * (no nested history), stamped with the current revision, in record order.
+ */
+export async function findArchivedReceiptsForCurrentContent(params: {
+  plannerPosts: PlannerPost[];
+  post: PlannerPost;
+}): Promise<PostDeliveryResult[]> {
+  const { post } = params;
+  const found: PostDeliveryResult[] = [];
+  let currentDigest: string | null = null;
+  const hasCover = hasOutboundCoverFields(post.media);
+  for (const rec of params.plannerPosts) {
+    if (rec.blogId !== post.blogId || !rec.id.startsWith(`${post.id}-rev-`)) continue;
+    const receipts = expandAccountHistoryReceipts(rec.deliveryResults).filter(({ receipt }) => receipt.status === 'PUBLISHED');
+    if (receipts.length === 0) continue;
+    currentDigest ??= await computePlannerContentRevision(post);
+    if (!hasCover && hasOutboundCoverFields(rec.media)) continue;
+    const recHasSameUnstampedContent =
+      !hasCover &&
+      receipts.some(({ receipt }) => !receipt.contentRevision) &&
+      (await computePlannerContentRevision(rec)) === currentDigest;
+    for (const { receipt } of receipts) {
+      if (!post.networks.includes(receipt.network)) continue;
+      if (receipt.contentRevision ? receipt.contentRevision !== currentDigest : !recHasSameUnstampedContent) continue;
+      const { supersededAccountReceipts: _nested, ...flat } = receipt;
+      found.push({ ...flat, contentRevision: currentDigest });
+    }
+  }
+  return found;
+}
+
+/**
+ * Receipts on a custom-cover post that still carry the pre-upgrade cover-less digest and record a
+ * delivery (or partial thread/story progress) that no immutable checkpoint verifies. The publisher
+ * drops such receipts, so an automatic dispatch would send those destinations again.
+ */
+export async function findUnverifiedLegacyCoverReceipts(
+  post: PlannerPost,
+  trustedLegacyCoverNetworks: ReadonlySet<NetworkKey>,
+  expectedDestinationAccountIds?: Partial<Record<NetworkKey, string>>
+): Promise<PostDeliveryResult[]> {
+  if (!hasOutboundCoverFields(post.media)) return [];
+  const currentDigest = await computePlannerContentRevision(post);
+  const legacyDigest = await computeLegacyPlannerContentRevision(post);
+  if (legacyDigest === currentDigest) return [];
+  const unverified = (d: PostDeliveryResult): boolean =>
+    post.networks.includes(d.network) &&
+    (!d.contentRevision || d.contentRevision === legacyDigest) &&
+    (d.status === 'PUBLISHED' || Boolean(d.threadPartIds?.length) || Boolean(d.storySlideIds?.length)) &&
+    receiptMatchesPostDestination(post, d, expectedDestinationAccountIds?.[d.network]) &&
+    !trustedLegacyCoverNetworks.has(d.network);
+  const found: PostDeliveryResult[] = [];
+  for (const d of post.deliveryResults ?? []) {
+    if (unverified(d)) found.push(d);
+    // An earlier account's delivery kept as history on a later account's result is still a
+    // delivery to that earlier account. The publisher only reuses history that carries the
+    // current cover-aware revision, so after a reconnect back to that account it would send
+    // again. History always records its account, and it only counts for that same account.
+    for (const h of d.supersededAccountReceipts ?? []) {
+      const flat: PostDeliveryResult = { ...h, network: d.network };
+      if (receiptAccountKey(flat) && unverified(flat)) found.push(flat);
+    }
+  }
+  return found;
+}
+
+export const UNVERIFIED_LEGACY_COVER_RECEIPT_CODE = 'UNVERIFIED_LEGACY_COVER_RECEIPT';
+
+export interface LegacyCoverPublishHold {
+  code: typeof UNVERIFIED_LEGACY_COVER_RECEIPT_CODE;
+  networks: NetworkKey[];
+  reason: string;
+}
+
+/**
+ * Publish hold for a custom-cover post: destinations that an earlier delivery (recorded before
+ * cover-image tracking, so with the cover-less digest) may already have reached, where no
+ * immutable checkpoint proves which cover was sent. The evidence can sit on the post itself or
+ * on a plain `${post.id}-rev-*` revision record (the Trash-restore case). The publisher does not
+ * accept either as a delivery of the current cover, so publishing would send those destinations
+ * again. Returns null when nothing is held.
+ *
+ * Evaluate it on the exact content about to be dispatched: a change to the text, the media files
+ * or the per-network overrides produces a new legacy digest and is not held by the old receipt; a
+ * cover-only change keeps the legacy digest and stays held, which is why the reason tells the
+ * user to create a new post rather than to edit this one.
+ */
+export async function resolveLegacyCoverPublishHold(params: LegacyCoverEvidenceInput): Promise<LegacyCoverPublishHold | null> {
+  const { post } = params;
+  const hasCover = hasOutboundCoverFields(post.media);
+  if (!hasCover && !params.plannerPosts.some((rec) =>
+    rec.blogId === post.blogId && rec.id.startsWith(`${post.id}-rev-`) && hasOutboundCoverFields(rec.media)
+  )) return null;
+  const currentDigest = await computePlannerContentRevision(post);
+  const legacyDigest = await computeLegacyPlannerContentRevision(post);
+  const trusted = await resolveTrustedLegacyCoverNetworks(params);
+  const held = new Set<NetworkKey>();
+  for (const d of await findUnverifiedLegacyCoverReceipts(post, trusted, params.expectedDestinationAccountIds)) {
+    held.add(d.network);
+  }
+  for (const rec of params.plannerPosts) {
+    if (rec.blogId !== post.blogId || !rec.id.startsWith(`${post.id}-rev-`)) continue;
+    if (!hasCover && !hasOutboundCoverFields(rec.media)) continue;
+    // An unstamped receipt is tied to this content by the revision record's own snapshot, the
+    // same rule the Trash-restore hold uses. Deliveries to an earlier account that were kept as
+    // history on a later account's result are archived with it, so they are read here as well:
+    // the publisher only reuses a revision record's receipt when it proves the current
+    // cover-aware content, and would send that account again.
+    const recReceipts = expandAccountHistoryReceipts(rec.deliveryResults);
+    const recHasSameLegacyContent =
+      recReceipts.some(({ receipt: r }) => r.status === 'PUBLISHED' && !r.contentRevision) &&
+      (await computeLegacyPlannerContentRevision(rec)) === legacyDigest;
+    for (const { receipt: r } of recReceipts) {
+      if (r.status !== 'PUBLISHED') continue;
+      if (r.contentRevision ? r.contentRevision !== legacyDigest : !recHasSameLegacyContent) continue;
+      if (!post.networks.includes(r.network) || trusted.has(r.network)) continue;
+      // A delivery recorded for a different, known account is not this destination.
+      if (!receiptMatchesPostDestination(post, r, params.expectedDestinationAccountIds?.[r.network])) continue;
+      held.add(r.network);
+    }
+  }
+  // A destination the publisher will skip (confirmed delivery of this exact cover-aware content)
+  // is not re-sent, so it is not held.
+  for (const d of post.deliveryResults ?? []) {
+    const history = (d.supersededAccountReceipts ?? []).filter((receipt) => receiptAccountKey(receipt));
+    const alreadyPublished = [d, ...history].some((receipt) =>
+      receipt.status === 'PUBLISHED' &&
+      receipt.contentRevision === currentDigest &&
+      receiptMatchesPostDestination(post, { ...receipt, network: d.network }, params.expectedDestinationAccountIds?.[d.network])
+    );
+    if (alreadyPublished) held.delete(d.network);
+  }
+  // The publisher also skips on a confirmed delivery of this exact cover-aware content that is
+  // recorded on a revision record, so that clears the hold the same way.
+  if (held.size > 0) {
+    for (const receipt of await findArchivedReceiptsForCurrentContent({ plannerPosts: params.plannerPosts, post })) {
+      if (receiptMatchesPostDestination(post, receipt, params.expectedDestinationAccountIds?.[receipt.network])) {
+        held.delete(receipt.network);
+      }
+    }
+  }
+  if (held.size === 0) return null;
+  const networks = post.networks.filter((n) => held.has(n));
+  return {
+    code: UNVERIFIED_LEGACY_COVER_RECEIPT_CODE,
+    networks,
+    reason: `Publishing is on hold for ${networks.join(', ')}: an earlier delivery of this custom-cover post predates cover-image tracking and cannot be verified, so publishing now could post it there a second time. Check each destination of this post first. If the post is already live at a held destination, do not publish this post again: move this post to Trash, and if other destinations still need the post, create a new post for only those destinations. If it is not live there, create a new post and publish only to destinations where the original is absent. Exclude every destination where it is already live. Changing only the cover image of this post does not release the hold.`
+  };
 }
 
 export function validatePostDestinationCapabilities(
@@ -407,6 +695,15 @@ export class PublishClaimLostError extends Error {
   }
 }
 
+export class PreDispatchReplyError extends Error {
+  readonly causeErr: unknown;
+  constructor(causeErr: unknown) {
+    super(causeErr instanceof Error ? causeErr.message : 'Pre-dispatch credential lookup failed.');
+    this.name = 'PreDispatchReplyError';
+    this.causeErr = causeErr;
+  }
+}
+
 export async function publishPostToConnectedNetworks(params: {
   repo: PlatformRepository;
   env?: EdgeEnv;
@@ -415,6 +712,16 @@ export async function publishPostToConnectedNetworks(params: {
   onDestinationResult?: (partialResults: PostDeliveryResult[]) => Promise<void>;
   claimToken?: string;
   deferPostInventory?: boolean;
+  /** Optional approved destination account IDs per network; dispatch fails closed if credential disagrees. */
+  expectedDestinationAccountIds?: Partial<Record<NetworkKey, string>>;
+  /** When true (approval-gated dispatch), hold/fail any destination whose account ID was not pinned at approval. */
+  requirePinnedDestinationAccounts?: boolean;
+  /**
+   * Networks whose legacy (pre-cover-digest) PUBLISHED receipt is backed by an immutable dispatch
+   * checkpoint carrying the exact current cover-aware media. Legacy receipts for custom-cover posts
+   * are NEVER upgraded or treated as proving the current cover without this evidence.
+   */
+  trustedLegacyCoverNetworks?: ReadonlySet<NetworkKey>;
 }): Promise<{ allSucceeded: boolean; summaryNote: string; deliveryResults: PostDeliveryResult[] }> {
   const { claimToken, post, repo } = params;
   if (!claimToken) return dispatchPostToConnectedNetworks(params);
@@ -445,69 +752,135 @@ async function dispatchPostToConnectedNetworks(params: {
   onDestinationResult?: (partialResults: PostDeliveryResult[]) => Promise<void>;
   checkClaim?: () => Promise<void>;
   deferPostInventory?: boolean;
+  expectedDestinationAccountIds?: Partial<Record<NetworkKey, string>>;
+  requirePinnedDestinationAccounts?: boolean;
+  trustedLegacyCoverNetworks?: ReadonlySet<NetworkKey>;
 }): Promise<{ allSucceeded: boolean; summaryNote: string; deliveryResults: PostDeliveryResult[] }> {
   const results: string[] = [];
   let anyFailure = params.post.networks.length === 0;
   const nowIso = new Date().toISOString();
-  const currentContentRevision = await computePlannerContentRevision({
+  const contentInput = {
     text: params.post.text,
     firstComment: params.post.firstComment,
     media: params.post.media,
     ...(params.post.networkOverrides ? { networkOverrides: params.post.networkOverrides } : {})
-  });
+  };
+  const currentContentRevision = await computePlannerContentRevision(contentInput);
+  // Stable digest of upload inputs (without cover metadata) so VPS YouTube uploadKey continues
+  // to reuse saved video IDs across unchanged pre-upgrade retries.
+  const stableUploadInputDigest = await computeLegacyPlannerContentRevision(contentInput);
+  // Version-aware compatibility: pre-upgrade receipts on unchanged posts with custom covers carry
+  // the legacy digest (without outboundCoverFields). Cover edits via PATCH clear/archive old
+  // receipts via v2 outboundPayloadChanged, so legacy matches apply only to unchanged posts.
+  const legacyContentRevision = hasOutboundCoverFields(params.post.media)
+    ? stableUploadInputDigest
+    : null;
 
   // Seed durable receipt map ONLY with prior receipts that match this exact outbound content revision
   // so editing a partially published post can NEVER inherit a PUBLISHED receipt for copy never sent.
+  // For posts carrying custom cover fields, require explicit checkpoint-backed cover evidence
+  // (`trustedLegacyCoverNetworks`) before upgrading a pre-upgrade legacy receipt.
   const receiptMap = new Map<NetworkKey, PostDeliveryResult>();
   const priorPublished = new Map<NetworkKey, PostDeliveryResult>();
-  for (const prev of params.post.deliveryResults ?? []) {
-    const sameContent =
-      !prev.contentRevision || prev.contentRevision === currentContentRevision;
-    if (!sameContent) continue;
-    receiptMap.set(prev.network, { ...prev, contentRevision: prev.contentRevision ?? currentContentRevision });
+  const priorAccountHistory = new Map<NetworkKey, PostDeliveryResult[]>();
+  // Earlier-account deliveries to keep as history on whatever this run records per destination.
+  const supersededForNetwork = new Map<NetworkKey, PostDeliveryResult[]>();
+  const verifiedCheckpointReceipts = await resolveVerifiedLegacyCoverReceipts({
+    plannerPosts: [...params.workspace.plannerPosts, ...params.workspace.deletedPosts],
+    post: params.post,
+    expectedDestinationAccountIds: params.expectedDestinationAccountIds
+  });
+  const priorReceipts = mergeDeliveryResults(params.post.deliveryResults, verifiedCheckpointReceipts);
+  for (const prev of priorReceipts) {
+    const exactMatch = prev.contentRevision === currentContentRevision ||
+      (!prev.contentRevision && legacyContentRevision === null);
+    // The trust set is keyed by network, and its checkpoint evidence was verified for the expected
+    // destination account only. A receipt recorded for another account keeps its legacy revision:
+    // upgrading it would later read as "account A already has the current cover".
+    const prevAccount = receiptAccountKey(prev);
+    const verifiedCoverAccount = (params.expectedDestinationAccountIds?.[prev.network] || '').trim();
+    const verifiedLegacyCoverMatch =
+      legacyContentRevision !== null &&
+      prev.contentRevision === legacyContentRevision &&
+      Boolean(params.trustedLegacyCoverNetworks?.has(prev.network)) &&
+      (!prevAccount || prevAccount === verifiedCoverAccount);
+    const history = (prev.supersededAccountReceipts ?? []).filter(
+      (h) => h.status === 'PUBLISHED' && Boolean(h.accountId?.trim()) && h.contentRevision === currentContentRevision
+    );
+    if (history.length > 0) priorAccountHistory.set(prev.network, history);
+    if (!exactMatch && !verifiedLegacyCoverMatch) continue;
+    const upgradedRevision = verifiedLegacyCoverMatch
+      ? currentContentRevision
+      : prev.contentRevision ?? currentContentRevision;
+    receiptMap.set(prev.network, { ...prev, contentRevision: upgradedRevision });
     if (prev.status === 'PUBLISHED') {
       priorPublished.set(prev.network, {
         ...prev,
-        contentRevision: prev.contentRevision ?? currentContentRevision
+        contentRevision: upgradedRevision
       });
     }
   }
 
+  // Confirmed deliveries of this exact content recorded only on a revision record (after a caption
+  // edit that was later put back, the post itself carries no receipts). Read with the rule Trash
+  // restore uses, so a destination restore would count as delivered is never dispatched again.
+  const archivedPublished = new Map<NetworkKey, PostDeliveryResult[]>();
+  for (const receipt of await findArchivedReceiptsForCurrentContent({
+    plannerPosts: [...params.workspace.plannerPosts, ...params.workspace.deletedPosts],
+    post: params.post
+  })) {
+    const bucket = archivedPublished.get(receipt.network);
+    if (bucket) bucket.push(receipt);
+    else archivedPublished.set(receipt.network, [receipt]);
+  }
+
+  const publishBrand = params.workspace.brands.find((b) => b.blogId === params.post.blogId);
+  const resolveTargetAccountId = (net: NetworkKey): string =>
+    (params.expectedDestinationAccountIds?.[net] || publishBrand?.connections?.[net]?.accountId || '').trim();
+
+  let currentDispatchAccountId = '';
+
   const recordReceipt = (item: PostDeliveryResult) => {
+    // Stamp every result (failures and partial progress included) with the account it was
+    // attempted on, so it is never mistaken for another account's result or progress.
     const stamped: PostDeliveryResult = {
       ...item,
+      ...(!item.accountId && currentDispatchAccountId ? { accountId: currentDispatchAccountId } : {}),
       contentRevision: item.contentRevision ?? currentContentRevision
     };
+    const keptHistory = collectSupersededAccountReceipts(
+      (stamped.accountId || '').trim(),
+      ...(supersededForNetwork.get(stamped.network) ?? [])
+    );
+    if (keptHistory.length > 0) stamped.supersededAccountReceipts = keptHistory;
+    else delete stamped.supersededAccountReceipts;
     const existing = receiptMap.get(stamped.network);
     if (
       existing?.status === 'PUBLISHED' &&
       existing.contentRevision === stamped.contentRevision &&
+      (!existing.accountId || !stamped.accountId || existing.accountId === stamped.accountId) &&
       stamped.status !== 'PUBLISHED'
     ) {
       return;
     }
-    if (existing?.contentRevision === stamped.contentRevision && existing?.threadPartIds && !stamped.threadPartIds) {
+    // Thread/story progress is only carried onto a result for the same provider account: part IDs
+    // recorded on another account must never be stamped with this attempt's account ID, where a
+    // later retry would resume after parts this account never published.
+    const existingProgressAccount = receiptAccountKey(existing);
+    const stampedAccount = receiptAccountKey(stamped);
+    const sameProgressAccount =
+      !existingProgressAccount || !stampedAccount || existingProgressAccount === stampedAccount;
+    const carriesProgress = sameProgressAccount && existing?.contentRevision === stamped.contentRevision;
+    if (carriesProgress && existing?.threadPartIds && !stamped.threadPartIds) {
       stamped.threadPartIds = existing.threadPartIds;
     }
-    if (
-      existing?.contentRevision === stamped.contentRevision &&
-      existing?.threadRootAttemptedAt &&
-      !stamped.threadRootAttemptedAt
-    ) {
+    if (carriesProgress && existing?.threadRootAttemptedAt && !stamped.threadRootAttemptedAt) {
       stamped.threadRootAttemptedAt = existing.threadRootAttemptedAt;
     }
-    if (
-      existing?.contentRevision === stamped.contentRevision &&
-      existing?.storySlideIds &&
-      !stamped.storySlideIds
-    ) {
+    if (carriesProgress && existing?.storySlideIds && !stamped.storySlideIds) {
       stamped.storySlideIds = existing.storySlideIds;
     }
-    if (
-      existing?.contentRevision === stamped.contentRevision &&
-      existing?.storyRootAttemptedAt &&
-      !stamped.storyRootAttemptedAt
-    ) {
+    if (carriesProgress && existing?.storyRootAttemptedAt && !stamped.storyRootAttemptedAt) {
       stamped.storyRootAttemptedAt = existing.storyRootAttemptedAt;
     }
     receiptMap.set(stamped.network, stamped);
@@ -537,13 +910,70 @@ async function dispatchPostToConnectedNetworks(params: {
 
   for (let netIdx = 0; netIdx < params.post.networks.length; netIdx += 1) {
     const net = params.post.networks[netIdx];
-    const existingReceipt = priorPublished.get(net);
-    if (existingReceipt) {
+    currentDispatchAccountId = '';
+    const targetAccountId = resolveTargetAccountId(net);
+    const matchesTargetAccount = (r: PostDeliveryResult | undefined): boolean =>
+      r !== undefined && receiptMatchesPostDestination(params.post, { ...r, network: net }, targetAccountId);
+    const expectedAccountId = params.expectedDestinationAccountIds?.[net]?.trim() || '';
+    if (params.requirePinnedDestinationAccounts && !expectedAccountId) {
+      receiptMap.delete(net);
+      anyFailure = true;
+      const detail = `Destination ${net} account was not pinned when approved; reconnect the channel and re-approve before publishing.`;
+      recordReceipt({
+        network: net,
+        status: 'FAILED',
+        detail,
+        attemptedAt: nowIso,
+        acceptedParts: []
+      });
+      results.push(`${net}: failed (${detail})`);
+      continue;
+    }
+    const currentPublished = priorPublished.get(net);
+    // A confirmed delivery to the target account skips the destination, whether it is the current
+    // result, history kept from before a reconnect to another account, or a delivery of this same
+    // content recorded on a revision record.
+    const existingReceipt = matchesTargetAccount(currentPublished)
+      ? currentPublished
+      : (priorAccountHistory.get(net) ?? []).find((h) => matchesTargetAccount(h)) ??
+        (archivedPublished.get(net) ?? []).find((h) => matchesTargetAccount(h));
+    supersededForNetwork.set(net, [
+      ...(currentPublished ? [currentPublished] : []),
+      ...(priorAccountHistory.get(net) ?? []),
+      ...(archivedPublished.get(net) ?? [])
+    ]);
+    // VPS upload keys survive cover edits. The last successful thumbnail write for
+    // this video determines whether an older receipt still describes its cover.
+    let thumbnailVideoId: string | undefined;
+    if (net === 'youtube' && existingReceipt?.providerPostId) {
+      let latest: PostDeliveryResult | undefined;
+      for (const record of [params.post, ...params.workspace.plannerPosts, ...params.workspace.deletedPosts]) {
+        if (record.blogId !== params.post.blogId ||
+            (record.id !== params.post.id && !record.id.startsWith(`${params.post.id}-rev-`))) continue;
+        for (const { receipt } of expandAccountHistoryReceipts(record.deliveryResults)) {
+          if (receipt.network !== net || receipt.status !== 'PUBLISHED' ||
+              receipt.providerPostId !== existingReceipt.providerPostId || !matchesTargetAccount(receipt) ||
+              !receipt.detail?.includes('custom thumbnail applied')) continue;
+          if (!latest || Date.parse(receipt.attemptedAt) > Date.parse(latest.attemptedAt)) latest = receipt;
+        }
+      }
+      const wantsThumbnail = params.post.media.some((m) => m.type === 'VIDEO' && m.customThumbnail && m.thumbnailUrl);
+      if (latest ? latest.contentRevision !== currentContentRevision : wantsThumbnail) {
+        thumbnailVideoId = existingReceipt.providerPostId;
+      }
+    }
+    if (existingReceipt && !thumbnailVideoId) {
+      if (existingReceipt !== currentPublished) receiptMap.delete(net);
       recordReceipt(existingReceipt);
       results.push(`${net}: already published (skipped duplicate)`);
       continue;
     }
+    // No confirmed delivery for the target account: another account's receipt must not stay in the
+    // active map, where its thread/story part IDs would be reused as this account's progress and
+    // its PUBLISHED status would hide this account's failure.
+    if (currentPublished) receiptMap.delete(net);
 
+    currentDispatchAccountId = targetAccountId;
     const capCheck = validatePostDestinationCapabilities(params.post, net);
     if (!capCheck.ok) {
       anyFailure = true;
@@ -583,6 +1013,28 @@ async function dispatchPostToConnectedNetworks(params: {
       env: params.env,
       cred: storedCred
     });
+    const actualAccountId = (cred.accountId || '').trim();
+    currentDispatchAccountId = actualAccountId;
+    // Partial progress recorded on a different account than the credential about to be used is
+    // not resumable here (its part IDs belong to the other account's thread/story).
+    const carriedProgress = receiptMap.get(net);
+    const carriedProgressAccount = (carriedProgress?.accountId || '').trim();
+    if (carriedProgress && carriedProgressAccount && actualAccountId && carriedProgressAccount !== actualAccountId) {
+      receiptMap.delete(net);
+    }
+    if (expectedAccountId && actualAccountId !== expectedAccountId) {
+      anyFailure = true;
+      const detail = `Connected ${net} account changed since approval (expected ${expectedAccountId}, found ${actualAccountId || 'none'}); re-approve before publishing.`;
+      recordReceipt({
+        network: net,
+        status: 'FAILED',
+        detail,
+        attemptedAt: nowIso,
+        acceptedParts: []
+      });
+      results.push(`${net}: failed (${detail})`);
+      continue;
+    }
     await params.checkClaim?.();
 
     const attemptIso = new Date().toISOString();
@@ -607,7 +1059,36 @@ async function dispatchPostToConnectedNetworks(params: {
     };
 
     try {
-      if (net === 'twitter') {
+      if (thumbnailVideoId && existingReceipt) {
+        const url = videoItems[0]?.customThumbnail && videoItems[0].thumbnailUrl?.trim();
+        if (!url) {
+          recordFail('This video already has a custom thumbnail. Review the thumbnail in YouTube Studio.');
+          continue;
+        }
+        const image = await loadMediaBytesForUpload(url, params.repo, params.env, 2 * 1024 * 1024);
+        if ('error' in image) {
+          recordFail(image.error);
+          continue;
+        }
+        await params.checkClaim?.();
+        const result = await fetchWithTimeout(
+          `https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(thumbnailVideoId)}&uploadType=media`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${cred.accessToken}`,
+              'Content-Type': image.contentType.startsWith('image/') ? image.contentType : 'image/jpeg'
+            },
+            body: image.bytes as BodyInit
+          }
+        );
+        if (!result.ok) {
+          recordFail(`YouTube thumbnail update failed (HTTP ${result.status})`);
+          continue;
+        }
+        recordReceipt({ ...existingReceipt, attemptedAt: attemptIso, detail: 'YouTube custom thumbnail applied' });
+        results.push('youtube: updated thumbnail on existing video');
+      } else if (net === 'twitter') {
         const res = await fetchWithTimeout('https://api.twitter.com/2/tweets', {
           method: 'POST',
           headers: {
@@ -1712,7 +2193,7 @@ async function dispatchPostToConnectedNetworks(params: {
               privacyStatus,
               isShort: Boolean(override.isShort),
               categoryId: '22',
-              uploadKey: `${params.post.blogId}/${channelScope}/${params.post.id}/${currentContentRevision}`
+              uploadKey: `${params.post.blogId}/${channelScope}/${params.post.id}/${stableUploadInputDigest}`
             });
             if (!streamed.ok) {
               recordFail(streamed.error);
@@ -1985,23 +2466,24 @@ async function dispatchPostToConnectedNetworks(params: {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(tgPayload)
           });
+          type TelegramMessage = { message_id?: number; chat?: { id?: number } };
           const body = (await res.json().catch(() => ({}))) as {
             ok?: boolean;
             description?: string;
-            result?: { message_id?: number } | Array<{ message_id?: number }>;
+            result?: TelegramMessage | TelegramMessage[];
           };
           if (!res.ok || body.ok === false) {
             recordFail(body.description || `HTTP ${res.status}`);
           } else {
-            const msgId = Array.isArray(body.result)
-              ? body.result[0]?.message_id
-              : body.result?.message_id;
+            const message = Array.isArray(body.result) ? body.result[0] : body.result;
+            const msgId = message?.message_id;
             recordReceipt({
               network: net,
               status: 'PUBLISHED',
               detail: `Posted live (${tgMethod})`,
               attemptedAt: attemptIso,
               providerPostId: msgId !== undefined ? String(msgId) : undefined,
+              telegramChatId: message?.chat?.id !== undefined ? String(message.chat.id) : chatId,
               acceptedParts: capCheck.acceptedParts,
               ...(capCheck.acceptedAttachmentIds.length
                 ? { acceptedAttachmentIds: capCheck.acceptedAttachmentIds }
@@ -2116,6 +2598,8 @@ export interface OutboundReplyResult {
   providerMessageId?: string;
   detail: string;
   ambiguous?: boolean;
+  /** True ONLY when failure occurred strictly before any provider HTTP dispatch was attempted. */
+  noDispatch?: boolean;
 }
 
 function buildMetaMessagingRecipient(params: {
@@ -2151,7 +2635,12 @@ export async function dispatchOutboundSocialReply(params: {
   text: string;
   idempotencyKey?: string;
 }): Promise<OutboundReplyResult> {
-  const storedCred = await params.repo.getOAuthCredential(params.blogId, params.network);
+  let storedCred: OAuthCredentialRow | null;
+  try {
+    storedCred = await params.repo.getOAuthCredential(params.blogId, params.network);
+  } catch (err) {
+    throw new PreDispatchReplyError(err);
+  }
   if (
     !storedCred?.accessToken ||
     storedCred.accessToken.startsWith('public:') ||
@@ -2159,15 +2648,21 @@ export async function dispatchOutboundSocialReply(params: {
   ) {
     return {
       status: 'FAILED',
-      detail: `No connected write OAuth credential for ${params.network}`
+      detail: `No connected write OAuth credential for ${params.network}`,
+      noDispatch: true
     };
   }
 
-  const cred = await ensureFreshOAuthCredential({
-    repo: params.repo,
-    env: params.env,
-    cred: storedCred
-  });
+  let cred: OAuthCredentialRow;
+  try {
+    cred = await ensureFreshOAuthCredential({
+      repo: params.repo,
+      env: params.env,
+      cred: storedCred
+    });
+  } catch (err) {
+    throw new PreDispatchReplyError(err);
+  }
 
   const effectiveMode =
     params.mode ?? (params.channelType === 'DM' ? 'dm' : 'comment_reply');
@@ -2202,7 +2697,7 @@ export async function dispatchOutboundSocialReply(params: {
 
       const target = buildMetaMessagingRecipient(params);
       if ('error' in target) {
-        return { status: 'FAILED', detail: target.error };
+        return { status: 'FAILED', detail: target.error, noDispatch: true };
       }
       requestDispatched = true;
       const res = await fetchWithTimeout(`${graphBase}/${targetNode}/messages`, {
@@ -2259,12 +2754,13 @@ export async function dispatchOutboundSocialReply(params: {
       if (!cred.accountId) {
         return {
           status: 'FAILED',
-          detail: 'Missing Facebook Page ID for outbound delivery'
+          detail: 'Missing Facebook Page ID for outbound delivery',
+          noDispatch: true
         };
       }
       const target = buildMetaMessagingRecipient(params);
       if ('error' in target) {
-        return { status: 'FAILED', detail: target.error };
+        return { status: 'FAILED', detail: target.error, noDispatch: true };
       }
       requestDispatched = true;
       const res = await fetchWithTimeout(

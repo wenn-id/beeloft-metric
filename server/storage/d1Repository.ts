@@ -21,9 +21,14 @@ import {
   decryptAtRest,
   decryptAtRestWithStatus,
   encryptAtRest,
+  hashStoredToken,
   isEncryptedValue,
+  isNonAuthenticableApiToken,
+  isStoredTokenHash,
+  MIN_ENCRYPTION_KEY_LENGTH,
   randomToken,
-  sha256Hex
+  sha256Hex,
+  UNISSUED_API_TOKEN_PREFIX
 } from '../security/crypto.js';
 import { zonedLocalToUtcIso } from '../services/timezone.js';
 import {
@@ -33,12 +38,14 @@ import {
 } from '../services/trackerScript.js';
 import { runAtomicUserMutation } from './concurrency.js';
 import {
+  SavePreconditionError,
   WorkspaceConflictError,
   type AutoListScheduleIndexRow,
   type BrandIndexRow,
   type BrandMembershipRow,
   type ChunkedCollectionKey,
   type D1DatabaseLike,
+  type SaveUserOptions,
   type DailyMetricPoint,
   type DeletedBrandAdminEntry,
   type EvolutionPostRow,
@@ -579,6 +586,10 @@ async function mapUserRow(
   const totpSecret = rawTotp
     ? await decryptAtRest(rawTotp, encryptionKey, previousEncryptionKeys)
     : null;
+  const emailVerified = Boolean(raw.email_verified);
+  if (emailVerified) {
+    workspace.user.emailEverVerified = true;
+  }
   return {
     userId: Number(raw.user_id),
     email: String(raw.email),
@@ -590,7 +601,7 @@ async function mapUserRow(
     totpEnabled: Boolean(raw.totp_enabled),
     plan: String(raw.plan) as UserAccountRow['plan'],
     status: String(raw.status) as UserAccountRow['status'],
-    emailVerified: Boolean(raw.email_verified),
+    emailVerified,
     verificationToken: raw.verification_token ? String(raw.verification_token) : null,
     role: String(raw.role) === 'ADMIN' ? 'ADMIN' : 'USER',
     workspace,
@@ -639,6 +650,115 @@ export class D1PlatformRepository implements PlatformRepository {
     this.requireEncryptionKey = required;
   }
 
+  /**
+   * Read-only completion check for key rotation: counts stored credential values that the PRIMARY
+   * key alone cannot decrypt (still on a previous key, plaintext, or unreadable). Fallback keys are
+   * deliberately not consulted. `reencryptStoredCredentials` only reports how many values it
+   * rewrote and silently leaves a row behind when its compare-and-swap retries are exhausted, so
+   * `APP_ENCRYPTION_KEY_PREVIOUS` may be removed only after every `notOnPrimaryKey` count is 0.
+   */
+  async verifyStoredCredentialEncryption(options?: { batchSize?: number; readOnly?: boolean }): Promise<{
+    checked: number;
+    notOnPrimaryKey: { oauthCredentials: number; totpSecrets: number; oauthApps: number };
+  }> {
+    if (options?.readOnly) {
+      // Read-only check: no schema creation, migration or maintenance. An absent table means this
+      // is not an initialised Voution database, which must not be reported as "nothing left".
+      const present = await this.db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('oauth_credentials', 'users', 'platform_meta')"
+        )
+        .all<{ name: string }>();
+      const names = new Set(present.results.map((row) => String(row.name)));
+      const missing = ['oauth_credentials', 'users', 'platform_meta'].filter((name) => !names.has(name));
+      if (missing.length > 0) {
+        throw new Error(
+          `Read-only credential check needs an initialised database; missing table(s): ${missing.join(', ')}.`
+        );
+      }
+    } else {
+      await this.ensureReady();
+    }
+    const primaryKey = (this.encryptionKey || '').trim();
+    if (!primaryKey || primaryKey.length < MIN_ENCRYPTION_KEY_LENGTH) {
+      throw new Error(
+        `APP_ENCRYPTION_KEY (at least ${MIN_ENCRYPTION_KEY_LENGTH} characters) is required to verify stored credentials.`
+      );
+    }
+    const batchSize = Math.max(10, Math.min(200, options?.batchSize ?? 50));
+    let checked = 0;
+    const onPrimaryKey = async (stored: string | null | undefined): Promise<boolean> => {
+      if (!stored) return true;
+      checked += 1;
+      if (!isEncryptedValue(stored)) return false;
+      try {
+        return (await decryptAtRestWithStatus(stored, primaryKey, [])).usedPrimaryKey;
+      } catch {
+        return false;
+      }
+    };
+    const notOnPrimaryKey = { oauthCredentials: 0, totpSecrets: 0, oauthApps: 0 };
+
+    let lastCredBlogId = -1;
+    let lastCredNetwork = '';
+    while (true) {
+      const creds = await this.db
+        .prepare(
+          `SELECT blog_id, network, access_token, refresh_token
+           FROM oauth_credentials
+           WHERE blog_id > ? OR (blog_id = ? AND network > ?)
+           ORDER BY blog_id ASC, network ASC
+           LIMIT ?`
+        )
+        .bind(lastCredBlogId, lastCredBlogId, lastCredNetwork, batchSize)
+        .all<Record<string, unknown>>();
+      if (creds.results.length === 0) break;
+      for (const row of creds.results) {
+        lastCredBlogId = Number(row.blog_id);
+        lastCredNetwork = String(row.network);
+        const accessOk = await onPrimaryKey(row.access_token ? String(row.access_token) : null);
+        const refreshOk = await onPrimaryKey(row.refresh_token ? String(row.refresh_token) : null);
+        if (!accessOk || !refreshOk) notOnPrimaryKey.oauthCredentials += 1;
+      }
+      if (creds.results.length < batchSize) break;
+    }
+
+    let lastUserId = 0;
+    while (true) {
+      const users = await this.db
+        .prepare(
+          `SELECT user_id, totp_secret
+           FROM users
+           WHERE user_id > ? AND totp_secret IS NOT NULL
+           ORDER BY user_id ASC
+           LIMIT ?`
+        )
+        .bind(lastUserId, batchSize)
+        .all<{ user_id: number; totp_secret: string }>();
+      if (users.results.length === 0) break;
+      for (const u of users.results) {
+        lastUserId = Number(u.user_id);
+        if (!(await onPrimaryKey(u.totp_secret))) notOnPrimaryKey.totpSecrets += 1;
+      }
+      if (users.results.length < batchSize) break;
+    }
+
+    const metaRow = await this.db
+      .prepare("SELECT value_json FROM platform_meta WHERE key = 'global'")
+      .first<{ value_json: string }>();
+    if (metaRow?.value_json) {
+      const parsed = JSON.parse(metaRow.value_json) as PlatformGlobalMeta;
+      for (const provider of Object.keys(parsed.oauthAppConfig ?? {}) as OAuthAppProviderKey[]) {
+        if (!(await onPrimaryKey(parsed.oauthAppConfig?.[provider]?.clientSecret))) {
+          notOnPrimaryKey.oauthApps += 1;
+        }
+      }
+      if (!(await onPrimaryKey(parsed.aiProviderConfig?.apiKey))) notOnPrimaryKey.oauthApps += 1;
+    }
+
+    return { checked, notOnPrimaryKey };
+  }
+
   async reencryptStoredCredentials(
     newKey?: string,
     options?: { previousKey?: string; batchSize?: number }
@@ -649,8 +769,10 @@ export class D1PlatformRepository implements PlatformRepository {
   }> {
     await this.ensureReady();
     const targetKey = (newKey?.trim() || this.encryptionKey || '').trim();
-    if (!targetKey) {
-      throw new Error('APP_ENCRYPTION_KEY is required to encrypt or rotate stored credentials.');
+    if (!targetKey || targetKey.length < MIN_ENCRYPTION_KEY_LENGTH) {
+      throw new Error(
+        `APP_ENCRYPTION_KEY (at least ${MIN_ENCRYPTION_KEY_LENGTH} characters) is required to encrypt or rotate stored credentials.`
+      );
     }
     const candidateFallbacks = Array.from(
       new Set(
@@ -1768,93 +1890,97 @@ export class D1PlatformRepository implements PlatformRepository {
 
   private async enqueuePendingTokenInvalidations(
     tokens: Array<{ kind: 'verification' | 'reset' | 'invite'; token: string }>
-  ): Promise<void> {
-    if (tokens.length === 0) return;
+  ): Promise<number> {
+    if (tokens.length === 0) return 0;
     const nowIso = new Date().toISOString();
-    const seen = new Set<string>();
-    const stmts: ReturnType<D1DatabaseLike['prepare']>[] = [];
-    for (const item of tokens) {
-      const dedupKey = `${item.kind}:${item.token}`;
-      if (seen.has(dedupKey)) continue;
-      seen.add(dedupKey);
-      stmts.push(
-        this.db
-          .prepare(
-            `INSERT OR IGNORE INTO pending_token_invalidations (dedup_key, kind, token, created_at)
-             VALUES (?, ?, ?, ?)`
-          )
-          .bind(dedupKey, item.kind, item.token, nowIso)
-      );
-    }
-    for (let i = 0; i < stmts.length; i += 60) {
-      await this.db.batch(stmts.slice(i, i + 60));
-    }
+    const unique = new Map(tokens.map((item) => [`${item.kind}:${item.token}`, item]));
+    const statements = chunkArray(Array.from(unique), 25).map((chunk) =>
+      this.db.prepare(
+        `INSERT OR IGNORE INTO pending_token_invalidations (dedup_key, kind, token, created_at)
+         VALUES ${chunk.map(() => '(?, ?, ?, ?)').join(', ')}`
+      ).bind(...chunk.flatMap(([key, item]) => [key, item.kind, item.token, nowIso]))
+    );
+    await this.db.batch(statements);
+    return statements.length;
   }
 
   private async drainPendingTokenInvalidations(limit = 200): Promise<{
     invalidated: number;
     remaining: number;
+    statements: number;
   }> {
-    let invalidated = 0;
     const rows = await this.db
-      .prepare('SELECT dedup_key, kind, token FROM pending_token_invalidations ORDER BY created_at ASC LIMIT ?')
+      .prepare('SELECT dedup_key, kind, token FROM pending_token_invalidations ORDER BY created_at ASC, dedup_key ASC LIMIT ?')
       .bind(limit)
       .all<{ dedup_key: string; kind: string; token: string }>();
+    if (rows.results.length === 0) return { invalidated: 0, remaining: 0, statements: 1 };
 
-    if (rows.results.length === 0) {
-      return { invalidated: 0, remaining: 0 };
-    }
+    let invalidated = 0;
+    let statements = 2;
+    for (const chunk of chunkArray(rows.results, 40)) {
+      const selectTokens = (kind: string) => chunk.filter((row) => row.kind === kind).map((row) => row.token);
+      const tokenValues = (tokens: string[]) => tokens.map(() => '?').join(', ');
+      const verification = selectTokens('verification');
+      const resets = selectTokens('reset');
+      const invites = selectTokens('invite');
+      const batch: ReturnType<D1DatabaseLike['prepare']>[] = [];
+      const countedUpdates: number[] = [];
 
-    for (const row of rows.results) {
-      if (row.kind === 'verification') {
-        const hit = await this.db
-          .prepare('SELECT user_id FROM users WHERE verification_token = ?')
-          .bind(row.token)
-          .first<{ user_id: number }>();
-        if (hit) {
-          await this.db
-            .prepare('UPDATE users SET verification_token = NULL WHERE user_id = ?')
-            .bind(Number(hit.user_id))
-            .run();
-          invalidated += 1;
-        }
-      } else if (row.kind === 'reset') {
-        const tokenHash = await sha256Hex(row.token);
-        const hit = await this.db
-          .prepare('SELECT token_hash FROM password_resets WHERE token_hash = ? AND used = 0')
-          .bind(tokenHash)
-          .first<{ token_hash: string }>();
-        if (hit) {
-          await this.db
-            .prepare('UPDATE password_resets SET used = 1 WHERE token_hash = ?')
-            .bind(tokenHash)
-            .run();
-          invalidated += 1;
-        }
-      } else if (row.kind === 'invite') {
-        const hit = await this.db
-          .prepare("SELECT token FROM invitations WHERE token = ? AND status IN ('PENDING', 'ACCEPTING')")
-          .bind(row.token)
-          .first<{ token: string }>();
-        if (hit) {
-          await this.db
-            .prepare("UPDATE invitations SET status = 'REVOKED' WHERE token = ? AND status IN ('PENDING', 'ACCEPTING')")
-            .bind(row.token)
-            .run();
-          invalidated += 1;
-        }
+      if (verification.length > 0) {
+        const tokens = [...verification, ...await Promise.all(verification.map(hashStoredToken))];
+        const matchingUsers = `SELECT user_id FROM users WHERE verification_token IN (${tokenValues(tokens)})`;
+        const now = new Date().toISOString();
+        const writeToken = randomToken('rev', 12);
+        batch.push(
+          this.db.prepare(
+            `INSERT OR IGNORE INTO user_revisions (user_id, version, write_token, updated_at)
+             SELECT user_id, 0, ?, ? FROM users WHERE user_id IN (${matchingUsers})`
+          ).bind(writeToken, now, ...tokens),
+          this.db.prepare(
+            `UPDATE user_revisions SET version = version + 1, write_token = ?, updated_at = ?
+             WHERE user_id IN (${matchingUsers})`
+          ).bind(writeToken, now, ...tokens)
+        );
+        countedUpdates.push(batch.length);
+        batch.push(this.db.prepare(
+          `UPDATE users SET verification_token = NULL
+           WHERE verification_token IN (${tokenValues(tokens)}) RETURNING user_id`
+        ).bind(...tokens));
       }
-      await this.db
-        .prepare('DELETE FROM pending_token_invalidations WHERE dedup_key = ?')
-        .bind(row.dedup_key)
-        .run();
+
+      if (resets.length > 0) {
+        const hashes = await Promise.all(resets.map(sha256Hex));
+        countedUpdates.push(batch.length);
+        batch.push(this.db.prepare(
+          `UPDATE password_resets SET used = 1
+           WHERE used = 0 AND token_hash IN (${tokenValues(hashes)}) RETURNING token_hash`
+        ).bind(...hashes));
+      }
+
+      if (invites.length > 0) {
+        const tokens = [...invites, ...await Promise.all(invites.map(hashStoredToken))];
+        countedUpdates.push(batch.length);
+        batch.push(this.db.prepare(
+          `UPDATE invitations SET status = 'REVOKED'
+           WHERE status IN ('PENDING', 'ACCEPTING') AND token IN (${tokenValues(tokens)}) RETURNING token`
+        ).bind(...tokens));
+      }
+
+      const keys = chunk.map((row) => row.dedup_key);
+      batch.push(this.db.prepare(
+        `DELETE FROM pending_token_invalidations WHERE dedup_key IN (${tokenValues(keys)})`
+      ).bind(...keys));
+      // Keep verification clears, revision advances and queue removal in the same transaction.
+      const results = await this.db.batch(batch) as Array<{ results?: unknown[] }>;
+      for (const index of countedUpdates) invalidated += results[index]?.results?.length ?? 0;
+      statements += batch.length;
     }
 
-    const remRow = await this.db
-      .prepare('SELECT COUNT(*) AS cnt FROM pending_token_invalidations')
+    const remaining = await this.db.prepare('SELECT COUNT(*) AS cnt FROM pending_token_invalidations')
       .first<{ cnt: number }>();
-    return { invalidated, remaining: Number(remRow?.cnt ?? 0) };
+    return { invalidated, remaining: Number(remaining?.cnt ?? 0), statements };
   }
+
 
   private async runScrubHistoricalTelemetryInternal(options?: {
     batchSize?: number;
@@ -1869,6 +1995,7 @@ export class D1PlatformRepository implements PlatformRepository {
     scrubbedWebEvents: number;
     scrubbedWorkspaces: number;
     invalidatedTokens: number;
+    invalidationStatements: number;
     pendingInvalidationsRemaining: number;
     eventsCompleted: boolean;
     workspacesCompleted: boolean;
@@ -1878,10 +2005,17 @@ export class D1PlatformRepository implements PlatformRepository {
     let invalidatedTokens = 0;
     const drainLimit = Math.max(1, options?.drainLimit ?? 200);
 
-    // 0. Always finish any pending token invalidations left over from an earlier interrupted run
-    const preDrain = await this.drainPendingTokenInvalidations(drainLimit);
-    invalidatedTokens += preDrain.invalidated;
-    let pendingRemaining = preDrain.remaining;
+    // A scheduled maintenance step drains once, after it has discovered any new tokens.
+    const bounded = options?.maxPages !== undefined;
+    let pendingRemaining = 0;
+    let invalidationStatements = 0;
+    const drain = async () => {
+      const result = await this.drainPendingTokenInvalidations(drainLimit);
+      invalidatedTokens += result.invalidated;
+      pendingRemaining = result.remaining;
+      invalidationStatements += result.statements;
+    };
+    if (!bounded) await drain();
 
     const eventBatchSize = Math.max(10, Math.min(200, options?.eventBatchSize ?? 100));
     const userBatchSize = Math.max(5, Math.min(50, options?.batchSize ?? 20));
@@ -1944,13 +2078,11 @@ export class D1PlatformRepository implements PlatformRepository {
         }
       }
 
-      // Persist & invalidate exposed tokens FIRST before redacting the source URL rows
+      // Persist the queue before redacting the source URLs so interrupted work can resume.
       if (pageTokens.length > 0) {
         enqueuedAnyTokens = true;
-        await this.enqueuePendingTokenInvalidations(pageTokens);
-        const drained = await this.drainPendingTokenInvalidations(drainLimit);
-        invalidatedTokens += drained.invalidated;
-        pendingRemaining = drained.remaining;
+        invalidationStatements += await this.enqueuePendingTokenInvalidations(pageTokens);
+        if (!bounded) await drain();
       }
 
       // Compact multi-row CASE updates: 16 rows per SQL statement (<= 80 bind params, under D1 100-param limit)
@@ -2081,13 +2213,11 @@ export class D1PlatformRepository implements PlatformRepository {
         }
       }
 
-      // Persist & invalidate exposed tokens FIRST before redacting workspace URLs
+      // Persist the queue before redacting workspace URLs.
       if (pageUserTokens.length > 0) {
         enqueuedAnyTokens = true;
-        await this.enqueuePendingTokenInvalidations(pageUserTokens);
-        const drained = await this.drainPendingTokenInvalidations(drainLimit);
-        invalidatedTokens += drained.invalidated;
-        pendingRemaining = drained.remaining;
+        invalidationStatements += await this.enqueuePendingTokenInvalidations(pageUserTokens);
+        if (!bounded) await drain();
       }
 
       if (pendingWorkspacePatches.length > 0) {
@@ -2105,11 +2235,7 @@ export class D1PlatformRepository implements PlatformRepository {
       }
     }
 
-    if (enqueuedAnyTokens && pendingRemaining > 0) {
-      const finalDrain = await this.drainPendingTokenInvalidations(drainLimit);
-      invalidatedTokens += finalDrain.invalidated;
-      pendingRemaining = finalDrain.remaining;
-    }
+    if (bounded || (enqueuedAnyTokens && pendingRemaining > 0)) await drain();
 
     if (checkpointDirty && !options?.deferCheckpointSave) {
       await this.saveBackfillCheckpoint(cp);
@@ -2119,6 +2245,7 @@ export class D1PlatformRepository implements PlatformRepository {
       scrubbedWebEvents,
       scrubbedWorkspaces,
       invalidatedTokens,
+      invalidationStatements,
       pendingInvalidationsRemaining: pendingRemaining,
       eventsCompleted: cp.scrubEventsCompleted,
       workspacesCompleted: cp.scrubWorkspacesCompleted
@@ -2155,6 +2282,7 @@ export class D1PlatformRepository implements PlatformRepository {
         scrubbedWebEvents: 0,
         scrubbedWorkspaces: 0,
         invalidatedTokens: drained.invalidated,
+        invalidationStatements: drained.statements,
         pendingInvalidationsRemaining: drained.remaining
       };
     }
@@ -2207,6 +2335,7 @@ export class D1PlatformRepository implements PlatformRepository {
       scrubbedWebEvents: scrubRes.scrubbedWebEvents,
       scrubbedWorkspaces: scrubRes.scrubbedWorkspaces,
       invalidatedTokens: scrubRes.invalidatedTokens,
+      invalidationStatements: scrubRes.invalidationStatements,
       pendingInvalidationsRemaining: scrubRes.pendingInvalidationsRemaining
     };
   }
@@ -2316,7 +2445,7 @@ export class D1PlatformRepository implements PlatformRepository {
   ): Promise<{ user: UserAccountRow; value: T } | null> {
     const internalRepo = {
       getUserById: (id: number) => this.getUserByIdInternal(id),
-      saveUser: (u: UserAccountRow) => this.saveUserInternal(u)
+      saveUser: (u: UserAccountRow, opts?: SaveUserOptions) => this.saveUserInternal(u, opts)
     } as PlatformRepository;
     return runAtomicUserMutation(internalRepo, userId, mutator);
   }
@@ -2365,14 +2494,19 @@ export class D1PlatformRepository implements PlatformRepository {
     options?: UserHydrationOptions
   ): Promise<UserAccountRow | null> {
     await this.ensureReady();
+    const trimmed = apiToken.trim();
+    if (!trimmed || isStoredTokenHash(trimmed) || isNonAuthenticableApiToken(trimmed)) {
+      return null;
+    }
+    const hashed = await hashStoredToken(trimmed);
     const row = await this.db
       .prepare(
         `SELECT u.*, COALESCE(r.version, 0) AS row_version
          FROM users u
          LEFT JOIN user_revisions r ON r.user_id = u.user_id
-         WHERE u.api_token = ?`
+         WHERE u.api_token = ? OR u.api_token = ?`
       )
-      .bind(apiToken.trim())
+      .bind(hashed, trimmed)
       .first<Record<string, unknown>>();
     if (!row) return null;
     const mapped = await mapUserRow(row, this.encryptionKey, this.previousEncryptionKeys);
@@ -2381,14 +2515,19 @@ export class D1PlatformRepository implements PlatformRepository {
 
   async getUserByVerificationToken(token: string): Promise<UserAccountRow | null> {
     await this.ensureReady();
+    const trimmed = token.trim();
+    if (!trimmed || isStoredTokenHash(trimmed)) {
+      return null;
+    }
+    const hashed = await hashStoredToken(trimmed);
     const row = await this.db
       .prepare(
         `SELECT u.*, COALESCE(r.version, 0) AS row_version
          FROM users u
          LEFT JOIN user_revisions r ON r.user_id = u.user_id
-         WHERE u.verification_token = ?`
+         WHERE u.verification_token = ? OR u.verification_token = ?`
       )
-      .bind(token.trim())
+      .bind(hashed, trimmed)
       .first<Record<string, unknown>>();
     if (!row) return null;
     const mapped = await mapUserRow(row, this.encryptionKey, this.previousEncryptionKeys);
@@ -2437,12 +2576,12 @@ export class D1PlatformRepository implements PlatformRepository {
     return this.nextSequenceValue('blog_id', 900000, 'SELECT MAX(blog_id) FROM brands_index');
   }
 
-  async saveUser(user: UserAccountRow): Promise<void> {
+  async saveUser(user: UserAccountRow, options?: SaveUserOptions): Promise<void> {
     await this.ensureReady();
-    return this.saveUserInternal(user);
+    return this.saveUserInternal(user, options);
   }
 
-  private async saveUserInternal(user: UserAccountRow): Promise<void> {
+  private async saveUserInternal(user: UserAccountRow, options?: SaveUserOptions): Promise<void> {
     const now = new Date().toISOString();
     const expectedVersion =
       typeof user.version === 'number' && Number.isFinite(user.version) ? user.version : 0;
@@ -2457,6 +2596,9 @@ export class D1PlatformRepository implements PlatformRepository {
     user.workspace.user.apiToken = user.apiToken;
     user.workspace.user.totpEnabled = user.totpEnabled;
     user.workspace.user.emailVerified = user.emailVerified;
+    if (user.emailVerified) {
+      user.workspace.user.emailEverVerified = true;
+    }
     user.workspace.user.role = user.role;
 
     for (const brand of user.workspace.brands) {
@@ -2491,8 +2633,25 @@ export class D1PlatformRepository implements PlatformRepository {
           pages: packMessagePages(thread.messages ?? [])
         }))
       : [];
+    // SEC-16: Never persist plaintext API tokens inside workspace_json; hash long-lived API and
+    // verification tokens in SQLite/D1 columns while keeping non-authenticable unique placeholders.
+    const storedApiToken = !user.apiToken || !user.apiToken.trim()
+      ? `${UNISSUED_API_TOKEN_PREFIX}${user.userId}:${randomToken('', 12)}`
+      : isNonAuthenticableApiToken(user.apiToken) || isStoredTokenHash(user.apiToken)
+        ? user.apiToken.trim()
+        : await hashStoredToken(user.apiToken);
+    const storedVerificationToken = user.verificationToken?.trim()
+      ? isStoredTokenHash(user.verificationToken)
+        ? user.verificationToken.trim()
+        : await hashStoredToken(user.verificationToken)
+      : null;
+
     const workspaceForUserRow = {
       ...user.workspace,
+      user: {
+        ...user.workspace.user,
+        apiToken: ''
+      },
       plannerPosts: [],
       deletedPosts: [],
       inboxThreads: [],
@@ -2504,21 +2663,61 @@ export class D1PlatformRepository implements PlatformRepository {
           requireKey: this.requireEncryptionKey
         })
       : null;
+    const upsertCred = options?.upsertOAuthCredential;
+    const storedUpsertCred =
+      upsertCred && upsertCred.userId === user.userId
+        ? {
+            row: upsertCred,
+            accessToken: await encryptAtRest(upsertCred.accessToken, this.encryptionKey, {
+              requireKey: this.requireEncryptionKey
+            }),
+            refreshToken: upsertCred.refreshToken
+              ? await encryptAtRest(upsertCred.refreshToken, this.encryptionKey, {
+                  requireKey: this.requireEncryptionKey
+                })
+              : null
+          }
+        : null;
+    const reqSessionHash = options?.requireActiveSessionHash?.trim() || '';
+    const consumeResetHash = options?.consumePasswordResetTokenHash?.trim() || '';
+    const extraPredicates: string[] = [];
+    const extraBinds: unknown[] = [];
+    if (reqSessionHash) {
+      extraPredicates.push(
+        `EXISTS (SELECT 1 FROM sessions WHERE token_hash = ? AND user_id = ? AND expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`
+      );
+      extraBinds.push(reqSessionHash, user.userId);
+    }
+    if (consumeResetHash) {
+      extraPredicates.push(
+        `EXISTS (SELECT 1 FROM password_resets WHERE token_hash = ? AND user_id = ? AND used = 0 AND expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`
+      );
+      extraBinds.push(consumeResetHash, user.userId);
+    }
+    const extraWhereClause = extraPredicates.length > 0 ? ` AND ${extraPredicates.join(' AND ')}` : '';
     const revStmt =
       expectedVersion === 0
-        ? this.db
-            .prepare(
-              `INSERT OR IGNORE INTO user_revisions (user_id, version, write_token, updated_at)
-               VALUES (?, 1, ?, ?)`
-            )
-            .bind(user.userId, writeToken, now)
+        ? extraPredicates.length > 0
+          ? this.db
+              .prepare(
+                `INSERT OR IGNORE INTO user_revisions (user_id, version, write_token, updated_at)
+                 SELECT ?, 1, ?, ?
+                 WHERE ${extraPredicates.join(' AND ')}`
+              )
+              .bind(user.userId, writeToken, now, ...extraBinds)
+          : this.db
+              .prepare(
+                `INSERT OR IGNORE INTO user_revisions (user_id, version, write_token, updated_at)
+                 VALUES (?, 1, ?, ?)`
+              )
+              .bind(user.userId, writeToken, now)
         : this.db
             .prepare(
               `UPDATE user_revisions
                SET version = ?, write_token = ?, updated_at = ?
-               WHERE user_id = ? AND version = ?`
+               WHERE user_id = ? AND version = ?${extraWhereClause}`
             )
-            .bind(nextVersion, writeToken, now, user.userId, expectedVersion);
+            .bind(nextVersion, writeToken, now, user.userId, expectedVersion, ...extraBinds);
 
     const stmts: ReturnType<D1DatabaseLike['prepare']>[] = [revStmt];
     if (expectedVersion === 0) {
@@ -2538,13 +2737,13 @@ export class D1PlatformRepository implements PlatformRepository {
             user.name,
             user.passwordHash,
             user.passwordSalt,
-            user.apiToken,
+            storedApiToken,
             storedTotpSecret,
             user.totpEnabled ? 1 : 0,
             user.plan,
             user.status,
             user.emailVerified ? 1 : 0,
-            user.verificationToken,
+            storedVerificationToken,
             user.role,
             workspaceJson,
             user.createdAt,
@@ -2580,13 +2779,13 @@ export class D1PlatformRepository implements PlatformRepository {
           user.name,
           user.passwordHash,
           user.passwordSalt,
-          user.apiToken,
+          storedApiToken,
           storedTotpSecret,
           user.totpEnabled ? 1 : 0,
           user.plan,
           user.status,
           user.emailVerified ? 1 : 0,
-          user.verificationToken,
+          storedVerificationToken,
           user.role,
           workspaceJson,
           now,
@@ -2925,6 +3124,53 @@ export class D1PlatformRepository implements PlatformRepository {
       );
     }
 
+    if (consumeResetHash) {
+      stmts.push(
+        this.db
+          .prepare(
+            `UPDATE password_resets
+             SET used = 1
+             WHERE token_hash = ? AND user_id = ? AND used = 0
+               AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+          )
+          .bind(consumeResetHash, user.userId, user.userId, writeToken)
+      );
+    }
+
+    if (storedUpsertCred) {
+      stmts.push(
+        this.db
+          .prepare(
+            `INSERT INTO oauth_credentials (
+               blog_id, user_id, network, access_token, refresh_token, expires_at, account_id, account_handle, updated_at
+             )
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+             WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)
+             ON CONFLICT(blog_id, network) DO UPDATE SET
+               user_id = excluded.user_id,
+               access_token = excluded.access_token,
+               refresh_token = excluded.refresh_token,
+               expires_at = excluded.expires_at,
+               account_id = excluded.account_id,
+               account_handle = excluded.account_handle,
+               updated_at = excluded.updated_at`
+          )
+          .bind(
+            storedUpsertCred.row.blogId,
+            storedUpsertCred.row.userId,
+            storedUpsertCred.row.network,
+            storedUpsertCred.accessToken,
+            storedUpsertCred.refreshToken,
+            storedUpsertCred.row.expiresAt,
+            storedUpsertCred.row.accountId,
+            storedUpsertCred.row.accountHandle,
+            storedUpsertCred.row.updatedAt,
+            user.userId,
+            writeToken
+          )
+      );
+    }
+
     stmts.push(
       this.db
         .prepare('SELECT version, write_token FROM user_revisions WHERE user_id = ?')
@@ -2937,6 +3183,28 @@ export class D1PlatformRepository implements PlatformRepository {
       | undefined;
     const committed = verifyRes?.results?.[0];
     if (!committed || String(committed.write_token) !== writeToken) {
+      if (reqSessionHash) {
+        const sess = await this.db
+          .prepare(
+            `SELECT 1 AS ok FROM sessions WHERE token_hash = ? AND user_id = ? AND expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`
+          )
+          .bind(reqSessionHash, user.userId)
+          .first<{ ok: number }>();
+        if (!sess) {
+          throw new SavePreconditionError('SESSION_REVOKED', 'Session is no longer active.');
+        }
+      }
+      if (consumeResetHash) {
+        const rst = await this.db
+          .prepare(
+            `SELECT 1 AS ok FROM password_resets WHERE token_hash = ? AND user_id = ? AND used = 0 AND expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`
+          )
+          .bind(consumeResetHash, user.userId)
+          .first<{ ok: number }>();
+        if (!rst) {
+          throw new SavePreconditionError('RESET_TOKEN_CONSUMED', 'Password reset token was already used or expired.');
+        }
+      }
       throw new WorkspaceConflictError(user.userId);
     }
 
@@ -3038,6 +3306,7 @@ export class D1PlatformRepository implements PlatformRepository {
 
   async createInvitation(inv: InvitationRow, memberId?: string): Promise<void> {
     await this.ensureReady();
+    const storedToken = await hashStoredToken(inv.token);
     const stmts: ReturnType<D1DatabaseLike['prepare']>[] = [
       this.db
         .prepare(
@@ -3045,7 +3314,7 @@ export class D1PlatformRepository implements PlatformRepository {
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .bind(
-          inv.token,
+          storedToken,
           inv.ownerUserId,
           inv.email.toLowerCase(),
           inv.name,
@@ -3064,7 +3333,7 @@ export class D1PlatformRepository implements PlatformRepository {
             `INSERT OR REPLACE INTO invitation_links (member_id, owner_user_id, token)
              VALUES (?, ?, ?)`
           )
-          .bind(resolvedMemberId, inv.ownerUserId, inv.token)
+          .bind(resolvedMemberId, inv.ownerUserId, storedToken)
       );
     }
     await this.db.batch(stmts);
@@ -3072,14 +3341,15 @@ export class D1PlatformRepository implements PlatformRepository {
 
   async getInvitation(token: string): Promise<InvitationRow | null> {
     await this.ensureReady();
+    const hashed = await hashStoredToken(token);
     const row = await this.db
       .prepare(
         `SELECT i.*, l.member_id
          FROM invitations i
          LEFT JOIN invitation_links l ON l.token = i.token
-         WHERE i.token = ?`
+         WHERE i.token = ? OR i.token = ?`
       )
-      .bind(token)
+      .bind(hashed, token)
       .first<Record<string, unknown>>();
     if (!row) return null;
     const rawStatus = String(row.status);
@@ -3106,21 +3376,22 @@ export class D1PlatformRepository implements PlatformRepository {
     maxAgeMs = DEFAULT_INVITATION_MAX_AGE_MS
   ): Promise<'claimed' | 'not_found' | 'already_accepted' | 'revoked' | 'expired' | 'in_progress'> {
     await this.ensureReady();
+    const hashed = await hashStoredToken(token);
     const cutoffIso = new Date(Date.now() - maxAgeMs).toISOString();
     const claimedRow = await this.db
       .prepare(
         `UPDATE invitations
          SET status = 'ACCEPTING'
-         WHERE token = ? AND status = 'PENDING' AND created_at > ?
+         WHERE (token = ? OR token = ?) AND status = 'PENDING' AND created_at > ?
          RETURNING token`
       )
-      .bind(token, cutoffIso)
+      .bind(hashed, token, cutoffIso)
       .first<{ token: string }>();
     if (claimedRow?.token) return 'claimed';
 
     const existing = await this.db
-      .prepare('SELECT status, created_at FROM invitations WHERE token = ?')
-      .bind(token)
+      .prepare('SELECT status, created_at FROM invitations WHERE token = ? OR token = ?')
+      .bind(hashed, token)
       .first<{ status: string; created_at: string }>();
     if (!existing) return 'not_found';
     if (existing.status === 'ACCEPTED') return 'already_accepted';
@@ -3132,25 +3403,28 @@ export class D1PlatformRepository implements PlatformRepository {
 
   async releaseInvitationClaim(token: string): Promise<void> {
     await this.ensureReady();
+    const hashed = await hashStoredToken(token);
     await this.db
-      .prepare("UPDATE invitations SET status = 'PENDING' WHERE token = ? AND status = 'ACCEPTING'")
-      .bind(token)
+      .prepare("UPDATE invitations SET status = 'PENDING' WHERE (token = ? OR token = ?) AND status = 'ACCEPTING'")
+      .bind(hashed, token)
       .run();
   }
 
   async markInvitationAccepted(token: string): Promise<void> {
     await this.ensureReady();
+    const hashed = await hashStoredToken(token);
     await this.db
-      .prepare("UPDATE invitations SET status = 'ACCEPTED' WHERE token = ? AND status IN ('PENDING', 'ACCEPTING')")
-      .bind(token)
+      .prepare("UPDATE invitations SET status = 'ACCEPTED' WHERE (token = ? OR token = ?) AND status IN ('PENDING', 'ACCEPTING')")
+      .bind(hashed, token)
       .run();
   }
 
   async revokeInvitation(token: string): Promise<void> {
     await this.ensureReady();
+    const hashed = await hashStoredToken(token);
     await this.db
-      .prepare("UPDATE invitations SET status = 'REVOKED' WHERE token = ? AND status IN ('PENDING', 'ACCEPTING')")
-      .bind(token)
+      .prepare("UPDATE invitations SET status = 'REVOKED' WHERE (token = ? OR token = ?) AND status IN ('PENDING', 'ACCEPTING')")
+      .bind(hashed, token)
       .run();
   }
 
@@ -3677,6 +3951,8 @@ export class D1PlatformRepository implements PlatformRepository {
                        json_extract(${storedPayload}, '$.plannerPostId')),
                      'accountId', COALESCE(excluded.account_id, post_inventory.account_id),
                      'providerPostId', COALESCE(excluded.provider_post_id, post_inventory.provider_post_id),
+                     'telegramChatId', COALESCE(json_extract(excluded.payload_json, '$.telegramChatId'),
+                       json_extract(${storedPayload}, '$.telegramChatId')),
                      'publishedTime', COALESCE(json_extract(excluded.payload_json, '$.publishedTime'),
                        json_extract(${storedPayload}, '$.publishedTime'))
                    ))
@@ -4165,10 +4441,22 @@ export class D1PlatformRepository implements PlatformRepository {
     postId: string,
     claimToken: string,
     finalStatus: 'PUBLISHED' | 'FAILED' | 'SCHEDULED',
-    rescheduleAtIso?: string
-  ): Promise<void> {
+    rescheduleAtIso?: string,
+    expectedWorkspaceVersion?: number
+  ): Promise<void | boolean> {
     await this.ensureReady();
     const nowIso = new Date().toISOString();
+    if (expectedWorkspaceVersion !== undefined) {
+      const committed = await this.db.prepare(
+        `UPDATE scheduled_posts
+         SET status = ?, scheduled_at = COALESCE(?, scheduled_at),
+             claimed_at = NULL, claim_token = NULL, updated_at = ?
+         WHERE post_id = ? AND claim_token = ?
+           AND COALESCE((SELECT version FROM user_revisions WHERE user_id = scheduled_posts.user_id), 0) = ?
+         RETURNING post_id`
+      ).bind(finalStatus, rescheduleAtIso ?? null, nowIso, postId, claimToken, expectedWorkspaceVersion).first();
+      return committed !== null;
+    }
     if (finalStatus === 'SCHEDULED' && rescheduleAtIso) {
       await this.db
         .prepare(
@@ -4188,6 +4476,44 @@ export class D1PlatformRepository implements PlatformRepository {
       )
       .bind(finalStatus, nowIso, postId, claimToken)
       .run();
+  }
+
+  async releaseScheduledPostClaimFromCommittedPost(
+    postId: string,
+    claimToken: string
+  ): Promise<'PUBLISHED' | 'FAILED' | 'SCHEDULED' | null> {
+    await this.ensureReady();
+    // One statement: the committed post status is read from the stored planner collection in the
+    // same step that releases the claim, so a workspace save cannot land in between. Posts live
+    // in user_collection_chunks once a workspace has been saved by this version; the inline
+    // workspace_json copy is only consulted for a row that has no chunked post.
+    const committedStatus = `COALESCE(
+      (SELECT json_extract(j.value, '$.status')
+         FROM user_collection_chunks c, json_each(c.payload_json) j
+        WHERE c.user_id = scheduled_posts.user_id AND c.collection = 'plannerPosts'
+          AND json_extract(j.value, '$.id') = scheduled_posts.post_id
+        LIMIT 1),
+      (SELECT json_extract(j.value, '$.status')
+         FROM users u, json_each(u.workspace_json, '$.plannerPosts') j
+        WHERE u.user_id = scheduled_posts.user_id
+          AND json_extract(j.value, '$.id') = scheduled_posts.post_id
+        LIMIT 1),
+      '')`;
+    const released = await this.db
+      .prepare(
+        `UPDATE scheduled_posts
+         SET status = CASE ${committedStatus}
+               WHEN 'SCHEDULED' THEN 'SCHEDULED'
+               WHEN 'PUBLISHED' THEN 'PUBLISHED'
+               ELSE 'FAILED' END,
+             claimed_at = NULL, claim_token = NULL, updated_at = ?
+         WHERE post_id = ? AND claim_token = ?
+         RETURNING status`
+      )
+      .bind(new Date().toISOString(), postId, claimToken)
+      .first<{ status?: string }>();
+    const status = released?.status;
+    return status === 'SCHEDULED' || status === 'PUBLISHED' || status === 'FAILED' ? status : null;
   }
 
   async listDueAutoLists(
@@ -4706,6 +5032,7 @@ export class D1PlatformRepository implements PlatformRepository {
     rows: BrandMembershipRow[]
   ): Promise<boolean> {
     await this.ensureReady();
+    const hashed = await hashStoredToken(token);
     const stmts: ReturnType<D1DatabaseLike['prepare']>[] = [];
     for (const r of rows) {
       stmts.push(
@@ -4713,19 +5040,19 @@ export class D1PlatformRepository implements PlatformRepository {
           .prepare(
             `INSERT INTO brand_memberships (user_id, owner_user_id, blog_id, role, created_at)
              SELECT ?, ?, ?, ?, ?
-             WHERE EXISTS (SELECT 1 FROM invitations WHERE token = ? AND status = 'ACCEPTING')
+             WHERE EXISTS (SELECT 1 FROM invitations WHERE (token = ? OR token = ?) AND status = 'ACCEPTING')
              ON CONFLICT(user_id, blog_id) DO UPDATE SET
                owner_user_id = excluded.owner_user_id,
                role = excluded.role`
           )
-          .bind(r.userId, r.ownerUserId, r.blogId, r.role, r.createdAt, token)
+          .bind(r.userId, r.ownerUserId, r.blogId, r.role, r.createdAt, hashed, token)
       );
     }
     stmts.push(
       this.db
-        .prepare("UPDATE invitations SET status = 'ACCEPTED' WHERE token = ? AND status = 'ACCEPTING'")
-        .bind(token),
-      this.db.prepare('SELECT status FROM invitations WHERE token = ?').bind(token)
+        .prepare("UPDATE invitations SET status = 'ACCEPTED' WHERE (token = ? OR token = ?) AND status = 'ACCEPTING'")
+        .bind(hashed, token),
+      this.db.prepare('SELECT status FROM invitations WHERE token = ? OR token = ?').bind(hashed, token)
     );
     const results = await this.db.batch(stmts);
     const verifyRes = results[results.length - 1] as { results?: Array<{ status?: string }> } | undefined;

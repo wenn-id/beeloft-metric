@@ -3,9 +3,14 @@ import { WEB_EVENT_RETENTION_DAYS } from '../services/webEventFacts.js';
 import { randomToken } from '../security/crypto.js';
 import { computeNextAutoListRunIso } from '../services/autolistSchedule.js';
 import { checkMonthlyPostQuota } from '../services/plannerQuota.js';
-import { computePlannerPostRevision, postToRevisionInput } from '../services/plannerRevision.js';
+import {
+  computePlannerPostRevision,
+  postToRevisionInput,
+  resolvePostDestinationAccountIds
+} from '../services/plannerRevision.js';
 import {
   autoListEntryNeedsHumanApproval,
+  LEGACY_COVER_RECEIPT_HOLD_NOTE,
   scheduledDispatchNeedsHumanApproval,
   TOKEN_SCHEDULE_HOLD_NOTE
 } from '../services/publishApproval.js';
@@ -13,7 +18,8 @@ import {
   mergeDeliveryResults,
   processPendingFlowDeliveries,
   PublishClaimLostError,
-  publishPostToConnectedNetworks
+  publishPostToConnectedNetworks,
+  resolveLegacyCoverPublishHold
 } from '../services/socialPublish.js';
 import { mergeSyncedBrandState, syncBrandChannelMetrics } from '../services/socialSync.js';
 import {
@@ -118,6 +124,7 @@ export async function runScheduledJobs(
         (maintenance.scrubbedWebEvents > 0 ? 5 : 0) +
         maintenance.scrubbedWorkspaces * 3;
     }
+    estStmts += Math.max(0, (maintenance.invalidationStatements ?? 0) - 1);
   }
 
   // 1. Query ONLY users whose trial or paid subscription term has expired (indexed lookup, no full-table scan)
@@ -188,6 +195,7 @@ export async function runScheduledJobs(
             al.nextRunAt = computeNextAutoListRunIso(al.scheduleRule, brand.timezone || 'UTC', nowMs, nextMs);
             fresh.workspace.notifications.unshift({
               id: `ntf-al-quota-${al.id}-${nowMs}`,
+              blogId: al.blogId,
               title: 'AutoList skipped: monthly quota reached',
               body: `AutoList "${al.name}" skipped enqueue because ${quotaCheck.error}`,
               category: 'unread',
@@ -257,7 +265,7 @@ export async function runScheduledJobs(
     if (!claimToken) continue;
 
     touchedUserIds.add(due.userId);
-    const user = await repo.getUserById(due.userId, { chunks: ['plannerPosts'] });
+    const user = await repo.getUserById(due.userId, { chunks: ['plannerPosts', 'deletedPosts'] });
     estStmts += 2;
     if (!user || user.status !== 'ACTIVE') {
       await repo.finalizeScheduledPost(due.postId, claimToken, 'FAILED');
@@ -318,7 +326,9 @@ export async function runScheduledJobs(
       media: post.media.map((m) => ({ ...m })),
       deliveryResults: post.deliveryResults ? post.deliveryResults.map((d) => ({ ...d })) : undefined
     };
-    const dispatchedRevision = await computePlannerPostRevision(postToRevisionInput(dispatchedSnapshot));
+    const dispatchedRevision = await computePlannerPostRevision(postToRevisionInput(dispatchedSnapshot, brand));
+    const dispatchedPostOnlyRevision = await computePlannerPostRevision(postToRevisionInput(dispatchedSnapshot));
+    const expectedDestinationAccountIds = resolvePostDestinationAccountIds(brand, dispatchedSnapshot.networks);
 
     if (scheduledDispatchNeedsHumanApproval(post, dispatchedRevision)) {
       // Last written by an API token / AI agent with no human approval for this exact revision:
@@ -333,6 +343,7 @@ export async function runScheduledJobs(
           targetPost.notes = TOKEN_SCHEDULE_HOLD_NOTE;
           fresh.workspace.notifications.unshift({
             id: `ntf-hold-${targetPost.id}-${nowMs}`,
+            blogId: targetPost.blogId,
             title: 'Scheduled post held for approval',
             body: 'A post scheduled via API token / AI agent was not published because no signed-in human approved it. It was returned to DRAFT.',
             category: 'unread',
@@ -349,6 +360,82 @@ export async function runScheduledJobs(
       continue;
     }
 
+    const legacyCoverHold = await resolveLegacyCoverPublishHold({
+      plannerPosts: [...user.workspace.plannerPosts, ...user.workspace.deletedPosts],
+      post: dispatchedSnapshot,
+      expectedDestinationAccountIds
+    });
+    if (legacyCoverHold) {
+      const holdOutcome = await runAtomicUserMutation(
+        repo,
+        due.userId,
+        async (fresh) => {
+          const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
+          if (!targetPost || targetPost.status !== 'SCHEDULED') return { save: false, value: null };
+          const liveBrand = fresh.workspace.brands.find((b) => b.blogId === targetPost.blogId && !b.deleted);
+          const liveHold = await resolveLegacyCoverPublishHold({
+            plannerPosts: [...fresh.workspace.plannerPosts, ...fresh.workspace.deletedPosts],
+            post: targetPost,
+            expectedDestinationAccountIds: resolvePostDestinationAccountIds(liveBrand, targetPost.networks)
+          });
+          if (!liveHold) return { save: false, value: null };
+
+          const heldNetworks = liveHold.networks.join(', ');
+          targetPost.status = 'DRAFT';
+          targetPost.notes = `${LEGACY_COVER_RECEIPT_HOLD_NOTE} (${heldNetworks})`;
+          fresh.workspace.notifications.unshift({
+            id: `ntf-cover-hold-${targetPost.id}-${nowMs}`,
+            blogId: targetPost.blogId,
+            title: 'Scheduled post held for review',
+            body: `A scheduled post with a custom cover was not published automatically because an earlier delivery (${heldNetworks}) predates cover-image tracking and could not be verified. It was returned to DRAFT; check the destination before publishing again.`,
+            category: 'unread',
+            createdAt: nowIso,
+            read: false
+          });
+          fresh.workspace.notifications = fresh.workspace.notifications.slice(0, 50);
+          return { save: true, value: null };
+        },
+        { hydration: { chunks: ['plannerPosts', 'deletedPosts'] } }
+      );
+      estStmts += 13;
+      // Workspace saves preserve active claims. Compare the committed version at the point the
+      // claim is released so an edit in that window cannot leave the previous schedule queued.
+      let latest = holdOutcome?.user ?? null;
+      let claimReleased = !latest;
+      for (let attempt = 0; latest && attempt < 3; attempt += 1) {
+        const livePost = latest.workspace.plannerPosts.find((p) => p.id === due.postId);
+        const liveBrand = latest.workspace.brands.find((b) => b.blogId === livePost?.blogId && !b.deleted);
+        const nextAt = livePost?.status === 'SCHEDULED' && liveBrand
+          ? zonedLocalToUtcIso(livePost.scheduledAt, liveBrand.timezone || 'UTC')
+          : null;
+        const finalStatus = nextAt ? 'SCHEDULED' : livePost?.status === 'PUBLISHED' ? 'PUBLISHED' : 'FAILED';
+        const finalized = await repo.finalizeScheduledPost(
+          due.postId, claimToken, finalStatus, nextAt ?? undefined, latest.version ?? 0
+        );
+        estStmts += 1;
+        if (finalized !== false) {
+          claimReleased = true;
+          break;
+        }
+        if (attempt === 2 || (isGlobalCron && estStmts + 4 + flowReserve > stmtBudget)) break;
+        latest = await repo.getUserById(due.userId, { chunks: ['plannerPosts'] });
+        estStmts += 2;
+      }
+      if (!claimReleased && holdOutcome?.user) {
+        // Every versioned release lost to a newer workspace save (or the statement budget ran
+        // out). Nothing was dispatched, so give the claim back now instead of leaving the row in
+        // PUBLISHING until the claim expires. The outcome is taken from the post as committed at
+        // that moment, in the same atomic step as the release: a post that is live again
+        // (SCHEDULED) is released for the next tick, which re-reads it; a post still held as
+        // DRAFT (or removed) retires the row, so it never comes back into the due queue and
+        // takes a slot from a post that is actually due.
+        await repo.releaseScheduledPostClaimFromCommittedPost(due.postId, claimToken);
+        estStmts += 1;
+      }
+      continue;
+    }
+
+    const isApprovalGatedDispatch = post.lastEditedVia === 'api_token';
     let res: Awaited<ReturnType<typeof publishPostToConnectedNetworks>>;
     try {
       res = await publishPostToConnectedNetworks({
@@ -358,6 +445,8 @@ export async function runScheduledJobs(
         post: dispatchedSnapshot,
         claimToken,
         deferPostInventory: true,
+        expectedDestinationAccountIds,
+        requirePinnedDestinationAccounts: isApprovalGatedDispatch,
         onDestinationResult: async (partialResults) => {
           await runAtomicUserMutation(
             repo,
@@ -365,8 +454,10 @@ export async function runScheduledJobs(
             async (fresh) => {
               const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
               if (targetPost) {
-                const liveRevision = await computePlannerPostRevision(postToRevisionInput(targetPost));
-                if (liveRevision !== dispatchedRevision) {
+                // Separate post content/schedule edits from connection changes so an account
+                // disconnect/reconnect mid-flight never discards accepted delivery receipts.
+                const livePostOnlyRev = await computePlannerPostRevision(postToRevisionInput(targetPost));
+                if (livePostOnlyRev !== dispatchedPostOnlyRevision) {
                   // Do not attach dispatched revision receipts onto a newer concurrent draft
                   return { save: false, value: false };
                 }
@@ -403,6 +494,7 @@ export async function runScheduledJobs(
     const notification = res.allSucceeded
       ? {
           id: `ntf-pub-${post.id}-${Date.now()}`,
+          blogId: dispatchedSnapshot.blogId,
           title: 'Scheduled post published',
           body: `"${dispatchedSnapshot.text.slice(0, 64)}" (${res.summaryNote})`,
           category: 'update' as const,
@@ -411,6 +503,7 @@ export async function runScheduledJobs(
         }
       : {
           id: `ntf-fail-${post.id}-${Date.now()}`,
+          blogId: dispatchedSnapshot.blogId,
           title: 'Scheduled post failed',
           body: `"${dispatchedSnapshot.text.slice(0, 64)}" failed: ${res.summaryNote}`,
           category: 'unread' as const,
@@ -431,8 +524,10 @@ export async function runScheduledJobs(
         let rescheduleAtIso: string | null = null;
 
         if (targetPost) {
-          const liveRevision = await computePlannerPostRevision(postToRevisionInput(targetPost));
-          concurrentlyEdited = liveRevision !== dispatchedRevision;
+          // Separate connection changes from actual post edits: an unchanged post whose channel
+          // disconnected/reconnected mid-flight keeps its delivery status and is NEVER re-queued.
+          const livePostOnlyRev = await computePlannerPostRevision(postToRevisionInput(targetPost));
+          concurrentlyEdited = livePostOnlyRev !== dispatchedPostOnlyRevision;
 
           if (concurrentlyEdited) {
             // Preserve the newer edited draft/reschedule intact (do NOT mark the edited caption PUBLISHED)
@@ -475,8 +570,8 @@ export async function runScheduledJobs(
           const trashedPost = fresh.workspace.deletedPosts.find((p) => p.id === due.postId);
           if (trashedPost) {
             trashedPost.deliveryResults = mergeDeliveryResults(trashedPost.deliveryResults, res.deliveryResults);
-            const trashedRev = await computePlannerPostRevision(postToRevisionInput(trashedPost));
-            if (trashedRev === dispatchedRevision) {
+            const trashedPostOnlyRev = await computePlannerPostRevision(postToRevisionInput(trashedPost));
+            if (trashedPostOnlyRev === dispatchedPostOnlyRevision) {
               trashedPost.status = finalStatus;
               trashedPost.notes = res.summaryNote;
             }
@@ -588,7 +683,7 @@ export async function runScheduledJobs(
                 repo,
                 owner.userId,
                 (fresh) => {
-                  mergeSyncedBrandState(fresh.workspace, scratch, candidate.blogId, [candidate.network]);
+                  mergeSyncedBrandState(fresh.workspace, scratch, candidate.blogId, [candidate.network], owner.workspace.adCampaigns);
                   const freshBrand = fresh.workspace.brands.find((b) => b.blogId === candidate.blogId && !b.deleted);
                   let emitted: GeneratedAlert[] = [];
                   if (freshBrand) {

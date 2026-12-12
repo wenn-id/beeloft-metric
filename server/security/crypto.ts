@@ -241,6 +241,67 @@ function deriveAesGcmKey(secretMaterial: string): Promise<CryptoKey> {
   return promise;
 }
 
+export const STORED_TOKEN_HASH_PREFIX = 'sha256:';
+export const UNISSUED_API_TOKEN_PREFIX = 'unissued:';
+export const REVOKED_API_TOKEN_PREFIX = 'revoked:';
+export const MIN_ENCRYPTION_KEY_LENGTH = 32;
+
+export interface SqliteEncryptionStartupResolution {
+  encryptionKey?: string;
+  requireEncryptionKey: boolean;
+  warning?: string;
+}
+
+export function resolveSqliteEncryptionStartup(
+  rawEncryptionKey?: string | null,
+  rawRequireFlag?: string | null
+): SqliteEncryptionStartupResolution {
+  const requireEncryptionKey = rawRequireFlag !== 'false';
+  const trimmedKey = (rawEncryptionKey || '').trim();
+  if (requireEncryptionKey && trimmedKey.length < MIN_ENCRYPTION_KEY_LENGTH) {
+    throw new Error(
+      `[voution-api] Refusing to start with SQLITE_DB_PATH without a valid APP_ENCRYPTION_KEY (minimum ${MIN_ENCRYPTION_KEY_LENGTH} characters). Set APP_ENCRYPTION_KEY or explicitly opt out for local dev with REQUIRE_ENCRYPTION_KEY=false.`
+    );
+  }
+  if (!requireEncryptionKey && trimmedKey.length < MIN_ENCRYPTION_KEY_LENGTH) {
+    const warning = trimmedKey
+      ? `[voution-api] WARNING: REQUIRE_ENCRYPTION_KEY=false is set with a short APP_ENCRYPTION_KEY (< ${MIN_ENCRYPTION_KEY_LENGTH} characters). Credentials at rest will be encrypted with a weak key. Never use this in production.`
+      : '[voution-api] WARNING: REQUIRE_ENCRYPTION_KEY=false is set without APP_ENCRYPTION_KEY. Credentials at rest will NOT be encrypted. Never use this in production.';
+    return {
+      encryptionKey: trimmedKey || undefined,
+      requireEncryptionKey,
+      warning
+    };
+  }
+  return {
+    encryptionKey: trimmedKey || undefined,
+    requireEncryptionKey
+  };
+}
+
+export async function hashStoredToken(rawToken: string): Promise<string> {
+  const clean = rawToken.trim();
+  if (!clean) return '';
+  if (clean.startsWith(STORED_TOKEN_HASH_PREFIX)) return clean;
+  return `${STORED_TOKEN_HASH_PREFIX}${await sha256Hex(clean)}`;
+}
+
+export function isStoredTokenHash(value: string | null | undefined): boolean {
+  return typeof value === 'string' && value.startsWith(STORED_TOKEN_HASH_PREFIX);
+}
+
+export function isNonAuthenticableApiToken(value: string | null | undefined): boolean {
+  if (!value) return true;
+  return value.startsWith(UNISSUED_API_TOKEN_PREFIX) || value.startsWith(REVOKED_API_TOKEN_PREFIX);
+}
+
+export function formatMaskedApiTokenPrefix(rawToken: string): string {
+  const clean = rawToken.trim();
+  if (!clean || isNonAuthenticableApiToken(clean) || isStoredTokenHash(clean)) return '';
+  if (clean.length <= 16) return `${clean.slice(0, 6)}...`;
+  return `${clean.slice(0, 14)}...${clean.slice(-4)}`;
+}
+
 export function isEncryptedValue(value: string | null | undefined): boolean {
   return typeof value === 'string' && value.startsWith(ENCRYPTED_VALUE_PREFIX);
 }
@@ -253,10 +314,10 @@ export async function encryptAtRest(
   if (!plaintext) return plaintext;
   if (isEncryptedValue(plaintext)) return plaintext;
   const trimmedKey = secretKey?.trim();
-  if (!trimmedKey) {
+  if (!trimmedKey || (options?.requireKey && trimmedKey.length < MIN_ENCRYPTION_KEY_LENGTH)) {
     if (options?.requireKey) {
       throw new Error(
-        'APP_ENCRYPTION_KEY is required in Cloudflare Worker secrets before storing sensitive credentials.'
+        `APP_ENCRYPTION_KEY (at least ${MIN_ENCRYPTION_KEY_LENGTH} characters) is required before storing sensitive credentials.`
       );
     }
     return plaintext;
