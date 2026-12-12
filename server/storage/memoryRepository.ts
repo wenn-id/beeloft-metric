@@ -312,6 +312,9 @@ export class MemoryPlatformRepository implements PlatformRepository {
       }
 
       const pos = this.data.users.findIndex((u) => u.userId === copy.userId);
+      if (pos < 0 && this.data.users.some((u) => u.email.trim().toLowerCase() === copy.email)) {
+        throw new Error('Email already registered.');
+      }
       if (pos >= 0) {
         const currentVersion =
           typeof this.data.users[pos].version === 'number' && Number.isFinite(this.data.users[pos].version)

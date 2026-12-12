@@ -2720,16 +2720,19 @@ export class D1PlatformRepository implements PlatformRepository {
             .bind(nextVersion, writeToken, now, user.userId, expectedVersion, ...extraBinds);
 
     const stmts: ReturnType<D1DatabaseLike['prepare']>[] = [revStmt];
+    // Legacy users can lack a revision. Only their primary key may already exist;
+    // other unique conflicts must roll back the entire batch.
     if (expectedVersion === 0) {
       stmts.push(
         this.db
           .prepare(
-            `INSERT OR IGNORE INTO users (
+            `INSERT INTO users (
               user_id, email, name, password_hash, password_salt, api_token, totp_secret, totp_enabled,
               plan, status, email_verified, verification_token, role, workspace_json, created_at, updated_at
             )
             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-            WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+            WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)
+            ON CONFLICT(user_id) DO NOTHING`
           )
           .bind(
             user.userId,

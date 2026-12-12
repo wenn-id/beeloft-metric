@@ -777,7 +777,14 @@ export function registerProductionCoreRoutes(
       updatedAt: nowIso
     };
 
-    await repo.saveUser(newUser);
+    try {
+      await repo.saveUser(newUser);
+    } catch (error) {
+      // Another registration can commit after our initial availability check.
+      if (!(await repo.getUserByEmail(email))) throw error;
+      reply.code(409);
+      return { error: 'An account with this email address already exists. Please sign in.' };
+    }
 
     const verifyUrl = `${origin}/activate-user?token=${encodeURIComponent(verificationToken)}`;
     const safeName = escapeHtml(name);

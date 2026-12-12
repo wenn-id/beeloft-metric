@@ -323,6 +323,7 @@ export async function activatePaidPlan(
     const hasActivePaidTerm =
       !isAdmin &&
       user.plan !== 'FREE' &&
+      user.plan === plan &&
       !user.workspace.user.trialActive &&
       Number.isFinite(existingValidMs) &&
       existingValidMs > nowMs;
