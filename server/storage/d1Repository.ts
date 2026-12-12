@@ -88,7 +88,6 @@ const INLINE_INIT_MAX_WORKSPACE_MUTATIONS = 2;
 const INLINE_INIT_DRAIN_LIMIT = 5;
 
 const REQUIRED_SCHEMA_TABLES = [
-  'smart_link_counts',
   'users',
   'user_revisions',
   'user_collection_chunks',
@@ -298,13 +297,6 @@ const SCHEMA_STATEMENTS = [
     link_id TEXT NOT NULL,
     updated_at TEXT NOT NULL
   )`,
-  `CREATE TABLE IF NOT EXISTS smart_link_counts (
-  user_id INTEGER NOT NULL,
-  link_id TEXT NOT NULL,
-  metric TEXT NOT NULL,
-  total INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (user_id, link_id, metric)
-)`,
   `CREATE TABLE IF NOT EXISTS public_studio_reports (
     report_id TEXT PRIMARY KEY,
     user_id INTEGER NOT NULL,
@@ -3492,8 +3484,20 @@ export class D1PlatformRepository implements PlatformRepository {
     };
   }
 
+  private smartLinkSchemaReady = false;
+
   async smartLinkCounts(userId: number, linkId: string, increment?: string) {
     await this.ensureReady();
+    if (!this.smartLinkSchemaReady) {
+      await this.db.prepare(`CREATE TABLE IF NOT EXISTS smart_link_counts (
+  user_id INTEGER NOT NULL,
+  link_id TEXT NOT NULL,
+  metric TEXT NOT NULL,
+  total INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (user_id, link_id, metric)
+)`).run();
+      this.smartLinkSchemaReady = true;
+    }
     if (increment) {
       await this.db.prepare(`INSERT INTO smart_link_counts (user_id, link_id, metric, total)
         VALUES (?, ?, ?, 1) ON CONFLICT(user_id, link_id, metric) DO UPDATE SET total = total + 1`)
