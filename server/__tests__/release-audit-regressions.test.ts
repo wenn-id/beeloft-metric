@@ -80,6 +80,11 @@ for (const [label, makeRepo] of REPOS) {
       expect((await reserve('other', 2)).reserved).toBe(true);
       clock.mockReturnValue(now + 25 * 3600_000);
       expect(await reserve('replacement')).toEqual({ reserved: true, count: 1 });
+      // An expired hold for a deleted coupon must not be revived with a fallback capacity of 1.
+      const deletedHold = await repo.reserveCouponRedemption({
+        orderId: 'deleted-expired', userId: 3, code: 'REMOVED', maxRedemptions: 0
+      });
+      expect(deletedHold.reserved).toBe(false);
     } finally {
       clock.mockRestore();
     }

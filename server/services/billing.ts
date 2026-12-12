@@ -383,7 +383,7 @@ export async function fulfillPaidOrder(
       const code = order.couponCode.trim().toUpperCase();
       const coupon = (await repo.getGlobalMeta()).coupons.find(item => item.code === code);
       const hold = await repo.reserveCouponRedemption({
-        code, orderId: order.orderId, userId: order.userId, maxRedemptions: coupon?.maxRedemptions ?? 1
+        code, orderId: order.orderId, userId: order.userId, maxRedemptions: coupon?.maxRedemptions ?? 0
       });
       if (!hold.reserved) throw new Error('Coupon reservation was reassigned. Payment requires reconciliation.');
     }
