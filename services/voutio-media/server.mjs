@@ -3,11 +3,41 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import http from 'node:http';
+import { pipeline } from 'node:stream';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
+
+// The systemd unit delegates a separate memory budget to codec processes.
+function runCodec(binary, args, options) {
+  if (!process.env.MEDIA_CODEC_CGROUP) return execFileAsync(binary, args, options);
+  return execFileAsync('/bin/sh', [
+    '-ec', 'echo $$ > "$MEDIA_CODEC_CGROUP/cgroup.procs"; exec "$@"', 'codec', binary, ...args
+  ], options);
+}
+
+export function videoInputArgs(mime) {
+  const format = mime === 'video/webm' ? 'matroska'
+    : mime === 'video/mp4' || mime === 'video/quicktime' ? 'mov' : null;
+  if (!format) throw new Error('Unsupported video container.');
+  return ['-protocol_whitelist', 'file', '-f', format];
+}
+
+export function validateVideoProbe(streams, duration) {
+  const videos = streams.filter((stream) => stream.codec_type === 'video');
+  if (!videos.length || streams.length > 32 || !Number.isFinite(duration) || duration > 21600 ||
+      videos.some(({ width, height }) => !Number.isInteger(width) || !Number.isInteger(height) ||
+        width < 1 || height < 1 || width > 8192 || height > 8192 || width * height > 8192 * 4320)) {
+    throw new Error('Video exceeds supported processing limits or has invalid dimensions.');
+  }
+}
+
+export function streamDownload(source, response) {
+  // pipeline tears down the file stream even if the client abandons a range.
+  pipeline(source, response, () => {});
+}
 
 export const ALLOWED_MIMES = new Map([
   ['image/png', 'png'],
@@ -220,6 +250,17 @@ async function hashFileSha256(filePath) {
   return { sha256: hash.digest('hex'), size };
 }
 
+async function readFileHead(filePath, length = 16) {
+  const fh = await fsp.open(filePath, 'r');
+  try {
+    const buf = Buffer.alloc(length);
+    const { bytesRead } = await fh.read(buf, 0, length, 0);
+    return buf.subarray(0, bytesRead);
+  } finally {
+    await fh.close();
+  }
+}
+
 async function readStreamToFile(req, destPath, maxBytes) {
   const hash = crypto.createHash('sha256');
   const headerChunks = [];
@@ -349,14 +390,17 @@ export function createVoutioMediaServer(options) {
   let cachedUsedBytes = 0;
   let cachedObjectCount = 0;
   let lastUsageScan = 0;
-  let ffmpegAvailable = false;
+  const codecRunner = typeof options.runCodec === 'function' ? options.runCodec : runCodec;
+  let ffmpegAvailable = options.disableFfmpeg !== true && typeof options.runCodec === 'function';
   const ffmpegReadyPromise =
     options.disableFfmpeg === true
       ? Promise.resolve(false)
-      : detectFfmpegBinaries(ffmpegBin, ffprobeBin).then((ok) => {
-          ffmpegAvailable = ok;
-          return ok;
-        });
+      : typeof options.runCodec === 'function'
+        ? Promise.resolve(true)
+        : detectFfmpegBinaries(ffmpegBin, ffprobeBin).then((ok) => {
+            ffmpegAvailable = ok;
+            return ok;
+          });
 
   // Serial FIFO queue so at most 1 ffmpeg transcode runs at once (keeps CPU/RAM polite for sibling services)
   let activeFfmpegJobs = 0;
@@ -427,10 +471,11 @@ export function createVoutioMediaServer(options) {
       );
   }
 
-  async function probeVideo(binPath) {
-    const { stdout } = await execFileAsync(
+  async function probeVideo(binPath, mime) {
+    // ffprobe is non-interactive and rejects -nostdin ("Option not found"); only ffmpeg accepts -nostdin.
+    const { stdout } = await codecRunner(
       ffprobeBin,
-      ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', binPath],
+      ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', ...videoInputArgs(mime), binPath],
       { timeout: FFPROBE_TIMEOUT_MS, maxBuffer: 2 * 1024 * 1024 }
     );
     const parsed = JSON.parse(stdout || '{}');
@@ -438,6 +483,7 @@ export function createVoutioMediaServer(options) {
     const vStream = streams.find((s) => s.codec_type === 'video');
     const aStream = streams.find((s) => s.codec_type === 'audio');
     const dur = Number(parsed.format?.duration || vStream?.duration || 0);
+    validateVideoProbe(streams, dur);
     const bitrate = Number(parsed.format?.bit_rate || 0);
     return {
       durationSec: Number.isFinite(dur) && dur > 0 ? Math.round(dur * 100) / 100 : null,
@@ -502,6 +548,12 @@ export function createVoutioMediaServer(options) {
     if (!String(meta.mimeType || '').startsWith('video/')) {
       return { ...meta, processingStatus: 'skipped_non_video' };
     }
+    if (Number(meta.processingAttempts || 0) >= 3) {
+      meta.processingStatus = 'error';
+      meta.processingError = 'Video processing stopped after three interrupted attempts.';
+      await writeMetaAtomic(metaPath, meta);
+      return meta;
+    }
     if (!hasFf) {
       meta.processingStatus = 'ffmpeg_unavailable';
       await writeMetaAtomic(metaPath, meta);
@@ -514,12 +566,31 @@ export function createVoutioMediaServer(options) {
     return runQueuedFfmpeg(async () => {
       const current = await readMetaJson(metaPath, null);
       if (!current) return null;
+      current.processingAttempts = Number(current.processingAttempts || 0) + 1;
       current.processingStatus = 'processing';
       current.processingError = null;
       await writeMetaAtomic(metaPath, current);
 
       try {
-        const initialProbe = await probeVideo(binPath);
+        // If a prior WebM-to-MP4 transcode replaced binPath right before a crash (before metadata
+        // was flushed), reconcile container metadata from the on-disk MP4 magic bytes before probing
+        // so recovery never forces -f matroska onto an MP4 while preserving container restrictions.
+        if (current.mimeType === 'video/webm') {
+          const head = await readFileHead(binPath, 16).catch(() => null);
+          if (head && !matchesMagicBytes('video/webm', head) && matchesMagicBytes('video/mp4', head)) {
+            const { sha256, size } = await hashFileSha256(binPath);
+            current.mimeType = 'video/mp4';
+            current.ext = 'mp4';
+            current.sizeBytes = size;
+            current.sha256 = sha256;
+            current.etag = `"${sha256.slice(0, 32)}"`;
+            current.transcoded = true;
+            await writeMetaAtomic(metaPath, current);
+            await scanUsage(true);
+          }
+        }
+
+        const initialProbe = await probeVideo(binPath, current.mimeType);
         current.probe = initialProbe;
         current.originalCodec = current.originalCodec || initialProbe.videoCodec;
 
@@ -532,10 +603,12 @@ export function createVoutioMediaServer(options) {
         if (shouldTranscode) {
           const outTmp = path.join(tmpDir, `${id}-transcode-${Date.now()}.mp4`);
           try {
-            await execFileAsync(
+            await codecRunner(
               ffmpegBin,
               [
                 '-y',
+                '-nostdin',
+                ...videoInputArgs(current.mimeType),
                 '-i',
                 binPath,
                 '-threads',
@@ -573,7 +646,12 @@ export function createVoutioMediaServer(options) {
               current.sha256 = sha256;
               current.etag = `"${sha256.slice(0, 32)}"`;
               current.transcoded = true;
-              current.probe = await probeVideo(binPath).catch(() => initialProbe);
+              // Persist the new MP4 container metadata immediately after rename (while keeping
+              // processingStatus = 'processing') so crashes during post-probe or thumbnailing
+              // never leave stale WebM metadata paired with an MP4 file on disk.
+              await writeMetaAtomic(metaPath, current);
+              current.probe = await probeVideo(binPath, current.mimeType).catch(() => initialProbe);
+              await writeMetaAtomic(metaPath, current);
               await scanUsage(true);
             } else {
               throw new Error('Transcode output is empty or exceeds the file limit.');
@@ -599,12 +677,14 @@ export function createVoutioMediaServer(options) {
           current.probe?.durationSec && current.probe.durationSec >= 1.5 ? '1.0' : '0.0';
         const thumbTmp = path.join(tmpDir, `${id}-thumb-${Date.now()}.jpg`);
         try {
-          await execFileAsync(
+          await codecRunner(
             ffmpegBin,
             [
               '-y',
               '-ss',
               seekSec,
+              '-nostdin',
+              ...videoInputArgs(current.mimeType),
               '-i',
               binPath,
               '-frames:v',
@@ -630,6 +710,7 @@ export function createVoutioMediaServer(options) {
           // Thumbnail failure should not invalidate an already valid video
         }
 
+        current.processingAttempts = 0;
         current.processingStatus = 'ready';
         current.processedAt = new Date().toISOString();
         await writeMetaAtomic(metaPath, current);
@@ -1050,7 +1131,7 @@ export function createVoutioMediaServer(options) {
           res.end();
           return;
         }
-        fs.createReadStream(thumbPath).pipe(res);
+        streamDownload(fs.createReadStream(thumbPath), res);
         return;
       }
 
@@ -1107,11 +1188,7 @@ export function createVoutioMediaServer(options) {
             start: parsedRange.start,
             end: parsedRange.end
           });
-          rs.on('error', () => {
-            if (!res.headersSent) res.writeHead(500);
-            res.end();
-          });
-          rs.pipe(res);
+          streamDownload(rs, res);
           return;
         }
 
@@ -1122,11 +1199,7 @@ export function createVoutioMediaServer(options) {
           return;
         }
         const rs = fs.createReadStream(binPath);
-        rs.on('error', () => {
-          if (!res.headersSent) res.writeHead(500);
-          res.end();
-        });
-        rs.pipe(res);
+        streamDownload(rs, res);
         return;
       }
 

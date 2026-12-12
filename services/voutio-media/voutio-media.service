@@ -9,7 +9,9 @@ User=ubuntu
 Group=ubuntu
 WorkingDirectory=/opt/voutio-media
 EnvironmentFile=/etc/voutio-media.env
-ExecStart=/usr/bin/node /opt/voutio-media/server.mjs
+# Unified cgroup v2. Keep the service process outside the codec OOM domain.
+Delegate=memory
+ExecStart=/bin/sh /opt/voutio-media/start-media.sh
 Restart=on-failure
 RestartSec=3
 
