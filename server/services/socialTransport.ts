@@ -834,7 +834,7 @@ export async function ensureFreshOAuthCredential(params: RefreshRequest): Promis
     (cred.network === 'instagram' && cred.accessToken.startsWith('igdirect:'));
   const remaining = Date.parse(cred.expiresAt || '') - Date.now();
   if (!cred.expiresAt && !(cred.network === 'bluesky' && cred.refreshToken)) return cred;
-  if (remaining > (direct ? 86400000 : 300000)) return cred;
+  if (remaining > (direct ? 30 * 60_000 : 5 * 60_000)) return cred;
   if (!direct && !cred.refreshToken) {
     if (remaining > 0) return cred;
     throw new Error('Channel authorization expired. Reconnect the channel.');
