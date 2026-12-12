@@ -34,10 +34,14 @@ export const NETWORK_CATALOG: Array<{
   { network: 'tiktokAds', label: 'TikTok Ads', category: 'advertising' }
 ];
 
+export function isNetworkKey(value: unknown): value is NetworkKey {
+  return NETWORK_CATALOG.some((item) => item.network === value);
+}
+
 export function buildConnectionMap(
   connectedOverrides: Partial<Record<NetworkKey, string>>
 ): Record<NetworkKey, BrandConnection> {
-  const map = {} as Record<NetworkKey, BrandConnection>;
+  const map = Object.create(null) as Record<NetworkKey, BrandConnection>;
   const now = new Date().toISOString();
   for (const item of NETWORK_CATALOG) {
     const handle = connectedOverrides[item.network] ?? null;
@@ -59,6 +63,9 @@ export function ensureBrandConnectionMap(brand: Brand): Record<NetworkKey, Brand
   if (!brand.connections) {
     brand.connections = buildConnectionMap({});
     return brand.connections;
+  }
+  if (Object.getPrototypeOf(brand.connections) !== null) {
+    brand.connections = Object.assign(Object.create(null), brand.connections);
   }
   for (const item of NETWORK_CATALOG) {
     if (!brand.connections[item.network]) {

@@ -127,7 +127,7 @@ import { TOKEN_SCHEDULE_HOLD_ERROR, TOKEN_SCHEDULE_HOLD_NOTE } from '../services
 import { resolveZonedLocalDateTime, zonedLocalToUtcIso, type DstGapPolicy } from '../services/timezone.js';
 import { computeRealtimeAnalytics } from '../services/trackerScript.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
-import { applyAdminEntitlements, createBrandRecord, PLAN_QUOTAS, UNLIMITED_BRAND_LIMIT } from '../workspaceTemplate.js';
+import { isNetworkKey, applyAdminEntitlements, createBrandRecord, PLAN_QUOTAS, UNLIMITED_BRAND_LIMIT } from '../workspaceTemplate.js';
 import {
   SavePreconditionError,
   type AdGroup,
@@ -982,7 +982,11 @@ export function registerProductionExtraRoutes(
       };
     }
     const user = auth.user;
-    const { network } = req.params as { network: NetworkKey };
+    const { network } = req.params as { network: string };
+    if (!isNetworkKey(network)) {
+      reply.code(404);
+      return { error: 'Unsupported network.' };
+    }
     const q = (req.query ?? {}) as {
       blogId?: string;
       redirect?: string;
@@ -1042,7 +1046,11 @@ export function registerProductionExtraRoutes(
   });
 
   app.get('/api/v2/oauth/:network/callback', async (req, reply) => {
-    const { network } = req.params as { network: NetworkKey };
+    const { network } = req.params as { network: string };
+    if (!isNetworkKey(network)) {
+      reply.code(404);
+      return { error: 'Unsupported network.' };
+    }
     const q = (req.query ?? {}) as {
       code?: string;
       auth_code?: string;
@@ -1145,6 +1153,10 @@ export function registerProductionExtraRoutes(
   // Meta / Social Webhook Verification & Event Ingestion (Fail-Closed)
   app.get('/api/v2/webhooks/:network', async (req, reply) => {
     const q = (req.query ?? {}) as Record<string, string | undefined>;
+    if (!isNetworkKey((req.params as { network: string }).network)) {
+      reply.code(404);
+      return { error: 'Unsupported network.' };
+    }
     const mode = q['hub.mode'];
     const token = q['hub.verify_token'] || '';
     const challenge = q['hub.challenge'];
@@ -1162,7 +1174,11 @@ export function registerProductionExtraRoutes(
   });
 
   app.post('/api/v2/webhooks/:network', async (req, reply) => {
-    const { network } = req.params as { network: NetworkKey };
+    const { network } = req.params as { network: string };
+    if (!isNetworkKey(network)) {
+      reply.code(404);
+      return { error: 'Unsupported network.' };
+    }
     const webhookGlobalMeta = await repo.getGlobalMeta();
     const resolvedMetaSecret =
       (network === 'threads'
@@ -2877,6 +2893,15 @@ export function registerProductionExtraRoutes(
       : null;
 
     if (body.dataBase64 && typeof body.dataBase64 === 'string') {
+      const limited = await enforceRateLimit({
+        repo, reply, bucketKey: `rl:knowledge-upload:u:${user.userId}`,
+        maxHits: 20, windowSeconds: 60, message: 'Too many document uploads. Try again in a minute.'
+      });
+      if (limited) return limited;
+      if (body.dataBase64.length > 4 * Math.ceil(2 * 1024 * 1024 / 3) + 256) {
+        reply.code(413);
+        return { error: 'Knowledge document upload exceeds 2 MB limit.' };
+      }
       const bytes = decodeBase64ToBytes(body.dataBase64);
       if (!bytes || bytes.byteLength === 0) {
         reply.code(400);

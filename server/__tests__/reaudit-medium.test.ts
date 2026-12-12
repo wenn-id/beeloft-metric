@@ -1,3 +1,4 @@
+import { mockPublicHttps } from './mockPublicHttps.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -266,7 +267,21 @@ describe('Re-audit Medium Findings (#41-#47 / Audit #10-#16)', () => {
     await app.close();
   });
 
+  it('rejects unsupported connection keys before reading or writing the connection map', async () => {
+    const { db } = createSqliteD1Adapter();
+    const app = await buildApp(new D1PlatformRepository(db));
+    const owner = await registerUser(app, 'connections@voution.test', 'Connections');
+    const headers = { cookie: owner.cookie };
+    for (const key of ['constructor', 'toString', 'unknown']) {
+      const url = '/api/v2/settings/brands/connections/' + key;
+      expect((await app.inject({ method: 'GET', url: url + '/last-connection', headers })).statusCode).toBe(404);
+      expect((await app.inject({ method: 'POST', url: url + '/toggle', headers, payload: {} })).statusCode).toBe(404);
+    }
+    await app.close();
+  });
+
   it('Re-audit #12 (#43): prioritizes configured tenant HTTPS relay over global Resend during test-mail and rejects raw TCP SMTP hostnames', async () => {
+    mockPublicHttps();
     const { db } = createSqliteD1Adapter();
     const repo = new D1PlatformRepository(db);
     const calledUrls: string[] = [];

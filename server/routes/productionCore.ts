@@ -189,6 +189,7 @@ import {
   createBrandRecord,
   createCleanUserWorkspace,
   ensureBrandConnectionMap,
+  isNetworkKey,
   NEW_USER_TRIAL_PLAN,
   PLAN_QUOTAS,
   UNLIMITED_BRAND_LIMIT,
@@ -2501,7 +2502,11 @@ export function registerProductionCoreRoutes(
     const q = (req.query ?? {}) as { network?: string; rebackfill?: string };
     const body = (req.body ?? {}) as { network?: string; rebackfill?: boolean };
     const rawNet = (q.network || body.network || '').trim();
-    const onlyNetwork = rawNet && rawNet in access.brand.connections ? (rawNet as NetworkKey) : undefined;
+    const onlyNetwork = isNetworkKey(rawNet) ? rawNet : undefined;
+    if (rawNet && !onlyNetwork) {
+      reply.code(400);
+      return { error: 'Unsupported network.' };
+    }
     const rebackfill =
       q.rebackfill === '1' ||
       q.rebackfill === 'true' ||
@@ -2526,7 +2531,7 @@ export function registerProductionCoreRoutes(
     });
     const touchedNetworks = Array.from(
       new Set([...result.syncedNetworks, ...result.skippedNetworks])
-    ).filter((n): n is NetworkKey => n in scratchBrand.connections);
+    ).filter((n): n is NetworkKey => isNetworkKey(n) && Object.hasOwn(scratchBrand.connections, n));
 
     if (touchedNetworks.length > 0) {
       const syncedAt = new Date().toISOString();
@@ -2556,7 +2561,7 @@ export function registerProductionCoreRoutes(
       );
       await Promise.all(
         result.syncedNetworks
-          .filter((n): n is NetworkKey => n !== 'web' && n in scratchBrand.connections)
+          .filter((n): n is NetworkKey => n !== 'web' && isNetworkKey(n) && Object.hasOwn(scratchBrand.connections, n))
           .map((net) => repo.touchOAuthCredentialSync(access.brand.blogId, net, syncedAt).catch(() => undefined))
       );
       if (commitRes?.value?.emitted.length) {
@@ -2723,7 +2728,11 @@ export function registerProductionCoreRoutes(
   app.get('/api/v2/settings/brands/connections/:network/last-connection', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
-    const { network } = req.params as { network: NetworkKey };
+    const { network } = req.params as { network: string };
+    if (!isNetworkKey(network)) {
+      reply.code(404);
+      return { error: 'Unsupported network.' };
+    }
     const q = (req.query ?? {}) as { blogId?: string };
     const access = await resolveBrandAccess(repo, user, q.blogId);
     if (!access.ok) {
@@ -2747,7 +2756,11 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
 
-    const { network } = req.params as { network: NetworkKey };
+    const { network } = req.params as { network: string };
+    if (!isNetworkKey(network)) {
+      reply.code(404);
+      return { error: 'Unsupported network.' };
+    }
     const q = (req.query ?? {}) as { blogId?: string };
     const body = (req.body ?? {}) as {
       blogId?: number;
@@ -2936,6 +2949,10 @@ export function registerProductionCoreRoutes(
     const brand = access.brand;
 
     const network = (q.network || 'brandSummary').trim();
+    if (network !== 'brandSummary' && !isNetworkKey(network)) {
+      reply.code(400);
+      return { error: 'Unsupported network.' };
+    }
     // One interval parser for the summary, the CSV export and report generation (#145).
     const interval = resolveReportingInterval({
       days: q.days,
@@ -3369,7 +3386,7 @@ export function registerProductionCoreRoutes(
     const workspace = access.owner.workspace;
     const brand = access.brand;
     const network = (q.network || '').trim() as NetworkKey;
-    if (!network || !brand.connections[network]) {
+    if (!isNetworkKey(network) || !Object.hasOwn(brand.connections, network)) {
       reply.code(400);
       return { error: 'Valid single-channel network parameter is required.' };
     }

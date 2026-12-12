@@ -1,5 +1,6 @@
 import { recordPublishedDeliveries } from './postInventory.js';
-import { fetchWithTimeout, sanitizePublicHttpsUrl } from '../security/authGuard.js';
+import { downloadPublicMedia, readBoundedBody } from '../security/publicHttps.js';
+import { fetchWithTimeout } from '../security/authGuard.js';
 import { hmacSha256Hex, randomToken, sha256Hex, timingSafeEqualStr } from '../security/crypto.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { isFeatureEnabledForAccount } from './featureFlags.js';
@@ -194,30 +195,12 @@ async function loadMediaBytesForUpload(
           await obj.stream?.cancel();
           return { error: `Media asset exceeds ${Math.round(maxBytes / (1024 * 1024))} MB direct transfer cap` };
         }
-        const bytes = obj.bytes ?? new Uint8Array(await new Response(obj.stream).arrayBuffer());
+        const bytes = obj.bytes ?? await readBoundedBody(new Response(obj.stream), maxBytes);
         return { bytes, contentType: obj.contentType };
       }
     }
   }
-  const safeUrl = sanitizePublicHttpsUrl(url);
-  if (!safeUrl) {
-    return { error: 'Media URL must be a valid public https:// URL or internal Voution media asset' };
-  }
-  const res = await fetchWithTimeout(safeUrl, { method: 'GET' });
-  if (!res.ok) {
-    return { error: `Failed to fetch media attachment (HTTP ${res.status})` };
-  }
-  const ab = await res.arrayBuffer();
-  if (ab.byteLength === 0) {
-    return { error: 'Fetched media attachment is empty' };
-  }
-  if (ab.byteLength > maxBytes) {
-    return { error: `Media asset exceeds ${Math.round(maxBytes / (1024 * 1024))} MB direct transfer cap` };
-  }
-  return {
-    bytes: new Uint8Array(ab),
-    contentType: res.headers.get('content-type') || 'application/octet-stream'
-  };
+  return downloadPublicMedia(url, maxBytes);
 }
 
 function toLinkedInAuthorUrn(accountId: string): string {

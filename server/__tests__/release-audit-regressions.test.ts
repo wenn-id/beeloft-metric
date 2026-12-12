@@ -1,3 +1,4 @@
+import { mockPublicHttps } from './mockPublicHttps.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { buildBrowserTestApp as buildApp } from './testBrowserApp.js';
 import { handleEdgeApiRequest } from '../cloudflare/edgeRouter.js';
@@ -173,6 +174,7 @@ it('drains ten due publications in one VPS scheduler tick', async () => {
 });
 
 it('requires a video ID for the direct YouTube upload path', async () => {
+  mockPublicHttps();
   const repo = REPOS[0][1]();
   const h = await workspace(repo, 'youtube', 'direct-youtube-receipt');
   const post: PlannerPost = {

@@ -1,13 +1,14 @@
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildBrowserTestApp as buildApp } from './testBrowserApp.js';
 import { MemoryPlatformRepository } from '../storage/memoryRepository.js';
 // @ts-expect-error Zero-dependency standalone ESM daemon under services/voutio-media/
-import { createVoutioMediaServer } from '../../services/voutio-media/server.mjs';
+import { createVoutioMediaServer, installUnhandledRejectionHandler } from '../../services/voutio-media/server.mjs';
 
 function extractCookie(raw: string | string[] | undefined): string {
   const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
@@ -42,6 +43,35 @@ describe('Oracle VPS Self-Hosted Voution Media Server (End-to-End HTTP + Worker 
     });
     return { baseUrl, secret, tmpRoot, inst };
   }
+
+  it('returns a client error for an invalid request target and continues serving health checks', async () => {
+    const { baseUrl } = await startTempMediaServer();
+    const status = await new Promise<number | undefined>((resolve, reject) => {
+      http.get(baseUrl, { path: '//' }, (response) => {
+        response.resume();
+        resolve(response.statusCode);
+      }).on('error', reject);
+    });
+    expect(status).toBe(400);
+    expect((await fetch(baseUrl + '/health')).status).toBe(200);
+  });
+
+  it('installs a process-level unhandledRejection handler that logs and keeps the daemon alive', () => {
+    const mockProc = new EventEmitter();
+    const errorSpy = vi.fn();
+    const uninstall = installUnhandledRejectionHandler(mockProc, { error: errorSpy });
+    try {
+      expect(mockProc.listenerCount('unhandledRejection')).toBe(1);
+      mockProc.emit('unhandledRejection', new Error('unexpected background failure'));
+      expect(errorSpy).toHaveBeenCalledWith(
+        '[voutio-media] unhandledRejection:',
+        'unexpected background failure'
+      );
+    } finally {
+      uninstall();
+    }
+    expect(mockProc.listenerCount('unhandledRejection')).toBe(0);
+  });
 
   it('recovers metadata for queued and interrupted video jobs when the daemon restarts', async () => {
     const mediaRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'voutio-video-recovery-'));

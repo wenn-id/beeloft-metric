@@ -1,3 +1,4 @@
+import { mockPublicHttps } from './mockPublicHttps.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -247,6 +248,7 @@ describe('Audit 3 Medium Findings (#58-#66 / Audit #11-#19)', () => {
   });
 
   it('Audit3 #13 (#60): org custom mail relay handles test-mail, real team invitations, and real approval notifications', async () => {
+    mockPublicHttps();
     const { db } = createSqliteD1Adapter();
     const repo = new D1PlatformRepository(db);
     // Intentionally configure ZERO global RESEND/MAILCHANNELS/SMTP_RELAY_URL env vars!

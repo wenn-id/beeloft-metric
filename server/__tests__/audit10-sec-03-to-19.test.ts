@@ -1,3 +1,4 @@
+import { mockPublicHttps } from './mockPublicHttps.js';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -2143,6 +2144,7 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
     expect(edge415.headers.get('access-control-allow-credentials')).toBe('true');
 
     // Minor #17: Env SMTP_RELAY_URL preserves tenant replyTo while keeping platform From
+    mockPublicHttps();
     let envRelayPayload: Record<string, unknown> | null = null;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -2669,6 +2671,7 @@ describe('Security Audit Remediation Suite (SEC-03 through SEC-19 / #181-#197)',
     expect(edgeParamSpoofJson.status).toBe(200);
 
     // 6. Minor #8: test-mail skips saving lastTestStatus if relay changed mid-test; PUT clears lastTestStatus on relay change
+    mockPublicHttps();
     const smtpPut1 = await app.inject({
       method: 'PUT',
       url: `/api/v2/agency-CK/${owner.userId}/smtp-configuration`,

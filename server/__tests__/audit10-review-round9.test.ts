@@ -1,3 +1,4 @@
+import { mockPublicHttps } from './mockPublicHttps.js';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { runScheduledJobs } from '../jobs/scheduler.js';
@@ -768,6 +769,7 @@ describe('PR #241 CodeRabbit review of 410ea11 (round 9 follow-ups)', { timeout:
   });
 
   it('requires the approved pin and updates only the thumbnail when a reused video changed', async () => {
+    mockPublicHttps();
     const { repo, app } = await newApp();
     const owner = await registerVerifiedUser(app, 'thumbnail@voution.test');
     await connect(repo, owner, 'youtube', 'channel', 'yt-token');
