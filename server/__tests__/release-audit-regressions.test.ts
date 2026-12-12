@@ -32,6 +32,33 @@ async function workspace(repo: PlatformRepository, network: NetworkKey, tag: str
   return h;
 }
 
+for (const [label, makeRepo] of REPOS) {
+  it.each(['instagram', 'threads', 'linkedin'] as const)('coalesces %s refreshes and protects a reconnect (' + label + ')', async network => {
+    const repo = makeRepo();
+    const h = await workspace(repo, network, 'refresh-' + network);
+    const cred = (await repo.getOAuthCredential(h.blogId, network))!;
+    cred.accessToken = network === 'instagram' ? 'igdirect:old' : 'old';
+    cred.expiresAt = new Date(Date.now() - 1).toISOString();
+    cred.refreshToken = network === 'linkedin' ? 'refresh' : null;
+    await repo.saveOAuthCredential(cred);
+    const request = () => ensureFreshOAuthCredential({ repo, cred,
+      env: { LINKEDIN_CLIENT_ID: 'id', LINKEDIN_CLIENT_SECRET: 'secret' } });
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      Response.json({ access_token: 'new', expires_in: 360000 }));
+    const [first, second] = await Promise.all([request(), request()]);
+    expect(first.accessToken).toBe(network === 'instagram' ? 'igdirect:new' : 'new');
+    expect(second).toEqual(first);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await repo.saveOAuthCredential(cred);
+    fetch.mockImplementationOnce(async () => {
+      await repo.saveOAuthCredential({ ...cred, accessToken: 'replacement' });
+      return Response.json({ access_token: 'late' });
+    });
+    await expect(request()).rejects.toThrow('refresh failed');
+    expect((await repo.getOAuthCredential(h.blogId, network))?.accessToken).toBe('replacement');
+  });
+}
+
 function scheduledPost(blogId: number, network: NetworkKey, id: string): PlannerPost {
   return {
     id, blogId, networks: [network], text: 'Scheduled news', media: [],
@@ -564,30 +591,3 @@ it('publishes multi-slide Facebook Stories sequentially (mixed images/videos) an
   }]);
   expect(publishedSlides).toEqual(['story-ph-1', 'story-vid-2', 'story-ph-3']);
 });
-
-for (const [label, makeRepo] of REPOS) {
-  it.each(['instagram', 'threads', 'linkedin'] as const)('coalesces %s refreshes and protects a reconnect (' + label + ')', async network => {
-    const repo = makeRepo();
-    const h = await workspace(repo, network, 'refresh-' + network);
-    const cred = (await repo.getOAuthCredential(h.blogId, network))!;
-    cred.accessToken = network === 'instagram' ? 'igdirect:old' : 'old';
-    cred.expiresAt = new Date(Date.now() - 1).toISOString();
-    cred.refreshToken = network === 'linkedin' ? 'refresh' : null;
-    await repo.saveOAuthCredential(cred);
-    const request = () => ensureFreshOAuthCredential({ repo, cred,
-      env: { LINKEDIN_CLIENT_ID: 'id', LINKEDIN_CLIENT_SECRET: 'secret' } });
-    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
-      Response.json({ access_token: 'new', expires_in: 360000 }));
-    const [first, second] = await Promise.all([request(), request()]);
-    expect(first.accessToken).toBe(network === 'instagram' ? 'igdirect:new' : 'new');
-    expect(second).toEqual(first);
-    expect(fetch).toHaveBeenCalledTimes(1);
-    await repo.saveOAuthCredential(cred);
-    fetch.mockImplementationOnce(async () => {
-      await repo.saveOAuthCredential({ ...cred, accessToken: 'replacement' });
-      return Response.json({ access_token: 'late' });
-    });
-    await expect(request()).rejects.toThrow('refresh failed');
-    expect((await repo.getOAuthCredential(h.blogId, network))?.accessToken).toBe('replacement');
-  });
-}
