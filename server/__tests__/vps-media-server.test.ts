@@ -1,3 +1,4 @@
+import { PassThrough } from 'node:stream';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
 import http from 'node:http';
@@ -8,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildBrowserTestApp as buildApp } from './testBrowserApp.js';
 import { MemoryPlatformRepository } from '../storage/memoryRepository.js';
 // @ts-expect-error Zero-dependency standalone ESM daemon under services/voutio-media/
-import { createVoutioMediaServer, installUnhandledRejectionHandler } from '../../services/voutio-media/server.mjs';
+import { streamDownload, videoInputArgs, validateVideoProbe, createVoutioMediaServer, installUnhandledRejectionHandler } from '../../services/voutio-media/server.mjs';
 
 function extractCookie(raw: string | string[] | undefined): string {
   const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
@@ -73,21 +74,43 @@ describe('Oracle VPS Self-Hosted Voution Media Server (End-to-End HTTP + Worker 
     expect(mockProc.listenerCount('unhandledRejection')).toBe(0);
   });
 
+  it('destroys an unfinished download source on client disconnect', async () => {
+    const source = new PassThrough();
+    const client = new PassThrough();
+    streamDownload(source, client);
+    source.write('partial');
+    client.destroy();
+    await expect.poll(() => source.destroyed).toBe(true);
+  });
+
+  it('restricts codecs to local containers and rejects excessive probe dimensions', () => {
+    expect(videoInputArgs('video/webm')).toEqual(['-protocol_whitelist', 'file', '-f', 'matroska']);
+    expect(videoInputArgs('video/mp4')).toContain('mov');
+    expect(() => videoInputArgs('video/unknown')).toThrow();
+    const video = { codec_type: 'video', width: 1920, height: 1080 };
+    expect(() => validateVideoProbe([video], 30)).not.toThrow();
+    expect(() => validateVideoProbe([{ ...video, width: 9000 }], 30)).toThrow();
+    expect(() => validateVideoProbe([video], 21601)).toThrow();
+  });
+
   it('recovers metadata for queued and interrupted video jobs when the daemon restarts', async () => {
     const mediaRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'voutio-video-recovery-'));
     cleanups.push(() => fs.rm(mediaRoot, { recursive: true, force: true }));
     const objects = path.join(mediaRoot, 'objects');
     await fs.mkdir(objects);
-    const files = ['med_queued123.json', 'med_active123.json'].map((file) => path.join(objects, file));
+    const files = ['med_queued123.json', 'med_active123.json', 'med_stopped123.json'].map((file) => path.join(objects, file));
     await fs.writeFile(files[0], JSON.stringify({ processingStatus: 'queued', mimeType: 'video/mp4' }));
     await fs.writeFile(files[1], JSON.stringify({ processingStatus: 'processing', mimeType: 'video/mp4' }));
+    await fs.writeFile(files[2], JSON.stringify({
+      processingStatus: 'processing', processingAttempts: 3, mimeType: 'video/mp4'
+    }));
     const daemon = createVoutioMediaServer({
       mediaRoot, secret: 'fixture-secret-only-for-local-tests', disableFfmpeg: true
     });
     cleanups.push(() => daemon.stop());
     await expect.poll(async () => Promise.all(files.map(async (file) =>
       JSON.parse(await fs.readFile(file, 'utf8')).processingStatus
-    ))).toEqual(['ffmpeg_unavailable', 'ffmpeg_unavailable']);
+    ))).toEqual(['ffmpeg_unavailable', 'ffmpeg_unavailable', 'error']);
   });
 
   it('keeps an incomplete YouTube upload pending and reuses the saved session after restart', async () => {
