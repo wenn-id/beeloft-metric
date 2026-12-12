@@ -130,8 +130,13 @@ export async function readBoundedBody(response: Response, maxBytes: number): Pro
   return result;
 }
 
+// Ten seconds of setup plus four seconds per MiB, bounded even for oversized inputs.
+export function mediaTransferTimeout(bytes: number): number {
+  return Math.min(300_000, 10_000 + Math.ceil(bytes / (1024 * 1024)) * 4000);
+}
+
 export async function downloadPublicMedia(url: string, maxBytes: number) {
-  const signal = AbortSignal.timeout(10_000);
+  const signal = AbortSignal.timeout(mediaTransferTimeout(maxBytes));
   try {
     for (let redirects = 0; redirects <= 3; redirects += 1) {
       const response = await requestPublicHttps(url, { signal });
