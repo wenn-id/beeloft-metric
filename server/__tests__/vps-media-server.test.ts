@@ -113,6 +113,155 @@ describe('Oracle VPS Self-Hosted Voution Media Server (End-to-End HTTP + Worker 
     ))).toEqual(['ffmpeg_unavailable', 'ffmpeg_unavailable', 'error']);
   });
 
+  it('recovers a WebM job interrupted after MP4 replacement, persists MP4 metadata before thumbnailing, and keeps container restrictions on invalid files', async () => {
+    const mediaRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'voutio-webm-crash-recovery-'));
+    cleanups.push(() => fs.rm(mediaRoot, { recursive: true, force: true }));
+    const objects = path.join(mediaRoot, 'objects');
+    await fs.mkdir(objects);
+
+    const mp4Bytes = Buffer.from([
+      0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, // ....ftyp
+      0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00, 0x02, 0x00
+    ]);
+    const webmBytes = Buffer.from([
+      0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81,
+      0x01, 0x42, 0xf7, 0x81, 0x01, 0x42, 0xf2, 0x81
+    ]);
+    const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]);
+
+    // Case 1: Crash happened between fsp.rename(outTmp, binPath) and metadata flush:
+    // disk has MP4 bytes while .json still records video/webm + processingStatus='processing'.
+    const crashBin = path.join(objects, 'med_webmcrash1.bin');
+    const crashMeta = path.join(objects, 'med_webmcrash1.json');
+    await fs.writeFile(crashBin, mp4Bytes);
+    await fs.writeFile(
+      crashMeta,
+      JSON.stringify({
+        id: 'med_webmcrash1',
+        mimeType: 'video/webm',
+        ext: 'webm',
+        sizeBytes: 999,
+        processingStatus: 'processing',
+        processingAttempts: 1
+      })
+    );
+
+    // Case 2: Fresh WebM transcode must persist video/mp4 metadata BEFORE thumbnailing starts.
+    const freshBin = path.join(objects, 'med_webmfresh1.bin');
+    const freshMeta = path.join(objects, 'med_webmfresh1.json');
+    await fs.writeFile(freshBin, webmBytes);
+    await fs.writeFile(
+      freshMeta,
+      JSON.stringify({
+        id: 'med_webmfresh1',
+        mimeType: 'video/webm',
+        ext: 'webm',
+        sizeBytes: webmBytes.length,
+        processingStatus: 'idle',
+        processingAttempts: 0
+      })
+    );
+
+    // Case 3: Corrupted non-MP4 file with video/webm metadata must NOT bypass -f matroska restriction.
+    const badBin = path.join(objects, 'med_webmbad1.bin');
+    const badMeta = path.join(objects, 'med_webmbad1.json');
+    await fs.writeFile(badBin, Buffer.from('CORRUPT_HEADER_NOT_MP4_OR_WEBM'));
+    await fs.writeFile(
+      badMeta,
+      JSON.stringify({
+        id: 'med_webmbad1',
+        mimeType: 'video/webm',
+        ext: 'webm',
+        sizeBytes: 30,
+        processingStatus: 'idle',
+        processingAttempts: 0
+      })
+    );
+
+    const calls: Array<{ binary: string; args: string[] }> = [];
+    let metaMimeAtThumbStart: string | null = null;
+    const daemon = createVoutioMediaServer({
+      mediaRoot,
+      secret: 'fixture-secret-only-for-local-tests',
+      runCodec: async (binary: string, args: string[]) => {
+        calls.push({ binary, args });
+        const fmtIdx = args.indexOf('-f');
+        const fmt = fmtIdx >= 0 ? args[fmtIdx + 1] : '';
+        if (binary === 'ffprobe') {
+          const target = args[args.length - 1];
+          const data = await fs.readFile(target);
+          const isMp4 = data.subarray(4, 8).toString('ascii') === 'ftyp';
+          const isWebm = data[0] === 0x1a && data[1] === 0x45 && data[2] === 0xdf && data[3] === 0xa3;
+          if (fmt === 'matroska' && !isWebm) {
+            throw new Error('EBML header parsing failed');
+          }
+          if (fmt === 'mov' && !isMp4) {
+            throw new Error('moov atom not found');
+          }
+          return {
+            stdout: JSON.stringify({
+              format: { duration: '4.5', bit_rate: '500000' },
+              streams: [
+                {
+                  codec_type: 'video',
+                  codec_name: isMp4 ? 'h264' : 'vp9',
+                  pix_fmt: 'yuv420p',
+                  width: 1080,
+                  height: 1920
+                },
+                { codec_type: 'audio', codec_name: isMp4 ? 'aac' : 'opus' }
+              ]
+            }),
+            stderr: ''
+          };
+        }
+        // ffmpeg transcode vs thumbnail
+        const outPath = args[args.length - 1];
+        if (args.includes('-frames:v')) {
+          if (args.includes(freshBin)) {
+            const diskMeta = JSON.parse(await fs.readFile(freshMeta, 'utf8'));
+            metaMimeAtThumbStart = diskMeta.mimeType;
+          }
+          await fs.writeFile(outPath, jpegBytes);
+          return { stdout: '', stderr: '' };
+        }
+        await fs.writeFile(outPath, mp4Bytes);
+        return { stdout: '', stderr: '' };
+      }
+    });
+    cleanups.push(() => daemon.stop());
+
+    // Case 1 recovered automatically on daemon startup with -f mov (never -f matroska) and no re-transcode
+    await expect.poll(async () => JSON.parse(await fs.readFile(crashMeta, 'utf8')).processingStatus).toBe('ready');
+    const recoveredCrash = JSON.parse(await fs.readFile(crashMeta, 'utf8'));
+    expect(recoveredCrash.mimeType).toBe('video/mp4');
+    expect(recoveredCrash.ext).toBe('mp4');
+    expect(recoveredCrash.transcoded).toBe(true);
+    expect(recoveredCrash.sizeBytes).toBe(mp4Bytes.length);
+    expect(recoveredCrash.hasThumbnail).toBe(true);
+    expect(recoveredCrash.processingAttempts).toBe(0);
+    const crashProbes = calls.filter((c) => c.binary === 'ffprobe' && c.args.includes(crashBin));
+    expect(crashProbes).toHaveLength(1);
+    expect(crashProbes[0].args).toContain('mov');
+    expect(crashProbes[0].args).not.toContain('matroska');
+    expect(crashProbes[0].args).not.toContain('-nostdin');
+    expect(calls.some((c) => c.binary === 'ffmpeg' && c.args.includes(crashBin) && !c.args.includes('-frames:v'))).toBe(false);
+
+    // Case 2 transcodes WebM -> MP4 and persists mimeType='video/mp4' BEFORE thumbnail step begins
+    const freshOut = await daemon.processVideoObject('med_webmfresh1');
+    expect(freshOut.processingStatus).toBe('ready');
+    expect(freshOut.mimeType).toBe('video/mp4');
+    expect(metaMimeAtThumbStart).toBe('video/mp4');
+
+    // Case 3 rejects corrupted non-WebM/non-MP4 file using -f matroska (container restriction preserved)
+    const badOut = await daemon.processVideoObject('med_webmbad1');
+    expect(badOut.processingStatus).toBe('error');
+    expect(badOut.mimeType).toBe('video/webm');
+    const badProbes = calls.filter((c) => c.binary === 'ffprobe' && c.args.includes(badBin));
+    expect(badProbes).toHaveLength(1);
+    expect(badProbes[0].args).toContain('matroska');
+  });
+
   it('keeps an incomplete YouTube upload pending and reuses the saved session after restart', async () => {
     const mediaRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'voutio-youtube-session-'));
     cleanups.push(() => fs.rm(mediaRoot, { recursive: true, force: true }));
