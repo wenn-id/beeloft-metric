@@ -658,6 +658,8 @@ export async function initMultipartMediaUpload(params: {
     return { status: 413, code: 'MEDIA_QUOTA', error: 'Account media quota exceeded (5 GiB including active uploads).' };
   }
 
+  const releaseHold = () => params.repo.releaseMediaHold(id).catch(() => {});
+
   if (vps) {
     const uploadId = randomToken('vmp', 12);
     let initResp: Response;
@@ -683,6 +685,7 @@ export async function initMultipartMediaUpload(params: {
         15_000
       );
     } catch {
+      await releaseHold();
       return {
         status: 502,
         code: 'MEDIA_SERVER_UNREACHABLE',
@@ -690,6 +693,7 @@ export async function initMultipartMediaUpload(params: {
       };
     }
     if (!initResp.ok) {
+      await releaseHold();
       const errJson = (await initResp.json().catch(() => ({}))) as { error?: string };
       return {
         status: initResp.status >= 400 && initResp.status < 600 ? initResp.status : 502,
@@ -715,6 +719,7 @@ export async function initMultipartMediaUpload(params: {
       params.env
     );
     if (!uploadToken) {
+      await releaseHold();
       return { status: 503, code: 'MEDIA_SECRET_REQUIRED', error: 'MEDIA_SERVER_SECRET is invalid.' };
     }
     return {
@@ -733,9 +738,14 @@ export async function initMultipartMediaUpload(params: {
   }
 
   const r2Key = `brands/${params.blogId}/${id}-${safeName}`;
-  const mp = await bucket!.createMultipartUpload!(r2Key, {
-    httpMetadata: { contentType: mime }
-  });
+  const mp = await bucket!
+    .createMultipartUpload!(r2Key, {
+      httpMetadata: { contentType: mime }
+    })
+    .catch(async (err) => {
+      await releaseHold();
+      throw err;
+    });
 
   const uploadToken = await signMultipartUploadToken(
     {
@@ -754,6 +764,7 @@ export async function initMultipartMediaUpload(params: {
   );
   if (!uploadToken) {
     await mp.abort().catch(() => {});
+    await releaseHold();
     return {
       status: 503,
       code: 'ENCRYPTION_KEY_REQUIRED',
@@ -1003,6 +1014,7 @@ export async function completeMultipartMediaUpload(params: {
 }
 
 export async function abortMultipartMediaUpload(params: {
+  repo?: PlatformRepository;
   env?: EdgeEnv;
   claims: MultipartSessionClaims;
 }): Promise<{ ok: true } | { status: number; error: string }> {
@@ -1017,6 +1029,7 @@ export async function abortMultipartMediaUpload(params: {
       },
       10_000
     ).catch(() => {});
+    await params.repo?.releaseMediaHold(params.claims.id).catch(() => {});
     return { ok: true };
   }
 
@@ -1026,6 +1039,7 @@ export async function abortMultipartMediaUpload(params: {
   }
   const mp = bucket.resumeMultipartUpload(params.claims.r2Key, params.claims.uploadId);
   await mp.abort();
+  await params.repo?.releaseMediaHold(params.claims.id).catch(() => {});
   return { ok: true };
 }
 

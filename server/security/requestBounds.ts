@@ -45,6 +45,10 @@ export function validWorkspaceBody(path: string, body: unknown): boolean {
   if (path.includes('/smart-links/') && body.buttons !== undefined &&
       (!Array.isArray(body.buttons) || body.buttons.length > 100 || !body.buttons.every(record))) return false;
   if (path.includes('/planner/') && body.status !== undefined && typeof body.status !== 'string') return false;
+  if (path === '/api/v2/planner/bulk-import') {
+    const { csv, ...metadata } = body;
+    return (csv === undefined || (typeof csv === 'string' && csv.length <= 512 * 1024)) && bounded(metadata);
+  }
   if (path === '/api/v2/media/upload' || path === '/api/v2/inbox/knowledge') {
     const { dataBase64, ...metadata } = body;
     return (dataBase64 === undefined || typeof dataBase64 === 'string') && bounded(metadata);

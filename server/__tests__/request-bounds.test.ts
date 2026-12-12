@@ -10,6 +10,8 @@ it('keeps binary upload limits separate from workspace fields', () => {
     expect(validWorkspaceBody('/api/v2/planner/posts', payload)).toBe(false);
   }
   expect(validWorkspaceBody('/api/v2/inbox/threads/:id/status', { status: 'INVALID' })).toBe(false);
+  expect(validWorkspaceBody('/api/v2/planner/bulk-import', { blogId: 1, csv: 'a'.repeat(100_000) })).toBe(true);
+  expect(validWorkspaceBody('/api/v2/planner/bulk-import', { blogId: 1, csv: 'a'.repeat(512 * 1024 + 1) })).toBe(false);
 });
 
 for (const [name, makeRepo] of REPOS) {
@@ -19,5 +21,7 @@ for (const [name, makeRepo] of REPOS) {
     for (let i = 0; i < 5; i++) expect(await reserve(String(i))).toBe(true);
     expect(await reserve('overflow')).toBe(false);
     expect(await reserve('other', 2)).toBe(true);
+    await repo.releaseMediaHold('0');
+    expect(await reserve('after-abort')).toBe(true);
   });
 }

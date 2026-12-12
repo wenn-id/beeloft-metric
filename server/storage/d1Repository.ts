@@ -5135,10 +5135,18 @@ export class D1PlatformRepository implements PlatformRepository {
       .run();
   }
 
-  async reserveMediaBytes(id: string, userId: number, size: number, expires: number): Promise<boolean> {
-    await this.ensureReady();
+  private mediaHoldsSchemaReady = false;
+
+  private async ensureMediaHoldsTable(): Promise<void> {
+    if (this.mediaHoldsSchemaReady) return;
     await this.db.prepare(`CREATE TABLE IF NOT EXISTS media_holds (
       id TEXT PRIMARY KEY, user_id INTEGER, bytes INTEGER, expires INTEGER)`).run();
+    this.mediaHoldsSchemaReady = true;
+  }
+
+  async reserveMediaBytes(id: string, userId: number, size: number, expires: number): Promise<boolean> {
+    await this.ensureReady();
+    await this.ensureMediaHoldsTable();
     const result = await this.db.batch([
       this.db.prepare('DELETE FROM media_holds WHERE expires <= ?').bind(Date.now()),
       this.db.prepare(`INSERT INTO media_holds SELECT ?, ?, ?, ?
@@ -5148,6 +5156,12 @@ export class D1PlatformRepository implements PlatformRepository {
         RETURNING id`).bind(id, userId, size, expires, userId, userId, size, 5 * 1024 ** 3)
     ]);
     return Boolean((result[1] as { results?: unknown[] }).results?.length);
+  }
+
+  async releaseMediaHold(id: string): Promise<void> {
+    await this.ensureReady();
+    await this.ensureMediaHoldsTable();
+    await this.db.prepare('DELETE FROM media_holds WHERE id = ?').bind(id).run();
   }
 
   async saveMediaAsset(row: MediaAssetRow): Promise<void> {

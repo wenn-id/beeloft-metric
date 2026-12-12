@@ -1749,6 +1749,18 @@ export class MemoryPlatformRepository implements PlatformRepository {
     });
   }
 
+  async releaseMediaHold(id: string): Promise<void> {
+    await this.ensureReady();
+    return this.withPersistLock(async () => {
+      if (!this.data.mediaHolds?.length) return;
+      const next = this.data.mediaHolds.filter((h) => h.id !== id);
+      if (next.length !== this.data.mediaHolds.length) {
+        this.data.mediaHolds = next;
+        await this.flushUnlocked();
+      }
+    });
+  }
+
   async saveMediaAsset(row: MediaAssetRow): Promise<void> {
     await this.ensureReady();
     this.data.mediaAssets = this.data.mediaAssets.filter((m) => m.id !== row.id);
