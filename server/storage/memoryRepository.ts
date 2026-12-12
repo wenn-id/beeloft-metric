@@ -61,9 +61,7 @@ import {
   type ScheduledPostIndexRow,
   type SessionRow,
   type UserAccountRow,
-  type WebEventRow,
-  type ApprovalNoWriteReleaseRow,
-  APPROVAL_NOWRITE_RELEASE_RETENTION_MS
+  type WebEventRow
 } from '../types.js';
 
 const DEFAULT_INVITATION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -98,8 +96,6 @@ export interface PlatformSnapshot {
   flowDeliveryReceipts?: FlowDeliveryReceiptRow[];
   brandMemberships?: BrandMembershipRow[];
   invoices?: InvoiceItem[];
-  /** Durable confirmed no-write records for approval reservations (one per owner + task). */
-  approvalNoWriteReleases?: ApprovalNoWriteReleaseRow[];
   globalMeta: PlatformGlobalMeta;
 }
 
@@ -189,17 +185,6 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   protected async flush(): Promise<void> {
     await this.withPersistLock(() => this.flushUnlocked());
-  }
-
-  /**
-   * Reads OAuth credential state only after every in-flight write has settled. `saveUser`,
-   * `saveOAuthCredential` and `deleteOAuthCredential` stage their change in `this.data` and then
-   * wait for the durable flush while holding persistLock, rolling the change back if the flush
-   * fails. Reading under the same lock means a caller can never receive a credential from a save
-   * that later fails (or miss one whose delete later fails). Never call this while holding the lock.
-   */
-  private async readCommittedCredentials<T>(read: (rows: OAuthCredentialRow[]) => T): Promise<T> {
-    return this.withPersistLock(async () => read(this.data.oauthCredentials));
   }
 
   async ensureReady(): Promise<void> {}
@@ -623,63 +608,6 @@ export class MemoryPlatformRepository implements PlatformRepository {
       hit.used = true;
       await this.flush();
     }
-  }
-
-  async recordApprovalNoWriteRelease(record: ApprovalNoWriteReleaseRow): Promise<void> {
-    await this.ensureReady();
-    // Mutate and flush under the persist lock and roll back on a failed flush, so a record that
-    // never reached the store is never reported as evidence.
-    await this.withPersistLock(async () => {
-      const prev = this.data.approvalNoWriteReleases ?? [];
-      const cutoffIso = new Date(Date.now() - APPROVAL_NOWRITE_RELEASE_RETENTION_MS).toISOString();
-      const next = prev.filter(
-        (r) =>
-          !(r.ownerUserId === record.ownerUserId && r.taskId === record.taskId) && r.createdAt >= cutoffIso
-      );
-      next.push({
-        ownerUserId: record.ownerUserId,
-        taskId: record.taskId,
-        claimIso: record.claimIso,
-        reservationDetail: record.reservationDetail,
-        ...(record.opToken ? { opToken: record.opToken } : {}),
-        createdAt: record.createdAt
-      });
-      this.data.approvalNoWriteReleases = next;
-      try {
-        await this.flushUnlocked();
-      } catch (flushErr) {
-        this.data.approvalNoWriteReleases = prev;
-        throw flushErr;
-      }
-    });
-  }
-
-  async getApprovalNoWriteRelease(ownerUserId: number, taskId: string): Promise<ApprovalNoWriteReleaseRow | null> {
-    await this.ensureReady();
-    // Wait for any in-flight write so only records that reached the store are returned.
-    return this.withPersistLock(async () => {
-      const cutoffIso = new Date(Date.now() - APPROVAL_NOWRITE_RELEASE_RETENTION_MS).toISOString();
-      const hit = (this.data.approvalNoWriteReleases ?? []).find(
-        (r) => r.ownerUserId === ownerUserId && r.taskId === taskId && r.createdAt >= cutoffIso
-      );
-      return hit ? { ...hit } : null;
-    });
-  }
-
-  async deleteApprovalNoWriteRelease(ownerUserId: number, taskId: string): Promise<void> {
-    await this.ensureReady();
-    await this.withPersistLock(async () => {
-      const prev = this.data.approvalNoWriteReleases ?? [];
-      const next = prev.filter((r) => !(r.ownerUserId === ownerUserId && r.taskId === taskId));
-      if (next.length === prev.length) return;
-      this.data.approvalNoWriteReleases = next;
-      try {
-        await this.flushUnlocked();
-      } catch (flushErr) {
-        this.data.approvalNoWriteReleases = prev;
-        throw flushErr;
-      }
-    });
   }
 
   async createInvitation(inv: InvitationRow, memberId?: string): Promise<void> {
@@ -1132,17 +1060,17 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async getOAuthCredential(blogId: number, network: NetworkKey): Promise<OAuthCredentialRow | null> {
     await this.ensureReady();
-    return this.readCommittedCredentials((rows) => {
-      const hit = rows.find((c) => c.blogId === blogId && c.network === network);
+    return this.withPersistLock(async () => {
+      const hit = this.data.oauthCredentials.find((c) => c.blogId === blogId && c.network === network);
       return hit ? { ...hit } : null;
     });
   }
 
   async listOAuthCredentialsByBlog(blogId: number): Promise<OAuthCredentialRow[]> {
     await this.ensureReady();
-    return this.readCommittedCredentials((rows) =>
-      rows.filter((c) => c.blogId === blogId).map((c) => ({ ...c }))
-    );
+    return this.withPersistLock(async () => this.data.oauthCredentials
+      .filter((c) => c.blogId === blogId)
+      .map((c) => ({ ...c })));
   }
 
   async listStaleOAuthCredentials(
@@ -1151,29 +1079,25 @@ export class MemoryPlatformRepository implements PlatformRepository {
   ): Promise<Array<{ userId: number; blogId: number; network: NetworkKey; updatedAt: string }>> {
     await this.ensureReady();
     const limit = Math.max(1, Math.min(20, Math.floor(options?.limit ?? 1)));
-    return this.readCommittedCredentials((rows) =>
-      rows
-        .filter((c) => c.updatedAt <= cutoffIso && (options?.onlyUserId === undefined || c.userId === options.onlyUserId))
-        .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))
-        .slice(0, limit)
-        .map((c) => ({ userId: c.userId, blogId: c.blogId, network: c.network, updatedAt: c.updatedAt }))
-    );
+    return this.withPersistLock(async () => this.data.oauthCredentials
+      .filter((c) => c.updatedAt <= cutoffIso && (options?.onlyUserId === undefined || c.userId === options.onlyUserId))
+      .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))
+      .slice(0, limit)
+      .map((c) => ({ userId: c.userId, blogId: c.blogId, network: c.network, updatedAt: c.updatedAt })));
   }
 
   async touchOAuthCredentialSync(blogId: number, network: NetworkKey, syncedAtIso: string): Promise<void> {
     await this.ensureReady();
-    // Find and stamp under persistLock so a provisional row from an in-flight save is never touched,
-    // and undo the stamp if its own flush fails.
     await this.withPersistLock(async () => {
       const hit = this.data.oauthCredentials.find((c) => c.blogId === blogId && c.network === network);
       if (!hit) return;
-      const prevUpdatedAt = hit.updatedAt;
+      const previous = hit.updatedAt;
       hit.updatedAt = syncedAtIso;
       try {
         await this.flushUnlocked();
-      } catch (flushErr) {
-        hit.updatedAt = prevUpdatedAt;
-        throw flushErr;
+      } catch (error) {
+        hit.updatedAt = previous;
+        throw error;
       }
     });
   }
@@ -1202,8 +1126,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
     await this.ensureReady();
     const cleanId = accountId.trim();
     if (!cleanId) return null;
-    return this.readCommittedCredentials((rows) => {
-      const hit = rows.find((c) => c.network === network && c.accountId === cleanId);
+    return this.withPersistLock(async () => {
+      const hit = this.data.oauthCredentials.find((c) => c.network === network && c.accountId === cleanId);
       return hit ? { ...hit } : null;
     });
   }

@@ -76,7 +76,7 @@ Multi-tenant social media analytics, **11-platform live publishing**, Cloudflare
 
 - **Frontend (`src/`):** Vue 3 + TypeScript + Vite (lazy-loaded chunks) + Pinia + Vue Router + Three.js (`--bm-*` light/dark semantic token system).
 - **Edge Worker (`worker/index.ts`, `server/`):** Cloudflare Workers + Static Assets (`wrangler.toml`) + cached universal route matcher (`server/cloudflare/edgeRouter.ts`) with security headers and allowlisted CORS.
-- **Database (`DB`):** Cloudflare D1 SQLite (`migrations/0001_production_schema.sql` through `migrations/0011_approval_nowrite_releases.sql`) with AES-256-GCM (`enc:v1:`) credential encryption.
+- **Database (`DB`):** Cloudflare D1 SQLite (`migrations/0001_production_schema.sql` through `migrations/0010_post_inventory.sql`) with AES-256-GCM (`enc:v1:`) credential encryption.
 - **Media (`MEDIA_SERVER_URL` or `MEDIA_BUCKET`):** Live self-hosted Oracle VPS media origin (`services/voutio-media`, 97 GiB ext4 block volume, Caddy Let's Encrypt TLS, `ffmpeg` auto-transcode, thumbnails, 8 MiB chunked YouTube streaming uploader) or optional Cloudflare R2 multipart.
 - **Scheduler:** The primary VPS runs the scheduler in `voution-api.service`. Worker triggers stay disabled while the VPS handles production traffic.
 - **AI:** Cloudflare Workers AI (`env.AI`), Gemini, or OpenAI fallback.

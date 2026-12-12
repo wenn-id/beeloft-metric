@@ -1280,6 +1280,8 @@ export interface ReviewTask {
   consumedAt?: string;
   /** Active ad-campaign operation token recorded alongside consumedAt for clean retry/reconciliation. */
   pendingOpToken?: string;
+  /** Evidence that the specific reserved attempt completed without an upstream write. */
+  noWriteEvidence?: { claimIso: string; reservationDetail: string; opToken?: string };
   /** Human-readable result summary recorded upon execution. */
   executionDetail?: string;
 }
@@ -2073,6 +2075,7 @@ export interface MaintenanceStepSummary {
   scrubbedWebEvents: number;
   scrubbedWorkspaces: number;
   invalidatedTokens: number;
+  invalidationStatements?: number;
   pendingInvalidationsRemaining: number;
 }
 
@@ -2099,23 +2102,6 @@ export interface UserHydrationOptions {
   chunks?: 'all' | 'none' | ChunkedCollectionKey[];
 }
 
-/**
- * Evidence that one exact approval-gated attempt ended with a confirmed no-write outcome while the
- * save that would have released its reservation failed. Matched on claim time, reservation marker
- * and (when the attempt registered one) operation token before an operator release is allowed.
- */
-export interface ApprovalNoWriteReleaseRow {
-  ownerUserId: number;
-  taskId: string;
-  claimIso: string;
-  reservationDetail: string;
-  opToken?: string;
-  createdAt: string;
-}
-
-/** Durable no-write release records older than this are dropped; the reservation then stays held. */
-export const APPROVAL_NOWRITE_RELEASE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
-
 export interface PlatformRepository {
   readonly driver: 'd1' | 'local-file' | 'memory';
   ensureReady(): Promise<void>;
@@ -2137,14 +2123,6 @@ export interface PlatformRepository {
   createPasswordReset(reset: PasswordResetRow): Promise<void>;
   getPasswordReset(tokenHash: string): Promise<PasswordResetRow | null>;
   markPasswordResetUsed(tokenHash: string): Promise<void>;
-
-  /**
-   * Durable confirmed no-write records for approval reservations whose release save failed.
-   * One row per (ownerUserId, taskId); a newer record for the same task replaces the older one.
-   */
-  recordApprovalNoWriteRelease(record: ApprovalNoWriteReleaseRow): Promise<void>;
-  getApprovalNoWriteRelease(ownerUserId: number, taskId: string): Promise<ApprovalNoWriteReleaseRow | null>;
-  deleteApprovalNoWriteRelease(ownerUserId: number, taskId: string): Promise<void>;
 
   createInvitation(inv: InvitationRow, memberId?: string): Promise<void>;
   getInvitation(token: string): Promise<InvitationRow | null>;

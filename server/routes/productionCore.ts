@@ -96,15 +96,12 @@ import {
   NETWORK_PUBLISH_CAPABILITIES,
   PreDispatchReplyError,
   PublishClaimLostError,
-  publishPostToConnectedNetworks,
-  resolveLegacyCoverPublishHold,
-  type LegacyCoverPublishHold
+  publishPostToConnectedNetworks
 } from '../services/socialPublish.js';
 import {
-  clearDurableNoWriteApprovalRelease,
   getPendingNoWriteApprovalRelease,
-  approvalReleasePendingMessage,
-  persistPendingNoWriteApprovalRelease
+  noWriteRecoveryMessage,
+  recordPendingNoWriteApprovalRelease
 } from '../services/sync/remoteAdCampaigns.js';
 import {
   getProviderManageUrl,
@@ -3762,7 +3759,6 @@ export function registerProductionCoreRoutes(
       });
       const claimIso = new Date().toISOString();
       approvedInboxClaimIso = claimIso;
-      let healedInboxTaskId: string | null = null;
       // SEC-07: Atomically reserve consumedAt BEFORE calling the external social API so parallel
       // REST token requests cannot fan out N replies from a single approved task.
       const reserved = await runAtomicUserMutation(
@@ -3781,16 +3777,10 @@ export function registerProductionCoreRoutes(
               return false;
             }
             if (!t.consumedAt) return true;
-            const pending = getPendingNoWriteApprovalRelease(found.owner.userId, t.id);
-            return Boolean(
-              pending &&
-                t.consumedAt === pending.claimIso &&
-                t.executionDetail === 'Reserved for REST inbox reply dispatch.' &&
-                pending.reservationDetail === 'Reserved for REST inbox reply dispatch.'
-            );
+            return Boolean(getPendingNoWriteApprovalRelease(t, 'Reserved for REST inbox reply dispatch.'));
           });
           if (!matched) return { save: false, value: null as string | null };
-          if (matched.consumedAt) healedInboxTaskId = matched.id;
+          delete matched.noWriteEvidence;
           matched.consumedAt = claimIso;
           matched.executionDetail = 'Reserved for REST inbox reply dispatch.';
           return { save: true, value: matched.id };
@@ -3806,9 +3796,6 @@ export function registerProductionCoreRoutes(
         };
       }
       approvedInboxTaskId = reserved.value;
-      if (healedInboxTaskId) {
-        await clearDurableNoWriteApprovalRelease(repo, found.owner.userId, healedInboxTaskId);
-      }
     }
 
     const isDmThread = found.item.channelType === 'DM';
@@ -3847,7 +3834,7 @@ export function registerProductionCoreRoutes(
           }
         }
         if (!releaseSaved) {
-          const noWriteRecordDurable = await persistPendingNoWriteApprovalRelease(repo, found.owner.userId, approvedInboxTaskId, {
+          const evidenceSaved = await recordPendingNoWriteApprovalRelease(repo, found.owner.userId, approvedInboxTaskId, {
             claimIso: approvedInboxClaimIso,
             reservationDetail: 'Reserved for REST inbox reply dispatch.'
           });
@@ -3857,7 +3844,7 @@ export function registerProductionCoreRoutes(
             confirmedNoWrite: true,
             taskId: approvedInboxTaskId,
             error:
-              approvalReleasePendingMessage('No inbox reply was sent', noWriteRecordDurable)
+              noWriteRecoveryMessage(evidenceSaved)
           };
         }
         throw err.causeErr;
@@ -3927,7 +3914,7 @@ export function registerProductionCoreRoutes(
     }
     if (!inboxSaveSucceeded) {
       if (releasedPreDispatch && approvedInboxTaskId) {
-        const noWriteRecordDurable = await persistPendingNoWriteApprovalRelease(repo, found.owner.userId, approvedInboxTaskId, {
+        const evidenceSaved = await recordPendingNoWriteApprovalRelease(repo, found.owner.userId, approvedInboxTaskId, {
           claimIso: approvedInboxClaimIso,
           reservationDetail: 'Reserved for REST inbox reply dispatch.'
         });
@@ -3937,7 +3924,7 @@ export function registerProductionCoreRoutes(
           confirmedNoWrite: true,
           taskId: approvedInboxTaskId,
           error:
-            approvalReleasePendingMessage('No inbox reply was sent', noWriteRecordDurable)
+            noWriteRecoveryMessage(evidenceSaved)
         };
       }
       throw lastInboxSaveErr;
@@ -4017,21 +4004,7 @@ export function registerProductionCoreRoutes(
         if (Number.isFinite(msA) && Number.isFinite(msB)) return msA - msB;
         return a.scheduledAt.localeCompare(b.scheduledAt);
       });
-    // Surface why a post cannot be published right now (derived at read time, never stored): the
-    // same hold the manual publish route enforces, so the planner can show the reason on a DRAFT.
-    const withHolds: Array<PlannerPost & { publishHold?: LegacyCoverPublishHold }> = [];
-    for (const p of posts) {
-      const hold =
-        p.status !== 'PUBLISHED' && hasOutboundCoverFields(p.media)
-          ? await resolveLegacyCoverPublishHold({
-              plannerPosts: access.owner.workspace.plannerPosts,
-              post: p,
-              expectedDestinationAccountIds: resolvePostDestinationAccountIds(access.brand, p.networks)
-            })
-          : null;
-      withHolds.push(hold ? { ...p, publishHold: hold } : p);
-    }
-    return { data: withHolds };
+    return { data: posts };
   });
 
   app.post('/api/v2/planner/posts', async (req, reply) => {
@@ -4321,26 +4294,6 @@ export function registerProductionCoreRoutes(
       if (!preQuota.allowed) {
         reply.code(403);
         return { error: preQuota.error };
-      }
-      // A custom-cover post whose earlier delivery predates cover-image tracking (on the post or on
-      // a plain revision record, e.g. after a Trash restore) is held: the publisher ignores that
-      // receipt and would send the destination again. Refuse before claiming or dispatching
-      // anything, for browser sessions and tokens alike, on the exact content about to be sent.
-      const legacyCoverHold = await resolveLegacyCoverPublishHold({
-        plannerPosts: found.owner.workspace.plannerPosts,
-        post: {
-          ...existingPost,
-          text: typeof body.text === 'string' ? body.text.trim() : existingPost.text,
-          firstComment: typeof body.firstComment === 'string' ? body.firstComment : existingPost.firstComment,
-          networks: [...effectiveNetworks],
-          media: effectiveMedia.map((m) => ({ ...m })),
-          ...(nextOverridesPatch ? { networkOverrides: nextOverridesPatch } : { networkOverrides: undefined })
-        },
-        expectedDestinationAccountIds: resolvePostDestinationAccountIds(targetBrand, effectiveNetworks)
-      });
-      if (legacyCoverHold) {
-        reply.code(409);
-        return { code: legacyCoverHold.code, error: legacyCoverHold.reason, networks: legacyCoverHold.networks };
       }
       claimToken = await repo.claimManualPostPublish({
         postId: existingPost.id,
@@ -5819,7 +5772,6 @@ export function registerProductionCoreRoutes(
       if (auth.authMethod === 'api_token' || wantsStatus || wantsBudget) {
         const claimIso = new Date().toISOString();
         approvedClaimIso = claimIso;
-        let healedTaskId: string | null = null;
         const prep = await runAtomicUserMutation(
           repo,
           found.owner.userId,
@@ -5842,21 +5794,14 @@ export function registerProductionCoreRoutes(
                 }
                 if (!t.consumedAt) return true;
                 // Recover ONLY an exact prior confirmed no-write reservation whose cleanup save failed transiently.
-                const pending = getPendingNoWriteApprovalRelease(found.owner.userId, t.id);
-                return Boolean(
-                  pending &&
-                    t.consumedAt === pending.claimIso &&
-                    t.executionDetail === 'Reserved for REST ad campaign update.' &&
-                    pending.reservationDetail === 'Reserved for REST ad campaign update.'
-                );
+                return Boolean(getPendingNoWriteApprovalRelease(t, 'Reserved for REST ad campaign update.'));
               });
               if (!matched) return { save: false, value: { kind: 'approval_required' as const } };
               if (matched.consumedAt) {
-                healedTaskId = matched.id;
-                const pending = getPendingNoWriteApprovalRelease(found.owner.userId, matched.id);
-                healedFailedOpToken = pending?.opToken || matched.pendingOpToken;
+                healedFailedOpToken = getPendingNoWriteApprovalRelease(matched)?.opToken;
               }
               matched.consumedAt = claimIso;
+              delete matched.noWriteEvidence;
               matched.pendingOpToken = opToken;
               matched.executionDetail = 'Reserved for REST ad campaign update.';
               matchedId = matched.id;
@@ -5910,9 +5855,6 @@ export function registerProductionCoreRoutes(
           };
         }
         approvedAdTaskId = prep.value.taskId;
-        if (healedTaskId) {
-          await clearDurableNoWriteApprovalRelease(repo, found.owner.userId, healedTaskId);
-        }
       }
 
       const releaseOpTokens = async () => {
@@ -5988,7 +5930,7 @@ export function registerProductionCoreRoutes(
             }
           }
           if (!cleanupSaved && remote.confirmedNoWrite) {
-            const noWriteRecordDurable = await persistPendingNoWriteApprovalRelease(repo, found.owner.userId, approvedAdTaskId, {
+            const evidenceSaved = await recordPendingNoWriteApprovalRelease(repo, found.owner.userId, approvedAdTaskId, {
               claimIso: approvedClaimIso,
               opToken,
               reservationDetail: 'Reserved for REST ad campaign update.'
@@ -5996,7 +5938,7 @@ export function registerProductionCoreRoutes(
             reply.code(503);
             return {
               error:
-                approvalReleasePendingMessage('No provider update was sent', noWriteRecordDurable),
+                noWriteRecoveryMessage(evidenceSaved),
               code: 'APPROVAL_RELEASE_PENDING',
               confirmedNoWrite: true,
               taskId: approvedAdTaskId,

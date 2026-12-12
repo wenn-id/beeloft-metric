@@ -839,8 +839,6 @@ export interface PlannerPost {
   idempotencyKey?: string;
   deliveryResults?: PostDeliveryResult[];
   heldByBrandDelete?: boolean;
-  /** Read-only, derived by the server: why this post cannot be published right now. */
-  publishHold?: { code: string; networks: NetworkKey[]; reason: string };
 }
 
 export interface AutoListEntry {

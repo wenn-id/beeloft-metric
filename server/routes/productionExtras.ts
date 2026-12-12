@@ -94,10 +94,7 @@ import {
   verifyWebhookSignature
 } from '../services/socialPublish.js';
 import {
-  clearDurableNoWriteApprovalRelease,
   getPendingNoWriteApprovalRelease,
-  loadDurableNoWriteApprovalRelease,
-  noWriteRecordMatchesReservation,
   RELEASABLE_RESERVATION_DETAILS
 } from '../services/sync/remoteAdCampaigns.js';
 import { parsePlannerBulkCsv } from '../services/csvBulkImport.js';
@@ -3677,13 +3674,6 @@ export function registerProductionExtraRoutes(
     }
 
     const nowIso = new Date().toISOString();
-    // Durable copy of the confirmed no-write record, read once (one statement) and only for an
-    // explicit release request. It is what lets the release work after a restart or on another
-    // instance. A missing row or a storage error leaves this undefined, so the request is refused.
-    const durableNoWriteRelease =
-      body.releaseUnfinishedReservation === true && auth.authMethod === 'session'
-        ? await loadDurableNoWriteApprovalRelease(repo, found.owner.userId, id)
-        : undefined;
     const updated = await runAtomicUserMutation(
       repo,
       found.owner.userId,
@@ -3709,18 +3699,11 @@ export function registerProductionExtraRoutes(
         if (task.consumedAt) {
           // Explicit operator reconciliation path: a signed-in human browser session may release
           // an unfinished reservation ONLY when this exact attempt finished with a confirmed
-          // no-write outcome whose release save failed (recorded with the attempt's claim time,
-          // reservation marker and operation token, in this process's ledger and durably in the
-          // repository). The pre-dispatch marker alone is written BEFORE the provider call, so it
-          // is also present while a call is in flight or after an interrupted/ambiguous attempt;
-          // those have no record, stay held and need a fresh approval. Each record is compared
-          // against the task as read inside this mutation, so a record left over from an earlier
-          // attempt never matches a newer claim.
-          const hasNoWriteEvidence =
-            noWriteRecordMatchesReservation(
-              getPendingNoWriteApprovalRelease(found.owner.userId, task.id),
-              task
-            ) || noWriteRecordMatchesReservation(durableNoWriteRelease, task);
+          // no-write outcome whose release save failed (recorded on the task with the
+          // attempt's claim time and operation token). The pre-dispatch marker alone is written
+          // BEFORE the provider call, so it is also present while a call is in flight or after an
+          // interrupted/ambiguous attempt; those stay held and need a fresh approval.
+          const hasNoWriteEvidence = Boolean(getPendingNoWriteApprovalRelease(task));
           if (
             hasNoWriteEvidence &&
             body.releaseUnfinishedReservation === true &&
@@ -3760,6 +3743,7 @@ export function registerProductionExtraRoutes(
             }
             delete task.consumedAt;
             delete task.pendingOpToken;
+            delete task.noWriteEvidence;
             task.executionDetail =
               'Reservation released by human operator after confirming no upstream write occurred.';
             if (typeof body.reviewerNote === 'string' && body.reviewerNote.trim()) {
@@ -3946,7 +3930,6 @@ export function registerProductionExtraRoutes(
       return { error: updated.value.error, code: updated.value.code };
     }
     if ('reservationReleased' in updated.value && updated.value.reservationReleased) {
-      await clearDurableNoWriteApprovalRelease(repo, found.owner.userId, id);
       return { data: updated.value.task, reservationReleased: true };
     }
     return { data: updated.value.task };
