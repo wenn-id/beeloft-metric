@@ -829,9 +829,15 @@ export function returnedNumber(value: unknown): number | undefined {
 export function blueskyExpiry(token: string): string {
   const now = Date.now();
   try {
-    const payload = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
-    const exp = Number(JSON.parse(atob(payload)).exp) * 1000;
-    if (Number.isFinite(exp)) return new Date(Math.min(exp, now + 7200000)).toISOString();
+    const segment = token.split('.')[1];
+    if (segment) {
+      const base64 = segment.replace(/-/g, '+').replace(/_/g, '/');
+      const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
+      const expSec = JSON.parse(atob(padded))?.exp;
+      if (typeof expSec === 'number' && Number.isFinite(expSec) && expSec > 0) {
+        return new Date(Math.min(expSec * 1000, now + 7200000)).toISOString();
+      }
+    }
   } catch { /* Opaque session token */ }
   return new Date(now + 3600000).toISOString();
 }

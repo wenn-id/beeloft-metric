@@ -5891,7 +5891,7 @@ export function registerProductionExtraRoutes(
         modelsUrl,
         {
           method: 'GET',
-          redirect: 'error',
+          redirect: 'manual',
           headers: {
             Authorization: `Bearer ${apiKey}`,
             Accept: 'application/json'
@@ -5899,6 +5899,11 @@ export function registerProductionExtraRoutes(
         },
         12000
       );
+      if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+        await res.body?.cancel?.().catch(() => {});
+        reply.code(502);
+        return { error: 'Gateway /models redirected unexpectedly. Use the direct public HTTPS Base URL.' };
+      }
       if (!res.ok) {
         reply.code(502);
         return { error: `Gateway /models returned HTTP ${res.status}. Verify API key and Base URL.` };
@@ -6014,7 +6019,7 @@ export function registerProductionExtraRoutes(
         resolveOpenAiChatCompletionsUrl(safeBase),
         {
           method: 'POST',
-          redirect: 'error',
+          redirect: 'manual',
           headers: {
             Authorization: `Bearer ${apiKey}`,
             'Content-Type': 'application/json'
@@ -6023,6 +6028,11 @@ export function registerProductionExtraRoutes(
         },
         20000
       );
+      if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+        await res.body?.cancel?.().catch(() => {});
+        reply.code(502);
+        return { error: 'Provider endpoint redirected unexpectedly. Use the direct public HTTPS Base URL.' };
+      }
       const latencyMs = Date.now() - started;
       const json = (await res.json().catch(() => ({}))) as {
         error?: { message?: string };
