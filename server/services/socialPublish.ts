@@ -280,6 +280,28 @@ export function collectSupersededAccountReceipts(
   return Array.from(byAccount.values());
 }
 
+/**
+ * A record's delivery receipts with the earlier-account deliveries kept as history on them listed
+ * as receipts of their own (flat, carrying the network of the result they sit on). History with
+ * no recorded account is left out: it cannot be told apart from the current destination. Used
+ * wherever receipts on a revision record are read, so a delivery to account A that was moved
+ * under account B's result is still seen after the record is archived.
+ */
+export function expandAccountHistoryReceipts(
+  results: PostDeliveryResult[] | undefined
+): Array<{ receipt: PostDeliveryResult; isHistory: boolean }> {
+  const out: Array<{ receipt: PostDeliveryResult; isHistory: boolean }> = [];
+  for (const r of results ?? []) {
+    out.push({ receipt: r, isHistory: false });
+    for (const h of r.supersededAccountReceipts ?? []) {
+      if (!receiptAccountKey(h)) continue;
+      const { supersededAccountReceipts: _nested, ...flat } = h;
+      out.push({ receipt: { ...flat, network: r.network }, isHistory: true });
+    }
+  }
+  return out;
+}
+
 export function mergeDeliveryResults(
   existing: PostDeliveryResult[] | undefined,
   incoming: PostDeliveryResult[]
@@ -375,6 +397,46 @@ async function resolveVerifiedLegacyCoverReceipts(params: LegacyCoverEvidenceInp
 }
 
 /**
+ * Confirmed deliveries of this post's exact current content that are recorded only on one of its
+ * `${post.id}-rev-*` records (in the planner or in Trash): the record's own receipts and the
+ * earlier-account deliveries kept as history on them. A caption edit moves a partially published
+ * post's receipts to such a record and clears the post; putting the caption back leaves the post
+ * with the same content and no receipts, so these are the only evidence of the delivery.
+ *
+ * Same evidence rule as Trash restore: a receipt counts when it is stamped with the current
+ * (cover-aware) revision, or when it is unstamped, the post has no custom-cover fields and the
+ * record's own snapshot has the current content. Pre-upgrade receipts on a custom-cover post are
+ * never returned here; they stay with the unverified-receipt hold. Receipts are returned flat
+ * (no nested history), stamped with the current revision, in record order.
+ */
+export async function findArchivedReceiptsForCurrentContent(params: {
+  plannerPosts: PlannerPost[];
+  post: PlannerPost;
+}): Promise<PostDeliveryResult[]> {
+  const { post } = params;
+  const found: PostDeliveryResult[] = [];
+  let currentDigest: string | null = null;
+  const hasCover = hasOutboundCoverFields(post.media);
+  for (const rec of params.plannerPosts) {
+    if (rec.blogId !== post.blogId || !rec.id.startsWith(`${post.id}-rev-`)) continue;
+    const receipts = expandAccountHistoryReceipts(rec.deliveryResults).filter(({ receipt }) => receipt.status === 'PUBLISHED');
+    if (receipts.length === 0) continue;
+    currentDigest ??= await computePlannerContentRevision(post);
+    const recHasSameUnstampedContent =
+      !hasCover &&
+      receipts.some(({ receipt }) => !receipt.contentRevision) &&
+      (await computePlannerContentRevision(rec)) === currentDigest;
+    for (const { receipt } of receipts) {
+      if (!post.networks.includes(receipt.network)) continue;
+      if (receipt.contentRevision ? receipt.contentRevision !== currentDigest : !recHasSameUnstampedContent) continue;
+      const { supersededAccountReceipts: _nested, ...flat } = receipt;
+      found.push({ ...flat, contentRevision: currentDigest });
+    }
+  }
+  return found;
+}
+
+/**
  * Receipts on a custom-cover post that still carry the pre-upgrade cover-less digest and record a
  * delivery (or partial thread/story progress) that no immutable checkpoint verifies. The publisher
  * drops such receipts, so an automatic dispatch would send those destinations again.
@@ -421,12 +483,14 @@ export interface LegacyCoverPublishHold {
  * Publish hold for a custom-cover post: destinations that an earlier delivery (recorded before
  * cover-image tracking, so with the cover-less digest) may already have reached, where no
  * immutable checkpoint proves which cover was sent. The evidence can sit on the post itself or
- * on a plain `${post.id}-rev-*` revision record (the Trash-restore case). The publisher ignores
- * both, so publishing would send those destinations again. Returns null when nothing is held.
+ * on a plain `${post.id}-rev-*` revision record (the Trash-restore case). The publisher does not
+ * accept either as a delivery of the current cover, so publishing would send those destinations
+ * again. Returns null when nothing is held.
  *
- * Evaluate it on the exact content about to be dispatched: a text or media change produces a new
- * digest and is a new revision, so it is not held; a cover-only change keeps the legacy digest
- * and stays held.
+ * Evaluate it on the exact content about to be dispatched: a change to the text, the media files
+ * or the per-network overrides produces a new legacy digest and is not held by the old receipt; a
+ * cover-only change keeps the legacy digest and stays held, which is why the reason tells the
+ * user to create a new post rather than to edit this one.
  */
 export async function resolveLegacyCoverPublishHold(params: LegacyCoverEvidenceInput): Promise<LegacyCoverPublishHold | null> {
   const { post } = params;
@@ -442,11 +506,15 @@ export async function resolveLegacyCoverPublishHold(params: LegacyCoverEvidenceI
   for (const rec of params.plannerPosts) {
     if (rec.blogId !== post.blogId || !rec.id.startsWith(`${post.id}-rev-`)) continue;
     // An unstamped receipt is tied to this content by the revision record's own snapshot, the
-    // same rule the Trash-restore hold uses.
+    // same rule the Trash-restore hold uses. Deliveries to an earlier account that were kept as
+    // history on a later account's result are archived with it, so they are read here as well:
+    // the publisher only reuses a revision record's receipt when it proves the current
+    // cover-aware content, and would send that account again.
+    const recReceipts = expandAccountHistoryReceipts(rec.deliveryResults);
     const recHasSameLegacyContent =
-      (rec.deliveryResults ?? []).some((r) => r.status === 'PUBLISHED' && !r.contentRevision) &&
+      recReceipts.some(({ receipt: r }) => r.status === 'PUBLISHED' && !r.contentRevision) &&
       (await computeLegacyPlannerContentRevision(rec)) === legacyDigest;
-    for (const r of rec.deliveryResults ?? []) {
+    for (const { receipt: r } of recReceipts) {
       if (r.status !== 'PUBLISHED') continue;
       if (r.contentRevision ? r.contentRevision !== legacyDigest : !recHasSameLegacyContent) continue;
       if (!post.networks.includes(r.network) || trusted.has(r.network)) continue;
@@ -466,12 +534,21 @@ export async function resolveLegacyCoverPublishHold(params: LegacyCoverEvidenceI
     );
     if (alreadyPublished) held.delete(d.network);
   }
+  // The publisher also skips on a confirmed delivery of this exact cover-aware content that is
+  // recorded on a revision record, so that clears the hold the same way.
+  if (held.size > 0) {
+    for (const receipt of await findArchivedReceiptsForCurrentContent({ plannerPosts: params.plannerPosts, post })) {
+      if (receiptMatchesPostDestination(post, receipt, params.expectedDestinationAccountIds?.[receipt.network])) {
+        held.delete(receipt.network);
+      }
+    }
+  }
   if (held.size === 0) return null;
   const networks = post.networks.filter((n) => held.has(n));
   return {
     code: UNVERIFIED_LEGACY_COVER_RECEIPT_CODE,
     networks,
-    reason: `Publishing is on hold for ${networks.join(', ')}: an earlier delivery of this custom-cover post predates cover-image tracking and cannot be verified, so publishing now could post it there a second time. Check the destination first. If the post is already live there, do not publish it again: move this post to Trash when it has no other destination left to send, or remove that destination through the API or a connected agent. If it is not live there, create a new post with the same content and publish that one; a new post, or changed text or media, is a new revision that is not held.`
+    reason: `Publishing is on hold for ${networks.join(', ')}: an earlier delivery of this custom-cover post predates cover-image tracking and cannot be verified, so publishing now could post it there a second time. Check each destination of this post first. If the post is already live at a held destination, do not publish this post again: move this post to Trash, and if other destinations still need the post, create a new post for only those destinations. If it is not live there, create a new post with the same content and publish that one. Changing only the cover image of this post does not release the hold.`
   };
 }
 
@@ -740,6 +817,17 @@ async function dispatchPostToConnectedNetworks(params: {
     }
   }
 
+  // Confirmed deliveries of this exact content recorded only on a revision record (after a caption
+  // edit that was later put back, the post itself carries no receipts). Read with the rule Trash
+  // restore uses, so a destination restore would count as delivered is never dispatched again.
+  const archivedPublished = new Map<NetworkKey, PostDeliveryResult[]>();
+  for (const receipt of await findArchivedReceiptsForCurrentContent({
+    plannerPosts: [...params.workspace.plannerPosts, ...params.workspace.deletedPosts],
+    post: params.post
+  })) {
+    archivedPublished.set(receipt.network, [...(archivedPublished.get(receipt.network) ?? []), receipt]);
+  }
+
   const publishBrand = params.workspace.brands.find((b) => b.blogId === params.post.blogId);
   const resolveTargetAccountId = (net: NetworkKey): string =>
     (params.expectedDestinationAccountIds?.[net] || publishBrand?.connections?.[net]?.accountId || '').trim();
@@ -822,13 +910,16 @@ async function dispatchPostToConnectedNetworks(params: {
       r !== undefined && receiptMatchesPostDestination(params.post, { ...r, network: net }, targetAccountId);
     const currentPublished = priorPublished.get(net);
     // A confirmed delivery to the target account skips the destination, whether it is the current
-    // result or history kept from before a reconnect to another account.
+    // result, history kept from before a reconnect to another account, or a delivery of this same
+    // content recorded on a revision record.
     const existingReceipt = matchesTargetAccount(currentPublished)
       ? currentPublished
-      : (priorAccountHistory.get(net) ?? []).find((h) => matchesTargetAccount(h));
+      : (priorAccountHistory.get(net) ?? []).find((h) => matchesTargetAccount(h)) ??
+        (archivedPublished.get(net) ?? []).find((h) => matchesTargetAccount(h));
     supersededForNetwork.set(net, [
       ...(currentPublished ? [currentPublished] : []),
-      ...(priorAccountHistory.get(net) ?? [])
+      ...(priorAccountHistory.get(net) ?? []),
+      ...(archivedPublished.get(net) ?? [])
     ]);
     if (existingReceipt) {
       if (existingReceipt !== currentPublished) receiptMap.delete(net);

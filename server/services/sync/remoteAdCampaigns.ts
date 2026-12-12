@@ -1,4 +1,5 @@
 import { fetchWithTimeout } from '../../security/authGuard.js';
+import { randomToken } from '../../security/crypto.js';
 import type { AdCampaign, EdgeEnv, PlatformRepository, ReviewTask } from '../../types.js';
 import { runAtomicUserMutation } from '../../storage/concurrency.js';
 import {
@@ -422,6 +423,21 @@ export function getPendingNoWriteApprovalRelease(
   if (evidence && evidence.reservationDetail === reservationDetail && matchesReservation(task, evidence)) {
     return evidence;
   }
+}
+
+/**
+ * Stamps a new generation on the campaign fields an update is about to change (REST update, at
+ * marker registration) or has just recorded (MCP update, at its completion save). The operator
+ * reconciliation reads these before its provider read and again inside its save: a different
+ * value means another update ran in between, even when it has already finished and removed its
+ * marker and even when it put the old value back.
+ */
+export function stampAdCampaignFieldGenerations(
+  campaign: Pick<AdCampaign, 'statusOpGeneration' | 'budgetOpGeneration'>,
+  fields: { status?: boolean; budget?: boolean }
+): void {
+  if (fields.status) campaign.statusOpGeneration = randomToken('adgen', 8);
+  if (fields.budget) campaign.budgetOpGeneration = randomToken('adgen', 8);
 }
 
 /**

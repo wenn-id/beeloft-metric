@@ -424,11 +424,12 @@ export async function runScheduledJobs(
       if (!claimReleased && holdOutcome?.user) {
         // Every versioned release lost to a newer workspace save (or the statement budget ran
         // out). Nothing was dispatched, so give the claim back now instead of leaving the row in
-        // PUBLISHING until the claim expires. This release is not tied to a workspace version and
-        // writes no schedule or outcome of its own: the row keeps its stored time and goes back to
-        // SCHEDULED, and the next tick reads the committed workspace and decides (publish, hold
-        // again, or drop a post that is no longer scheduled).
-        await repo.finalizeScheduledPost(due.postId, claimToken, 'SCHEDULED');
+        // PUBLISHING until the claim expires. The outcome is taken from the post as committed at
+        // that moment, in the same atomic step as the release: a post that is live again
+        // (SCHEDULED) is released for the next tick, which re-reads it; a post still held as
+        // DRAFT (or removed) retires the row, so it never comes back into the due queue and
+        // takes a slot from a post that is actually due.
+        await repo.releaseScheduledPostClaimFromCommittedPost(due.postId, claimToken);
         estStmts += 1;
       }
       continue;

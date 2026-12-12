@@ -64,7 +64,8 @@ import {
 import {
   getPendingNoWriteApprovalRelease,
   noWriteRecoveryMessage,
-  recordPendingNoWriteApprovalRelease
+  recordPendingNoWriteApprovalRelease,
+  stampAdCampaignFieldGenerations
 } from './sync/remoteAdCampaigns.js';
 import {
   getProviderManageUrl,
@@ -2747,6 +2748,12 @@ export async function handleMcpJsonRpc(params: {
           if (target) {
             if (remote.confirmedStatus !== undefined) target.status = remote.confirmedStatus;
             if (remote.confirmedDailyBudget !== undefined) target.dailyBudget = remote.confirmedDailyBudget;
+            // This path registers no operation marker; the generation is what tells a concurrent
+            // operator reconciliation that the field was written after its provider read.
+            stampAdCampaignFieldGenerations(target, {
+              status: remote.confirmedStatus !== undefined,
+              budget: remote.confirmedDailyBudget !== undefined
+            });
             if (remote.confirmedCurrency) target.currency = remote.confirmedCurrency;
             if (remote.confirmedCurrencyOffset) target.currencyOffset = remote.confirmedCurrencyOffset;
             target.source = 'imported';

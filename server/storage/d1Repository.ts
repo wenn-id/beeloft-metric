@@ -4478,6 +4478,44 @@ export class D1PlatformRepository implements PlatformRepository {
       .run();
   }
 
+  async releaseScheduledPostClaimFromCommittedPost(
+    postId: string,
+    claimToken: string
+  ): Promise<'PUBLISHED' | 'FAILED' | 'SCHEDULED' | null> {
+    await this.ensureReady();
+    // One statement: the committed post status is read from the stored planner collection in the
+    // same step that releases the claim, so a workspace save cannot land in between. Posts live
+    // in user_collection_chunks once a workspace has been saved by this version; the inline
+    // workspace_json copy is only consulted for a row that has no chunked post.
+    const committedStatus = `COALESCE(
+      (SELECT json_extract(j.value, '$.status')
+         FROM user_collection_chunks c, json_each(c.payload_json) j
+        WHERE c.user_id = scheduled_posts.user_id AND c.collection = 'plannerPosts'
+          AND json_extract(j.value, '$.id') = scheduled_posts.post_id
+        LIMIT 1),
+      (SELECT json_extract(j.value, '$.status')
+         FROM users u, json_each(u.workspace_json, '$.plannerPosts') j
+        WHERE u.user_id = scheduled_posts.user_id
+          AND json_extract(j.value, '$.id') = scheduled_posts.post_id
+        LIMIT 1),
+      '')`;
+    const released = await this.db
+      .prepare(
+        `UPDATE scheduled_posts
+         SET status = CASE ${committedStatus}
+               WHEN 'SCHEDULED' THEN 'SCHEDULED'
+               WHEN 'PUBLISHED' THEN 'PUBLISHED'
+               ELSE 'FAILED' END,
+             claimed_at = NULL, claim_token = NULL, updated_at = ?
+         WHERE post_id = ? AND claim_token = ?
+         RETURNING status`
+      )
+      .bind(new Date().toISOString(), postId, claimToken)
+      .first<{ status?: string }>();
+    const status = released?.status;
+    return status === 'SCHEDULED' || status === 'PUBLISHED' || status === 'FAILED' ? status : null;
+  }
+
   async listDueAutoLists(
     nowIso: string,
     options?: { onlyUserId?: number; limit?: number }

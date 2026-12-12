@@ -213,8 +213,13 @@ describe('PR #241 CodeRabbit review of f30861e (round 8 follow-ups)', { timeout:
 
     const held = (await repo.getUserById(owner.userId))!.workspace.plannerPosts.find((p) => p.id === post.id)!;
     expect(held.status).toBe('DRAFT');
-    // The claim is free right away (on f30861e the row stays PUBLISHING until the 120 s expiry).
-    expect(await repo.claimScheduledPost(post.id, 120)).toEqual(expect.any(String));
+    // The claim is given back right away (on f30861e the row stays PUBLISHING until the 120 s
+    // expiry). Since round 9 the release follows the committed post: a post held as DRAFT has its
+    // row retired, so it is neither due nor claimable, not even as an expired claim (a row still
+    // in PUBLISHING would be claimable with a zero expiry).
+    expect(await repo.claimScheduledPost(post.id, 0)).toBeNull();
+    const dueAfter = await repo.listDueScheduledPosts(new Date().toISOString(), { onlyUserId: owner.userId });
+    expect(dueAfter.map((d) => d.postId)).not.toContain(post.id);
   });
 
   it('R8 [productionCore:4017]: the planner list reports the same holds when revision records are indexed once per request', async () => {
@@ -476,6 +481,20 @@ describe('PR #241 CodeRabbit review of f30861e (round 8 follow-ups)', { timeout:
     expect(hold?.reason).toContain('move this post to Trash');
     expect(hold?.reason).toContain('create a new post');
     expect(hold?.reason).not.toContain('remove that destination from the post;');
+    // Live at the held destination with other destinations still to go: Trash plus a new post
+    // for only the remaining destinations, after checking each one.
+    expect(hold?.reason).toContain('Check each destination of this post first');
+    expect(hold?.reason).toContain('if other destinations still need the post, create a new post for only those destinations');
+    // Nothing in the text suggests an edit releases the hold; a cover-only change does not.
+    expect(hold?.reason).toContain('Changing only the cover image of this post does not release the hold');
+    expect(hold?.reason).not.toContain('is not held');
+    const coverOnly: PlannerPost = {
+      ...post,
+      media: post.media.map((m) => ({ ...m, thumbnailUrl: 'https://cdn.example.com/r8-other-cover.jpg' }))
+    };
+    expect(await resolveLegacyCoverPublishHold({ post: coverOnly, plannerPosts: [] })).toMatchObject({
+      networks: ['threads']
+    });
   });
 
   it('R8 [socialPublish:790]: a Telegram post sent to an overridden chat is not sent again after the default chat changes', async () => {
@@ -661,10 +680,14 @@ describe('PR #241 CodeRabbit review of f30861e (round 8 follow-ups)', { timeout:
     await requestAndApproveAdUpdate(app, owner, adId, 1);
     let liveStatus: 'ACTIVE' | 'PAUSED' = 'ACTIVE';
     let reconcileStatus = 0;
+    let storedAfterReconcile = '';
+    const readStates: string[] = [];
     let readBacks = 0;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = urlOf(input);
       if (url.includes('r8_fence') && init?.method === 'POST') {
+        // This request's write has landed in Meta: the first read-back (the operator's) sees PAUSED.
+        liveStatus = 'PAUSED';
         // While the provider call is in flight, a signed-in person reconciles the campaign.
         const res = await app.inject({
           method: 'POST',
@@ -672,12 +695,14 @@ describe('PR #241 CodeRabbit review of f30861e (round 8 follow-ups)', { timeout:
           headers: browserHeaders(owner.cookie)
         });
         reconcileStatus = res.statusCode;
+        storedAfterReconcile = (await repo.getUserById(owner.userId))!.workspace.adCampaigns.find((c) => c.id === adId)!.status;
         // Someone else re-activates the campaign in Meta after this request's write landed.
         liveStatus = 'ACTIVE';
         return Response.json({ success: true });
       }
       if (url.includes('r8_fence')) {
         readBacks += 1;
+        readStates.push(liveStatus);
         return Response.json({ id: 'r8_fence', status: liveStatus, effective_status: liveStatus, daily_budget: '5000000' });
       }
       return new Response('{}', { status: 500 });
@@ -694,6 +719,11 @@ describe('PR #241 CodeRabbit review of f30861e (round 8 follow-ups)', { timeout:
     // The in-flight request saw its marker gone, read Meta again and stored the live state
     // instead of its own PAUSED acknowledgement.
     expect(readBacks).toBeGreaterThanOrEqual(2);
+    // The two reads returned different states: the operator's read stored PAUSED, and the final
+    // ACTIVE below can therefore only come from the in-flight request's own later read.
+    expect(readStates[0]).toBe('PAUSED');
+    expect(readStates[readStates.length - 1]).toBe('ACTIVE');
+    expect(storedAfterReconcile).toBe('PAUSED');
     expect(res.json().detail).toContain('Reconciled live Meta Ads state');
     const campaign = (await repo.getUserById(owner.userId))!.workspace.adCampaigns.find((c) => c.id === adId)!;
     expect(campaign.status).toBe('ACTIVE');
@@ -728,8 +758,12 @@ describe('PR #241 CodeRabbit review of f30861e (round 8 follow-ups)', { timeout:
     const entries = indexTaggedPublications(workspace, workspace.brands[0], [rowA]).get('r8launch') ?? [];
     // Two publications; A's metrics are counted once and B's are unmeasured.
     expect(entries).toHaveLength(2);
-    expect(entries.map((e) => e.impressions).sort()).toEqual([120, null]);
-    expect(entries.map((e) => e.clicks).sort()).toEqual([7, null]);
+    // The deliveries are told apart by publication day (A the 20th, B the 21st, in UTC and in
+    // every timezone alike since both are at 03:00Z a day apart): the figures belong to A.
+    const [entryA, entryB] = [...entries].sort((x, y) => x.day.localeCompare(y.day));
+    expect(entryA.day < entryB.day).toBe(true);
+    expect({ impressions: entryA.impressions, clicks: entryA.clicks }).toEqual({ impressions: 120, clicks: 7 });
+    expect({ impressions: entryB.impressions, clicks: entryB.clicks }).toEqual({ impressions: null, clicks: null });
 
     // Control: a receipt with no recorded account or provider post still uses the planner row.
     workspace.plannerPosts = [{

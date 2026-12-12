@@ -1433,6 +1433,13 @@ export interface AdCampaign {
   statusOverlapDetected?: boolean;
   activeBudgetOps?: string[];
   budgetOverlapDetected?: boolean;
+  /**
+   * Changes every time an update to this field is registered or recorded (a new random value
+   * each time). A reconciliation compares it across its provider read and its save, so it never
+   * applies a value it read before another update completed.
+   */
+  statusOpGeneration?: string;
+  budgetOpGeneration?: string;
 }
 
 export interface AdGroup {
@@ -2241,6 +2248,17 @@ export interface PlatformRepository {
     rescheduleAtIso?: string,
     expectedWorkspaceVersion?: number
   ): Promise<void | boolean>;
+  /**
+   * Gives a claim back when no workspace-versioned release could be made. The row's outcome is
+   * taken from the post as committed at the moment of the release, in the same atomic step: a
+   * post that is still SCHEDULED is released for the next tick (stored time kept), a PUBLISHED
+   * post closes the row as PUBLISHED, and anything else (a held DRAFT, a removed post) retires it.
+   * Returns the status written, or null when the claim was no longer held.
+   */
+  releaseScheduledPostClaimFromCommittedPost(
+    postId: string,
+    claimToken: string
+  ): Promise<'PUBLISHED' | 'FAILED' | 'SCHEDULED' | null>;
   listDueAutoLists(
     nowIso: string,
     options?: { onlyUserId?: number; limit?: number }

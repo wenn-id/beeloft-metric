@@ -104,7 +104,8 @@ import {
   getPendingNoWriteApprovalRelease,
   noWriteRecoveryMessage,
   recordPendingNoWriteApprovalRelease,
-  retireFinishedAdOperationMarkers
+  retireFinishedAdOperationMarkers,
+  stampAdCampaignFieldGenerations
 } from '../services/sync/remoteAdCampaigns.js';
 import {
   getProviderManageUrl,
@@ -5850,80 +5851,129 @@ export function registerProductionCoreRoutes(
       reply.code(400);
       return { error: 'Only imported Meta Ads campaigns keep provider operation markers.' };
     }
-    const seenStatusOps = Array.isArray(cmp.activeStatusOps) ? [...cmp.activeStatusOps] : [];
-    const seenBudgetOps = Array.isArray(cmp.activeBudgetOps) ? [...cmp.activeBudgetOps] : [];
-    if (seenStatusOps.length === 0 && seenBudgetOps.length === 0) {
+    // Only markers that existed when this request started are candidates: one registered while
+    // it runs belongs to a newer request.
+    const firstSeenStatusOps = Array.isArray(cmp.activeStatusOps) ? [...cmp.activeStatusOps] : [];
+    const firstSeenBudgetOps = Array.isArray(cmp.activeBudgetOps) ? [...cmp.activeBudgetOps] : [];
+    if (firstSeenStatusOps.length === 0 && firstSeenBudgetOps.length === 0) {
       return { data: cmp, clearedMarkers: 0, detail: 'No unfinished operation markers on this campaign.' };
     }
-    const live = await reconcileRemoteAdCampaignState({ repo, env: req.env, blogId: cmp.blogId, campaign: cmp });
-    if (
-      !live ||
-      (seenStatusOps.length > 0 && !live.status) ||
-      (seenBudgetOps.length > 0 && live.dailyBudget === undefined)
-    ) {
-      reply.code(502);
+    // The provider read and the save are separate steps. Another update can register, write to
+    // Meta, record its result and remove its own marker in between; checking only the markers
+    // that remain would then apply the value read before that update. Each attempt therefore
+    // notes the field generation (and stored value) before its read and compares both inside the
+    // save. If either moved, nothing is saved and the whole reconciliation is repeated with a
+    // new read, a bounded number of times.
+    const RECONCILE_ATTEMPTS = 3;
+    let snapshot: AdCampaign = cmp;
+    for (let attempt = 0; attempt < RECONCILE_ATTEMPTS; attempt += 1) {
+      if (attempt > 0) {
+        const reread = (await repo.getUserById(found.owner.userId))?.workspace.adCampaigns.find((c) => c.id === id);
+        if (!reread) {
+          reply.code(404);
+          return { error: 'Campaign not found.' };
+        }
+        snapshot = reread;
+      }
+      const seenStatusOps = firstSeenStatusOps.filter((tok) => (snapshot.activeStatusOps ?? []).includes(tok));
+      const seenBudgetOps = firstSeenBudgetOps.filter((tok) => (snapshot.activeBudgetOps ?? []).includes(tok));
+      if (seenStatusOps.length === 0 && seenBudgetOps.length === 0) {
+        return { data: snapshot, clearedMarkers: 0, detail: 'No unfinished operation markers on this campaign.' };
+      }
+      const seenStatusGeneration = snapshot.statusOpGeneration;
+      const seenBudgetGeneration = snapshot.budgetOpGeneration;
+      const seenStatus = snapshot.status;
+      const seenDailyBudget = snapshot.dailyBudget;
+      const live = await reconcileRemoteAdCampaignState({ repo, env: req.env, blogId: snapshot.blogId, campaign: snapshot });
+      if (
+        !live ||
+        (seenStatusOps.length > 0 && !live.status) ||
+        (seenBudgetOps.length > 0 && live.dailyBudget === undefined)
+      ) {
+        reply.code(502);
+        return {
+          error:
+            'The live campaign state could not be read from Meta Ads. Operation markers were left unchanged.',
+          code: 'PROVIDER_RECONCILIATION_FAILED',
+          providerManageUrl: getProviderManageUrl(cmp.platform)
+        };
+      }
+      const saved = await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
+        const target = fresh.workspace.adCampaigns.find((c) => c.id === id);
+        if (!target) return { save: false, value: { kind: 'not_found' as const } };
+        const cleared = new Set<string>();
+        // The lists are kept as arrays (never deleted) even when empty: an in-flight request detects
+        // that its marker was removed by finding the list without its own token at the end.
+        const clearField = (
+          seen: string[],
+          current: string[] | undefined
+        ): { remaining: string[]; removedAny: boolean } => {
+          const remaining = (Array.isArray(current) ? current : []).filter((tok) => !seen.includes(tok));
+          for (const tok of seen) if ((current ?? []).includes(tok)) cleared.add(tok);
+          return { remaining, removedAny: remaining.length !== (current ?? []).length };
+        };
+        const status = clearField(seenStatusOps, target.activeStatusOps);
+        const budget = clearField(seenBudgetOps, target.activeBudgetOps);
+        // This read would be applied to a field with no operation left on it. If that field was
+        // updated since the read began (a newer generation, or a different stored value written
+        // by a path that registers no marker), the read is older than what is stored: save
+        // nothing and reconcile again.
+        const statusMoved =
+          seenStatusOps.length > 0 && status.remaining.length === 0 && status.removedAny &&
+          (target.statusOpGeneration !== seenStatusGeneration || target.status !== seenStatus);
+        const budgetMoved =
+          seenBudgetOps.length > 0 && budget.remaining.length === 0 && budget.removedAny &&
+          (target.budgetOpGeneration !== seenBudgetGeneration || target.dailyBudget !== seenDailyBudget);
+        if (statusMoved || budgetMoved) return { save: false, value: { kind: 'repeat' as const } };
+        if (seenStatusOps.length > 0) {
+          target.activeStatusOps = status.remaining;
+          // A marker registered after the read-back belongs to a newer request: keep its overlap
+          // flag so that request reconciles for itself, and do not apply the older read.
+          if (status.remaining.length === 0) {
+            target.statusOverlapDetected = false;
+            if (status.removedAny && live.status) target.status = live.status;
+          }
+        }
+        if (seenBudgetOps.length > 0) {
+          target.activeBudgetOps = budget.remaining;
+          if (budget.remaining.length === 0) {
+            target.budgetOverlapDetected = false;
+            if (budget.removedAny && live.dailyBudget !== undefined) target.dailyBudget = live.dailyBudget;
+          }
+        }
+        if (cleared.size === 0) return { save: false, value: { kind: 'done' as const, target, cleared: 0 } };
+        if (live.currency) target.currency = live.currency;
+        if (live.currencyOffset) target.currencyOffset = live.currencyOffset;
+        for (const task of fresh.workspace.reviewTasks) {
+          if (!task.pendingOpToken || !cleared.has(task.pendingOpToken)) continue;
+          // A recorded no-write outcome keeps its own retry/release path; leave that task as is.
+          if (getPendingNoWriteApprovalRelease(task)) continue;
+          delete task.pendingOpToken;
+          if (!task.consumedAt) task.consumedAt = new Date().toISOString();
+          task.executionDetail =
+            'Operation marker cleared by a signed-in operator after reading the live Meta Ads campaign state. The approval stays consumed; request a fresh approval for another change.';
+        }
+        return { save: true, value: { kind: 'done' as const, target, cleared: cleared.size } };
+      });
+      const outcome = saved?.value;
+      if (!outcome || outcome.kind === 'not_found') {
+        reply.code(404);
+        return { error: 'Campaign not found.' };
+      }
+      if (outcome.kind === 'repeat') continue;
       return {
-        error:
-          'The live campaign state could not be read from Meta Ads. Operation markers were left unchanged.',
-        code: 'PROVIDER_RECONCILIATION_FAILED',
-        providerManageUrl: getProviderManageUrl(cmp.platform)
+        data: outcome.target,
+        clearedMarkers: outcome.cleared,
+        providerSynced: true,
+        detail: 'Reconciled live Meta Ads state and cleared unfinished operation markers.'
       };
     }
-    const saved = await runAtomicUserMutation(repo, found.owner.userId, (fresh) => {
-      const target = fresh.workspace.adCampaigns.find((c) => c.id === id);
-      if (!target) return { save: false, value: null };
-      const cleared = new Set<string>();
-      // The lists are kept as arrays (never deleted) even when empty: an in-flight request detects
-      // that its marker was removed by finding the list without its own token at the end.
-      const clearField = (
-        seen: string[],
-        current: string[] | undefined
-      ): { remaining: string[]; removedAny: boolean } => {
-        const remaining = (Array.isArray(current) ? current : []).filter((tok) => !seen.includes(tok));
-        for (const tok of seen) if ((current ?? []).includes(tok)) cleared.add(tok);
-        return { remaining, removedAny: remaining.length !== (current ?? []).length };
-      };
-      if (seenStatusOps.length > 0) {
-        const { remaining, removedAny } = clearField(seenStatusOps, target.activeStatusOps);
-        target.activeStatusOps = remaining;
-        // A marker registered after the read-back belongs to a newer request: keep its overlap
-        // flag so that request reconciles for itself, and do not apply the older read.
-        if (remaining.length === 0) {
-          target.statusOverlapDetected = false;
-          if (removedAny && live.status) target.status = live.status;
-        }
-      }
-      if (seenBudgetOps.length > 0) {
-        const { remaining, removedAny } = clearField(seenBudgetOps, target.activeBudgetOps);
-        target.activeBudgetOps = remaining;
-        if (remaining.length === 0) {
-          target.budgetOverlapDetected = false;
-          if (removedAny && live.dailyBudget !== undefined) target.dailyBudget = live.dailyBudget;
-        }
-      }
-      if (cleared.size === 0) return { save: false, value: { target, cleared: 0 } };
-      if (live.currency) target.currency = live.currency;
-      if (live.currencyOffset) target.currencyOffset = live.currencyOffset;
-      for (const task of fresh.workspace.reviewTasks) {
-        if (!task.pendingOpToken || !cleared.has(task.pendingOpToken)) continue;
-        // A recorded no-write outcome keeps its own retry/release path; leave that task as is.
-        if (getPendingNoWriteApprovalRelease(task)) continue;
-        delete task.pendingOpToken;
-        if (!task.consumedAt) task.consumedAt = new Date().toISOString();
-        task.executionDetail =
-          'Operation marker cleared by a signed-in operator after reading the live Meta Ads campaign state. The approval stays consumed; request a fresh approval for another change.';
-      }
-      return { save: true, value: { target, cleared: cleared.size } };
-    });
-    if (!saved?.value) {
-      reply.code(404);
-      return { error: 'Campaign not found.' };
-    }
+    reply.code(409);
     return {
-      data: saved.value.target,
-      clearedMarkers: saved.value.cleared,
-      providerSynced: true,
-      detail: 'Reconciled live Meta Ads state and cleared unfinished operation markers.'
+      code: 'CAMPAIGN_UPDATE_IN_PROGRESS',
+      error:
+        'This campaign kept being updated while its live state was read from Meta Ads. Operation markers were left unchanged; try again once the other updates have finished.',
+      providerManageUrl: getProviderManageUrl(cmp.platform)
     };
   });
 
@@ -6086,6 +6136,7 @@ export function registerProductionCoreRoutes(
               target.activeBudgetOps = ops.slice(-16);
               if (target.activeBudgetOps.length > 1) target.budgetOverlapDetected = true;
             }
+            stampAdCampaignFieldGenerations(target, { status: wantsStatus, budget: wantsBudget });
             return { save: true, value: { kind: 'ok' as const, taskId: matchedId } };
           },
           { initialUser: found.owner }
@@ -6291,6 +6342,10 @@ export function registerProductionCoreRoutes(
         if (!target) return { save: false, value: null };
         if (applyStatus !== undefined) target.status = applyStatus;
         if (applyBudget !== undefined) target.dailyBudget = applyBudget;
+        // Stamped again when the result is recorded: an operator reconciliation that began after
+        // this update registered, and read Meta before this write landed, must not apply that
+        // read, even when the value recorded here equals the one stored before.
+        stampAdCampaignFieldGenerations(target, { status: wantsStatus, budget: wantsBudget });
         if (remote.confirmedCurrency) target.currency = remote.confirmedCurrency;
         if (remote.confirmedCurrencyOffset) target.currencyOffset = remote.confirmedCurrencyOffset;
         if (wantsStatus && Array.isArray(target.activeStatusOps)) {

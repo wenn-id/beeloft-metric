@@ -1292,6 +1292,37 @@ export class MemoryPlatformRepository implements PlatformRepository {
     });
   }
 
+  async releaseScheduledPostClaimFromCommittedPost(
+    postId: string,
+    claimToken: string
+  ): Promise<'PUBLISHED' | 'FAILED' | 'SCHEDULED' | null> {
+    await this.ensureReady();
+    return this.withPersistLock(async () => {
+      const row = (this.data.scheduledPosts ?? []).find(
+        (p) => p.postId === postId && p.claimToken === claimToken
+      );
+      if (!row) return null;
+      // Read under the same lock that workspace saves commit under.
+      const committed = this.data.users
+        .find((u) => u.userId === row.userId)
+        ?.workspace.plannerPosts?.find((p) => p.id === postId);
+      const finalStatus =
+        committed?.status === 'SCHEDULED' ? 'SCHEDULED' : committed?.status === 'PUBLISHED' ? 'PUBLISHED' : 'FAILED';
+      const prior = { ...row };
+      row.status = finalStatus;
+      row.claimedAt = null;
+      row.claimToken = null;
+      row.updatedAt = new Date().toISOString();
+      try {
+        await this.flushUnlocked();
+      } catch (error) {
+        Object.assign(row, prior);
+        throw error;
+      }
+      return finalStatus;
+    });
+  }
+
   async listDueAutoLists(
     nowIso: string,
     options?: { onlyUserId?: number; limit?: number }

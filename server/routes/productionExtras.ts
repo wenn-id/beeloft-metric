@@ -91,6 +91,8 @@ import {
   dispatchOutboundSocialReply,
   processPendingFlowDeliveries,
   receiptMatchesPostDestination,
+  expandAccountHistoryReceipts,
+  mergeDeliveryResults,
   validatePostDestinationCapabilities,
   verifyWebhookSignature
 } from '../services/socialPublish.js';
@@ -2281,7 +2283,11 @@ export function registerProductionExtraRoutes(
         const destinationAccountIds = resolvePostDestinationAccountIds(brand, activePost.networks);
         const forCurrentDestination = (r: PostDeliveryResult): boolean =>
           receiptMatchesPostDestination(activePost, r, destinationAccountIds?.[r.network]);
-        for (const r of activePost.deliveryResults ?? []) {
+        // Deliveries to an earlier account kept as history on a later account's result are read
+        // as receipts of their own, each against its own content revision and account. Without
+        // this, a record whose current result is for account B hides account A's confirmed
+        // delivery and the restored post would be sent to A again.
+        for (const { receipt: r, isHistory } of expandAccountHistoryReceipts(activePost.deliveryResults)) {
           const exactCoverAwareMatch =
             r.contentRevision === currentContentRevision ||
             (!r.contentRevision && legacyContentRevision === null);
@@ -2292,13 +2298,16 @@ export function registerProductionExtraRoutes(
           } else if (
             r.status === 'PUBLISHED' &&
             legacyContentRevision !== null &&
-            (!r.contentRevision || r.contentRevision === legacyContentRevision)
+            (!r.contentRevision || r.contentRevision === legacyContentRevision) &&
+            // History only speaks for the account it was recorded for.
+            (!isHistory || forCurrentDestination(r))
           ) {
             hasUnverifiedLegacyCoverReceipt = true;
           }
         }
         for (const revRec of [...fresh.workspace.plannerPosts, ...fresh.workspace.deletedPosts]) {
           if (revRec.blogId !== activePost.blogId || !revRec.id.startsWith(`${activePost.id}-rev-`)) continue;
+          const revRecReceipts = expandAccountHistoryReceipts(revRec.deliveryResults);
           const revRecMatchesCheckpointCover =
             Boolean(revRec.receiptCheckpoint) &&
             legacyContentRevision !== null &&
@@ -2306,16 +2315,18 @@ export function registerProductionExtraRoutes(
           // An unstamped receipt carries no digest of its own, so it is tied to this content by the
           // revision record's snapshot (text, comment, media and overrides, cover fields aside).
           const revRecHasSameUnstampedContent =
-            (revRec.deliveryResults ?? []).some((r) => r.status === 'PUBLISHED' && !r.contentRevision) &&
+            revRecReceipts.some(({ receipt: r }) => r.status === 'PUBLISHED' && !r.contentRevision) &&
             (legacyContentRevision !== null
               ? (await computeLegacyPlannerContentRevision(revRec)) === legacyContentRevision
               : (await computePlannerContentRevision(revRec)) === currentContentRevision);
-          for (const r of revRec.deliveryResults ?? []) {
+          for (const { receipt: r, isHistory } of revRecReceipts) {
             if (!forCurrentDestination(r)) continue;
             const matchesReceipt =
               r.contentRevision === currentContentRevision ||
               (!r.contentRevision && legacyContentRevision === null && revRecHasSameUnstampedContent) ||
-              (revRecMatchesCheckpointCover && r.contentRevision === legacyContentRevision);
+              // Checkpoint cover evidence covers the delivery the checkpoint recorded, not an
+              // earlier account's history carried along on it (same as the publisher).
+              (!isHistory && revRecMatchesCheckpointCover && r.contentRevision === legacyContentRevision);
             if (r.status === 'PUBLISHED' && matchesReceipt) {
               knownPublishedForRevision.set(r.network, { ...r, contentRevision: currentContentRevision });
             } else if (
@@ -2340,19 +2351,21 @@ export function registerProductionExtraRoutes(
         if (allDestinationsAlreadyPublished || (activePost.status === 'PUBLISHED' && !hasUnverifiedLegacyCoverReceipt)) {
           activePost.status = 'PUBLISHED';
           if (knownPublishedForRevision.size > 0) {
-            const merged = new Map<NetworkKey, PostDeliveryResult>();
-            for (const r of activePost.deliveryResults ?? []) merged.set(r.network, r);
-            for (const [net, r] of knownPublishedForRevision.entries()) merged.set(net, r);
-            activePost.deliveryResults = Array.from(merged.values());
+            // Merging (instead of replacing) keeps a result recorded for another account as
+            // history on the receipt that now speaks for the destination.
+            activePost.deliveryResults = mergeDeliveryResults(
+              activePost.deliveryResults,
+              Array.from(knownPublishedForRevision.values())
+            );
           }
           activePost.notes =
             activePost.notes || 'Restored as PUBLISHED because accepted delivery receipts already exist for this revision.';
         } else if (someDestinationsAlreadyPublished) {
           activePost.status = 'DRAFT';
-          const merged = new Map<NetworkKey, PostDeliveryResult>();
-          for (const r of activePost.deliveryResults ?? []) merged.set(r.network, r);
-          for (const [net, r] of knownPublishedForRevision.entries()) merged.set(net, r);
-          activePost.deliveryResults = Array.from(merged.values());
+          activePost.deliveryResults = mergeDeliveryResults(
+            activePost.deliveryResults,
+            Array.from(knownPublishedForRevision.values())
+          );
           activePost.notes =
             'Restored as DRAFT because some destinations already have accepted delivery receipts.';
         } else if (hasUnverifiedLegacyCoverReceipt) {
