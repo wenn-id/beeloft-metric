@@ -466,7 +466,7 @@ export async function exchangeOAuthCallback(params: {
     };
   }
   const access = await resolveBrandAccess(params.repo, params.authenticatedUser, stateRow.blogId, {
-    requireWrite: true
+    requireAdmin: true
   });
   if (!access.ok || access.owner.userId !== stateRow.userId) {
     return {
