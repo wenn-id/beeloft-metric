@@ -15,7 +15,7 @@ import type {
   ReviewTask,
   RouteReply
 } from '../types.js';
-import { ensureBrandConnectionMap, SYSTEM_REPORT_TEMPLATES } from '../workspaceTemplate.js';
+import { isNetworkKey, ensureBrandConnectionMap, SYSTEM_REPORT_TEMPLATES } from '../workspaceTemplate.js';
 import { comparePeriodsLikeForLike, computeCanonicalBrandMetrics } from './analyticsMetrics.js';
 import { buildBrandCommandCenter, validateMonthlyGoalsInput } from './commandCenter.js';
 import { buildEvolutionDeepDive } from './contentInsights.js';
@@ -1086,10 +1086,10 @@ export async function handleMcpJsonRpc(params: {
         return rpcResult(req.id, toolErr('ACCESS_DENIED', access.error), negotiatedProto);
       }
       const rawNet = typeof args.network === 'string' ? args.network.trim() : '';
-      if (!rawNet || !(rawNet in access.brand.connections)) {
+      if (!isNetworkKey(rawNet) || !Object.hasOwn(access.brand.connections, rawNet)) {
         return rpcResult(req.id, toolErr('INVALID_NETWORK', `Unsupported network "${rawNet}".`), negotiatedProto);
       }
-      const network = rawNet as NetworkKey;
+      const network = rawNet;
       const interval = resolveReportingInterval({
         days: args.days !== undefined ? Number(args.days) : 30,
         dateFrom: typeof args.dateFrom === 'string' ? args.dateFrom : undefined,
@@ -1436,7 +1436,7 @@ export async function handleMcpJsonRpc(params: {
         return rpcResult(req.id, toolErr('ACCESS_DENIED', access.error), negotiatedProto);
       }
       const connMap = ensureBrandConnectionMap(access.brand);
-      const validNetworks = rawNetworks.filter((n): n is NetworkKey => n in connMap);
+      const validNetworks = rawNetworks.filter((n): n is NetworkKey => isNetworkKey(n) && Object.hasOwn(connMap, n));
       if (validNetworks.length === 0) {
         return rpcResult(req.id, toolErr('INVALID_NETWORK', 'No recognized target network specified.'), negotiatedProto);
       }
@@ -1664,7 +1664,7 @@ export async function handleMcpJsonRpc(params: {
         return rpcResult(req.id, toolErr('RATE_LIMITED', syncRl.error), negotiatedProto);
       }
       const rawNet = typeof args.network === 'string' ? args.network.trim() : '';
-      const onlyNetwork = rawNet && rawNet in access.brand.connections ? (rawNet as NetworkKey) : undefined;
+      const onlyNetwork = isNetworkKey(rawNet) && Object.hasOwn(access.brand.connections, rawNet) ? rawNet : undefined;
       if (rawNet && !onlyNetwork) {
         return rpcResult(req.id, toolErr('INVALID_NETWORK', `Unsupported network "${rawNet}".`), negotiatedProto);
       }
@@ -1682,7 +1682,7 @@ export async function handleMcpJsonRpc(params: {
         rebackfill: args.rebackfill === true
       });
       const touchedNetworks = Array.from(new Set([...result.syncedNetworks, ...result.skippedNetworks])).filter(
-        (n): n is NetworkKey => n in scratchBrand.connections
+        (n): n is NetworkKey => isNetworkKey(n) && Object.hasOwn(scratchBrand.connections, n)
       );
       if (touchedNetworks.length > 0) {
         const syncedAt = new Date().toISOString();
@@ -1712,7 +1712,7 @@ export async function handleMcpJsonRpc(params: {
         );
         await Promise.all(
           result.syncedNetworks
-            .filter((n): n is NetworkKey => n !== 'web' && n in scratchBrand.connections)
+            .filter((n): n is NetworkKey => n !== 'web' && isNetworkKey(n) && Object.hasOwn(scratchBrand.connections, n))
             .map((net) => repo.touchOAuthCredentialSync(access.brand.blogId, net, syncedAt).catch(() => undefined))
         );
         if (commitRes?.value?.emitted.length) {
@@ -1833,7 +1833,7 @@ export async function handleMcpJsonRpc(params: {
           } else {
             const text = typeof args.text === 'string' ? args.text.trim() : '';
             const rawNets = Array.isArray(args.networks) ? args.networks.map((n) => String(n).trim()).filter(Boolean) : [];
-            const validNets = rawNets.filter((n): n is NetworkKey => n in access.brand.connections);
+            const validNets = rawNets.filter((n): n is NetworkKey => isNetworkKey(n) && Object.hasOwn(access.brand.connections, n));
             if (!text || validNets.length === 0) {
               return { save: false, value: { ok: false as const, code: 'INVALID_INPUT', error: 'Provide either postId, or text + at least one valid network.' } };
             }

@@ -484,6 +484,7 @@ function isPrivateIpv4Octets(a: number, b: number, c: number, d: number): boolea
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
   if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24
   if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 TEST-NET-1
+  if (a === 192 && b === 88 && c === 99) return true; // deprecated 6to4 relay
   if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
   if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
   if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 TEST-NET-2
@@ -532,12 +533,11 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
     const firstHextet = ip.split(':')[0] || '0';
     const firstVal = parseInt(firstHextet, 16);
     if (!Number.isFinite(firstVal)) return true;
-    if ((firstVal & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
-    if ((firstVal & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-    if ((firstVal & 0xffc0) === 0xfec0) return true; // fec0::/10 deprecated site-local
-    if ((firstVal & 0xff00) === 0xff00) return true; // ff00::/8 multicast
-    if (ip.startsWith('2001:db8:')) return true; // documentation
-    if (ip.startsWith('100::')) return true; // discard-only
+    // Accept global unicast only, excluding protocol assignments, documentation and 6to4.
+    if ((firstVal & 0xe000) !== 0x2000 || firstVal === 0x2002) return true;
+    const second = parseInt(ip.split(':')[1] || '0', 16);
+    if (firstVal === 0x2001 && (second < 0x200 || second === 0xdb8)) return true;
+    if (firstVal === 0x3fff && second < 0x1000) return true;
     return false;
   }
 

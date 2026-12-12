@@ -970,13 +970,18 @@ export function createVoutioMediaServer(options) {
     return typeof provided === 'string' && safeEqual(provided, secret);
   }
 
-  const server = http.createServer(async (req, res) => {
+  async function handleRequest(req, res) {
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
     const method = (req.method || 'GET').toUpperCase();
-    const url = new URL(req.url || '/', 'http://127.0.0.1');
-    const pathname = url.pathname;
-
     try {
+      let url;
+      try {
+        url = new URL(req.url || '/', 'http://127.0.0.1');
+      } catch {
+        sendJson(res, 400, { error: 'Invalid request URL.' }, origin);
+        return;
+      }
+      const pathname = url.pathname;
       if (method === 'OPTIONS') {
         const isPublicMedia = pathname.startsWith('/m/') || pathname.startsWith('/thumb/');
         applyCommonHeaders(res, origin, isPublicMedia);
@@ -1564,6 +1569,15 @@ export function createVoutioMediaServer(options) {
         res.end();
       }
     }
+  }
+
+  const server = http.createServer((req, res) => {
+    // The HTTP event emitter does not observe a rejected async listener, including
+    // an exception while sending an error response to a disconnected client.
+    handleRequest(req, res).catch((error) => {
+      console.error('[voutio-media] request failed:', error?.message);
+      res.destroy();
+    });
   });
 
   server.requestTimeout = 600_000;

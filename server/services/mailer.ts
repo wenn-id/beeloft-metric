@@ -1,3 +1,4 @@
+import { requestPublicHttps } from '../security/publicHttps.js';
 import { BRAND_NAME, DEFAULT_FROM_EMAIL } from '../config/brand.js';
 import { fetchWithTimeout, sanitizePublicHttpsUrl } from '../security/authGuard.js';
 import type { EdgeEnv } from '../types.js';
@@ -67,19 +68,10 @@ async function sendViaWebhookRelay(
   params: EmailSendParams,
   replyToEmail?: string
 ): Promise<EmailSendResult> {
-  const safeRelay = sanitizePublicHttpsUrl(rawRelay);
-  if (!safeRelay) {
-    return {
-      delivered: false,
-      provider: 'webhook-relay',
-      detail: 'Blocked mail relay URL: only public https:// hostnames are allowed.'
-    };
-  }
   try {
-    const res = await fetchWithTimeout(safeRelay, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    const res = await requestPublicHttps(rawRelay, {
+      signal: AbortSignal.timeout(10_000),
+      json: JSON.stringify({
         from: fromEmail,
         ...(replyToEmail ? { replyTo: replyToEmail, reply_to: replyToEmail } : {}),
         to: params.to,
@@ -88,25 +80,12 @@ async function sendViaWebhookRelay(
         html: params.html
       })
     });
-    if (res.ok) {
-      return {
-        delivered: true,
-        provider: 'webhook-relay',
-        detail: `Delivered via HTTPS mail relay (${safeRelay})`
-      };
-    }
-    return {
-      delivered: false,
-      provider: 'webhook-relay',
-      detail: `HTTPS mail relay rejected request (HTTP ${res.status})`
-    };
-  } catch (err) {
-    return {
-      delivered: false,
-      provider: 'webhook-relay',
-      detail: err instanceof Error ? err.message : 'HTTPS mail relay network error'
-    };
+    await res.body?.cancel();
+    if (res.ok) return { delivered: true, provider: 'webhook-relay', detail: 'Delivered via HTTPS mail relay.' };
+  } catch {
+    // Keep DNS, transport and HTTP failures indistinguishable to the caller.
   }
+  return { delivered: false, provider: 'webhook-relay', detail: 'HTTPS mail relay delivery failed.' };
 }
 
 const SIMPLE_EMAIL_RE = /^[^\s@<>",;]+@[^\s@<>",;]+\.[^\s@<>",;]{2,}$/;

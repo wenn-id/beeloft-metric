@@ -43,6 +43,18 @@ describe('Oracle VPS Self-Hosted Voution Media Server (End-to-End HTTP + Worker 
     return { baseUrl, secret, tmpRoot, inst };
   }
 
+  it('returns a client error for an invalid request target and continues serving health checks', async () => {
+    const { baseUrl } = await startTempMediaServer();
+    const status = await new Promise<number | undefined>((resolve, reject) => {
+      http.get(baseUrl, { path: '//' }, (response) => {
+        response.resume();
+        resolve(response.statusCode);
+      }).on('error', reject);
+    });
+    expect(status).toBe(400);
+    expect((await fetch(baseUrl + '/health')).status).toBe(200);
+  });
+
   it('recovers metadata for queued and interrupted video jobs when the daemon restarts', async () => {
     const mediaRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'voutio-video-recovery-'));
     cleanups.push(() => fs.rm(mediaRoot, { recursive: true, force: true }));

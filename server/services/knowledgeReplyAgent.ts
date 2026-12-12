@@ -195,11 +195,27 @@ export function extractReadablePdfText(bytes: Uint8Array): { text: string; note?
     return { text: new TextDecoder('utf-8', { fatal: false }).decode(bytes).trim().slice(0, 16_000) };
   }
   const chunks: string[] = [];
-  // Match literal PDF text objects inside parentheses followed by Tj/TJ operators
-  const regex = /\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*(?:Tj|'|")/g;
-  let m: RegExpExecArray | null;
-  while ((m = regex.exec(latin1)) !== null) {
-    const unescaped = m[1]
+  // Scan each byte once. A malformed literal must never restart the scan at each escape.
+  let start = -1;
+  let depth = 0;
+  for (let i = 0; i < latin1.length; i += 1) {
+    const char = latin1[i];
+    if (char === '\\') {
+      i += 1;
+      continue;
+    }
+    if (char === '(') {
+      if (depth === 0) start = i + 1;
+      depth += 1;
+      continue;
+    }
+    if (char !== ')' || depth === 0) continue;
+    depth -= 1;
+    if (depth !== 0) continue;
+    let operator = i + 1;
+    while (operator < latin1.length && /\s/.test(latin1[operator])) operator += 1;
+    if (!latin1.startsWith('Tj', operator) && latin1[operator] !== "'" && latin1[operator] !== '"') continue;
+    const unescaped = latin1.slice(start, i)
       .replace(/\\n/g, '\n')
       .replace(/\\r/g, ' ')
       .replace(/\\t/g, ' ')
