@@ -4151,7 +4151,7 @@ export class D1PlatformRepository implements PlatformRepository {
       // condition the write on the exact ciphertext observed, including rotation.
       const prev = await this.db.prepare('SELECT * FROM oauth_credentials WHERE blog_id = ? AND network = ?')
         .bind(row.blogId, row.network).first<Record<string, string | null>>();
-      if (!prev || !prev.access_token || prev.account_id !== expected.accountId ||
+      if (!prev || !prev.access_token || Number(prev.user_id) !== expected.userId || prev.account_id !== expected.accountId ||
           await decryptAtRest(prev.access_token, this.encryptionKey, this.previousEncryptionKeys) !== expected.accessToken ||
           (prev.refresh_token ? await decryptAtRest(prev.refresh_token, this.encryptionKey, this.previousEncryptionKeys) : null) !== expected.refreshToken) {
         throw new Error('Channel changed during refresh.');

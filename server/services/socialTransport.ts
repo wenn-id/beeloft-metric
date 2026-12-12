@@ -874,8 +874,10 @@ async function refreshCredential({ repo, cred, env }: RefreshRequest, direct: bo
         grant_type: instagram ? 'ig_refresh_token' : 'th_refresh_token',
         access_token: instagram ? cred.accessToken.slice('igdirect:'.length) : cred.accessToken
       });
-      const res = await fetchWithTimeout(endpoint + '?' + query, { redirect: 'error' });
-      if (res.ok) {
+      const res = await fetchWithTimeout(endpoint + '?' + query, { redirect: 'manual' });
+      if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+        await res.body?.cancel?.().catch(() => {});
+      } else if (res.ok) {
         const data = await res.json() as { access_token?: string; expires_in?: number };
         if (data.access_token) nextAccess = (instagram ? 'igdirect:' : '') + data.access_token;
         expiresInSec = data.expires_in || 5184000;
@@ -885,12 +887,14 @@ async function refreshCredential({ repo, cred, env }: RefreshRequest, direct: bo
       const app = community.configured ? community : resolveProviderCredentials('linkedin', env, globalMeta);
       if (app.clientId && app.clientSecret) {
         const res = await fetchWithTimeout('https://www.linkedin.com/oauth/v2/accessToken', {
-          method: 'POST', redirect: 'error', body: new URLSearchParams({
+          method: 'POST', redirect: 'manual', body: new URLSearchParams({
             grant_type: 'refresh_token', client_id: app.clientId, client_secret: app.clientSecret,
             refresh_token: refreshToken
           })
         });
-        if (res.ok) {
+        if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+          await res.body?.cancel?.().catch(() => {});
+        } else if (res.ok) {
           const data = await res.json() as { access_token?: string; refresh_token?: string; expires_in?: number };
           nextAccess = data.access_token || '';
           nextRefresh = data.refresh_token || refreshToken;

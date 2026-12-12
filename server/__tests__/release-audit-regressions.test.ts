@@ -49,7 +49,10 @@ for (const [label, makeRepo] of REPOS) {
     expect(first.accessToken).toBe(network === 'instagram' ? 'igdirect:new' : 'new');
     expect(second).toEqual(first);
     expect(fetch).toHaveBeenCalledTimes(1);
+    expect((fetch.mock.calls[0]?.[1] as RequestInit | undefined)?.redirect).toBe('manual');
     await repo.saveOAuthCredential(cred);
+    fetch.mockResolvedValueOnce(new Response(null, { status: 302, headers: { Location: 'https://evil.example/token' } }));
+    await expect(request()).rejects.toThrow('refresh failed');
     fetch.mockImplementationOnce(async () => {
       await repo.saveOAuthCredential({ ...cred, accessToken: 'replacement' });
       return Response.json({ access_token: 'late' });
