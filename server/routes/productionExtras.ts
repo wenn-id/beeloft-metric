@@ -681,6 +681,7 @@ export function registerProductionExtraRoutes(
       return { error: access.error };
     }
     const initialized = await initMultipartMediaUpload({
+      repo,
       env: req.env,
       userId: access.owner.userId,
       blogId: access.brand.blogId,
@@ -787,7 +788,7 @@ export function registerProductionExtraRoutes(
       reply.code(access.ok ? 403 : access.status);
       return { error: access.ok ? 'Multipart upload does not belong to this workspace.' : access.error };
     }
-    const aborted = await abortMultipartMediaUpload({ env: req.env, claims });
+    const aborted = await abortMultipartMediaUpload({ repo, env: req.env, claims });
     if ('error' in aborted) {
       reply.code(aborted.status);
       return { error: aborted.error };

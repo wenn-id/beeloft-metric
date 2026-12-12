@@ -2356,6 +2356,8 @@ export interface PlatformRepository {
   revokeBrandMembership(userId: number, blogId: number): Promise<void>;
   revokeBrandMembershipsByOwnerAndUser(ownerUserId: number, userId: number): Promise<void>;
 
+  reserveMediaBytes(id: string, userId: number, size: number, expires: number): Promise<boolean>;
+  releaseMediaHold(id: string): Promise<void>;
   saveMediaAsset(row: MediaAssetRow): Promise<void>;
   getMediaAsset(id: string): Promise<MediaAssetRow | null>;
   listMediaAssets(blogId: number): Promise<Array<Omit<MediaAssetRow, 'dataBase64'>>>;
